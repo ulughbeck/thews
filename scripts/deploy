@@ -20,7 +20,7 @@ for f in src/core/src/util.blood:'^pub const VERSION: str = "' src/server/src/ar
   grep -q "$before" "$file" || stop "$file has no version"
   sed "s/\($before\)[^\"]*\"/\1$version\"/" "$file" > "$file.new" && cat "$file.new" > "$file" && rm "$file.new"
 done
-[ -z "$(git status --porcelain)" ] || git commit --quiet --all --message "Thews $version"
+[ -z "$(git status --porcelain)" ] || git commit --quiet --all --message "chore: release $version"
 git tag --annotate "v$version" --message "Thews $version"
 # Both or neither.
 git push --quiet --atomic origin main "v$version" || { git tag --delete "v$version" >/dev/null; stop "nothing was pushed"; }
