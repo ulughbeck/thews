@@ -1,0 +1,195 @@
+namespace appdb
+
+priv fn args(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+priv fn do(mut d: bsqlite.Database, sql: str, params: str = "[]") -> str needs { std.sys.Fs, std.sys.Clock } {
+    let p = args(params)
+    change(mut d, sql, .Some(p)) catch { core.Fault { code, message } => "$code: $message" }
+}
+priv fn ask(mut d: bsqlite.Database, sql: str, params: str = "[]") -> str needs { std.sys.Fs, std.sys.Clock } {
+    let p = args(params)
+    query(mut d, sql, .Some(p)) catch { core.Fault { code, message } => "$code: $message" }
+}
+priv fn together(mut d: bsqlite.Database, list: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let p = args(list)
+    batch(mut d, .Some(p)) catch { core.Fault { code, message } => "$code: $message" }
+}
+priv fn fresh() -> bsqlite.Database needs { std.sys.Fs } fails { core.Fault } {
+    let d = bsqlite.Database.open_memory_rw() catch { e => fail fault_of(e, "") }
+    errdefer bsqlite.Database.close(move d)
+    plain(mut d, "PRAGMA foreign_keys=ON")?
+    d
+}
+
+test "statements that aren't an app's to run are refused, and harmless words aren't" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        assert do(mut d, "CREATE TABLE t(id INTEGER PRIMARY KEY, mode TEXT, thews_note TEXT)").starts_with("{\"changes\":0")
+        for s in ["ATTACH 'x' AS y", "/* a */ attach database 'x' as y", "PRAGMA journal_mode", "-- a\nPRAGMA x", "VACUUM INTO 'x'", "VACUUM", "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT a", "RELEASE a", "DETACH y",
+            "", ";", "-- only this", "EXPLAIN SELECT 1", "REINDEX", "ANALYZE", "SELECT 1; SELECT 2", "SELECT 1; ATTACH 'x' AS y", "DELETE FROM t; DROP TABLE t", "SELECT 'open", "(SELECT 1)", "\0"] {
+            assert ask(mut d, s).starts_with("invalid: ")
+            assert do(mut d, s).starts_with("invalid: ")
+        }
+        for s in ["SELECT load_extension('x')", "SELECT readfile('/etc/passwd')", "SELECT writefile('/tmp/x', 'y')", "SELECT * FROM pragma_table_info('t')", "INSERT INTO sqlite_schema VALUES(1,2,3,4,5)", "DELETE FROM sqlite_master", "UPDATE sqlite_schema SET sql=''"] { assert do(mut d, s).contains(": the database refused") }
+        for s in ["SELECT * FROM t WHERE mode = 'edit'", "SELECT 'pragma foreign_keys', '; ATTACH', 'thews_kv' -- attach", "SELECT thews_note, replace(mode, 'a', 'b') FROM t;", "VALUES(1) ; ", "WITH a AS (SELECT 1 AS n) SELECT n FROM a", "/* why */ SELECT 1", "SELECT \"mode\" AS \"vacuum\" FROM t"] {
+            assert ask(mut d, s).starts_with("[")
+        }
+    }
+}
+test "a query can't change anything" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        let _ = do(mut d, "CREATE TABLE t(a)")
+        assert do(mut d, "INSERT INTO t VALUES(1),(2)").starts_with("{\"changes\":2,")
+        for s in ["DELETE FROM t", "INSERT INTO t VALUES(3)", "DROP TABLE t"] { assert ask(mut d, s) == "invalid: sql.query only reads. Use sql.exec to change data" }
+        assert ask(mut d, "SELECT count(*) AS n FROM t") == "[{\"n\":2}]"
+        // The engine has no WITH before a change. If it gets one, a query with it is undone and refused.
+        assert ask(mut d, "WITH a AS (SELECT 1) DELETE FROM t").starts_with("invalid: ")
+        assert ask(mut d, "SELECT count(*) AS n FROM t") == "[{\"n\":2}]"
+    }
+}
+test "values go in and come out as they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        let _ = do(mut d, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+        assert do(mut d, "INSERT INTO t(v) VALUES(?),(?),(?),(?),(?)", "[\"it's\",2.5,null,true,{\"base64\":\"/wA=\"}]") == "{\"changes\":5,\"last_insert_rowid\":5,\"rows\":[]}"
+        assert ask(mut d, "SELECT v, typeof(v) AS t FROM t ORDER BY id") == "[{\"v\":\"it's\",\"t\":\"text\"},{\"v\":2.5,\"t\":\"real\"},{\"v\":null,\"t\":\"null\"},{\"v\":1,\"t\":\"integer\"},{\"v\":\"/wA=\",\"t\":\"blob\"}]"
+        assert do(mut d, "INSERT INTO t(v) VALUES(?) RETURNING id, v", "[\"x\"]") == "{\"changes\":1,\"last_insert_rowid\":6,\"rows\":[{\"id\":6,\"v\":\"x\"}]}"
+        assert do(mut d, "UPDATE t SET v=0 WHERE id=99").starts_with("{\"changes\":0,")
+        assert do(mut d, "CREATE INDEX i ON t(v)").starts_with("{\"changes\":0,")
+        assert ask(mut d, "SELECT ?", "[]") == "invalid: the statement has 1 parameters, and it got 0"
+        assert ask(mut d, "SELECT ?", "[[1]]").contains("must be text")
+        assert ask(mut d, "SELECT value FROM json_each(?)", "[\"[1,2]\"]") == "[{\"value\":1},{\"value\":2}]"
+        assert ask(mut d, "SELECT nothing FROM t") .contains("the database refused")
+        assert ask(mut d, "WITH a(n) AS (VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9),(10)) SELECT 1 FROM a a1,a a2,a a3,a a4,a a5").contains("over 50000 rows")
+    }
+}
+test "foreign keys hold, and triggers can be made" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        let _ = do(mut d, "CREATE TABLE a(id INTEGER PRIMARY KEY, n INTEGER UNIQUE CHECK(n < 100) NOT NULL)")
+        let _ = do(mut d, "CREATE TABLE b(a INTEGER REFERENCES a(id) ON DELETE CASCADE)")
+        assert do(mut d, "INSERT INTO b VALUES(1)") == "conflict: the database refused the statement: it breaks a foreign key"
+        let _ = do(mut d, "INSERT INTO a VALUES(1, 1)")
+        assert do(mut d, "INSERT INTO a VALUES(2, 1)").ends_with("it breaks a unique key")
+        assert do(mut d, "INSERT INTO a VALUES(2, 100)").ends_with("it breaks a CHECK")
+        assert do(mut d, "INSERT INTO a(id) VALUES(2)").ends_with("it breaks a NOT NULL column")
+        assert do(mut d, "CREATE TRIGGER t AFTER INSERT ON b BEGIN UPDATE a SET n = n + 1 WHERE id = new.a; UPDATE a SET n = n + 1 WHERE id = new.a; END").starts_with("{")
+        assert do(mut d, "CREATE TRIGGER t2 AFTER INSERT ON b BEGIN SELECT 1; END; DROP TABLE a").contains("one statement at a time")
+        assert do(mut d, "INSERT INTO b VALUES(1)").starts_with("{\"changes\":1,")
+        assert ask(mut d, "SELECT n FROM a") == "[{\"n\":3}]"
+        let _ = do(mut d, "DELETE FROM a")
+        assert ask(mut d, "SELECT count(*) AS n FROM b") == "[{\"n\":0}]"
+    }
+}
+test "a batch does everything or nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        let _ = do(mut d, "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER UNIQUE)")
+        assert together(mut d, r#"[{"sql":"INSERT INTO t(n) VALUES(?)","params":[5]},{"sql":"UPDATE t SET n = n + 1 WHERE id = last_insert_rowid()","changes":1},{"sql":"SELECT n FROM t"}]"#)
+            == r#"[{"changes":1,"last_insert_rowid":1,"rows":[]},{"changes":1,"last_insert_rowid":1,"rows":[]},{"changes":0,"last_insert_rowid":0,"rows":[{"n":6}]}]"#
+        for (list, why) in [
+            (r#"[{"sql":"DELETE FROM t"},{"sql":"INSERT INTO t(n) VALUES(1),(1)"}]"#, "conflict: statement 2: the database refused the statement: it breaks a unique key. Nothing was changed")
+            (r#"[{"sql":"DELETE FROM t"},{"sql":"UPDATE t SET n=0","changes":1}]"#, "conflict: statement 2: it changed 0 rows instead of 1. Nothing was changed")
+            (r#"[{"sql":"DELETE FROM t"},{"sql":"COMMIT"}]"#, "invalid: statement 2: each operation is a transaction already. Use sql.batch for several statements that belong together. Nothing was changed")
+            (r#"[{"sql":"DELETE FROM t; DROP TABLE t"}]"#, "invalid: statement 1: run one statement at a time, or several with sql.batch. Nothing was changed")
+            ("[]", "invalid: statements must be a list with at least one statement"), ("[1]", "invalid: statement 1: sql is missing. Nothing was changed")
+        ] { assert together(mut d, list) == why }
+        assert ask(mut d, "SELECT n FROM t") == "[{\"n\":6}]"
+        assert !d.is_in_transaction()
+    }
+}
+
+priv fn files(list: Vec<(str, str)>) -> Vec<core.SourceFile> { [core.SourceFile { path: f.0.clone(), text: f.1.clone() } for f in list] }
+/// Migrates as the host does. Returns what was applied, or why nothing was.
+priv fn migrate(mut d: bsqlite.Database, list: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let r = try {
+        let todo = pending(mut d, migrations(files(list))?)?
+        begin_migration(mut d)?
+        apply(mut d, todo, 1)?
+        plain(mut d, "COMMIT")?
+        std.text.join([m.path[FOLDER.len()..].clone() for m in todo], " ")
+    }
+    undo(mut d)
+    let _ = try plain(mut d, "PRAGMA foreign_keys=ON")
+    match r {
+        .Ok(t) => t.clone()
+        .Err(e) => e.message.clone()
+    }
+}
+const ONE: (str, str) = ("migrations/0001_a.sql", "-- Notes.\nCREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT);\nCREATE TABLE b(a INTEGER REFERENCES a(id) ON DELETE CASCADE);\nINSERT INTO a VALUES(1,'x'); INSERT INTO b VALUES(1);\n-- The end.\n")
+/// The way SQLite recommends to change a table. With foreign keys on it would empty `b`.
+const TWO: (str, str) = ("migrations/0002_b.sql", "CREATE TABLE a2(id INTEGER PRIMARY KEY, t TEXT NOT NULL); INSERT INTO a2 SELECT id, t FROM a; DROP TABLE a; ALTER TABLE a2 RENAME TO a;")
+
+test "migrations run once, in order, and never half" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        assert !has_data(mut d)?
+        assert migrate(mut d, [TWO, ONE, ("app.blood", "")]) == "0001_a.sql 0002_b.sql"
+        assert has_data(mut d)?
+        assert migrate(mut d, [ONE, TWO]) == ""
+        assert ask(mut d, "SELECT count(*) AS n FROM b") == "[{\"n\":1}]"
+        // Going back is fine, and what's missing can be named.
+        assert migrate(mut d, [ONE]) == ""
+        assert missing(mut d, migrations(files([ONE]))?)? == ["migrations/0002_b.sql"].to_vec()
+        assert migrate(mut d, [(ONE.0, "${ONE.1} "), TWO]).contains("0001_a.sql was applied already, so it can't change")
+        assert migrate(mut d, [("migrations/1_c.sql", ONE.1), TWO]).contains("Give it its old name back")
+        let bad = migrate(mut d, [ONE, TWO, ("migrations/0003_c.sql", "CREATE TABLE c(x); INSERT INTO c VALUES(1); INSERT INTO nowhere VALUES(1)")])
+        assert bad.starts_with("migrations/0003_c.sql: the database refused") && bad.ends_with("INSERT INTO nowhere VALUES(1)")
+        assert ask(mut d, "SELECT count(*) AS n FROM sqlite_master WHERE name='c'") == "[{\"n\":0}]"
+        assert migrate(mut d, [ONE, TWO, ("migrations/0003_c.sql", "INSERT INTO b VALUES(7)")]).contains("1 rows break a foreign key, the first one in the table b")
+        assert migrate(mut d, [ONE, TWO, ("migrations/0010_z.sql", "CREATE TABLE z(x)")]) == "0010_z.sql"
+        assert migrate(mut d, [ONE, TWO, ("migrations/0010_z.sql", "CREATE TABLE z(x)"), ("migrations/0009_y.sql", "CREATE TABLE y(x)")]).contains("Give it a higher number")
+    }
+}
+test "files that can't be migrations are refused" {
+    for (path, text, why) in [
+        ("migrations/notes.sql", "SELECT 1", "isn't a migration"), ("migrations/1.sql", "SELECT 1", "isn't a migration"), ("migrations/1_.sql", "SELECT 1", "isn't a migration"), ("migrations/a/1_b.sql", "SELECT 1", "isn't a migration")
+        ("migrations/1_a.txt", "SELECT 1", "isn't a migration"), ("migrations/1_a b.sql", "SELECT 1", "isn't a migration"), ("migrations/1_a.sql", "-- nothing", "has no statements"), ("migrations/1_a.sql", "PRAGMA foreign_keys=OFF; DROP TABLE a", "PRAGMA isn't available")
+        ("migrations/1_a.sql", "COMMIT", "a transaction already"), ("migrations/1_a.sql", "CREATE TABLE a('", "the database refused")
+    ] {
+        let r = try migrations(files([(path.clone(), text.clone())]))
+        assert r is .Err(e) && e.message.contains(why)
+    }
+    assert (try migrations(files([("migrations/1_a.sql", "SELECT 1"), ("migrations/001_b.sql", "SELECT 1")]))).is_err()
+    assert migrations(files([("app.blood", "x")]))?.is_empty()
+}
+test "a migration that only adds can't lose anything" {
+    for (sql, loses) in [
+        ("CREATE TABLE a(x); CREATE UNIQUE INDEX i ON a(x); INSERT INTO a VALUES(1)", false), ("ALTER TABLE a ADD COLUMN y TEXT DEFAULT 'x'", false), ("-- DROP TABLE a\nCREATE VIEW v AS SELECT 1", false)
+        ("DROP TABLE a", true), ("DELETE FROM a", true), ("UPDATE a SET x=1", true), ("ALTER TABLE a DROP COLUMN x", true), ("ALTER TABLE a RENAME TO b", true), ("REPLACE INTO a VALUES(1)", true), ("INSERT OR REPLACE INTO a VALUES(1)", true)
+        ("INSERT INTO a VALUES(1) ON CONFLICT(x) DO UPDATE SET x=2", true), ("CREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM b; END; INSERT INTO a VALUES(1)", true), ("CREATE TABLE b(x); /* and */ DROP TABLE a", true)
+    ] { assert Migration { path: "migrations/1_a.sql", number: 1, sql: sql.clone() }.can_lose() == loses }
+}
+/// The tables of the authoring guide, and the statements around them.
+test "full-text search works" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        assert do(mut d, "CREATE VIRTUAL TABLE t USING fts5(title, body)").starts_with("{")
+        let _ = do(mut d, "INSERT INTO t VALUES('Milk','buy two'),('Bins','take out')")
+        assert ask(mut d, "SELECT title FROM t WHERE t MATCH 'buy'") == "[{\"title\":\"Milk\"}]"
+        assert do(mut d, "CREATE VIRTUAL TABLE c USING csv(filename='/etc/passwd')").contains(": the database refused")
+    }
+}
+test "the guide's SQL works" {
+    let guide = provide { std.sys.Host } { std.sys.Fs.read_text("../../../apps/thews/skills/app-authoring/storage.md")? }
+    let from = guide.find("```sql\n")? + 7
+    let sql = guide[from..guide.find_from("```", from)?].clone()
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let d = fresh()?
+        defer bsqlite.Database.close(move d)
+        assert migrate(mut d, [("migrations/0001_books.sql", sql), ("migrations/0002_isbn.sql", "alter table books add column isbn text")]) == "0001_books.sql 0002_isbn.sql"
+        for s in ["insert into books (title) values ('a')", "insert into tags (book, name) select max(id), 'b' from books", "update books set lent = 1 where id = 1 and lent = 0", "insert into loans (book, person) values (1, 'c')"] {
+            assert guide.contains(s.replace("'a'", "?").replace("'b'", "?").replace("id = 1 ", "id = ? ").replace("(1, 'c')", "(?, ?)"))
+            let r = do(mut d, s)
+            if !r.starts_with("{\"changes\":1,") { dbg("$s: $r") }
+            assert r.starts_with("{\"changes\":1,")
+        }
+    }
+}

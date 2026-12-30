@@ -1,0 +1,169 @@
+/// Just enough HTML to use a page's forms the way a browser does.
+namespace journeys
+
+pub struct Input { name: str, kind: str, value: str, on: bool = true }
+pub struct Button { name: str, value: str }
+pub struct Form { action: str, method: str, inputs: Vec<Input>, buttons: Vec<Button> }
+
+priv struct Tag { name: str, close: bool, attrs: Vec<Head>, end: u64 }
+priv fn Tag.attr(t: Tag, name: str) -> Option<str> {
+    for a in t.attrs { if a.name == name { return .Some(a.value.clone()) } }
+    .None
+}
+priv fn Tag.get(t: Tag, name: str) -> str { t.attr(name) ?? "" }
+
+pub fn unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+}
+priv fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Reads the tag whose `<` is at `from`.
+priv fn tag_at(s: str, from: u64) -> Option<Tag> {
+    let i = from + 1
+    let close = i < s.len() && s.byte(i) == '/'
+    if close { i += 1 }
+    let start = i
+    while i < s.len() && std.text.is_ascii_alnum(s.byte(i)) { i += 1 }
+    if i == start { return .None }
+    let t = Tag { name: std.text.lower(s[start..i].clone()), close, attrs: [], end: 0 }
+    while i < s.len() {
+        while i < s.len() && (space(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        if i >= s.len() { return .None }
+        if s.byte(i) == '>' {
+            t.end = i + 1
+            return .Some(t)
+        }
+        let n = i
+        while i < s.len() && !space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+        if i == n {
+            i += 1
+            continue
+        }
+        let name = std.text.lower(s[n..i].clone())
+        let value = ""
+        if i < s.len() && s.byte(i) == '=' {
+            i += 1
+            if i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                let end = s.find_from(if s.byte(i) == '"' { "\"" } else { "'" }, i + 1) ?? return .None
+                value = unescape(s[i + 1..end].clone())
+                i = end + 1
+            } else {
+                let v = i
+                while i < s.len() && !space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = unescape(s[v..i].clone())
+            }
+        }
+        t.attrs.push(Head { name, value })
+    }
+    .None
+}
+
+/// The page's forms with the values a browser would send if the person changed nothing.
+pub fn forms(s: str) -> Vec<Form> {
+    let out: Vec<Form> = []
+    let open = false
+    let select = ""
+    let first = true
+    let i: u64 = 0
+    while i < s.len() {
+        i = s.find_from("<", i) ?? return out
+        let .Some(t) = tag_at(s, i) else {
+            i += 1
+            continue
+        }
+        i = t.end
+        if t.name == "form" {
+            open = !t.close
+            if open { out.push(Form { action: t.get("action"), method: std.text.lower(t.get("method")), inputs: [], buttons: [] }) }
+            continue
+        }
+        if !open || out.is_empty() || t.close { continue }
+        let last = out.len() - 1
+        match t.name {
+            "input" => {
+                let kind = t.get("type")
+                let pick = kind == "checkbox" || kind == "radio"
+                let value = t.attr("value") ?? if pick { "on" } else { "" }
+                if kind == "submit" { out[last].buttons.push(Button { name: t.get("name"), value }) }
+                else { out[last].inputs.push(Input { name: t.get("name"), kind, value, on: !pick || t.attr("checked").is_some() }) }
+            }
+            "textarea" => {
+                let end = s.find_from("</textarea", i) ?? s.len()
+                let from = if i < end && s.byte(i) == '\n' { i + 1 } else { i }
+                out[last].inputs.push(Input { name: t.get("name"), kind: "textarea", value: unescape(s[from..end].clone()) })
+                i = end
+            }
+            "select" => {
+                select = t.get("name")
+                first = true
+            }
+            "option" => {
+                if t.attr("selected").is_some() { for x in mut out[last].inputs { if x.kind == "option" && x.name == select { x.on = false } } }
+                out[last].inputs.push(Input { name: select.clone(), kind: "option", value: t.get("value"), on: first || t.attr("selected").is_some() })
+                first = false
+            }
+            "button" => out[last].buttons.push(Button { name: t.get("name"), value: t.get("value") })
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a person reads: no tags, one space between words.
+pub fn readable_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let lt = s.find_from("<", i) ?? s.len()
+        out.push(s[i..lt])
+        out.push(" ")
+        if lt >= s.len() { break }
+        i = if tag_at(s, lt) is .Some(t) { t.end } else { lt + 1 }
+    }
+    let words = [w.clone() for w in out.replace("\n", " ").replace("\t", " ").split(" ") if w != ""]
+    unescape(std.text.join(words, " "))
+}
+/// Targets of links that start with `prefix`.
+pub fn links(s: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        i = s.find_from("<", i) ?? return out
+        let .Some(t) = tag_at(s, i) else {
+            i += 1
+            continue
+        }
+        i = t.end
+        if t.name == "a" && t.get("href").starts_with(prefix) { out.push(t.get("href")) }
+    }
+    out
+}
+
+/// The body a browser posts. `fill` replaces a field's value, or picks the checkbox, radio or option with that value.
+/// Filling a field the form doesn't have fails, because no person could do that.
+pub fn Form.body(f: Form, fill: Vec<Head>, press: str) -> str fails { Bad } {
+    let out: Vec<Head> = []
+    for x in f.inputs {
+        let mine: Vec<str> = []
+        for h in fill { if h.name == x.name { mine.push(h.value.clone()) } }
+        if x.kind == "checkbox" || x.kind == "radio" || x.kind == "option" {
+            if if mine.is_empty() { x.on } else { mine.contains(x.value) } { out.push(head(x.name, x.value)) }
+        } else { out.push(head(x.name, if mine.is_empty() { x.value.clone() } else { mine[0].clone() })) }
+    }
+    for h in fill {
+        let sent = false
+        for x in f.inputs { if x.name == h.name { sent = sent || x.kind != "option" && x.kind != "radio" && x.kind != "checkbox" || x.value == h.value || h.value == "" } }
+        if !sent { fail wrong("the form ${f.action} has no field '${h.name}' that takes '${cut(h.value, 80)}'") }
+    }
+    if press != "" {
+        let found = false
+        for b in f.buttons {
+            if b.value == press && !found {
+                out.push(head(b.name, b.value))
+                found = true
+            }
+        }
+        if !found { fail wrong("the form ${f.action} has no '$press' button") }
+    }
+    std.text.join(["${enc(h.name)}=${enc(h.value)}" for h in out if h.name != ""], "&")
+}

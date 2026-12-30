@@ -1,0 +1,440 @@
+/// The fixed scripts that run inside a page, and the only two ways to give them something.
+namespace engine
+
+/// A function body to run in a page. Made from this file's constants, or by `Script.own` from code that the caller wrote.
+/// `main` runs it in the page's own world, where it can see the page's variables. With `finds`, it's about the element that a selector
+/// names, and `NEAR` can say more when that goes wrong.
+priv struct Script { priv body: str, main: bool = false, finds: bool = false }
+
+/// The one argument of a script: a JSON object that the script parses. Values are always encoded, never pasted in.
+priv struct Args { priv json: str }
+
+priv fn no_args() -> Args { Args { json: "{" } }
+priv fn args_json(a: Args) -> str { "${a.json}}" }
+priv fn push_name(mut a: Args, name: str) {
+    if a.json.len() > 1 { a.json.push(",") }
+    a.json.push(core.quote(name))
+    a.json.push(":")
+}
+priv fn with_text(move a: Args, name: str, value: str) -> Args { push_name(mut a, name); a.json.push(core.quote(value)); a }
+priv fn with_number(move a: Args, name: str, value: i64) -> Args { push_name(mut a, name); a.json.push_i64(value); a }
+priv fn with_json(move a: Args, name: str, value: std.json.Value) -> Args { push_name(mut a, name); a.json.push(value.encode()); a }
+
+/// A script over the element that `selector` finds.
+priv fn on_element(body: str) -> Script { Script { body: "$FIND$body", finds: true } }
+priv fn on_page_script(body: str) -> Script { Script { body: "const q = JSON.parse(a);\n$body" } }
+
+/// The caller's own code, as an expression or as the body of an async function.
+priv fn own_code(code: str, expression: bool) -> Script {
+    let head = "const args = JSON.parse(a).args;\n"
+    Script { body: if expression { "${head}return (\n$code\n);" } else { "$head$code\n" }, main: true }
+}
+
+/// The pickers of date, time and color fields are windows of their own, also in a headless browser. So they never open: not by a script
+/// of the page's, and not by a click or a key. The person gets a picker in their own browser instead.
+const NO_PICKERS: str = r#"(() => {
+  const P = HTMLInputElement.prototype, real = P.showPicker;
+  if (!real) return;
+  P.showPicker = { showPicker() { if (!/^(date|time|month|week|datetime-local|color)$/.test(this.type)) return real.call(this); } }.showPicker;
+})()"#
+const NO_POPUPS: str = r#"(() => {
+  const picks = 'input:is([type=color i],[type=date i],[type=time i],[type=month i],[type=week i],[type=datetime-local i])';
+  const from = (e) => e.composedPath()[0]?.matches?.(picks);
+  addEventListener('click', (e) => { if (from(e)) e.preventDefault(); }, true);
+  addEventListener('keydown', (e) => { if (from(e) && (e.key === 'F4' || e.key === ' ' || (e.altKey && e.key === 'ArrowDown'))) e.preventDefault(); }, true);
+})()"#
+
+/// localStorage as it is, with the origin that it belongs to. `items` is null when it's over `most`.
+const STORAGE: str = r#"const items = {};
+let size = 0;
+for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i), v = localStorage.getItem(k) ?? ''; size += k.length + v.length; items[k] = v; }
+return { origin: location.origin, items: size > q.most ? null : items };"#
+
+/// What a person would call an element. What someone typed is never part of it.
+const NAMES: str = r#"
+const PRIVATE = 'input,textarea,select,option,output,[contenteditable],[role~=textbox i],[role~=searchbox i],[role~=combobox i],[role~=spinbutton i]';
+const HIDDEN = 'script,style,template,noscript,[hidden],[inert],[aria-hidden=true]';
+const seen = (e) => e.checkVisibility({ visibilityProperty: true });
+const textOf = (e) => {
+  if (e.closest(PRIVATE + ',' + HIDDEN)) return '';
+  const skip = (n) => (n.nodeType === 1 && n.matches(PRIVATE + ',' + HIDDEN) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+  const walk = e.ownerDocument.createTreeWalker(e, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: skip });
+  let out = '';
+  for (let i = 0; i < 128 && out.length < 256 && walk.nextNode(); i++) {
+    const n = walk.currentNode;
+    if (n.nodeType === 3 && n.parentElement && seen(n.parentElement)) out += n.data.slice(0, 256) + ' ';
+  }
+  return out.trim();
+};
+const nameOf = (e) => {
+  const by = (e.getAttribute('aria-labelledby') || '').slice(0, 512).split(/\s+/).filter(Boolean).slice(0, 8)
+    .map((id) => e.getRootNode().getElementById?.(id)).map((n) => (n ? textOf(n) : '')).join(' ').trim();
+  const button = e.localName === 'input' && ['button', 'submit', 'reset'].includes(e.type) ? e.value : '';
+  const name = by || e.getAttribute('aria-label') || (e.labels?.[0] && textOf(e.labels[0])) || e.getAttribute('alt') || button ||
+    (!e.matches('main,nav,form,dialog') && textOf(e)) || e.getAttribute('placeholder') || e.getAttribute('title') || '';
+  return name.replace(/\s+/g, ' ').trim().slice(0, 256);
+};
+"#
+
+/// More about an element that wasn't found: the ones that `FIND` left in `thewsNear`, or else the ones that the selector may have meant.
+/// Each has a selector that finds only it.
+const NEAR: str = r#"
+const inside = (e) => e.shadowRoot || (/^i?frame$/.test(e.localName) ? e.contentDocument : null);
+const CONTROL = 'a[href],button,input,select,textarea,summary,label,h1,h2,h3,h4,h5,h6,[contenteditable],' +
+  ['button', 'link', 'tab', 'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'option'].map((r) => '[role=' + r + ' i]').join() + ',[role^=menuitem i]';
+const within = (e) => {
+  const root = e.getRootNode(), up = e.parentElement;
+  const of = (k) => { const v = e.getAttribute(k); return v && v.length <= 80 && !/["\\\n\r>]/.test(v) ? e.localName + '[' + k + '="' + v + '"]' : ''; };
+  const names = [e.id && '#' + CSS.escape(e.id), ...['data-testid', 'name', 'aria-label'].map(of), ...[...e.classList].slice(0, 5).map((c) => e.localName + '.' + CSS.escape(c))];
+  const mine = names.find((n) => n && root.querySelectorAll(n).length === 1);
+  if (mine) return mine;
+  if (e === e.ownerDocument.documentElement) return ':root';
+  const nth = ':nth-child(' + (1 + [...(up || root).children].indexOf(e)) + ')';
+  return up ? within(up) + ' > ' + nth : nth + ':not(* > *)';
+};
+const path = (e) => {
+  const around = e.getRootNode().host || e.ownerDocument.defaultView?.frameElement;
+  return (around ? path(around) + ' >>> ' : '') + within(e);
+};
+const say = (e) => {
+  const name = nameOf(e).slice(0, 60);
+  return e.localName + (name && ' "' + name + '"') + ' at ' + path(e);
+};
+const list = (some) => {
+  let out = '';
+  for (const e of some) { const next = (out && ', ') + say(e); if (out.length + next.length <= 400) out += next; }
+  return out;
+};
+const words = (text) => text.replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [];
+const alike = (a, b) => a === b || (Math.min(a.length, b.length) > 3 && (a.includes(b) || b.includes(a)));
+const near = (selector) => {
+  // The words of the last part say most. Tags, attribute names and places aren't words.
+  const parts = selector.match(/(?:\[[^\]]*\]|\([^)]*\)|[^\s>+~])+/g) || [];
+  const said = (part) => words(part.replace(/:[\w-]+(\([^()"']*\))?/g, ' ').replace(/^[\w*-]+/, '').replace(/\[\s*[\w-]+/g, ' '));
+  const last = parts.at(-1) || '', tag = last.match(/^[\w-]+/)?.[0];
+  const want = [...new Set(said(last).length ? said(last) : parts.flatMap(said))].slice(0, 12);
+  if (!want.length) return /:nth-/.test(selector) ? ' The page may have changed since the snapshot that it came from.' : '';
+  const every = [];
+  const gather = (root) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (every.length >= 5000) return;
+      every.push(e);
+      const more = inside(e);
+      if (more) gather(more);
+    }
+  };
+  gather(document);
+  const found = [];
+  for (const e of every) {
+    const control = e.matches(CONTROL);
+    const has = words(['id', 'class', 'data-testid', 'name', 'aria-label', 'title', 'placeholder', 'type', 'href'].map((k) => (e.getAttribute(k) || '').slice(0, 300)).join(' ') + ' ' + (control ? nameOf(e) : ''));
+    const part = want.filter((w) => has.some((h) => alike(w, h))).length / want.length;
+    if (part >= 0.5 && seen(e) && e.getClientRects().length && !e.closest('[aria-hidden=true],[inert]')) found.push([part + (control ? 0.2 : 0) + (e.localName === tag ? 0.1 : 0), e]);
+  }
+  const best = [];
+  for (const [, e] of found.sort((a, b) => b[0] - a[0])) {
+    if (best.length < 3 && !best.some((x) => x.contains(e) || e.contains(x))) best.push(e);
+  }
+  return best.length ? ' Closest: ' + list(best) + '.' : '';
+};
+const left = window.thewsNear;
+window.thewsNear = undefined;
+return left ? ' ' + (left.length > 1 ? 'The first are ' : 'In the way is ') + list(left) + '.' : near(q.selector);"#
+
+/// Finds the one element that a selector names. `a >>> b` looks for `b` inside the open shadow root or the same-origin
+/// frame of `a`. Runs outside the page's own world where the engine has one.
+const FIND: str = r#"const q = JSON.parse(a);
+const until = Date.now() + q.ms;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bad = (code, message) => { throw Object.assign(new Error(message), { code }); };
+const inside = (e) => e.shadowRoot || (/^i?frame$/.test(e.localName) ? e.contentDocument : null);
+const all = () => {
+  window.thewsNear = undefined;
+  try { return document.querySelectorAll(q.selector); } catch {}
+  let roots = [document];
+  const parts = q.selector.split('>>>');
+  try {
+    parts.forEach((part, i) => {
+      const found = roots.flatMap((r) => [...r.querySelectorAll(part.trim())]);
+      roots = i + 1 < parts.length ? found.map(inside).filter(Boolean) : found;
+    });
+  } catch { bad('invalid', 'The selector is not valid CSS.'); }
+  return roots;
+};
+const shown = (e) => e.checkVisibility({ visibilityProperty: true }) && e.getClientRects().length > 0;
+const usable = (e) => (!shown(e) ? 'is hidden' : e.matches(':disabled,[inert] *') ? 'is disabled' : '');
+const one = async (test) => {
+  for (;;) {
+    const found = all();
+    if (found.length > 1) window.thewsNear = [...found].slice(0, 3);
+    if (found.length > 1) bad('invalid', 'The selector matches ' + found.length + ' elements. It must match exactly one.');
+    const why = found.length ? (test ? test(found[0]) : '') : 'missing';
+    if (!why) return found[0];
+    if (Date.now() >= until) bad(why === 'missing' ? 'not_found' : 'conflict', why === 'missing' ? 'No element matches the selector.' : 'The element ' + why + '.');
+    await sleep(50);
+  }
+};"#
+
+/// Where an element is, and whether a click there would reach it. Points are in the element's own frame until `outward`
+/// moves them to the frame around it.
+const AIM: str = r#"
+const middle = (e) => { const r = e.getClientRects()[0]; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+const centre = (e) => { e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); return middle(e); };
+const frameOf = (e) => e.ownerDocument.defaultView?.frameElement;
+const outward = (f, at) => {
+  const r = f.getBoundingClientRect(), s = getComputedStyle(f);
+  return { x: at.x + r.left + f.clientLeft + parseFloat(s.paddingLeft), y: at.y + r.top + f.clientTop + parseFloat(s.paddingTop) };
+};
+const onPage = (e, from = centre) => {
+  let at = from(e);
+  for (let f = frameOf(e); f; f = frameOf(f)) at = outward(f, at);
+  return at;
+};
+const reachable = (e) => {
+  for (let at = usable(e) ? null : centre(e), n = e; ; n = frameOf(n)) {
+    const why = usable(n);
+    if (why) return why;
+    const root = n.getRootNode(), hit = root.elementFromPoint(at.x, at.y);
+    if (hit && hit !== n && hit !== root.host && !n.contains(hit) && !hit.contains(n) && hit.closest('label')?.control !== n) { window.thewsNear = [hit]; return 'is covered by another element'; }
+    if (!frameOf(n)) return '';
+    at = outward(frameOf(n), at);
+  }
+};
+// A page that isn't in front may draw no frames.
+const frame = () => new Promise((r) => { const late = setTimeout(() => r(false), 50); requestAnimationFrame(() => { clearTimeout(late); r(true); }); });
+// The element once it rests, so that the mouse doesn't miss it. One that only floats around its place is fine too.
+const resting = async (test) => {
+  for (;;) {
+    const e = await one(test), fine = () => e.isConnected && !test(e);
+    await frame();
+    let x = 0, y = 0, since = Date.now(), still = 0, moved = false;
+    while (fine()) {
+      // How far it goes in a frame by itself. `fine` scrolls to it, which isn't its own doing.
+      const was = onPage(e, middle);
+      const drawn = await frame();
+      if (!e.isConnected || !shown(e)) break;
+      const is = onPage(e, middle), r = e.getBoundingClientRect(), far = (h, v) => Math.max(Math.abs(h), Math.abs(v));
+      if (far(is.x - was.x, is.y - was.y) < 1) {
+        // What swings is in the same place twice when it turns, and what moves stands still while there's no new frame.
+        if (++still < (drawn ? moved ? 2 : 1 : 4)) { if (Date.now() >= until) break; continue; }
+        if (fine()) return e;
+        break;
+      }
+      still = 0;
+      moved = true;
+      x += is.x - was.x; y += is.y - was.y;
+      if (far(x, y) > Math.min(r.width, r.height) / 4) { x = y = 0; since = Date.now(); }
+      else if (Date.now() - since > 300) return e;
+      if (Date.now() >= until) break;
+    }
+    if (Date.now() >= until) bad('conflict', 'The element keeps moving or changing.');
+  }
+};"#
+
+const EDIT: str = r#"
+const guard = (e) => {
+  if (e.matches('[type=hidden i]')) bad('denied', 'Tools cannot fill hidden fields.');
+  if (e.matches('[type=password i],[autocomplete*=password i],[autocomplete*=one-time-code i],[autocomplete*="cc-" i]')) bad('reconnect_required', 'only the person may enter passwords, one-time codes and card numbers, in the browser itself');
+};
+const editable = (e) => e.isContentEditable || e.localName === 'textarea' ||
+  (e.localName === 'input' && !['button', 'submit', 'reset', 'image', 'file', 'checkbox', 'radio', 'color', 'range'].includes(e.type));
+const setter = (e) => Object.getOwnPropertyDescriptor(e.localName === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set;
+const changed = (e, type) => e.dispatchEvent(type === 'input' ? new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }) : new Event(type, { bubbles: true }));
+const put = (e, value) => {
+  if (e.isContentEditable) {
+    e.ownerDocument.getSelection().selectAllChildren(e);
+    if (!e.ownerDocument.execCommand('insertText', false, value)) { e.textContent = value; changed(e, 'input'); }
+    return;
+  }
+  setter(e).call(e, value);
+  if (e.value !== value && e.value.replace(/\r?\n/g, '') !== value.replace(/\r?\n/g, '')) bad('invalid', 'The field refused that value.');
+  changed(e, 'input');
+  changed(e, 'change');
+};"#
+
+/// Checks the element that real input is about to go to and returns its place in the window. The page starts listening
+/// for the event, so that `LANDED` can tell where it went.
+const LOCATE: str = r#"
+const focused = () => {
+  let e = document.activeElement || document.body;
+  for (let r; (r = inside(e)) && r.activeElement; ) e = r.activeElement;
+  return e;
+};
+const e = q.for === 'press' && !q.selector ? focused() : q.for === 'press' ? await one(usable) : await resting(q.for === 'click' ? reachable : usable);
+if (q.for === 'press') {
+  if (q.key.length === 1) guard(e);
+  if (focused() !== e) {
+    e.focus();
+    // Focus alone can select the whole value, and the key would replace it.
+    if (editable(e) && !e.isContentEditable) try { e.setSelectionRange(e.value.length, e.value.length); } catch {}
+  }
+}
+const picks = 'select,input[type=color i],input[type=date i],input[type=time i],input[type=month i],input[type=week i],input[type=datetime-local i]';
+if (q.for === 'click' && [e, e.closest('label')?.control].some((n) => n?.matches(picks))) bad('invalid', 'This control opens a menu. Use the select or fill step.');
+const at = q.for === 'press' ? { x: 0, y: 0 } : onPage(e);
+const type = { click: 'mouseup', hover: 'mousemove', press: 'keydown' }[q.for];
+if (!type) return at;
+window.thewsLanded = undefined;
+window.thewsLanded = new Promise((done) => {
+  const w = e.ownerDocument.defaultView;
+  const end = (how) => { w.removeEventListener(type, seen, true); clearTimeout(timer); done(how); };
+  const seen = (ev) => {
+    const hit = ev.composedPath()[0];
+    if (ev.isTrusted) end(ev.composedPath().includes(e) || hit.closest?.('label')?.control === e ? 'there' : 'elsewhere');
+  };
+  const timer = setTimeout(end, 5000, 'nowhere');
+  w.addEventListener(type, seen, true);
+});
+return at;"#
+
+const LANDED: str = r#"return window.thewsLanded ? await window.thewsLanded : 'left';"#
+
+const FILL: str = r#"
+const e = await one(usable);
+if (!editable(e)) bad('invalid', 'The element does not take text.');
+guard(e);
+if (e.readOnly) bad('conflict', 'The element is read-only.');
+// Some pages put another field in its place as soon as this one is used.
+const at = onPage(e, middle);
+e.focus();
+put(e, q.text);
+return at;"#
+
+const SELECT: str = r#"
+const e = await one(usable);
+if (e.localName !== 'select') bad('invalid', 'The element is not a select.');
+const o = [...e.options].find((x) => x.value === q.value) || [...e.options].find((x) => x.label === q.value);
+if (!o || o.disabled) bad('not_found', 'The select has no such enabled option.');
+const at = onPage(e, middle);
+if (e.multiple) for (const x of e.options) x.selected = false;
+o.selected = true;
+for (const type of ['input', 'change']) e.dispatchEvent(new Event(type, { bubbles: true }));
+return at;"#
+
+const SCROLL: str = r#"
+(q.selector ? await one() : window).scrollBy({ left: q.x, top: q.y, behavior: 'instant' });"#
+
+const WAIT: str = r#"
+while (!all().length) {
+  if (Date.now() >= until) bad('not_found', 'No element matched the selector in time.');
+  await sleep(50);
+}"#
+
+const PICK_FILES: str = r#"
+const e = await one((n) => (n.matches(':disabled') ? 'is disabled' : ''));
+if (e.localName !== 'input' || e.type !== 'file') bad('invalid', 'The element is not a file input.');
+window.thewsPicked = e;"#
+
+/// The text that a person can read, of the whole page or of one element.
+const READ: str = r#"
+if (!q.selector) return (document.body?.innerText ?? '').slice(0, 1000000);
+const e = await one();
+return (e.innerText ?? e.textContent ?? '').slice(0, 1000000);"#
+
+/// Numbers over the usable elements, for one picture. They are in a closed shadow root, so no script of the page's finds them.
+const DRAW_MARKS: str = r#"const host = document.createElement('div');
+host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
+const root = host.attachShadow({ mode: 'closed' });
+q.boxes.forEach(([x, y, w, h], i) => {
+  const b = document.createElement('div'), n = document.createElement('div');
+  b.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${h}px;box-sizing:border-box;border:2px solid #d00`;
+  n.style.cssText = 'position:absolute;left:0;top:0;transform:translateY(-100%);background:#d00;color:#fff;font:bold 12px sans-serif;padding:0 3px';
+  if (y < 16) n.style.transform = '';
+  n.textContent = i + 1;
+  b.append(n);
+  root.append(b);
+});
+document.documentElement.append(host);
+window.thewsMarks = host;
+await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"#
+const REMOVE_MARKS: str = "window.thewsMarks?.remove();"
+
+/// Requests with the page's session, to the page's own origin only.
+const REQUEST: str = r#"
+const local = (path) => {
+  const u = new URL(path, location.href);
+  if (u.origin !== location.origin || u.username || u.password) bad('denied', 'Requests can only go to the page\'s own origin.');
+  return u;
+};
+const request = async (u, init, limit) => {
+  const signal = AbortSignal.timeout(Math.max(1, until - Date.now()));
+  let r, size = 0;
+  try { r = await fetch(u, { ...init, mode: 'same-origin', credentials: 'same-origin', redirect: 'manual', cache: 'no-store', signal }); } catch {
+    bad(init.method === 'GET' || init.method === 'HEAD' ? 'upstream' : 'outcome_unknown', 'The request did not complete.');
+  }
+  if (r.type === 'opaqueredirect') bad('upstream', 'The site answered with a redirect, which page requests do not follow.');
+  const parts = [], reader = r.body?.getReader();
+  for (;;) {
+    const { done, value } = reader ? await reader.read() : { done: true };
+    if (done) break;
+    if ((size += value.byteLength) > limit) { reader.cancel(); bad('limit', 'The response is larger than ' + limit / 1024 + ' KB.'); }
+    parts.push(value);
+  }
+  return { r, body: new Blob(parts) };
+};"#
+
+const FETCH: str = r#"
+const headers = { accept: 'application/json, text/plain, */*' };
+if (q.body !== '') headers['content-type'] = q.type;
+const { r, body } = await request(local(q.path), { method: q.method, headers, body: q.body === '' ? undefined : q.body }, 8388608);
+return { status: r.status, headers: Object.fromEntries([...r.headers].slice(0, 100)), body: await body.text() };"#
+
+/// The visible elements that a person could name or use, through open shadow roots and same-origin frames. Boxes are in
+/// the window's coordinates. `snapshot` gives the elements their roles.
+const SNAPSHOT: str = r#"
+const nodes = [];
+let left = q.most * 25, texts = 0, truncated = false;
+const put = (e, role, name, selector, dx, dy) => {
+  const r = e.getBoundingClientRect();
+  nodes.push({ tag: e.localName, type: e.type || '', role, many: !!e.multiple, edit: e.isContentEditable, name, selector, box: [r.left + dx, r.top + dy, r.width, r.height] });
+};
+// `told` means that an element around this one has its text already. Text outside of all the others is listed too, on its own count.
+const visit = (e, selector, dx, dy, told) => {
+  if (e.namespaceURI !== 'http://www.w3.org/1999/xhtml' || e.matches(HIDDEN)) return;
+  if (selector.length > 768) { truncated = true; return; }
+  if ((e.hasAttribute('role') || e.isContentEditable || e.matches(q.tags)) && seen(e)) {
+    const name = nameOf(e);
+    put(e, (e.getAttribute('role') || '').trim().slice(0, 64), name, selector, dx, dy);
+    if (name.length < 250 && e.matches('button,summary,a,p,li,th,td,h1,h2,h3,h4,h5,h6') && e.getElementsByTagName('*').length < 100) told = true;
+  } else if (!told && !e.matches(PRIVATE) && [...e.childNodes].some((n) => n.nodeType === 3 && n.data.trim()) && seen(e)) {
+    const name = textOf(e).replace(/\s+/g, ' ').trim().slice(0, 256);
+    if (texts >= q.most) truncated = true; else if (name) { texts++; put(e, 'text', name, selector, dx, dy); }
+    if (name.length < 250) told = true;
+  }
+  if (e.matches(PRIVATE)) return;
+  const each = (parent, path, x, y) => {
+    let i = 0;
+    for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+      if (--left < 0 || nodes.length - texts >= q.most) { truncated = true; return; }
+      visit(c, path(':nth-child(' + ++i + ')'), x, y, told);
+    }
+  };
+  // A shadow root has no element at its top, so its first level is what no element contains.
+  if (e.shadowRoot) each(e.shadowRoot, (n) => selector + ' >>> ' + n + ':not(* > *)', dx, dy);
+  if (/^i?frame$/.test(e.localName)) {
+    const top = seen(e) && e.contentDocument?.documentElement;
+    if (top) {
+      const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+      visit(top, selector + ' >>> :root', dx + r.left + e.clientLeft + parseFloat(s.paddingLeft), dy + r.top + e.clientTop + parseFloat(s.paddingTop), false);
+    }
+    return;
+  }
+  each(e, (n) => selector + ' > ' + n, dx, dy);
+};
+visit(document.documentElement, ':root', 0, 0, false);
+return { title: document.title.slice(0, 256), nodes, truncated, size: [innerWidth, innerHeight] };"#
+
+/// How the fault starts when the browser refused a script before running any of it.
+const NEVER_RAN: str = "SyntaxError"
+
+/// Wraps a script so that its value or error comes back as one bounded JSON string, or a timeout after `ms`.
+priv fn wrapped(s: Script) -> str {
+    let out: str = "const u = () => location.href.slice(0, 4096);\nlet late;\ntry {\nconst v = await Promise.race([(async () => {"
+    out.push(s.body)
+    out.push("\n})(), new Promise((_, no) => { late = setTimeout(() => no(Object.assign(new Error('The page did not finish in time.'), { code: 'limit' })), JSON.parse(a).ms + 250); })]);\n")
+    out.push("const s = JSON.stringify({ ok: v === undefined ? null : v, url: u() });\n")
+    out.push("if (s.length > 16777216) throw Object.assign(new Error('The result is larger than 16 MB.'), { code: 'limit' });\nreturn s;\n")
+    out.push("} catch (e) {\nreturn JSON.stringify({ code: String(e?.code || 'upstream').slice(0, 20), error: String(e?.message ?? e).slice(0, 500), url: u() });\n")
+    out.push("} finally { clearTimeout(late); }")
+    out
+}

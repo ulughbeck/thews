@@ -1,0 +1,534 @@
+/// Joins objects into one module. The steps: decide which definition each name means, keep what the program can reach, give everything
+/// its number or address, and write it with the relocations filled in.
+/// It does what LLVM's wasm-ld does with the options that Blood gives it, down to the order of things, so the two can be compared byte by byte.
+namespace wasmld
+
+/// `entry` is the function that must be there, or empty. `exports` are functions that are exported if they're there. `missing` allows
+/// functions that no object has, and the module imports them.
+pub struct Want { stack: u64, entry: str = "", exports: Vec<str> = [], missing: bool = false, name: str = "" }
+
+const PAGE: u64 = 65536
+const NONE: u64 = 0xFFFF_FFFF
+const START_UP: str = "__wasm_call_ctors"
+/// The addresses that a program can ask for.
+const PLACES: [str; 6] = ["__global_base", "__data_end", "__stack_low", "__stack_high", "__heap_base", "__heap_end"]
+
+/// What a name means: something in an object, something that the linker makes, or nothing, which leaves an import.
+@derive(Copy, Eq)
+enum From { Object, Linker, Nowhere }
+/// `index` and `offset` are those of the symbol. `import` is what to import for `Nowhere`, and `sig` a function's type.
+struct Def { kind: u8, name: str, flags: u64, from: From, object: u64 = 0, index: u64 = 0, offset: u64 = 0, import: Option<Import> = .None, sig: str = "" }
+
+/// Data with one name, such as .rodata. `parts` are segments, or pools of strings.
+struct Block { name: str, align: u64 = 0, at: u64 = 0, size: u64 = 0, parts: Vec<Part> = [] }
+@derive(Copy)
+enum Part { Segment(u64, u64), Pool(u64) }
+/// Strings that end with a zero, each only once. One that is the end of another needs no place of its own.
+struct Pool { align: u64, flags: u64, members: Vec<(u64, u64)> = [], bytes: Vec<u8> = [], at: u64 = 0 }
+
+/// `defs` has every symbol, and `refs` says which of them a symbol of an object means. The rest is by object, then by function or segment:
+/// whether it's kept, its number, its address, and for strings where each one starts and went to.
+struct Program {
+    defs: Vec<Def> = [], refs: Vec<Vec<u64>> = [], names: Map<str, u64>
+    kept_code: Vec<Vec<bool>> = [], kept_data: Vec<Vec<bool>> = []
+    numbers: Vec<Vec<u64>> = [], slots: Vec<Vec<u64>> = [], addresses: Vec<Vec<u64>> = [], strings: Vec<Vec<Vec<(u64, u64)>>> = []
+    imports: Vec<u64> = [], table: Vec<u64> = [], types: Vec<str> = [], type_numbers: Map<str, u64>
+    blocks: Vec<Block> = [], pools: Vec<Pool> = [], end: u64 = 0
+}
+
+pub fn link(objects: Vec<Object>, want: Want) -> Vec<u8> fails { Bad } {
+    let p = Program { names: Map.new(), type_numbers: Map.new() }
+    resolve(mut p, objects)?
+    let roots = keep(mut p, objects, want)?
+    number(mut p, objects, want)?
+    lay_out(mut p, objects, want)?
+    write(p, objects, want, roots)?
+}
+
+// ---- Names ----
+
+priv fn resolve(mut p: Program, objects: Vec<Object>) fails { Bad } {
+    let ours: Vec<(u8, str)> = [(FUNCTION, START_UP.clone()), (GLOBAL, "__stack_pointer"), (TABLE, "__indirect_function_table")]
+    for n in PLACES { ours.push((DATA, n.clone())) }
+    for (kind, name) in ours {
+        p.names.insert(name.clone(), p.defs.len())
+        p.defs.push(Def { kind, name: name.clone(), flags: 0, from: .Linker, sig: if kind == FUNCTION { "600000" } else { "" } })
+    }
+    let groups: Map<str, u64> = Map.new()
+    for i in 0..objects.len() {
+        let refs: Vec<u64> = []
+        for s in objects[i].symbols {
+            let d = define(objects[i], i, s, mut groups)?
+            if s.flags & LOCAL != 0 {
+                refs.push(p.defs.len())
+                p.defs.push(d)
+                continue
+            }
+            let .Some(at) = p.names.get_cloned(s.name) else {
+                p.names.insert(s.name.clone(), p.defs.len())
+                refs.push(p.defs.len())
+                p.defs.push(d)
+                continue
+            }
+            refs.push(at)
+            if p.defs[at].kind != d.kind { fail bad("${s.name} is a function in one place and data in another") }
+            if p.defs[at].sig != d.sig { fail bad("${s.name} is called with other types than it has") }
+            if d.from is .Nowhere { continue }
+            if p.defs[at].from is .Object && d.flags & WEAK != 0 { continue }
+            if p.defs[at].from is .Object && p.defs[at].flags & WEAK == 0 { fail bad("${s.name} is there twice, in ${objects[p.defs[at].object].path} too") }
+            p.defs[at] = d
+        }
+        p.refs.push(refs)
+    }
+}
+priv fn define(o: Object, i: u64, s: Symbol, mut groups: Map<str, u64>) -> Def fails { Bad } {
+    let d = Def { kind: s.kind, name: s.name.clone(), flags: s.flags, from: .Nowhere, object: i, index: s.index, offset: s.offset }
+    if s.flags & UNDEFINED != 0 {
+        if s.kind == DATA { return d }
+        let from = nth(o.imports, s.kind, s.index)?
+        if s.kind == FUNCTION { d.sig = type_of(o, from.sig)? }
+        d.import = .Some(from)
+        return d
+    }
+    let group = if s.kind == FUNCTION { o.functions[s.index].group.clone() } else { o.segments[s.index].group.clone() }
+    if s.kind == FUNCTION { d.sig = type_of(o, o.functions[s.index].kind)? }
+    if group == "" || first_of(mut groups, group, i) { d.from = .Object }
+    d
+}
+/// Whether the group of this object is the one that counts.
+priv fn first_of(mut groups: Map<str, u64>, name: str, i: u64) -> bool {
+    if groups.get_cloned(name) is .Some(x) { return x == i }
+    groups.insert(name.clone(), i)
+    true
+}
+priv fn type_of(o: Object, i: u64) -> str fails { Bad } { o.types.get_cloned(i) ?? fail bad("${o.path} has a function without a type") }
+
+// ---- What's needed ----
+
+/// Follows the relocations from the functions that the module offers, and returns those.
+priv fn keep(mut p: Program, objects: Vec<Object>, want: Want) -> Vec<u64> fails { Bad } {
+    for o in objects {
+        p.kept_code.push([false for _ in 0..o.functions.len()])
+        p.kept_data.push([false for _ in 0..o.segments.len()])
+    }
+    let todo: Vec<(bool, u64, u64)> = []
+    let roots: Vec<u64> = []
+    for i in 0..p.defs.len() {
+        let d = p.defs[i].clone()
+        let asked = d.flags & LOCAL == 0 && (d.name == want.entry || want.exports.contains(d.name) || d.flags & EXPORTED != 0) && !(d.from is .Nowhere)
+        if asked { roots.push(i) }
+        if asked || d.flags & NO_STRIP != 0 { reach(mut p, mut todo, i) }
+    }
+    if want.entry != "" && !roots.any({ i => p.defs[i].name == want.entry }) { fail bad("no object has ${want.entry}") }
+    for i in 0..objects.len() { for j in 0..objects[i].segments.len() {
+        if objects[i].segments[j].flags & RETAIN != 0 && !p.kept_data[i][j] {
+            p.kept_data[i][j] = true
+            todo.push((false, i, j))
+        }
+    } }
+    while (try todo.pop()).ok() is .Some((code, i, j)) {
+        let piece = if code { objects[i].functions[j].clone() } else { objects[i].segments[j].clone() }
+        for r in piece.first..piece.last {
+            let x = if code { objects[i].code[r].clone() } else { objects[i].data[r].clone() }
+            if kind_of(x.kind) is .Some((.Type, _)) { continue }
+            let at = p.refs[i].get_cloned(x.index) ?? fail bad("${objects[i].path} has a relocation for a symbol that isn't there")
+            reach(mut p, mut todo, at)
+        }
+    }
+    roots
+}
+priv fn reach(mut p: Program, mut todo: Vec<(bool, u64, u64)>, at: u64) {
+    let (kind, i, j) = (p.defs[at].kind, p.defs[at].object, p.defs[at].index)
+    match p.defs[at].from {
+        .Nowhere => if kind == FUNCTION && !p.imports.contains(at) { p.imports.push(at) }
+        .Linker => {}
+        .Object => if kind == FUNCTION {
+            if !p.kept_code[i][j] {
+                p.kept_code[i][j] = true
+                todo.push((true, i, j))
+            }
+        } else if !p.kept_data[i][j] {
+            p.kept_data[i][j] = true
+            todo.push((false, i, j))
+        }
+    }
+}
+
+// ---- Numbers ----
+
+priv fn number(mut p: Program, objects: Vec<Object>, want: Want) fails { Bad } {
+    p.imports.sort()
+    // Types that only an indirect call uses are in no function.
+    for i in 0..objects.len() { for j in 0..objects[i].functions.len() { if p.kept_code[i][j] {
+        for r in objects[i].functions[j].first..objects[i].functions[j].last {
+            if kind_of(objects[i].code[r].kind) is .Some((.Type, _)) { let _ = type_number(mut p, type_of(objects[i], objects[i].code[r].index)?) }
+        }
+    } } }
+    for at in p.imports {
+        if p.defs[at].flags & WEAK != 0 || (!want.missing && p.defs[at].flags & EXPLICIT_NAME == 0) { fail bad("no object has ${p.defs[at].name}") }
+    }
+    for i in 0..p.imports.len() { let _ = type_number(mut p, p.defs[p.imports[i]].sig.clone()) }
+    let _ = type_number(mut p, "600000")
+    let next = p.imports.len() + 1
+    for i in 0..objects.len() {
+        let numbers: Vec<u64> = []
+        for j in 0..objects[i].functions.len() {
+            numbers.push(if p.kept_code[i][j] { next } else { NONE })
+            if !p.kept_code[i][j] { continue }
+            next += 1
+            let _ = type_number(mut p, type_of(objects[i], objects[i].functions[j].kind)?)
+        }
+        p.numbers.push(numbers)
+        p.slots.push([0 for _ in 0..objects[i].functions.len()])
+    }
+    // Functions whose address is taken get a place in the table, from 1, because 0 is no function.
+    for i in 0..objects.len() {
+        for j in 0..objects[i].functions.len() { if p.kept_code[i][j] { slots(mut p, i, objects[i].code, objects[i].functions[j])? } }
+        for j in 0..objects[i].segments.len() { if p.kept_data[i][j] { slots(mut p, i, objects[i].data, objects[i].segments[j])? } }
+    }
+}
+priv fn slots(mut p: Program, i: u64, relocs: Vec<Reloc>, piece: Piece) fails { Bad } {
+    for r in piece.first..piece.last {
+        if !(kind_of(relocs[r].kind) is .Some((.Slot, _))) { continue }
+        let at = p.refs[i][relocs[r].index]
+        if !(p.defs[at].from is .Object) || p.defs[at].kind != FUNCTION { fail bad("the address of ${p.defs[at].name} is taken, and it isn't in any object") }
+        let (o, j) = (p.defs[at].object, p.defs[at].index)
+        if p.slots[o][j] == 0 {
+            p.table.push(p.numbers[o][j])
+            p.slots[o][j] = p.table.len()
+        }
+    }
+}
+priv fn type_number(mut p: Program, t: str) -> u64 {
+    if p.type_numbers.get_cloned(t) is .Some(n) { return n }
+    p.type_numbers.insert(t.clone(), p.types.len())
+    p.types.push(t.clone())
+    p.types.len() - 1
+}
+
+// ---- Addresses ----
+
+priv fn up(n: u64, align: u64) -> u64 { (n + (1 << align) - 1) & ~((1 << align) - 1) }
+/// The block that a segment goes to, and where that comes.
+priv fn block_name(name: str) -> str {
+    for b in [".tdata", ".rodata", ".data", ".bss"] { if name == b || name.starts_with("$b.") { return b.clone() } }
+    name.clone()
+}
+priv fn rank(name: str) -> u64 { if name.starts_with(".rodata") { 1 } else if name.starts_with(".data") { 2 } else if name.starts_with(".bss") { 4 } else { 3 } }
+
+/// The stack comes first, so that one that grows too far ends the program and doesn't write over data. Then the data, and then the heap.
+priv fn lay_out(mut p: Program, objects: Vec<Object>, want: Want) fails { Bad } {
+    let pools_of: Vec<Vec<u64>> = []
+    for i in 0..objects.len() {
+        p.addresses.push([0 for _ in 0..objects[i].segments.len()])
+        p.strings.push([[] for _ in 0..objects[i].segments.len()])
+        for j in 0..objects[i].segments.len() {
+            if !p.kept_data[i][j] { continue }
+            let s = objects[i].segments[j].clone()
+            if s.name.starts_with(".tdata") || s.name.starts_with(".tbss") { fail bad("${objects[i].path} has data for each thread, which this linker doesn't know") }
+            let name = block_name(s.name)
+            let b = p.blocks.find_index({ x => x.name == name }) ?? p.blocks.len()
+            if b == p.blocks.len() {
+                p.blocks.push(Block { name })
+                pools_of.push([])
+            }
+            if s.align > p.blocks[b].align { p.blocks[b].align = s.align }
+            if s.flags & STRINGS == 0 || s.from == s.to {
+                p.blocks[b].parts.push(.Segment(i, j))
+                continue
+            }
+            let pool = p.pools.len()
+            for x in pools_of[b] { if p.pools[x].align == s.align && p.pools[x].flags == s.flags { pool = x } }
+            if pool == p.pools.len() {
+                p.pools.push(Pool { align: s.align, flags: s.flags })
+                pools_of[b].push(pool)
+                p.blocks[b].parts.push(.Pool(pool))
+            }
+            p.pools[pool].members.push((i, j))
+        }
+    }
+    p.blocks.sort_by { a, b => rank(a.name).cmp(rank(b.name)) }
+    for i in 0..p.pools.len() { fill(mut p, objects, i)? }
+    let at = want.stack
+    for i in 0..p.blocks.len() {
+        at = up(at, p.blocks[i].align)
+        p.blocks[i].at = at
+        for x in p.blocks[i].parts.clone() {
+            match x {
+                .Segment(o, j) => {
+                    at = up(at, objects[o].segments[j].align)
+                    p.addresses[o][j] = at
+                    at += objects[o].segments[j].to - objects[o].segments[j].from
+                }
+                .Pool(n) => {
+                    at = up(at, p.pools[n].align)
+                    p.pools[n].at = at
+                    for (o, j) in p.pools[n].members { p.addresses[o][j] = at }
+                    at += p.pools[n].bytes.len()
+                }
+            }
+        }
+        p.blocks[i].size = at - p.blocks[i].at
+    }
+    p.end = at
+    if p.end > 0x8000_0000 { fail bad("the program has more data than fits") }
+}
+
+/// Fills a pool. Sorted by their ends, a string that ends another comes right after it.
+priv fn fill(mut p: Program, objects: Vec<Object>, n: u64) fails { Bad } {
+    // The segment, and where the string starts and ends in the file.
+    let all: Vec<(u64, u64, u64, u64)> = []
+    for (o, j) in p.pools[n].members {
+        let s = objects[o].segments[j].clone()
+        let from = s.from
+        while from < s.to {
+            let to = std.bytes.find_byte(objects[o].bytes, from, s.to, 0) + 1
+            if to > s.to { fail bad("${objects[o].path} has text that doesn't end") }
+            all.push((o, j, from, to))
+            from = to
+        }
+    }
+    all.sort_by { a, b => backwards(objects[b.0].bytes[b.2..b.3], objects[a.0].bytes[a.2..a.3]) }
+    let out = std.bytes.Writer.new()
+    let last: (u64, u64, u64) = (0, 0, 0)
+    for (o, j, from, to) in all {
+        let size = to - from
+        let at = out.len()
+        let tail = last.2 - last.1 >= size && objects[last.0].bytes[last.2 - size..last.2] == objects[o].bytes[from..to] && up(at - size, p.pools[n].align) == at - size
+        if tail { at -= size } else {
+            at = up(at, p.pools[n].align)
+            out.resize(at, 0)
+            out.push_bytes(objects[o].bytes[from..to])
+            last = (o, from, to)
+        }
+        p.strings[o][j].push((from - objects[o].segments[j].from, at))
+    }
+    for (o, j) in p.pools[n].members { p.strings[o][j].sort() }
+    p.pools[n].bytes = std.bytes.Writer.into_vec(move out)
+}
+/// Compares from the last byte to the first.
+priv fn backwards(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 1..n + 1 { if a[a.len() - i] != b[b.len() - i] { return a[a.len() - i].cmp(b[b.len() - i]) } }
+    a.len().cmp(b.len())
+}
+
+// ---- Writing ----
+
+priv fn put(mut w: std.bytes.Writer, n: u64) {
+    let v = n
+    while v >= 128 {
+        w.push_u8((v & 127 | 128).to_u8())
+        v >>= 7
+    }
+    w.push_u8(v.to_u8())
+}
+priv fn put_signed(mut w: std.bytes.Writer, n: i64) {
+    let v = n
+    loop {
+        let low = (v & 127).to_u8()
+        v >>= 7
+        if (v == 0 && low & 64 == 0) || (v == -1 && low & 64 != 0) {
+            w.push_u8(low)
+            return
+        }
+        w.push_u8(low | 128)
+    }
+}
+priv fn put_text(mut w: std.bytes.Writer, s: str) {
+    put(mut w, s.len())
+    w.push_bytes(std.bytes.of_str(s))
+}
+priv fn section(mut w: std.bytes.Writer, id: u8, body: std.bytes.Writer) {
+    w.push_u8(id)
+    put(mut w, body.len())
+    w.push_bytes(body.view_of())
+}
+
+priv fn place(p: Program, d: Def, add: i64, want: Want) -> i64 fails { Bad } {
+    match d.from {
+        .Object => {
+            let base = p.addresses[d.object][d.index].to_i64()
+            let at = d.offset.to_i64() + add
+            let pieces = p.strings[d.object][d.index].view_of()
+            if pieces.len() == 0 { return base + at }
+            // The string that this is in went somewhere else.
+            let i = pieces.len() - 1
+            while i > 0 && pieces[i].0.to_i64() > at { i -= 1 }
+            base + pieces[i].1.to_i64() + at - pieces[i].0.to_i64()
+        }
+        .Nowhere => fail bad("no object has the data ${d.name}")
+        .Linker => add + (match d.name {
+            "__stack_low" => 0
+            "__stack_high" | "__global_base" => want.stack
+            "__data_end" => p.end
+            "__heap_base" => up(p.end, 4)
+            _ => pages(p) * PAGE
+        }).to_i64()
+    }
+}
+priv fn pages(p: Program) -> u64 { (up(p.end, 4) + PAGE - 1) / PAGE }
+
+/// Copies a function or a segment, and fills in what its relocations ask for. In code, numbers take only the bytes that they need, though
+/// the object has five for each.
+priv fn copy(mut w: std.bytes.Writer, p: Program, o: Object, i: u64, piece: Piece, relocs: Vec<Reloc>, address: u64, want: Want) fails { Bad } {
+    let from = piece.from
+    for r in piece.first..piece.last {
+        let x = relocs[r].clone()
+        let (ask, form) = kind_of(x.kind) ?? fail bad("${o.path} has a relocation that this linker doesn't know")
+        w.push_bytes(o.bytes[from..x.at])
+        from = x.at + (if form is .Four { 4 } else { 5 })
+        if from > piece.to { fail bad("${o.path} has a relocation outside its function or data") }
+        let v: i64 = if ask is .Type { (p.type_numbers.get_cloned(type_of(o, x.index)?) ?? 0).to_i64() } else {
+            let d = p.defs[p.refs[i][x.index]].clone()
+            let kind = match ask { .Function | .Slot => FUNCTION, .Address | .Distance => DATA, .Global => GLOBAL, _ => TABLE }
+            if d.kind != kind { fail bad("${o.path} uses ${d.name} as something that it isn't") }
+            match ask {
+                .Function => function_number(p, p.refs[i][x.index]).to_i64()
+                .Slot => p.slots[d.object][d.index].to_i64()
+                .Address => place(p, d, x.add, want)?
+                .Distance => place(p, d, x.add, want)? - (address + x.at - piece.from).to_i64()
+                // There is one global, the stack pointer, and one table.
+                _ => if d.from is .Object || (d.name != "__stack_pointer" && d.name != "__indirect_function_table") { fail bad("no object has ${d.name}") } else { 0 }
+            }
+        }
+        match form {
+            .Unsigned => put(mut w, (v & 0xFFFF_FFFF).to_u64())
+            .Signed => put_signed(mut w, v)
+            .Four => w.push_u32_le((v & 0xFFFF_FFFF).to_u32())
+        }
+    }
+    w.push_bytes(o.bytes[from..piece.to])
+}
+priv fn function_number(p: Program, at: u64) -> u64 {
+    match p.defs[at].from {
+        .Object => p.numbers[p.defs[at].object][p.defs[at].index]
+        .Linker => p.imports.len()
+        .Nowhere => p.imports.find_index({ x => x == at }) ?? NONE
+    }
+}
+
+priv fn write(p: Program, objects: Vec<Object>, want: Want, roots: Vec<u64>) -> Vec<u8> fails { Bad } {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\0asm\x01\0\0\0")
+    let s = std.bytes.Writer.new()
+    put(mut s, p.types.len())
+    for t in p.types { s.push_bytes(std.enc.hex_decode_vec(t) ?? fail bad("a type is damaged")) }
+    section(mut w, 1, s)
+
+    s = std.bytes.Writer.new()
+    put(mut s, p.imports.len())
+    for at in p.imports {
+        let .Some(x) = p.defs[at].import else { fail bad("no object has ${p.defs[at].name}") }
+        put_text(mut s, x.module)
+        put_text(mut s, x.name)
+        s.push_u8(0)
+        put(mut s, p.type_numbers.get_cloned(p.defs[at].sig) ?? 0)
+    }
+    if p.imports.len() > 0 { section(mut w, 2, s) }
+
+    let kinds = std.bytes.Writer.new()
+    let code = std.bytes.Writer.new()
+    let names = std.bytes.Writer.new()
+    let many: u64 = 1
+    for i in 0..p.imports.len() {
+        put(mut names, i)
+        put_text(mut names, p.defs[p.imports[i]].name)
+    }
+    // The module's own start-up function, which has nothing to do.
+    put(mut kinds, p.type_numbers.get_cloned("600000") ?? 0)
+    code.push_bytes(b"\x02\0\x0b")
+    put(mut names, p.imports.len())
+    put_text(mut names, START_UP)
+    for i in 0..objects.len() { for j in 0..objects[i].functions.len() {
+        if !p.kept_code[i][j] { continue }
+        many += 1
+        let f = objects[i].functions[j].clone()
+        put(mut kinds, p.type_numbers.get_cloned(type_of(objects[i], f.kind)?) ?? 0)
+        let body = std.bytes.Writer.new()
+        copy(mut body, p, objects[i], i, f, objects[i].code, 0, want)?
+        put(mut code, body.len())
+        code.push_bytes(body.view_of())
+        put(mut names, p.numbers[i][j])
+        put_text(mut names, f.name)
+    } }
+    counted(mut w, 3, many, kinds)
+
+    // One table that holds exactly the functions whose address is taken, one memory, and one global: the stack pointer.
+    s = std.bytes.Writer.new()
+    s.push_bytes(b"\x01\x70\x01")
+    for _ in 0..2 { put(mut s, p.table.len() + 1) }
+    section(mut w, 4, s)
+    s = std.bytes.Writer.new()
+    s.push_bytes(b"\x01\0")
+    put(mut s, pages(p))
+    section(mut w, 5, s)
+    s = std.bytes.Writer.new()
+    s.push_bytes(b"\x01\x7f\x01\x41")
+    put_signed(mut s, want.stack.to_i64())
+    s.push_u8(0x0b)
+    section(mut w, 6, s)
+
+    s = std.bytes.Writer.new()
+    put_text(mut s, "memory")
+    s.push_bytes(b"\x02\0")
+    for at in roots {
+        if p.defs[at].kind != FUNCTION { fail bad("${p.defs[at].name} is exported, and it's data") }
+        let as_name = if p.defs[at].from is .Object { objects[p.defs[at].object].functions[p.defs[at].index].offered.clone() } else { "" }
+        put_text(mut s, if as_name == "" { p.defs[at].name.clone() } else { as_name })
+        s.push_u8(0)
+        put(mut s, function_number(p, at))
+    }
+    counted(mut w, 7, roots.len() + 1, s)
+
+    if p.table.len() > 0 {
+        s = std.bytes.Writer.new()
+        s.push_bytes(b"\x01\0\x41\x01\x0b")
+        put(mut s, p.table.len())
+        for n in p.table { put(mut s, n) }
+        section(mut w, 9, s)
+    }
+    counted(mut w, 10, many, code)
+
+    s = std.bytes.Writer.new()
+    let blocks: u64 = 0
+    for b in p.blocks {
+        // Memory starts as zeros.
+        if b.name == ".bss" { continue }
+        blocks += 1
+        s.push_bytes(b"\0\x41")
+        put_signed(mut s, b.at.to_i64())
+        s.push_u8(0x0b)
+        put(mut s, b.size)
+        let start = s.len()
+        for x in b.parts {
+            match x {
+                .Segment(i, j) => {
+                    s.resize(start + p.addresses[i][j] - b.at, 0)
+                    copy(mut s, p, objects[i], i, objects[i].segments[j], objects[i].data, p.addresses[i][j], want)?
+                }
+                .Pool(n) => {
+                    s.resize(start + p.pools[n].at - b.at, 0)
+                    s.push_bytes(p.pools[n].bytes)
+                }
+            }
+        }
+    }
+    if blocks > 0 { counted(mut w, 11, blocks, s) }
+
+    // The names of the functions, which the message of a crash needs.
+    s = std.bytes.Writer.new()
+    put_text(mut s, "name")
+    let t = std.bytes.Writer.new()
+    put_text(mut t, want.name)
+    section(mut s, 0, t)
+    counted(mut s, 1, p.imports.len() + many, names)
+    section(mut w, 0, s)
+    std.bytes.Writer.into_vec(move w)
+}
+priv fn counted(mut w: std.bytes.Writer, id: u8, n: u64, items: std.bytes.Writer) {
+    let all = std.bytes.Writer.new()
+    put(mut all, n)
+    all.push_bytes(items.view_of())
+    section(mut w, id, all)
+}

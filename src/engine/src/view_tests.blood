@@ -1,0 +1,338 @@
+namespace engine
+
+priv const DESK: str = r#"<!doctype html><title>Desk</title><style>body { margin: 0 } #name, #pw, #pick, #day, #up, #go, #pop, #ask { position: absolute; left: 10px; width: 180px; height: 24px }
+#name { top: 10px } #pw { top: 50px } #pick { top: 90px } #day { top: 130px } #up { top: 170px } #go { top: 210px } #pop { top: 250px } #ask { top: 290px }
+#box { position: absolute; left: 300px; top: 10px; width: 60px; height: 60px; background: #06c } #to { position: absolute; left: 300px; top: 200px; width: 120px; height: 120px; background: #ddd }</style>
+<input id=name><input id=pw type=password><select id=pick><option>Apple<option disabled>Banana<optgroup label=More><option>Cherry</optgroup></select><input type=date id=day max=2030-01-01>
+<input type=file id=up multiple><a id=go href=/file download=report.txt>File</a><button id=pop onclick="window.open('/next')">New</button><button id=ask onclick="log.push(prompt('Your name?', 'Ann'))">Ask</button>
+<div id=box draggable=true>drag</div><div id=to></div><div style="height:3000px"></div><script>
+window.log = []; const $ = (i) => document.getElementById(i);
+for (const i of ['pick', 'day']) $(i).addEventListener('change', (e) => log.push(e.target.value));
+$('up').addEventListener('change', async (e) => { for (const f of e.target.files) log.push(f.name + ':' + (await f.text()).length); });
+$('box').addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'dropped'));
+$('to').addEventListener('dragover', (e) => e.preventDefault()); $('to').addEventListener('drop', (e) => { e.preventDefault(); log.push(e.dataTransfer.getData('text/plain')); });
+addEventListener('touchstart', (e) => log.push('touch' + e.touches.length)); addEventListener('dblclick', () => log.push('double'));
+</script>"#
+
+/// Looks until what's around the picture has all `parts`, and returns it.
+priv fn sees(parts: Vec<str>) -> str needs { core.Engine, std.sys.Clock } {
+    let until = now_ms() + 8000
+    let (mark, about) = (0u64, "")
+    while now_ms() < until {
+        let s = core.Engine.person_look("me", mark, 300) catch { core.Fault { message, .. } => return "failed: $message" }
+        mark = s.mark
+        if s.about != "" { about = s.about.clone() }
+        if lacks(about, parts) == "" { return "ok" }
+    }
+    lacks(about, parts)
+}
+priv fn does(op: str, args: str) -> str needs { core.Engine } { if (try core.Engine.person_hand("me", op, args)) is .Err(f) { "${f.code}: ${f.message}" } else { "ok" } }
+priv fn press_at(x: u64, y: u64, n: u64 = 1) needs { core.Engine } {
+    for k in ["move", "down", "up"] { let _ = does("mouse", "{\"k\":\"$k\",\"x\":$x,\"y\":$y,\"b\":\"left\",\"h\":${if k == "down" { "1" } else { "0" }},\"n\":$n}") }
+}
+priv fn types(text: str) needs { core.Engine } {
+    for c in text.chars() {
+        let one: str = ""
+        std.text.push_scalar(mut one, c)
+        for k in ["down", "up"] { let _ = does("key", "{\"k\":\"$k\",\"key\":${core.quote(one)}}") }
+    }
+}
+/// Waits for what the person did to arrive: nothing in the page says that it has.
+priv fn comes(page: str, script: str, want: str) -> str needs { core.Engine, std.sys.Clock } {
+    let got = ""
+    for _ in 0..100 {
+        got = says(page, script)
+        if got == want { return "ok" }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    got
+}
+/// What a person does from the dashboard ends up in the page, and what the page asks for reaches the person.
+priv fn check_person(base: str, other: str, films: bool) needs { core.Engine, std.test.Asserts, std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    core.Engine.person_open(core.ProfilePage { owner: "person", ..page("me", "$base/desk", [base.clone()], false) }, core.ViewSize { width: 800, height: 600, scale: 1.0 })?
+    assert sees(["\"title\":\"Desk\"", "\"origin\":\"$base\"", "\"width\":800", "\"loading\":false"]) == "ok"
+    let first = core.Engine.person_look("me", 0, 1000)?
+    let picture = first.clone()
+    for _ in 0..30 { if picture.picture.is_empty() { picture = core.Engine.person_look("me", picture.mark, 200)? } }
+    assert picture.picture.len() > 1000 && picture.picture[0] == 0xff
+    let me = "person@${tab_of(first.about)}"
+    // What moves by itself is seen moving, also when the person does nothing.
+    assert says(me, "(() => { const b = document.querySelector('#box'); let n = 0; window.moving = setInterval(() => { b.style.left = 300 + n++ % 200 + 'px'; }, 10); return 1; })()") == "ok 1"
+    let (moved, seen, until) = (picture.mark, 0u64, now_ms() + 1500)
+    while now_ms() < until {
+        let s = core.Engine.person_look("me", moved, 200)?
+        moved = s.mark
+        if !s.picture.is_empty() { seen += 1 }
+    }
+    assert seen > 20
+    assert says(me, "clearInterval(moving); document.querySelector('#box').style.left = ''; 1") != "conflict"
+
+    press_at(40, 20)
+    types("Ann é")
+    assert does("compose", "{\"text\":\"に\"}") == "ok" && does("compose", "{\"text\":\"日本\"}") == "ok" && does("text", "{\"text\":\"日本\"}") == "ok"
+    assert comes(me, "document.querySelector('#name').value", "ok \"Ann é日本\"") == "ok"
+    let all = if std.os.target() is .MacOs { META } else { CONTROL }
+    let _ = does("key", "{\"k\":\"down\",\"key\":\"a\",\"m\":$all,\"mac\":${std.os.target() is .MacOs}}")
+    let _ = does("key", "{\"k\":\"down\",\"key\":\"c\",\"m\":$all,\"mac\":${std.os.target() is .MacOs}}")
+    assert sees(["\"copied\":\"Ann é日本\"", "\"copies\":1"]) == "ok"
+    // A password isn't copied, and nothing around the picture tells it.
+    press_at(40, 60)
+    types("hunter2")
+    let _ = does("key", "{\"k\":\"down\",\"key\":\"a\",\"m\":$all,\"mac\":${std.os.target() is .MacOs}}")
+    let _ = does("key", "{\"k\":\"down\",\"key\":\"c\",\"m\":$all,\"mac\":${std.os.target() is .MacOs}}")
+    assert comes(me, "document.querySelector('#pw').value.length", "ok 7") == "ok" && !core.Engine.person_look("me", 0, 1000)?.about.contains("hunter2")
+
+    press_at(40, 100)
+    assert sees(["\"menu\":{", "\"label\":\"Banana\",\"group\":\"\",\"off\":true", "\"group\":\"More\""]) == "ok"
+    assert does("menu", "{\"pick\":1}") == "ok" && says(me, "log.splice(0).join()") == "ok \"\""
+    press_at(40, 100)
+    assert does("menu", "{\"pick\":2}") == "ok" && sees(["\"menu\":null"]) == "ok"
+    press_at(40, 140)
+    assert sees(["\"type\":\"date\"", "\"max\":\"2030-01-01\""]) == "ok" && does("menu", "{\"value\":\"2026-12-25\"}") == "ok"
+    assert comes(me, "log.join()", "ok \"Cherry,2026-12-25\"") == "ok" && says(me, "log.splice(0).length > 0") == "ok true"
+
+    press_at(40, 180)
+    assert sees(["\"chooser\":{\"many\":true}"]) == "ok"
+    core.Engine.person_file("me", "../a.txt", std.bytes.of_str("one"), false)?
+    core.Engine.person_file("me", "../a.txt", std.bytes.of_str("two"), false)?
+    core.Engine.person_file("me", "b.txt", [], true)?
+    assert sees(["\"chooser\":null"]) == "ok"
+    std.sys.Clock.sleep(std.time.millis(200))
+    assert says(me, "log.splice(0).join()") is "ok \"a.txt:6,b.txt:0\"" | "ok \"_a.txt:6,b.txt:0\"" | "ok \".._a.txt:6,b.txt:0\""
+
+    press_at(40, 220)
+    assert sees(["\"name\":\"report.txt\",\"state\":\"completed\""]) == "ok"
+    let files = std.json.Value.parse(core.Engine.person_look("me", 0, 1000)?.about)?.get("files") catch { _ => .Null }
+    let id = if files.at_view(0) is .Some(f) { field(f, "id") } else { "" }
+    let (path, name) = core.Engine.person_download("me", id)?
+    assert name == "report.txt" && (std.sys.Fs.read_text(path) ?? "") == "report body" && (try core.Engine.person_download("me", "../x")).is_err()
+
+    press_at(40, 300)
+    assert sees(["\"dialog\":{\"kind\":\"prompt\",\"text\":\"Your name?\",\"usual\":\"Ann\"}"]) == "ok"
+    assert does("dialog", "{\"accept\":true,\"text\":\"Bo\"}") == "ok" && sees(["\"dialog\":null"]) == "ok"
+    assert comes(me, "log.join()", "ok \"Bo\"") == "ok" && says(me, "log.splice(0).length > 0") == "ok true"
+
+    // Dragging, double clicks, fingers and the wheel.
+    for (k, x, y) in [("move", 320u64, 30u64), ("down", 320, 30), ("move", 330, 60), ("move", 340, 120), ("move", 350, 240), ("move", 355, 250), ("up", 355, 250)] {
+        let _ = does("mouse", "{\"k\":\"$k\",\"x\":$x,\"y\":$y,\"b\":\"left\",\"h\":${if k == "up" { "0" } else { "1" }},\"n\":1}")
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    assert comes(me, "log.join()", "ok \"dropped\"") == "ok" && says(me, "log.splice(0).length > 0") == "ok true"
+    press_at(500, 400)
+    press_at(500, 400, 2)
+    assert does("size", "{\"width\":800,\"height\":600,\"scale\":1,\"touch\":true}") == "ok" && says(me, "navigator.maxTouchPoints") is "ok 5" | "ok 1"
+    assert does("touch", "{\"k\":\"start\",\"p\":[{\"x\":500,\"y\":400,\"id\":1},{\"x\":600,\"y\":400,\"id\":2}]}") == "ok" && does("touch", "{\"k\":\"end\",\"p\":[]}") == "ok"
+    std.sys.Clock.sleep(std.time.millis(200))
+    assert comes(me, "log.join()", "ok \"double,touch1,touch2\"") == "ok" && says(me, "log.splice(0).length > 0") == "ok true"
+    assert does("wheel", "{\"x\":500,\"y\":400,\"dx\":0,\"dy\":700}") == "ok" && code(me, "wait", "{\"ms\":2000,\"idle\":true}") != "conflict"
+    assert says(me, "await new Promise((r) => setTimeout(r, 400)); return scrollY > 300") == "ok true"
+
+    assert does("size", "{\"width\":390,\"height\":700,\"scale\":2,\"touch\":true}") == "ok" && says(me, "[innerWidth, innerHeight, devicePixelRatio].join()") == "ok \"390,700,2\""
+    assert does("zoom", "{\"to\":2}") == "ok" && says(me, "[innerWidth, devicePixelRatio].join()") == "ok \"195,4\"" && does("zoom", "{\"to\":1}") == "ok"
+    assert does("size", "{\"width\":800,\"height\":600,\"scale\":1,\"touch\":false}") == "ok"
+
+    // Blood Browser has no sound, and Thews shows its pages as pictures.
+    if films { check_film(me)? }
+
+    // Another window is a tab, and a person may go to other sites, which no run can.
+    let _ = says(me, "scrollTo(0, 0)")
+    press_at(40, 260)
+    assert sees(["\"title\":\"Next\",\"front\":true", "\"title\":\"Desk\",\"front\":false"]) == "ok"
+    assert does("go", "{\"to\":\"url\",\"url\":\"$other/next\"}") == "ok" && sees(["\"url\":\"$other/next\""]) == "ok"
+    assert does("go", "{\"to\":\"back\"}") == "ok" && sees(["\"url\":\"$base/next\""]) == "ok"
+    let front = tab_of(core.Engine.person_look("me", 0, 1000)?.about)
+    assert does("close", "{\"id\":${core.quote(front)}}") == "ok" && sees(["\"title\":\"Desk\",\"front\":true"]) == "ok"
+    for (op, args) in [("eval", "{}"), ("size", "{\"width\":\"x\"}"), ("go", "{\"to\":\"url\",\"url\":\"file:///etc/passwd\"}"), ("mouse", "{\"k\":\"down\",\"x\":-5,\"y\":1}"), ("key", "[")] {
+        if does(op, args) == "ok" { fail core.fault("internal", "$op $args should have failed") }
+    }
+    core.Engine.quit("me", true)?
+    assert (try core.Engine.person_look("me", 0, 10)) is .Err(f) && f.code == "conflict"
+    check_handover(base, other)?
+}
+/// Someone whose browser can play video gets that instead of pictures, a whole picture first, and hears the page. When it rests they get
+/// it sharp.
+priv fn check_film(me: str) needs { core.Engine, std.test.Asserts, std.sys.Clock } fails { core.Fault } {
+    let view = "\"width\":800,\"height\":600,\"scale\":1,\"touch\":false"
+    assert does("size", "{$view,\"video\":\"avc1.42E033,vp8\"}") == "ok"
+    let from = core.Engine.person_look("me", 0, 1000)?.mark
+    press_at(500, 400)
+    assert says(me, "(() => { scrollTo(0, 0); const b = document.querySelector('#box'); let n = 0; window.moving = setInterval(() => { b.style.left = 300 + n++ % 200 + 'px'; }, 10); const c = new AudioContext(), o = c.createOscillator(); o.connect(c.destination); o.start(); window.noise = c; return 1; })()") == "ok 1"
+    let watch = Watched { mark: from }
+    watch.on(6000) { w => w.video > 60 && w.sound > 20 }?
+    assert watch.video > 60 && watch.sound > 20 && watch.whole_first && watch.gaps == 0
+    // Someone who can't follow asks for a whole picture and gets one.
+    watch.asks = true
+    watch.on(3000) { w => w.wholes > 1 }?
+    assert watch.wholes > 1
+    assert says(me, "noise.close(); clearInterval(moving); document.querySelector('#box').style.left = ''; 1") != "conflict"
+    watch.sharp = 0
+    watch.on(4000) { w => w.sharp > 0 }?
+    assert watch.sharp > 0
+    // Nothing more comes while nothing changes.
+    std.sys.Clock.sleep(std.time.millis(300))
+    let _ = core.Engine.person_look("me", watch.mark, 100)?
+    let quiet = Watched { mark: watch.mark }
+    quiet.on(1000) { _ => false }?
+    assert quiet.video + quiet.sound + quiet.sharp < 4
+    assert does("size", "{$view}") == "ok"
+    let pictures = Watched { mark: quiet.mark }
+    pictures.on(3000) { w => w.sharp > 0 }?
+    assert pictures.sharp > 0 && pictures.video == 0
+}
+/// What came since the person began to look. `sharp` counts pictures that aren't video.
+priv struct Watched { mark: u64, video: u64 = 0, wholes: u64 = 0, sound: u64 = 0, sharp: u64 = 0, gaps: u64 = 0, last: u64 = 0, whole_first: bool = false, asks: bool = false }
+fn Watched.on(mut w: Watched, ms: i64, done: (Watched) -> bool) needs { core.Engine, std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + ms
+    while now_ms() < until && !done(w) {
+        let s = core.Engine.person_look("me", w.mark, 200)?
+        w.mark = s.mark
+        if !s.picture.is_empty() { w.sharp += 1 }
+        for p in s.film {
+            if p[0] == SOUND { w.sound += 1; continue }
+            let n = p[2].to_u64() * 16777216 + p[3].to_u64() * 65536 + p[4].to_u64() * 256 + p[5].to_u64()
+            if w.video == 0 { w.whole_first = p[1] == 1 } else if n != w.last + 1 { w.gaps += 1 }
+            w.last = n
+            w.video += 1
+            w.wholes += p[1].to_u64()
+            let _ = does("film", "{\"n\":$n,\"key\":${w.asks}}")
+            w.asks = false
+        }
+    }
+}
+/// The page in front.
+priv fn tab_of(about: str) -> str {
+    let v = std.json.Value.parse(about) ?? std.json.Value.Null
+    if v.get_view("tabs") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) && t.get_view("front") is .Some(x) && x.as_bool() == .Some(true) { return field(t, "id") } } }
+    ""
+}
+/// Many clicks at places that move, and what went wrong with them.
+priv fn clicks_on(p: str) -> str needs { core.Engine } {
+    let out: str = ""
+    for i in 0..80 {
+        let _ = says(p, "document.querySelector('#go').style.left = '${10 + i % 7 * 20}px'; document.querySelector('#go').onclick = (e) => e.preventDefault(); return 1")
+        let got = code(p, "click", "{\"selector\":\"#go\"}")
+        if got != "ok null" { out.push("$i $got, ") }
+        if code(p, "fill", "{\"selector\":\"#name\",\"text\":\"${if i == 79 { "" } else { "$i" }}\"}") != "ok null" { out.push("$i fill, ") }
+    }
+    out
+}
+/// A person and a run use one profile side by side, each in a page of their own. The person can look at the run's page, and it waits while
+/// they do something there.
+priv fn check_together(base: str, other: str, away: std.sync.Atomic<u64>) needs { core.Engine, std.test.Asserts, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    let hosts: Vec<str> = [base.clone()]
+    let p = core.Engine.open(core.ProfilePage { by: "Ann's agent", ..page("me", "$base/desk", hosts, false) })?
+    assert says(p, "document.querySelector('#name').addEventListener('input', () => { document.body.className = 'done'; }); return 1") == "ok 1"
+    core.Engine.person_open(core.ProfilePage { owner: "person", ..page("me", "$base/desk", [base.clone(), other.clone()], false) }, core.ViewSize { width: 800, height: 600, scale: 1.0 })?
+    assert sees(["\"title\":\"Desk\"", "\"loading\":false", "\"runs\":[{\"id\":\"$p\",\"by\":\"Ann's agent\"}]", "\"watching\":\"\"", "\"paused\":false", "\"width\":800"]) == "ok"
+    let me = "person@${tab_of(core.Engine.person_look("me", 0, 1000)?.about)}"
+    // Both go on, also with a page that the run opens now, and neither has the other's.
+    press_at(40, 20)
+    types("mine")
+    assert comes(me, "document.querySelector('#name').value", "ok \"mine\"") == "ok" && says(p, "document.querySelector('#name').value + innerWidth") == "ok \"1280\""
+    let q = core.Engine.open(core.ProfilePage { fresh: true, ..page("me", "$base/next", hosts, false) })?
+    assert says(q, "document.title") == "ok \"Next\"" && code(p, "screenshot", "{\"format\":\"jpeg\"}").starts_with("ok")
+    assert sees(["\"watching\":\"\"", "\"id\":\"$q\",\"by\":\"\""]) == "ok"
+
+    // Only the person's page reaches other sites.
+    let ask = "await fetch('$other/next', { mode: 'no-cors' }).catch(() => 0); return 1"
+    let hits = away.load(.SeqCst)
+    assert says(me, ask) == "ok 1" && away.load(.SeqCst) > hits
+    hits = away.load(.SeqCst)
+    for x in [p.clone(), q.clone()] {
+        assert says(x, ask) == "ok 1"
+        assert says(x, "const f = document.createElement('iframe'); f.src = '$other/next'; document.body.append(f); new Image().src = '$other/next'; new Worker(URL.createObjectURL(new Blob([\"fetch('$other/next')\"]))); await new Promise((r) => setTimeout(r, 300)); return 1") == "ok 1"
+        assert code(x, "goto", "{\"url\":\"$other/next\"}") == "denied"
+    }
+    assert away.load(.SeqCst) == hits
+    core.Engine.close("run", q)
+
+    // Looking and moving the mouse changes nothing for the run.
+    assert does("tab", "{\"id\":${core.quote(p)}}") == "ok" && sees(["\"watching\":\"$p\"", "\"width\":1280,\"height\":800"]) == "ok"
+    let look = core.Engine.person_look("me", 0, 1000)?
+    for _ in 0..30 { if look.picture.is_empty() { look = core.Engine.person_look("me", look.mark, 200)? } }
+    assert look.picture.len() > 1000
+    assert does("mouse", "{\"k\":\"move\",\"x\":40,\"y\":20}") == "ok" && does("key", "{\"k\":\"down\",\"key\":\"Meta\"}") == "ok" && says(p, "1") == "ok 1" && sees(["\"paused\":false"]) == "ok"
+    assert does("go", "{\"to\":\"url\",\"url\":\"$other/next\"}") != "ok" && does("resume", "") == "ok"
+
+    // The person sees where the run is at work.
+    assert code(p, "hover", "{\"selector\":\"#go\"}") == "ok null" && sees(["\"hand\":{\"x\":100", "\"clicks\":0"]) == "ok"
+    assert code(p, "click", "{\"selector\":\"#to\"}") == "ok null" && sees(["\"hand\":{\"x\":360", "\"clicks\":1"]) == "ok"
+    assert code(p, "fill", "{\"selector\":\"#name\",\"text\":\"\"}") == "ok null" && sees(["\"hand\":{\"x\":1", "\"clicks\":1"]) == "ok"
+    assert says(p, "document.body.className = ''; return 1") == "ok 1"
+
+    // Someone who comes and goes doesn't make it miss.
+    let own = me.replace("person@", "")
+    scope {
+        let works = fork { clicks_on(p) }
+        for i in 0..60 {
+            let _ = does("tab", "{\"id\":${core.quote(if i % 2 == 0 { own } else { p })}}")
+            std.sys.Clock.sleep(std.time.millis(37))
+        }
+        let missed = std.tasks.Task.join_ok(move works)
+        assert missed == ""
+    }
+    assert does("tab", "{\"id\":${core.quote(p)}}") == "ok" && sees(["\"watching\":\"$p\""]) == "ok"
+    assert says(p, "document.body.className = ''; return 1") == "ok 1"
+
+    // Doing something there makes it wait. What it waits for can take longer than it would have waited alone.
+    scope {
+        let waits = fork { code(p, "wait", "{\"selector\":\"body.done\",\"ms\":400}") }
+        std.sys.Clock.sleep(std.time.millis(100))
+        press_at(40, 60)
+        // Nobody types within a millisecond of a click.
+        std.sys.Clock.sleep(std.time.millis(100))
+        types("hunter2")
+        assert sees(["\"paused\":true"]) == "ok"
+        let begun = now_ms()
+        let reads = fork { says(p, "document.querySelector('#name').value") }
+        std.sys.Clock.sleep(std.time.millis(600))
+        press_at(40, 20)
+        std.sys.Clock.sleep(std.time.millis(100))
+        types("hers")
+        // A question of the page's goes to the person, and gets a no if they leave it.
+        press_at(40, 300)
+        assert sees(["\"dialog\":{\"kind\":\"prompt\""]) == "ok"
+        assert does("resume", "") == "ok"
+        let (waited, seen) = (std.tasks.Task.join_ok(move waits), std.tasks.Task.join_ok(move reads))
+        assert "$waited $seen" == "ok null ok \"hers\"" && now_ms() - begun > 600
+    }
+    assert sees(["\"paused\":false", "\"dialog\":null"]) == "ok" && says(p, "log.splice(0).join()") == "ok \"\""
+
+    // The run ends, and the person is back at their own page. Nobody is kept waiting for good.
+    assert does("pause", "") == "ok"
+    let _ = core.Engine.leave("run")
+    assert sees(["\"watching\":\"\"", "\"runs\":[]", "\"paused\":false", "\"width\":800"]) == "ok"
+    // The person leaves, and the run goes on, within its own reach again.
+    let last = core.Engine.open(core.ProfilePage { by: "Ann's agent", ..page("me", "$base/desk", hosts, false) })?
+    assert last == p && does("tab", "{\"id\":${core.quote(p)}}") == "ok" && does("pause", "") == "ok" && does("resume", "") == "ok"
+    // What it's loading then goes on too.
+    assert says(p, "window.load = 'on its way'; fetch('/hang').catch(() => { window.load = 'cut'; }); await new Promise((r) => setTimeout(r, 200)); return 1") == "ok 1" && does("pause", "") == "ok"
+    core.Engine.person_leave("me")?
+    std.sys.Clock.sleep(std.time.millis(500))
+    assert says(p, "return load") == "ok \"on its way\""
+    hits = away.load(.SeqCst)
+    assert says(p, ask) == "ok 1" && away.load(.SeqCst) == hits && says(p, "document.querySelector('#name').value") == "ok \"hers\""
+    assert (try core.Engine.person_look("me", 0, 10)).is_err() && core.Engine.owners() == ["run"]
+    // Coming back works as well as the first time.
+    core.Engine.person_open(core.ProfilePage { owner: "person", ..page("me", "$base/desk", [base.clone(), other.clone()], false) }, core.ViewSize { width: 800, height: 600, scale: 1.0 })?
+    assert sees(["\"title\":\"Desk\"", "\"loading\":false", "\"runs\":[{\"id\":\"$p\",\"by\":\"Ann's agent\"}]"]) == "ok"
+    let _ = core.Engine.leave("run")
+    core.Engine.quit("me", false)?
+}
+/// The person's browser goes on with a run, without their pages and without the sites that only they could visit.
+priv fn check_handover(base: str, other: str) needs { core.Engine, std.test.Asserts, std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    core.Engine.person_open(core.ProfilePage { owner: "person", ..page("later", "$base/desk", [base.clone()], false) }, core.ViewSize {})?
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !(core.Engine.person_look("later", 0, 200)?.about).contains("\"loading\":false") && std.sys.Clock.now() < until {}
+    core.Engine.set_cookies("later", "[{\"name\":\"sid\",\"value\":\"kept-by-the-browser\",\"domain\":\"127.0.0.1\",\"path\":\"/\"}]")?
+    core.Engine.person_leave("later")?
+    assert core.Engine.running().contains("later") && core.Engine.owners().is_empty() && !core.Engine.idle().contains("later")
+    let p = core.Engine.open(core.ProfilePage { owner: "run", ..page("later", "$base/next", [base.clone()], false) })?
+    assert core.Engine.act("run", p, "fetch", "{\"path\":\"/me\"}")?.contains("sid=kept-by-the-browser")
+    assert (try core.Engine.act("run", p, "goto", "{\"url\":\"$other/desk\"}")).is_err()
+    // Nothing happens when nobody has it open.
+    core.Engine.person_leave("later")?
+    assert core.Engine.owners().contains("run")
+    let _ = core.Engine.leave("run")
+    core.Engine.quit("later", false)?
+}

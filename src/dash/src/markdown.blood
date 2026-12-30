@@ -1,0 +1,125 @@
+namespace dash
+
+/// The parts of Markdown that descriptions and skills use: headings, lists, quotes, code, bold, italics and links to the web. Everything
+/// else stays as it was written. The text is somebody else's, so it only ever goes through the escaping builder.
+priv fn markdown(text: str) -> html.Html {
+    let out = html""
+    let lines = unix(text).lines()
+    let i = 0u64
+    while i < lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() {
+            i += 1
+            continue
+        }
+        if l.starts_with("```") {
+            let block: Vec<str> = []
+            i += 1
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                block.push(lines[i].clone())
+                i += 1
+            }
+            i += 1
+            out.add(code(std.text.join(block, "\n")))
+            continue
+        }
+        if head_level(l) > 0 {
+            out.add(html"<p class='mdh'>${inline(l[head_level(l) + 1..l.len()].clone())}</p>")
+            i += 1
+            continue
+        }
+        if item_text(l) is .Some(_) {
+            let ordered = std.text.is_ascii_digit(l.byte(0))
+            let items = html""
+            while i < lines.len() && item_text(lines[i].trim()) is .Some(t) {
+                let body = t
+                i += 1
+                // A line that goes on belongs to the item.
+                while i < lines.len() && !lines[i].trim().is_empty() && lines[i].starts_with("  ") && item_text(lines[i].trim()).is_none() {
+                    body.push(" ${lines[i].trim()}")
+                    i += 1
+                }
+                items.add(html"<li>${inline(body)}</li>")
+            }
+            out.add(if ordered { html"<ol>$items</ol>" } else { html"<ul>$items</ul>" })
+            continue
+        }
+        if l.starts_with("|") {
+            let rows: Vec<str> = []
+            while i < lines.len() && lines[i].trim().starts_with("|") {
+                rows.push(lines[i].trim())
+                i += 1
+            }
+            out.add(md_table(rows))
+            continue
+        }
+        let parts: Vec<str> = []
+        while i < lines.len() && !lines[i].trim().is_empty() && item_text(lines[i].trim()).is_none() && !lines[i].trim().starts_with("```") && head_level(lines[i].trim()) == 0 && !lines[i].trim().starts_with("|") {
+            parts.push(lines[i].trim())
+            i += 1
+        }
+        out.add(html"<p>${inline(std.text.join(parts, " "))}</p>")
+    }
+    html"<div class='md wrap'>$out</div>"
+}
+priv fn head_level(l: str) -> u64 {
+    let n = 0u64
+    while n < l.len() && l.byte(n) == '#' { n += 1 }
+    if n > 0 && n < 7 && n < l.len() && l.byte(n) == ' ' { n } else { 0 }
+}
+/// The text of a list item, without its mark.
+priv fn item_text(l: str) -> Option<str> {
+    if l.starts_with("- ") || l.starts_with("* ") || l.starts_with("+ ") { return .Some(l[2..l.len()].clone()) }
+    let n = 0u64
+    while n < l.len() && std.text.is_ascii_digit(l.byte(n)) { n += 1 }
+    if n > 0 && n < 4 && n + 1 < l.len() && (l.byte(n) == '.' || l.byte(n) == ')') && l.byte(n + 1) == ' ' { .Some(l[n + 2..l.len()].clone()) } else { .None }
+}
+priv fn md_table(rows: Vec<str>) -> html.Html {
+    let out = html""
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.replace("|", "").replace("-", "").replace(":", "").replace(" ", "").is_empty() { continue }
+        let cells = html""
+        let list = r.split("|")
+        for j in 1..list.len() { if j + 1 < list.len() || !list[j].trim().is_empty() { cells.add(if i == 0 { html"<th>${inline(list[j].trim())}</th>" } else { html"<td>${inline(list[j].trim())}</td>" }) } }
+        out.add(html"<tr>$cells</tr>")
+    }
+    html"<div class='scroll' tabindex='0'><table>$out</table></div>"
+}
+/// Code first, since nothing inside it means anything, then links, bold and italics.
+priv fn inline(text: str) -> html.Html {
+    let out = html""
+    let parts = text.split("`")
+    for i in 0..parts.len() {
+        // A last single backtick is only a backtick.
+        if i % 2 == 1 && i + 1 < parts.len() { out.add(html"<code>${parts[i].clone()}</code>") } else { out.add(linked(if i % 2 == 1 { "`${parts[i]}" } else { parts[i].clone() })) }
+    }
+    out
+}
+priv fn linked(text: str) -> html.Html {
+    let open = text.find("](") ?? return strong(text)
+    let from = open
+    while from > 0 && text.byte(from) != '[' { from -= 1 }
+    let end = text.find_from(")", open) ?? return strong(text)
+    let url = text[open + 2..end].clone()
+    if text.byte(from) != '[' { return html"${strong(text[0..end + 1].clone())}${linked(text[end + 1..text.len()].clone())}" }
+    let name = text[from + 1..open].clone()
+    let shown = if url.starts_with("https://") || url.starts_with("http://") { html"<a class='u' href='${html.raw(url)}' target='_blank' rel='noopener noreferrer'>$name</a>" } else { html"$name" }
+    html"${strong(text[0..from].clone())}$shown${linked(text[end + 1..text.len()].clone())}"
+}
+priv fn strong(text: str) -> html.Html {
+    let parts = text.split("**")
+    let out = html""
+    for i in 0..parts.len() { if i % 2 == 1 && i + 1 < parts.len() { out.add(html"<strong>${parts[i].clone()}</strong>") } else { out.add(slanted(if i % 2 == 1 { "**${parts[i]}" } else { parts[i].clone() })) } }
+    out
+}
+/// `*word*`, where the marks touch the words. In `2 * 3 * 4` they don't.
+priv fn slanted(text: str) -> html.Html {
+    let from = 0u64
+    while (try text.find_from("*", from)) is .Ok(a) {
+        let b = text.find_from("*", a + 1) ?? break
+        if b > a + 1 && text.byte(a + 1) != ' ' && text.byte(b - 1) != ' ' { return html"${text[0..a].clone()}<em>${text[a + 1..b].clone()}</em>${slanted(text[b + 1..text.len()].clone())}" }
+        from = a + 1
+    }
+    html"$text"
+}

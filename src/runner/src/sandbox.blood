@@ -1,0 +1,173 @@
+namespace runner
+
+/// What a finished helper program left. `late`: it was stopped after its time. `flood`: it wrote too much.
+/// `fat`: it and its children used too much memory. `cut`: Thews itself is stopping.
+struct Done { code: i64 = -1, out: str = "", err: str = "", late: bool = false, flood: bool = false, fat: bool = false, cut: bool = false }
+
+/// Runs a program to its end in its own process group and kills the whole group afterwards. `memory` is in bytes, 0 for
+/// no limit. It's checked twice a second, because neither macOS nor an unprivileged Linux process can limit a group's memory.
+fn execute(cmd: std.sys.Command, limit: u64, timeout_ms: u64, memory: u64 = 0) -> Done needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let never = std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer std.sync.Shared.release(move never)
+    execute_until(never, cmd, limit, timeout_ms, memory)
+}
+/// The same, but it also stops when `ending` becomes true.
+fn execute_until(ending: std.sync.Shared<std.sync.Atomic<bool>>, cmd: std.sys.Command, limit: u64, timeout_ms: u64, memory: u64) -> Done needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let opt = std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, opt) catch { e => return Done { err: "Couldn't start ${cmd.program}: ${e.kind}" } }
+    let now = std.sys.Clock.now()
+    let end = now + timeout_ms * 1_000_000
+    let weigh = now + SEC / 2
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let d = Done {}
+    while true {
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut out, SLICE_NS)?) } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => .None,
+            std.sys.IoError { .. } => .Some(0),
+        }
+        while (child.read_stderr_within(mut err, 0) ?? 0) > 0 { if err.len() > limit { break } }
+        if out.len() + err.len() > limit { d.flood = true; break }
+        if got is .Some(0) { break }
+        now = std.sys.Clock.now()
+        if now > end { d.late = true; break }
+        if std.sync.Shared.with(ending, { x => x.load(.SeqCst) }) { d.cut = true; break }
+        if memory > 0 && now > weigh {
+            if weight(child.pid().to_u64()) > memory { d.fat = true; break }
+            weigh = std.sys.Clock.now() + SEC / 2
+        }
+    }
+    if !d.late && !d.flood && !d.fat && !d.cut {
+        while err.len() <= limit && (child.read_stderr_within(mut err, SEC) ?? 0) > 0 {}
+        let exit = child.wait_within(5 * SEC) ?? .None
+        if exit is .Some(std.sys.Exit.Code { code }) { d.code = code.to_i64() }
+    }
+    std.sys.IoChild.abort(move child)
+    d.out = (move out).into_str_lossy()
+    d.err = (move err).into_str_lossy()
+    d
+}
+
+/// Resident bytes of a process and everything below it.
+priv fn weight(pid: u64) -> u64 needs { std.sys.Process, std.sys.Fs } {
+    let rows = if std.os.target() is .Linux { linux_processes() } else { listed_processes() }
+    let family = Set.new<u64>()
+    family.insert(pid)
+    let grew = true
+    while grew {
+        grew = false
+        for r in rows { if family.contains(r.1) && family.insert(r.0) { grew = true } }
+    }
+    let kb: u64 = 0
+    for r in rows { if family.contains(r.0) { kb += r.2 } }
+    kb * 1024
+}
+
+/// Every process as its ID, its parent's ID and its resident KiB. Linux machines may have no `ps`.
+priv fn linux_processes() -> Vec<(u64, u64, u64)> needs { std.sys.Fs } {
+    let rows: Vec<(u64, u64, u64)> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        // It may end while it is being read.
+        let text = std.sys.Fs.read_text("/proc/$pid/status") ?? continue
+        let parent: u64 = 0
+        let kb: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("PPid:") { parent = first_number(line) }
+            if line.starts_with("VmRSS:") { kb = first_number(line) }
+        }
+        rows.push((pid, parent, kb))
+    }
+    rows
+}
+priv fn first_number(line: str) -> u64 {
+    let digits = ""
+    for c in line.chars() {
+        if c >= '0' && c <= '9' { std.text.push_scalar(mut digits, c) } else if digits != "" { break }
+    }
+    std.num.parse_u64(digits) ?? 0
+}
+priv fn listed_processes() -> Vec<(u64, u64, u64)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axo", "pid=,ppid=,rss="]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 2 * SEC
+    let got = std.sys.run_bytes(cmd, 4_194_304) catch { std.sys.IoError { .. } => return [] }
+    let rows: Vec<(u64, u64, u64)> = []
+    for line in std.text.from_utf8_lossy(got.stdout).lines() {
+        let n: Vec<u64> = []
+        for w in line.split(" ") { if w != "" { n.push(std.num.parse_u64(w) ?? 0) } }
+        if n.len() == 3 { rows.push((n[0], n[1], n[2])) }
+    }
+    rows
+}
+
+fn no_sandbox() -> str {
+    "Builds are off: this machine has no build sandbox. Compiling runs code from the app, so Thews needs /usr/bin/sandbox-exec on macOS, or thews-confine on Linux 5.13 or later with Landlock."
+}
+/// The program that confines builds here, or empty when nothing can: macOS's own `sandbox-exec`, or our `thews-confine`,
+/// which is asked whether this kernel lets it work. `confine` is its path. When empty, it's beside this program.
+pub fn find_sandbox(confine: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() is .MacOs { return if std.sys.Fs.exists("/usr/bin/sandbox-exec") ?? false { "/usr/bin/sandbox-exec" } else { "" } }
+    let path = if confine != "" { confine.clone() } else { confine_path() }
+    let cmd = std.sys.command(path)
+    cmd.args = ["--check"]
+    cmd.env = .Some([])
+    if execute(cmd, 4096, 10000).code == 0 { path } else { "" }
+}
+pub fn confine_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    "${std.path.parent(own) ?? ""}/thews-confine"
+}
+/// The real Clang. Apple's /usr/bin/clang is a launcher that needs to write a cache outside the sandbox.
+priv fn find_cc() -> str needs { std.sys.Fs } {
+    let known = [
+        "/Library/Developer/CommandLineTools/usr/bin/clang",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+        "/usr/bin/clang", "/usr/local/bin/clang"
+    ]
+    for p in known { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+    ""
+}
+
+/// Wraps a command: no network, writes only under `dir`, reads only the system, the tools and `dir`.
+fn sandboxed(r: Runner, dir: str, cmd: std.sys.Command) -> std.sys.Command {
+    if r.sandbox == "" { return cmd.clone() }
+    let out = cmd.clone()
+    out.program = r.sandbox.clone()
+    out.args = if r.sandbox.ends_with("sandbox-exec") { ["-p", profile(r, dir)] } else { confine_args(r, dir) }
+    out.args.push(cmd.program.clone())
+    for a in cmd.args { out.args.push(a.clone()) }
+    out
+}
+priv fn sb(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn profile(r: Runner, dir: str) -> str {
+    """
+    (version 1)
+    (deny default)
+    (import "bsd.sb")
+    (deny network*)
+    (allow process-fork)
+    (allow process-exec* (subpath ${sb(r.cfg.tools)}) (literal ${sb(r.cfg.cc)}))
+    (allow signal (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-metadata)
+    (allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/System") (subpath "/Library") (subpath "/Applications/Xcode.app") (subpath ${sb(r.cfg.tools)}) (subpath ${sb(dir)}))
+    (allow file-write* (subpath ${sb(dir)}))
+    (allow file-read* file-write* (literal "/dev/null"))
+    """
+}
+/// Reading covers the system's programs and libraries and our tools. Everything else, and the network, stays out of reach.
+priv fn confine_args(r: Runner, dir: str) -> Vec<str> {
+    let a: Vec<str> = []
+    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/dev/urandom", r.cfg.tools.clone()] {
+        a.push("--read")
+        a.push(p.clone())
+    }
+    for p in [dir.clone(), "/dev/null"] {
+        a.push("--write")
+        a.push(p.clone())
+    }
+    a.push("--")
+    a
+}

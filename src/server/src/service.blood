@@ -1,0 +1,215 @@
+/// The server in the background, and Thews as something installed: `~/.thews` holds `versions/X.Y.Z`, the links `current` and
+/// `previous`, and `data`. A checkout works the same, except that it isn't upgraded.
+namespace server
+
+const START_MS: u64 = 30_000
+const STOP_MS: u64 = 20_000
+
+/// The folder that has `versions`, or empty for a checkout.
+pub fn install_home(root: str) -> str {
+    let up = std.path.parent(root) ?? ""
+    if (std.path.file_name(up) ?? "") == "versions" { std.path.parent(up) ?? "" } else { "" }
+}
+
+/// `KEY=VALUE` lines in the data folder's `settings` file, for the server in the background. PORT is the port.
+priv fn settings(data: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { core.Fault } {
+    let path = "$data/settings"
+    let out: Vec<(str, str)> = []
+    if !(std.sys.Fs.exists(path) ?? false) { return out }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail core.fault("internal", "Can't read $path.") }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") { continue }
+        let at = line.find("=") ?? fail core.fault("usage", "$path has a line that isn't NAME=VALUE: ${core.cut(line, 60)}")
+        let key = line[0..at].trim().clone()
+        if key != "PORT" && !key.starts_with("THEWS_") { fail core.fault("usage", "$path can set PORT and names that start with THEWS_, and not ${core.cut(key, 60)}.") }
+        out.push((key, line[at + 1..].trim().clone()))
+    }
+    out
+}
+
+priv fn alive(data: str) -> Option<Running> needs { std.sys.Net, std.sys.Fs } {
+    let r = running(data) catch { core.Fault { .. } => return .None }
+    let h = send(r, r.token, "GET", "/health", "", "") catch { core.Fault { .. } => return .None }
+    if h.status == 200 { .Some(r) } else { .None }
+}
+
+/// Starts the server, unless it runs already, and returns once it answers.
+priv fn start(e: Thews) -> Running needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { core.Fault } {
+    let data = data_dir(e)
+    if alive(data) is .Some(r) { return r }
+    let root = root_dir(e)
+    private_dir(data) catch { std.sys.IoError { .. } => fail core.fault("internal", "Can't create the data folder $data.") }
+    let env: Vec<str> = []
+    let port = "7433"
+    let set = settings(data)?
+    for v in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(v.key)
+        let given = false
+        for s in set { if s.0 == k { given = true } }
+        if !given { env.push("$k=${std.text.from_utf8_lossy(v.value)}") }
+    }
+    for s in set { if s.0 == "PORT" { port = s.1.clone() } else { env.push("${s.0}=${s.1}") } }
+    let program = std.sys.Process.self_path() ?? fail core.fault("internal", "This program doesn't know where it is.")
+    let args: Vec<str> = ["--root", root.clone(), "--data", data.clone(), "serve", "--port", port]
+    let log = "$data/server.log"
+    // Only the last start is worth reading.
+    save_private(log, "") catch { std.sys.IoError { .. } => fail core.fault("internal", "Can't write $log.") }
+    if agent(e) is .Some(a) {
+        let run: Vec<str> = [program.clone()]
+        for x in args { run.push(x.clone()) }
+        if register(a, agent_file(a.label, run, env, data, log)) {
+            let until = now_ms() + START_MS
+            loop {
+                if alive(data) is .Some(r) { return r }
+                let said = std.sys.Fs.read_text(log) ?? ""
+                // launchd would try again forever.
+                if said.starts_with("thews: ") || now_ms() > until {
+                    take_back(a)
+                    fail not_started(said)
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.env = .Some(env)
+    cmd.cwd = data.clone()
+    let to = std.sys.Stream.File { path: log.clone(), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: to, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { x => fail core.fault("internal", "The server didn't start: ${x.kind.message()}") }
+    let until = now_ms() + START_MS
+    loop {
+        if alive(data) is .Some(r) {
+            // It goes on without us. Letting go can only fail on Windows.
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => {}
+                .Err(x) => {
+                    let std.sys.IoDetachError { child, .. } = move x
+                    std.sys.IoChild.abort(move child)
+                }
+            }
+            return r
+        }
+        let over = child.try_wait() ?? .None
+        if over.is_some() || now_ms() > until {
+            std.sys.IoChild.abort(move child)
+            fail not_started(std.sys.Fs.read_text(log) ?? "")
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+priv fn not_started(log: str) -> core.Fault {
+    let said = log.trim().clone()
+    core.fault("internal", "The server didn't start.${if said == "" { "" } else { " It said:\n${core.cut(safe(said), 2000)}" }}")
+}
+/// Asks the server to stop and waits until it has let go of its data. It then stays stopped, also after a login. False when none was running.
+priv fn stop(e: Thews) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { core.Fault } {
+    let was = stop_process(data_dir(e))?
+    if agent(e) is .Some(a) { take_back(a) }
+    was
+}
+priv fn stop_process(data: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { core.Fault } {
+    let .Some(r) = alive(data) else { return false }
+    std.sys.Process.kill(r.pid.to_u64(), 15) catch { std.os.Errno { .. } => fail core.fault("denied", "The server (process ${r.pid}) belongs to someone else.") }
+    let until = now_ms() + STOP_MS
+    while std.sys.Fs.exists("$data/server.json") ?? false {
+        if now_ms() > until { fail core.fault("busy", "The server is still finishing. Look at $data/server.log.") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    true
+}
+
+priv fn started(e: Thews) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    let r = start(e)?
+    print("Thews is running on ${r.address}\nOpen the dashboard with: thews\n")
+    0
+}
+priv fn stopped(e: Thews) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    print(if stop(e)? { "Stopped.\n" } else { "It wasn't running.\n" })
+    0
+}
+/// Exit status 3 when it isn't running, as service managers use.
+priv fn status(e: Thews) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let (root, data) = (root_dir(e), data_dir(e))
+    let up = alive(data)
+    let kept = if agent(e) is .Some(a) { std.sys.Fs.exists(a.file) ?? false } else { false }
+    print("Version  ${core.VERSION}\nProgram  $root\nData     $data\nServer   ${if up is .Some(r) { "running on ${r.address}, process ${r.pid}" } else { "stopped" }}\n${if kept { "Login    starts when you log in\n" } else { "" }}")
+    if up.is_some() { 0 } else { 3 }
+}
+
+/// Opens the dashboard as a tab of the browser that the person uses. Where there's no such thing, it prints the link.
+priv fn open_dashboard(e: Thews) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    let r = start(e)?
+    let url = read<Pairing>(ask(data_dir(e), "POST", "/api/pair", "")?)?.url
+    let cmd = opener(url)
+    let desk = std.os.target() is .MacOs || in_windows() || std.sys.Env.var("DISPLAY").is_some() || std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+    cmd.timeout_ns = 10_000_000_000
+    let ok = desk && (if (try std.sys.Process.run_status(cmd)) is .Ok(o) { o.status is .Code { code: 0 } } else { false })
+    print(if ok { "Thews is running on ${r.address}. The dashboard is open in your browser.\n" } else { "Thews is running on ${r.address}. Open this link once, within five minutes:\n$url\n" })
+    0
+}
+
+/// Linux inside Windows (WSL), where the person's browser is a Windows program.
+priv fn in_windows() -> bool needs { std.sys.Env } { std.sys.Env.var("WSL_DISTRO_NAME").is_some() }
+priv fn opener(url: str) -> std.sys.Command needs { std.sys.Env } {
+    let windows = in_windows()
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/open" } else if windows { "/mnt/c/Windows/System32/rundll32.exe" } else { "xdg-open" })
+    cmd.args = if windows { ["url.dll,FileProtocolHandler", url.clone()] } else { [url.clone()] }
+    cmd
+}
+
+/// Installs another version beside this one and goes on with it, or returns to the one before. `install.sh` does the work,
+/// so there is one way to install.
+priv fn upgrade(e: Thews, o: UpgradeOptions) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    let root = root_dir(e)
+    let home = install_home(root)
+    if home == "" { fail core.fault("usage", "This is a checkout, which isn't upgraded. Update its files, then run scripts/setup and scripts/build.") }
+    if o.rollback && o.from.is_some() { fail core.fault("usage", "--rollback takes no version.") }
+    let data = data_dir(e)
+    let set = settings(data)?
+    let env = [v.clone() for v in own_variables() if !v.starts_with("THEWS_HOME=")]
+    env.push("THEWS_HOME=$home")
+    for s in set { if s.0 == "THEWS_RELEASES" { env.push("THEWS_RELEASES=${s.1}") } }
+    let was = alive(data).is_some()
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["$root/install.sh", if o.rollback { "--rollback" } else { o.from.clone() ?? "latest" }]
+    cmd.env = .Some(env)
+    let done = std.sys.Process.run_status(cmd) catch { x => fail core.fault("internal", "The installer didn't run: ${x.kind.message()}") }
+    print(done.stdout)
+    if !(done.status is .Code { code: 0 }) { fail core.fault("internal", "Nothing was changed. ${core.cut(done.stderr.trim(), 2000)}") }
+    if !was { return 0 }
+    let _ = stop(e)?
+    // The new version starts itself, with its own idea of how.
+    let next = std.sys.command("$home/current/bin/thews")
+    next.args = if e.data is .Some(d) { ["--data", d.clone(), "start"] } else { ["start"] }
+    let up = std.sys.Process.run_status(next) catch { x => fail core.fault("internal", "The new version didn't start: ${x.kind.message()}") }
+    print("${up.stdout}${up.stderr}")
+    if up.status is .Code { code: 0 } { 0 } else { 1 }
+}
+priv fn own_variables() -> Vec<str> needs { std.sys.Env } { ["${std.text.from_utf8_lossy(v.key)}=${std.text.from_utf8_lossy(v.value)}" for v in std.sys.Env.vars_bytes()] }
+
+/// Stops the server and deletes what the installer made. The data folder goes only when asked, and only if it's the usual one.
+priv fn uninstall(e: Thews, all: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    let home = install_home(root_dir(e))
+    if home == "" { fail core.fault("usage", "This is a checkout. Stop Thews with `thews stop`, and then delete the folder.") }
+    let data = data_dir(e)
+    let _ = stop(e)?
+    let bin = "${std.sys.Env.var("THEWS_BIN") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/bin"}/thews"
+    if (std.sys.Fs.read_link(bin) ?? "") == "$home/current/bin/thews" { std.sys.Fs.remove(bin) ?? () }
+    for link in ["current", "previous"] { std.sys.Fs.remove("$home/$link") ?? () }
+    // A release has read-only folders.
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["-R", "u+w", "$home/versions"]
+    let _ = try std.sys.Process.run_status(cmd)
+    wipe("$home/versions")?
+    if all && data == "$home/data" {
+        wipe(data)?
+        std.sys.Fs.remove(home) ?? ()
+    }
+    let left = std.sys.Fs.exists(data) ?? false
+    print("Thews is gone from this computer.${if left { " Your apps and accounts are still in $data. Installing Thews again brings them back, and deleting that folder removes them for good." } else { "" }}\n")
+    0
+}
+priv fn wipe(path: str) needs { std.sys.Fs } fails { core.Fault } { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => fail core.fault("internal", "Can't delete $path.") } }

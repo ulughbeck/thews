@@ -1,0 +1,321 @@
+namespace host
+
+const HOSTS: str = "\"hosts\":[\"https://api.test\",\"https://*.api.test\"]"
+priv fn net_app(provider: str, method: str) -> str {
+    "{\"title\":\"Net\",\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"}],\"accounts\":[{\"name\":\"api\",\"provider\":\"$provider\",$HOSTS,\"methods\":[$method]},{\"name\":\"open\",\"provider\":\"$provider\",$HOSTS,\"methods\":[$method],\"optional\":true}]}"
+}
+const BEARER: str = "{\"name\":\"key\",\"kind\":\"bearer\"}"
+priv fn fetch(slot: str, method: str, url: str) -> str { say("http.fetch", "{\"slot\":\"$slot\",\"account\":\"\",\"method\":\"$method\",\"url\":\"$url\",\"headers\":{\"X-Mine\":\"1\",\"Authorization\":\"Bearer mine\",\"Host\":\"evil.test\"},\"body\":\"\"}") }
+priv fn sent(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> { std.sync.Shared.with_mutex(f) { x => x.sent.clone() } }
+priv fn token(v: str) -> Vec<core.Field> { [core.Field { name: "token", value: v.clone() }] }
+
+test "a credential goes only to the slot's hosts and never comes back" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let none = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo"), fetch("open", "GET", "https://api.test/echo")]))?
+        assert none.result.contains("account_required: net needs an account")
+        assert none.result.contains("Bearer mine")
+        let a = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?
+        assert !enc(a).contains("tok-secret")
+        let ops = ["https://api.test/echo", "https://api.test/away", "https://api.test/inside", "https://api.test/leak", "https://api.test/loop", "https://evil.test/echo", "http://api.test/echo", "https://api.test@evil.test/echo", "https://x.api.test/echo"]
+        let r = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", u) for u in ops]))?
+        let out = parse_json(r.result, "result")?
+        let answers = [(out.at_view(i) ?? std.json.Value.Null).encode() for i in 0..ops.len()]
+        assert answers[0].contains("Bearer [redacted]")
+        assert !answers[1].contains("[redacted]")
+        assert answers[1].contains("other.test/echo")
+        assert answers[2].contains("Bearer [redacted]")
+        assert answers[3].contains("with a credential in the address")
+        assert answers[4].contains("redirected too many times")
+        assert answers[5].contains("denied: https://evil.test isn't one of")
+        assert answers[6].contains("denied: http://api.test")
+        assert answers[7].contains("invalid")
+        assert answers[8].contains("Bearer [redacted]")
+        for l in sent(f) { if l.contains("other.test") || l.contains("evil.test") { assert !l.contains("tok-secret-1") && !l.contains("Bearer mine") } }
+        assert sent(f)[1].contains("authorization=Bearer tok-secret-1")
+        assert !sent(f)[1].contains("Bearer mine")
+        assert !sent(f)[1].contains("host=")
+        for x in rows(c, "SELECT input||result||error FROM runs", [])? { assert !x.s(0).contains("tok-secret-1") }
+        for x in rows(c, "SELECT detail||reply FROM steps", [])? { assert !x.s(0).contains("tok-secret-1") }
+        for x in rows(c, "SELECT sealed||def||label FROM accounts", [])? { assert !x.s(0).contains("tok-secret-1") }
+    }
+}
+priv fn with_cookie(url: str, more: str) -> str { say("http.fetch", "{\"slot\":\"\",\"url\":\"$url\",\"method\":\"GET\",\"headers\":{\"Cookie\":\"a=1\"}$more}") }
+test "an app may keep a cookie of its own, which stays on the site it was for" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let r = ask_for(c, core.owner(), "net.read", ops_input([with_cookie("https://a.test/echo", ""), with_cookie("https://a.test/inside", ""), with_cookie("https://a.test/away", ""), with_cookie("https://a.test/away", ",\"stay\":true")]))?
+        let out = parse_json(r.result, "result")?
+        let at = [(out.at_view(i) ?? std.json.Value.Null).encode() for i in 0u64..4]
+        assert at[0].contains("a=1") && at[1].contains("a=1") && !at[2].contains("a=1") && at[2].contains("other.test/echo")
+        assert at[3].contains("302") && at[3].contains("https://other.test/echo") && !at[3].contains("cookie")
+    }
+}
+test "the history doesn't show a password that a tool was given" {
+    assert veil("{\"user\":\"ann\",\"password\":\"pw\"}") == "{\"user\":\"ann\",\"password\":\"[redacted]\"}"
+    assert veil("[{\"client_secret\":\"x\",\"Api-Key\":\"y\",\"more\":{\"accessToken\":\"z\"}}]") == "[{\"client_secret\":\"[redacted]\",\"Api-Key\":\"[redacted]\",\"more\":{\"accessToken\":\"[redacted]\"}}]"
+    for same in ["{\"page_token\":\"n2\",\"key\":\"a\",\"password\":\"\",\"code\":7}", "{ \"password\" : ", "not json"] { assert veil(same) == same }
+}
+test "redirects change the method as browsers do" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let _ = ask_for(c, core.owner(), "net.write", ops_input([fetch("", "POST", "https://a.test/moved"), fetch("", "POST", "https://a.test/keep"), fetch("", "PUT", "https://a.test/moved"), fetch("", "HEAD", "https://a.test/session"), fetch("", "BREW", "https://a.test/echo")]))?
+        let lines = [std.text.join([w.clone() for w in l.split(" ").slice(0, 2)], " ") for l in sent(f)]
+        assert std.text.join(lines, ",") == "POST https://a.test/moved,GET https://a.test/echo,POST https://a.test/keep,POST https://a.test/echo,PUT https://a.test/moved,PUT https://a.test/echo,HEAD https://a.test/session,HEAD https://a.test/home"
+    }
+}
+test "a change that may have gone through is reported and not repeated" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "strict", OPS_APP)?
+        let r = ask_for(c, core.owner(), "one.write", "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/vanish\"}")?
+        assert r.status == "unknown"
+        let big = ask_for(c, core.owner(), "one.write", "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/huge\"}")?
+        if big.status != "unknown" || !big.error.contains("change may have gone through") { dbg("${big.status} ${big.error}") }
+        assert big.status == "unknown" && big.error.contains("change may have gone through")
+        let look = ask_for(c, core.owner(), "one.write", "{\"slot\":\"\",\"method\":\"GET\",\"url\":\"https://a.test/huge\"}")?
+        assert !look.error.contains("may have gone through")
+        assert sent(f).len() == 3
+    }
+}
+test "each method puts its credential in its own place" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "head", "ops", net_app("h", "{\"name\":\"k\",\"kind\":\"header\",\"param\":\"X-Key\",\"prefix\":\"Key \"}"))?
+        install(c, "query", "ops", net_app("q", "{\"name\":\"k\",\"kind\":\"query\",\"param\":\"key\"}"))?
+        install(c, "basic", "ops", net_app("b", "{\"name\":\"k\",\"kind\":\"basic\"}"))?
+        let _ = add_account(c, "head", "api", "k", "", token("head-secret"))?
+        let _ = add_account(c, "query", "api", "k", "", token("query&secret"))?
+        let _ = add_account(c, "basic", "api", "k", "", [core.Field { name: "username", value: "ann" }, core.Field { name: "password", value: "pass-secret" }])?
+        assert (try add_account(c, "basic", "api", "k", "", token("x"))).is_err()
+        assert (try add_account(c, "head", "api", "k", "", token("a\r\nX: 1"))).is_err()
+        assert (try add_account(c, "head", "api", "k", "", [])).is_err()
+        for app in ["head", "query", "basic"] {
+            let r = ask_for(c, agent(), "$app.read", ops_input([fetch("api", "GET", "https://api.test/echo?a=1")]))?
+            assert !r.result.contains("secret")
+        }
+        assert sent(f)[0].contains("x-key=Key head-secret")
+        assert sent(f)[1].contains("https://api.test/echo?a=1&key=query%26secret ")
+        assert sent(f)[2].contains("authorization=Basic ${std.enc.base64_str("ann:pass-secret", .Standard)}")
+        let shown = ask_for(c, agent(), "basic.read", ops_input([fetch("api", "GET", "https://api.test/echo")]))?
+        assert shown.result.contains("Basic [redacted]")
+    }
+}
+test "accounts are shared only between matching slots" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "a", "ops", net_app("p", BEARER))?
+        install(c, "b", "ops", net_app("p", BEARER))?
+        install(c, "c", "ops", net_app("other", BEARER))?
+        install(c, "d", "ops", net_app("p", "{\"name\":\"key\",\"kind\":\"header\",\"param\":\"X\"}"))?
+        install(c, "e", "ops", net_app("p", BEARER).replace("https://*.api.test", "https://*.evil.test"))?
+        let id = add_account(c, "a", "api", "key", "Mine", token("tok-secret-1"))?.id
+        link(c, "b", "api", id)?
+        for app in ["c", "d", "e"] { assert (try link(c, app, "api", id)).is_err() }
+        assert ask_for(c, agent(), "b.read", ops_input([say("accounts.list", "{\"slot\":\"api\"}")]))?.result == "[[{\"id\":\"$id\",\"label\":\"Mine\",\"state\":\"ready\"}]]"
+        // A new version that sends the slot elsewhere loses the account.
+        let _ = save_source(c, "b", app_files("ops", net_app("p", BEARER).replace("https://*.api.test", "https://evil.test")), "", "")?
+        let _ = deploy(c, core.owner(), "b", "")?
+        let r = ask_for(c, agent(), "b.read", ops_input([fetch("api", "GET", "https://evil.test/echo"), say("accounts.list", "{\"slot\":\"api\"}")]))?
+        assert r.result.contains("no longer fits")
+        assert r.result.ends_with(",[]]")
+        assert sent(f).is_empty()
+        delete_account(c, id)?
+        assert links(c, "a")?.is_empty()
+    }
+}
+const OAUTH: str = "{\"name\":\"o\",\"kind\":\"oauth2\",\"authorize_url\":\"https://login.test/auth\",\"token_url\":\"https://login.test/token\",\"scopes\":\"a b\"}"
+priv fn query_of(url: str, name: str) -> str {
+    let from = (url.find("$name=") ?? return "") + name.len() + 1
+    let end = url.find_from("&", from) ?? url.len()
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, url[from..end].clone())
+    out
+}
+test "OAuth uses PKCE, a single-use state and one refresh at a time" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let url = oauth_start(c, "net", "api", "o", "Work", "client-1", "client-secret-1")?
+        assert url.starts_with("https://login.test/auth?response_type=code&client_id=client-1&")
+        assert !url.contains("client-secret-1")
+        assert query_of(url, "code_challenge_method") == "S256"
+        assert query_of(url, "scope") == "a b"
+        let state = query_of(url, "state")
+        let a = oauth_finish(c, state, "code-1")?
+        assert a.label == "Work"
+        assert (try oauth_finish(c, state, "code-1")).is_err()
+        let body = sent(f)[0]
+        assert body.contains("code=code-1&")
+        let verifier = query_of(body.replace("&", "&").trim(), "code_verifier")
+        assert std.enc.base64_str(std.enc.hex_decode_vec(core.Vault.sha256(verifier))?, .UrlNoPad) == query_of(url, "code_challenge")
+        assert body.contains("client_secret=client-secret-1")
+        // The first token lasts ten seconds, so it's renewed before use.
+        let r = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/strict"), fetch("api", "GET", "https://api.test/echo")]))?
+        assert !r.result.contains("access-token")
+        assert sent(f)[1].contains("grant_type=refresh_token&refresh_token=refresh-token-1&")
+        assert sent(f)[2].contains("Bearer access-token-2")
+        assert sent(f).len() == 4
+        let late = query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "")?, "state")
+        advance(t, 901_000)
+        assert (try oauth_finish(c, late, "code-2")).is_err()
+        assert (try add_account(c, "net", "api", "o", "", token("x"))).is_err()
+    }
+}
+test "a dead refresh token marks the account" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let a = oauth_finish(c, query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "")?, "state"), "x")?
+        let r = account_row(c, a.id)?
+        let x = creds_of(r)?
+        x.refresh = host.vault.plain("dead")
+        let _ = exec(c, "UPDATE accounts SET sealed=?", [x.seal(a.id)?.value()])?
+        let out = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo"), fetch("api", "GET", "https://api.test/echo")]))?
+        // The run says what to do, and with which link. The provider's answer stays with the account.
+        assert out.result.contains("reconnect_required") && out.result.contains("sign in to Work again") && out.result.contains("/connect/link_")
+        assert accounts(c)?[0].state == "expired" && accounts(c)?[0].problem.contains("(400, invalid_grant)")
+        // Signing in again keeps the account, its links and its client.
+        let state = query_of(oauth_again(c, a.id)?, "state")
+        let b = oauth_finish(c, state, "code-9")?
+        assert b.id == a.id && b.state == "ready" && b.label == "Work"
+        assert accounts(c)?.len() == 1
+        assert ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo")]))?.status == "done"
+        let gone = query_of(oauth_again(c, a.id)?, "state")
+        delete_account(c, a.id)?
+        assert (try oauth_finish(c, gone, "code-10")).is_err()
+        assert accounts(c)?.is_empty()
+        assert (try oauth_again(c, a.id)).is_err()
+    }
+}
+test "tasks that need a new token share one refresh" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let a = oauth_finish(c, query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "")?, "state"), "x")?
+        let r = account_row(c, a.id)?
+        std.sync.Shared.with_mutex(f) { x => x.slow_ms = 30 }
+        scope {
+            let one = fork { renew(c, r) }
+            let two = fork { renew(c, r) }
+            let three = fork { renew(c, r) }
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+            std.tasks.Task.join_ok(move three)
+        }
+        assert sent(f).len() == 2
+    }
+}
+priv fn renew(c: Core, r: AccountRow) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } { let _ = try refresh(c, r, host.vault.plain("access-token-1")) }
+
+priv fn request(more: str) -> str { say("http.fetch", "{\"slot\":\"\",\"url\":\"https://a.test/echo\",\"method\":\"POST\",\"headers\":{},$more}") }
+test "bytes go out and come back whole, but never with a secret in them" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let _ = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?
+        let uid = app_row(c, "net")?.uid
+        let raw = "{\"slot\":\"api\",\"url\":\"https://api.test/raw\"}"
+        let save = "{\"slot\":\"api\",\"url\":\"https://api.test/raw\",\"save\":\"a/logo.png\"}"
+        let r = ask_for(c, core.owner(), "net.write", ops_input([request("\"base64\":\"/wBh\""), say("http.fetch", raw), say("http.fetch", save), say("file.get", "{\"name\":\"a/logo.png\"}"), say("http.fetch", "{\"slot\":\"\",\"url\":\"https://a.test/quotes\"}")]))?
+        assert sent(f)[0].ends_with("| bytes \u{fffd}\u{0}a")
+        let out = parse_json(r.result, "result")?
+        let at: Vec<std.json.Value> = []
+        for i in 0..out.len() { if out.at_view(i) is .Some(x) { at.push(x.to_owned()) } }
+        let hidden: Vec<u8> = [255, 0]
+        for b in std.bytes.of_str("Bearer ************") { hidden.push(b) }
+        let shown = std.enc.base64_str(hidden, .Standard)
+        assert gets(at[1], "body") == "" && gets(at[1], "base64") == shown && at[1].encode().contains("Bearer [redacted]")
+        assert getj(at[2], "file").starts_with("{\"name\":\"a/logo.png\",\"size\":21,\"type\":\"image/png\"") && gets(at[2], "body") == "" && gets(at[2], "base64") == ""
+        assert gets(at[3], "base64") == shown
+        // Text that is mostly escapes travels as Base64, which is shorter.
+        assert gets(at[4], "body") == "" && gets(at[4], "base64").len() == 400_000
+        // A failure leaves the file from before, and nothing behind.
+        let bad = ask_for(c, core.owner(), "net.write", ops_input([say("http.fetch", save.replace("/raw", "/gone")), say("http.fetch", save.replace("/raw", "/fail")), say("http.fetch", save.replace("a/logo.png", "")), say("file.info", "{\"name\":\"a/logo.png\"}")]))?
+        assert bad.result.contains("\"status\":404") && bad.result.contains("the server said [redacted]") && bad.result.contains("\"size\":21")
+        assert (std.sys.Fs.list(files_dir(c, uid))?).len() == 1
+        // Saving is a change here, also with GET and among others.
+        let sly = ask_for(c, core.owner(), "net.read", ops_input([say("http.fetch", save), say("http.all", "{\"calls\":[$raw,$save]}")]))?
+        assert sly.result.split("denied: a read tool can't store data").len() == 3
+        for x in rows(c, "SELECT detail||reply FROM steps", [])? { assert !x.s(0).contains("tok-secret-1") }
+    }
+}
+test "forms with files are put together here" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let uid = app_row(c, "net")?.uid
+        let field = "{\"name\":\"ti\\\"tle\",\"value\":\"Hi\\r\\n--x\"}"
+        let r = ask_for(c, core.owner(), "net.write", ops_input([
+            say("file.put", "{\"name\":\"clips/a.mp4\",\"base64\":\"/2E=\"}"), request("\"form\":[$field]"), request("\"form\":[$field,{\"name\":\"p\",\"base64\":\"/wA=\",\"filename\":\"p.png\",\"type\":\"image/png\"}]")
+            request("\"form\":[$field,{\"name\":\"v\",\"file\":\"clips/a.mp4\"},{\"name\":\"end\",\"value\":\"z\"}]"), request("\"file\":\"clips/a.mp4\""), request("\"file\":\"none\""), request("\"form\":[{\"name\":\"v\",\"file\":\"none\"}]"), request("\"form\":[{\"value\":\"x\"}]")
+        ]))?
+        assert r.error == "" && sent(f).len() == 4
+        let texts: Vec<str> = []
+        for l in sent(f) {
+            // The boundary is another one each time.
+            let from = l.find("boundary=") ?? l.len()
+            texts.push(if from < l.len() { l.replace(l[from + 9..from + 55].clone(), "B") } else { l.clone() })
+        }
+        let first = "--B\r\nContent-Disposition: form-data; name=\"ti%22tle\"\r\n\r\nHi\r\n--x\r\n"
+        assert texts[0].contains("content-type=multipart/form-data; boundary=B |") && texts[0].ends_with("| $first--B--\r\n")
+        assert texts[1].ends_with("| bytes $first--B\r\nContent-Disposition: form-data; name=\"p\"; filename=\"p.png\"\r\nContent-Type: image/png\r\n\r\n\u{fffd}\u{0}\r\n--B--\r\n")
+        assert texts[2].ends_with("| file $first--B\r\nContent-Disposition: form-data; name=\"v\"; filename=\"a.mp4\"\r\nContent-Type: application/octet-stream\r\n\r\n\u{fffd}a\r\n--B\r\nContent-Disposition: form-data; name=\"end\"\r\n\r\nz\r\n--B--\r\n")
+        assert texts[3].contains("content-type=application/octet-stream") && texts[3].ends_with("| file \u{fffd}a")
+        assert r.result.contains("not_found: there is no file called none") && r.result.contains("invalid: a field of the form has no name")
+        assert (std.sys.Fs.list(files_dir(c, uid))?).len() == 1
+    }
+}
+test "secrets are found in a file wherever they are" {
+    provide { std.sys.MemFs } {
+        // One over the edge between two pieces, one at the end.
+        let data: Vec<u8> = Vec.with_capacity(SCRUB_BYTES + 100)
+        while data.len() < SCRUB_BYTES - 3 { data.push(7) }
+        for _ in 0u64..2 { for b in std.bytes.of_str("tok-secret-1") { data.push(b) } }
+        std.sys.Fs.write("/f", data)?
+        scrub_file("/f", forms(["tok-secret-1"]))?
+        let after = std.sys.Fs.read("/f")?
+        assert after.len() == data.len() && after[SCRUB_BYTES - 4] == 7
+        for i in SCRUB_BYTES - 3..after.len() { assert after[i] == '*' }
+    }
+}

@@ -1,0 +1,77 @@
+/// Logos of websites. Thews has none of its own: whoever shows one, a browser or an MCP client, gets it from a public service by the
+/// site's name. So the service counts each of them by itself, and Thews' server asks for nothing.
+namespace core
+
+/// Where logos come from. Pages have to allow it in their policy. It needs no key, and fails for a site that has no logo.
+pub const LOGOS: str = "https://t1.gstatic.com"
+
+/// The address of a site's logo.
+pub fn logo_url(site: str) -> str { "$LOGOS/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&size=128&drop_404_icon=true&url=https://$site" }
+
+/// Whether a name can be a public website. Others stay here, as they'd tell the service about a private network.
+pub fn site_name_ok(host: str) -> bool {
+    if host.len() > 253 || (try std.sys.IpAddr.parse(host)).is_ok() { return false }
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    for l in labels {
+        if l.is_empty() || l.starts_with("-") { return false }
+        for i in 0..l.len() { if !(l.byte(i) >= 'a' && l.byte(i) <= 'z') && !(l.byte(i) >= '0' && l.byte(i) <= '9') && l.byte(i) != '-' { return false } }
+    }
+    match labels[labels.len() - 1] { "local" | "localhost" | "internal" | "intranet" | "private" | "corp" | "home" | "lan" | "arpa" | "test" | "example" | "invalid" | "onion" => false, _ => true }
+}
+
+/// The site that an origin such as `https://api.example.com` belongs to, or nothing for a private one. An API has no page of its own, so
+/// its logo is that of the name someone registered. `page` keeps the whole name, because mail.example.com can have its own.
+fn site_of(origin: str, page: bool) -> str {
+    if !origin.starts_with("https://") || origin == ANYWHERE { return "" }
+    let host = origin[8..origin.len()].clone().replace("*.", "")
+    if !site_name_ok(host) { return "" }
+    if page { return host }
+    let name = registered(host)
+    if name.is_empty() { host } else { name }
+}
+
+/// Whether the app brings a picture, and doesn't only name a site.
+pub fn Manifest.drawn(m: Manifest) -> bool { m.icon.starts_with("data:") || (m.icon.is_empty() && !m.icon_dark.is_empty()) }
+/// The address of the app's logo: that of the site it names, or of the first one it signs in to. Empty when there's none.
+pub fn App.logo(a: App) -> str {
+    let .Some(m) = a.manifest else { return "" }
+    if !m.icon.is_empty() { return if site_name_ok(m.icon) { logo_url(m.icon) } else { "" } }
+    for s in m.accounts {
+        let page = s.methods.find_index({ x => x.kind == "browser" }).is_some()
+        for h in s.hosts {
+            let site = site_of(h, page)
+            if !site.is_empty() { return logo_url(site) }
+        }
+    }
+    ""
+}
+/// The logo of the service that an account is for, or empty.
+pub fn Account.logo(a: Account) -> str {
+    if !a.site.is_empty() {
+        let site = site_of(a.site, true)
+        return if site.is_empty() { "" } else { logo_url(site) }
+    }
+    for h in a.hosts {
+        let site = site_of(h, false)
+        if !site.is_empty() { return logo_url(site) }
+    }
+    ""
+}
+
+/// White on any of these is easy to read: the contrast is at least 4.5 to 1.
+priv const TILES: [str; 12] = ["#b91c1c", "#c2410c", "#b45309", "#4d7c0f", "#15803d", "#0f766e", "#0e7490", "#1d4ed8", "#4338ca", "#6d28d9", "#a21caf", "#be185d"]
+/// What stands in for a logo: the first letter of the name, and a color that comes from the ID.
+pub fn letter_of(id: str, name: str) -> (str, str) {
+    let first = ""
+    for c in "$name $id".chars() {
+        let sign = c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || (c > 'z' && c < 192)
+        if first.is_empty() && !sign { std.text.push_scalar(mut first, if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    }
+    (first, TILES[(std.hash.blake3(std.bytes.of_str(id))[0] % 12).to_u64()].clone())
+}
+/// The same as a picture, for clients that show one next to a tool.
+pub fn letter_svg(id: str, name: str) -> str {
+    let (first, color) = letter_of(id, name)
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='$color'/><text x='32' y='42.5' fill='#fff' font-family='system-ui,sans-serif' font-size='30' font-weight='650' text-anchor='middle'>$first</text></svg>"
+}

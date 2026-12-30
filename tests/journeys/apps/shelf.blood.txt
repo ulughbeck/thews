@@ -1,0 +1,79 @@
+/// Keeps files, rows and cached answers, to test all of them from outside.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct Size { size: u64 }
+@derive(std.Json, sdk.Schema)
+pub struct Name { name: str }
+@derive(std.Json, sdk.Schema)
+pub struct Label { file: str, text: str }
+@derive(std.Json, sdk.Schema)
+pub struct Ms { ms: u64 }
+@derive(std.Json, sdk.Schema)
+pub struct Seen { size: u64, sha256: str, @std.Json(rename: "type") kind: str, parts: u64 }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Shelf", description: "Keeps files."
+            tools: [
+                sdk.tool<Size, sdk.files.Info>("fetch", "Downloads bytes into the file big.", .Write)
+                sdk.tool<Name, Seen>("send", "Sends a stored file.", .Write)
+                sdk.tool<Name, Seen>("send_form", "Sends a form with a stored file, bytes and text.", .Write)
+                sdk.tool<Size, Vec<str>>("round", "Takes bytes through the app and back.", .Write)
+                sdk.tool<Name, bool>("info", "Whether there is such a file.", .Read)
+                sdk.tool<Label, i64>("label", "Labels a file.", .Write)
+                sdk.tool<sdk.Empty, sdk.Json>("labels", "All labels.", .Read)
+                sdk.tool<Ms, Vec<str>>("many", "Several slow requests at once.", .Read)
+                sdk.tool<Ms, Vec<str>>("tools", "Several slow tools at once.", .Read)
+                sdk.tool<sdk.Empty, str>("cached", "Asks the site at most once a minute.", .Read)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "fetch" => sdk.json(sdk.http.download("SITE_A/blob?size=${input.read<Size>()?.size}", "big")?)
+            "send" => sdk.json(sdk.http.fetch(sdk.http.Request { method: "POST", url: "SITE_A/blob", file: input.read<Name>()?.name })?.check()?.json<Seen>()?)
+            "send_form" => sdk.json(sdk.http.fetch(sdk.http.Request {
+                method: "POST", url: "SITE_A/blob"
+                form: [sdk.http.field("title", "Hi"), sdk.http.attach("icon", "icon.png", b"\xff\x00", "image/png"), sdk.http.stored("video", input.read<Name>()?.name)]
+            })?.check()?.json<Seen>()?)
+            "round" => sdk.json(round(input.read<Size>()?.size)?)
+            "info" => sdk.json(sdk.files.info(input.read<Name>()?.name)? is .Some(f) && f.size > 0)
+            "label" => {
+                let i: Label = input.read()?
+                sdk.json(sdk.sql.insert("insert into labels (file, text) values (?, ?)", [sdk.json(i.file), sdk.json(i.text)])?)
+            }
+            "labels" => sdk.json(sdk.sql.query<sdk.Json>("select * from labels order by id")?)
+            "many" => {
+                let ms = input.read<Ms>()?.ms
+                let out: Vec<str> = []
+                for r in sdk.http.get_all(["SITE_A/slow?ms=$ms", "SITE_A/nothing", "SITE_A/slow?ms=$ms", "http://127.0.0.1:1/", "SITE_A/slow?ms=$ms", "SITE_A/slow?ms=$ms"])? {
+                    match r { .Ok(x) => out.push("${x.status}"), .Err(e) => out.push(e.code.clone()) }
+                }
+                sdk.json(out)
+            }
+            "tools" => {
+                let slow = sdk.obj().set("ms", input.read<Ms>()?.ms)
+                let out: Vec<str> = []
+                for r in sdk.call_all([("shelf.many", slow.clone()), ("shelf.none", slow.clone()), ("shelf.many", slow)])? {
+                    match r { .Ok(x) => out.push("${x.items().len()}"), .Err(e) => out.push(e.code.clone()) }
+                }
+                sdk.json(out)
+            }
+            "cached" => sdk.json(sdk.cache.through("who", 60000, sdk.cache.Options {}) { try load() }?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+fn load() -> str needs { sdk.Read } fails { sdk.Error } { sdk.http.get("SITE_A/api/whoami")?.check()?.body }
+
+/// The sizes and hashes of the same bytes: as they came, as they were stored, and as they were sent back.
+fn round(size: u64) -> Vec<str> needs { sdk.Host } fails { sdk.Error } {
+    let r = sdk.http.get("SITE_A/blob?size=$size")?.check()?
+    let _ = sdk.files.put("small", r.bytes, "image/png")?
+    let back = sdk.files.read("small")?
+    let _ = sdk.files.append("small", "!")?
+    let seen: Seen = sdk.http.fetch(sdk.http.Request { method: "POST", url: "SITE_A/blob", bytes: back.clone() })?.check()?.json()?
+    ["${back == r.bytes}", r.header("x-sha256"), seen.sha256.clone(), "${(sdk.files.info("small")? ?? fail sdk.not_found("small")).size}"]
+}

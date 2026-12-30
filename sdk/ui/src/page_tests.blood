@@ -1,0 +1,181 @@
+namespace ui.sample
+
+@derive(std.Json) pub struct Task { id: str, title: str, done: bool = false }
+@derive(std.Json) pub struct ListInput { word: str = "" }
+@derive(std.Json) pub struct AddInput { title: str, hours: u64 = 1, urgent: bool = false }
+@derive(std.Json) pub struct IdInput { id: str }
+const LIST: sdk.Tool<ListInput, Vec<Task>> = sdk.Tool { name: "list" }
+const ADD: sdk.Tool<AddInput, Task> = sdk.Tool { name: "add" }
+const FINISH: sdk.Tool<IdInput, Task> = sdk.Tool { name: "finish" }
+
+@derive(std.Json) pub struct Page { word: str = "", added: u64 = 0, last: str = "", open: bool = false, sort: str = "name" }
+@derive(std.Json)
+pub enum Msg { Word(str), Add(AddInput), Added, Finish(str), Clear, Open, Close, Later, Sort(str) }
+
+impl ui.Page<Msg> for Page {
+    fn view(s: Page, mut v: ui.View<Msg>) {
+        if v.path() == "/about" { return v.title("About") }
+        v.title("Tasks", "Added ${s.added}")
+        v.link("About", "/about")
+        v.input("Word", s.word, hint: "Any part of it") { t => .Word(t.clone()) }
+        v.select("Order", s.sort, [("name", "By name"), ("age", "By age")]) { x => .Sort(x.clone()) }
+        v.show(LIST, ListInput { word: s.word.clone() }) { mut v, move rows =>
+            if rows.is_empty() { v.empty("Nothing to do", "") }
+            v.list { mut v =>
+                for t in rows {
+                    v.key(t.id)
+                    line(mut v, t)
+                }
+            }
+        }
+        v.key("add${s.added}")
+        v.form({ (i: AddInput) -> Msg => .Add(i.clone()) }) { mut v =>
+            v.field("title", "Title", required: true)
+            v.field("hours", "Hours", kind: "number", value: "2")
+            v.field_check("urgent", "Urgent")
+            if v.failed(ADD) is .Some(e) { v.error(e.message) }
+            v.submit("Add", busy: v.busy(ADD))
+        }
+        v.button("Open", .Open)
+        v.button("Later", .Later)
+        if s.open { v.dialog("Sure?", { => .Close }) { mut v => v.button("Clear", .Clear) } }
+    }
+    fn update(mut s: Page, move msg: Msg, mut cx: ui.Cx<Msg>) {
+        match move msg {
+            .Word(t) => s.word = move t
+            .Sort(x) => s.sort = move x
+            .Add(i) => cx.call_then(ADD, i, .Added)
+            .Added => {
+                s.added += 1
+                if cx.answer(ADD) is .Some(t) { s.last = t.id.clone() }
+                cx.toast("Added")
+            }
+            .Finish(id) => cx.call(FINISH, IdInput { id })
+            .Open => s.open = true
+            .Close => s.open = false
+            .Clear => {
+                s = Page {}
+                cx.go("/about")
+            }
+            .Later => cx.after("x", 300, .Open)
+        }
+    }
+    fn expect(call: ui.Sent, mut d: ui.Data) {
+        if call.of(FINISH) is .Some(i) {
+            for q in move d.shown(LIST) {
+                for t in mut q.value { if t.id == i.id { t.done = true } }
+                d.set(LIST, q.input, q.value)
+            }
+        }
+        if call.of(ADD) is .Some(i) {
+            for q in move d.shown(LIST) {
+                q.value.push(Task { id: call.temporary(), title: i.title.clone() })
+                d.set(LIST, q.input, q.value)
+            }
+        }
+    }
+}
+
+priv fn line(mut v: ui.View<Msg>, t: Task) {
+    v.item { mut v =>
+        v.text(if t.done { "${t.title}, done" } else { t.title })
+        v.button("Finish", .Finish(t.id.clone()), label: "Finish ${t.title}", off: t.done)
+    }
+}
+priv fn two() -> Vec<Task> { [Task { id: "a", title: "Bins" }, Task { id: "b", title: "Cat" }] }
+priv fn opened() -> ui.testing.Screen<Page, Msg> fails { sdk.Error } {
+    let s = ui.testing.open<Page, Msg>()?
+    s.live(LIST, ListInput {}, two())?
+    s
+}
+
+test "a live query loads, shows and fails" {
+    let s = ui.testing.open<Page, Msg>()?
+    assert s.watches(LIST)?.len() == 1 && !s.shows("Bins")
+    s.live(LIST, ListInput {}, two())?
+    assert s.shows("Bins") && s.shows("Cat")
+    // The old answer stays when asking again fails.
+    s.live_fails(LIST, ListInput {}, sdk.error("upstream", "No luck"))?
+    assert s.shows("Bins")
+    s.fill("Word", "x")?
+    assert s.watches(LIST)?[0].word == "x" && !s.shows("Bins")
+    s.live_fails(LIST, ListInput { word: "x" }, sdk.error("upstream", "No luck"))?
+    assert s.shows("No luck")
+    // What was there before is kept for coming back.
+    s.fill("Word", "")?
+    assert s.shows("Bins")
+}
+test "a change shows at once, and goes away when it's refused" {
+    let s = opened()?
+    s.click("Finish Bins")?
+    assert s.shows("Bins, done") && s.called(FINISH)?.id == "a"
+    // Newer data doesn't undo it.
+    s.live(LIST, ListInput {}, [Task { id: "a", title: "Bins" }])?
+    assert s.shows("Bins, done")
+    s.refuse(FINISH, sdk.error("conflict", "Someone else has it"))?
+    assert !s.shows("Bins, done") && s.shows("Someone else has it")
+    s.click("Dismiss")?
+    assert !s.shows("Someone else has it")
+}
+test "a form becomes a typed value, and is empty after it went through" {
+    let s = opened()?
+    assert (try s.click("Add")).err() is .Some(e) && e.message.contains("title")
+    s.fill("Title", "Milk")?
+    s.fill("Hours", "5")?
+    s.check("Urgent", true)?
+    s.click("Add")?
+    let i = s.called(ADD)?
+    assert i.title == "Milk" && i.hours == 5 && i.urgent
+    assert s.shows("Milk")
+    assert (try s.click("Add")).err() is .Some(e) && e.message.contains("can't be pressed")
+    s.refuse(ADD, sdk.invalid("Too long"))?
+    // The view shows it, so it isn't in the corner as well.
+    assert s.text().split("Too long").len() == 2
+    s.click("Add")?
+    s.answer(ADD, Task { id: "m", title: "Milk" })?
+    assert s.state()?.added == 1 && s.state()?.last == "m" && s.text().contains("Added Added") == false
+    assert s.shows("Added 1")
+}
+test "what a form can't read stays in the form" {
+    let s = opened()?
+    s.fill("Title", "Milk")?
+    s.fill("Hours", "-5")?
+    s.click("Add")?
+    assert (try s.called(ADD)).is_err()
+    assert s.shows("hours")
+}
+test "paths, dialogs and waiting" {
+    let s = opened()?
+    s.click("About")?
+    assert s.shows("About") && !s.shows("Bins") && s.path() == "/about"
+    s.go("/")?
+    s.click("Later")?
+    s.wait(299)?
+    assert !s.shows("Sure?")
+    s.wait(1)?
+    assert s.nodes().len() > 0 && s.state()?.open
+    s.click("Close")?
+    assert !s.state()?.open
+    s.click("Open")?
+    s.click("Clear")?
+    assert s.path() == "/about"
+}
+test "a choice arrives as its value" {
+    let s = opened()?
+    s.fill("Order", "age")?
+    assert s.state()?.sort == "age"
+}
+test "a state from another version starts over" {
+    let r = ui.step<Page, Msg>([], r#"{"what":"Open","now":1,"path":"/","state":{"word":5}}"#)?
+    assert ui.unpack(r.session).state.text.contains("\"word\":\"\"")
+    let kept = ui.step<Page, Msg>([], r#"{"what":"Open","now":1,"path":"/","state":{"word":"hi"}}"#)?
+    assert ui.unpack(kept.session).state.text.contains("\"word\":\"hi\"")
+}
+test "a call that waits for the owner says so" {
+    let s = opened()?
+    s.click("Finish Cat")?
+    let r = ui.step<Page, Msg>(s.step.session, r#"{"what":"Call","now":1,"id":1,"link":"http://x/approvals/1"}"#)?
+    assert std.text.from_utf8_lossy(r.tree).contains("http://x/approvals/1")
+    // Nobody said yes, so the list doesn't pretend.
+    assert !std.text.from_utf8_lossy(r.tree).contains("Cat, done")
+}

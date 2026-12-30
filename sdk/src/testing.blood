@@ -1,0 +1,138 @@
+/// A pretend host, so `test` blocks in an app can call its functions:
+///
+///     test "adding a note" {
+///         provide { sdk.testing.Fake([("http.fetch", r#"{"status":200,"body":"[]"}"#)]) } {
+///             assert app.add(app.AddInput { title: "Hi" })?.title == "Hi"
+///             assert sdk.testing.Sent.ops()[0] == "kv.set"
+///         }
+///     }
+///
+/// Scripted replies are an operation and the JSON it answers, or `{"error":{"code":"..","message":".."}}`. They're used
+/// in order. `sdk.kv`, `sdk.sql`, `sdk.files` and `sdk.cache` have a real store, with the tables from the app's `migrations/`. `now` and
+/// `random` are fixed, `sdk.time` knows a few zones by today's rules, and `log`, `sleep` and `event.publish` just work. Anything else that isn't scripted fails, such as `http.fetch`
+/// and `program.run`. For `http.all` and `tools.all`, script an `http.fetch` or a `tools.call` for each request in it.
+namespace sdk.testing
+
+/// What the code under test asked for.
+pub service Sent {
+    /// Operation names in order.
+    fn ops() -> Vec<str>
+    /// The arguments of the `i`th operation, or null.
+    fn args(i: u64) -> sdk.Json
+}
+priv struct State { script: Vec<(str, str)>, used: u64 = 0, kv: std.OrderedMap<str, str>, tables: Tables, shelf: Shelf, sent: Vec<(str, str)> = [] }
+
+priv fn fresh(script: Vec<(str, str)>) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State { script: script.clone(), kv: std.OrderedMap.new(), tables: Tables {}, shelf: new_shelf() })
+}
+
+priv fn reply(state: std.sync.Shared<std.sync.Mutex<State>>, name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    std.sync.Shared.with_mutex(state) { mut s => answer(mut s, name, args)? }
+}
+
+pub layer Fake(script: Vec<(str, str)>): sdk.Read, sdk.Send, sdk.Write, Sent {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = fresh(script)
+    fn op(name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        sdk.only_reads(name)?
+        reply(state, name, args)?
+    }
+    fn send(name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } { reply(state, name, args)? }
+    fn change(name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        reply(state, name, args)?
+    }
+    fn ops() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<str> = []
+            for x in s.sent { out.push(x.0.clone()) }
+            out
+        }
+    }
+    fn args(i: u64) -> sdk.Json {
+        std.sync.Shared.with_mutex(state) { mut s => if i < s.sent.len() { sdk.Json { text: s.sent[i].1.clone() } } else { sdk.null() } }
+    }
+}
+
+priv fn answer(mut s: State, name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    s.sent.push((name.clone(), args.text.clone()))
+    if s.used < s.script.len() && s.script[s.used].0 == name {
+        let r = s.script[s.used].1.clone()
+        s.used += 1
+        let j = sdk.raw(r) catch { sdk.Error { message, .. } => fail sdk.error("internal", "The scripted reply to $name isn't JSON: $message") }
+        let e = j.get("error")
+        if !e.is_null() { fail e.read<sdk.Error>()? }
+        return j
+    }
+    let key = args.get("key").as_str() ?? ""
+    match name {
+        "kv.get" => if s.kv.get_cloned(key) is .Some(v) { sdk.Json { text: v } } else { sdk.null() },
+        "kv.set" => {
+            s.kv.insert(key, args.get("value").text.clone())
+            sdk.null()
+        },
+        "kv.delete" => {
+            let _ = s.kv.remove(key)
+            sdk.null()
+        },
+        "kv.list" => {
+            let prefix = args.get("prefix").as_str() ?? ""
+            let after = args.get("after").as_str() ?? ""
+            let max = args.get("limit").as_u64() ?? 100
+            let keys: Vec<str> = []
+            s.kv.for_each { k, _ => if k.starts_with(prefix) && k > after { keys.push(k.clone()) } }
+            keys.sort()
+            let out: Vec<sdk.Json> = []
+            for k in keys {
+                if out.len() < max { out.push(sdk.obj().set("key", k).set("value", sdk.Json { text: s.kv.get_cloned(k) ?? "null" })) }
+            }
+            sdk.list(out)
+        },
+        "sql.query" | "sql.exec" | "sql.batch" => sql_answer(mut s.tables, name, args)?,
+        "file.put" | "file.get" | "file.info" | "file.list" | "file.copy" | "file.delete" => file_answer(mut s.shelf, name, args)?,
+        "cache.get" | "cache.set" | "cache.delete" => cache_answer(mut s.shelf, name, args),
+        "http.all" | "tools.all" => each_answer(mut s, if name == "http.all" { "http.fetch" } else { "tools.call" }, args)?,
+        "now" => sdk.json("2026-01-02T03:04:05Z"),
+        "random" => sdk.json("0123456789abcdef0123456789abcdef"),
+        "zone.get" => zone_answer(args.get("name").as_str() ?? "")?,
+        "log" | "sleep" | "event.publish" | "step.begin" | "step.end" => sdk.null(),
+        _ => {
+            let next = if s.used < s.script.len() { ", the script expects ${s.script[s.used].0}" } else { "" }
+            fail sdk.error("unsupported", "No scripted reply to $name$next")
+        },
+    }
+}
+/// The answer to several calls, from the script's answers to each of them.
+priv fn each_answer(mut s: State, one: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    let out: Vec<sdk.Json> = []
+    for x in args.get("calls").items() {
+        if !(s.used < s.script.len() && s.script[s.used].0 == one) { fail sdk.error("unsupported", "No scripted reply to $one, which is one of several") }
+        let r = sdk.raw(s.script[s.used].1)?
+        s.used += 1
+        s.sent.push((one.clone(), x.text.clone()))
+        out.push(if r.get("error").is_null() { sdk.obj().set("ok", r) } else { r })
+    }
+    sdk.list(out)
+}
+
+/// Zones as rules alone, the way new zone files end.
+priv const ZONES: [(str, str); 7] = [
+    ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"), ("Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"), ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"), ("America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0")
+    ("Asia/Tashkent", "<+05>-5"), ("Asia/Tokyo", "JST-9"), ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3")
+]
+priv fn zone_answer(name: str) -> sdk.Json fails { sdk.Error } {
+    if name == "local" { return sdk.obj().set("name", "UTC") }
+    for (known, rule) in ZONES {
+        if known != name { continue }
+        // Two empty tables, one with short times and one with long ones, and the rule.
+        let out = std.bytes.Bytes.new()
+        for _ in 0u64..2 {
+            out.push_str("TZif2")
+            for _ in 0u64..15 { out.push_byte(0) }
+            for n in [0u32, 0, 0, 0, 1, 4] { out.push_u32_be(n) }
+            for _ in 0u64..6 { out.push_byte(0) }
+            out.push_str("UTC\0")
+        }
+        out.push_str("\n$rule\n")
+        return sdk.obj().set("base64", std.enc.base64_str(out.view_of(), .Standard))
+    }
+    fail sdk.error("unsupported", "Tests don't know the time zone $name. Use one of ${std.text.join([z.0.clone() for z in ZONES], ", ")}, or UTC")
+}

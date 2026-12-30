@@ -1,0 +1,49 @@
+/// Signing in to a site from any computer or phone. The page runs in a browser on the server that nobody sees, and the person uses it
+/// here, live: `viewer.blood` has the script, and the server's `live.blood` the connection.
+namespace dash
+
+/// The page has a second script beside the one of every page. Pictures arrive over the connection and are painted, so none is loaded.
+priv fn screen_csp() -> str { "$PAGE_CSP; script-src ${core.script_source(LIVE)} ${core.script_source(SCREEN_SCRIPT)}; connect-src 'self'" }
+
+priv fn browser_page(c: Ctx, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = core.Host.accounts()
+    let .Some(at) = all.find_index({ a => a.id == id }) else { fail core.fault("not_found", "This account no longer exists.") }
+    let a = all[at].clone()
+    if a.site.is_empty() { fail core.fault("invalid", "This account doesn't sign in through a browser.") }
+    // The window is the page and nothing else. Only a profile for any site has an address field, because it has no page to start with.
+    let any = a.site == core.ANYWHERE
+    let bar = if any {
+        html"<form class='viewer-bar' id='live-go'><button type='button' class='btn g s' id='live-back' aria-label='Back'>←</button><button type='button' class='btn g s' id='live-forward' aria-label='Forward'>→</button><button type='button' class='btn g s' id='live-reload' aria-label='Reload'>↻</button><input id='live-address' inputmode='url' enterkeyhint='go' autocapitalize='off' autocomplete='off' spellcheck='false' placeholder='Type a website, such as github.com' aria-label='Address'></form>"
+    } else { html"" }
+    let wait = html"<div class='viewer-card' id='live-wait' role='status'><span class='spin' id='live-spin'></span><h1>${if any { "Opening browser…" } else { "Opening ${a.site.replace("https://", "")}…" }}</h1><p id='live-why'></p><button type='button' class='btn o s' id='live-again' hidden>Try again</button></div>"
+    let room = html"<div class='viewer-room' id='live-room'><canvas id='live-screen' width='1' height='1' aria-label='The page in the browser'></canvas><div class='viewer-hand' id='live-hand' aria-hidden='true' hidden><i></i><svg viewBox='0 0 24 24'><path d='M4 2.5 20.5 10l-7 2.2-2.8 7z'/></svg><b></b></div><textarea class='sr' id='live-keys' aria-label='Keyboard for the page. Press F6 to leave it.' autocapitalize='off' autocomplete='off' autocorrect='off' spellcheck='false'></textarea>$wait<p class='viewer-note' id='live-note' role='status' hidden></p><div class='viewer-files' id='live-files'></div><div class='viewer-close'><span class='row' id='live-runs'></span><button type='button' class='btn o s' id='live-close' hidden>Close this tab</button></div></div>"
+    let body = html"<main id='main' class='viewer' data-at='${href(.Browser(id.clone()))}'>$bar$room<div id='live-menu' hidden></div><dialog class='box p' id='live-ask'></dialog></main><noscript><p>This page needs JavaScript in your own browser, because it shows another one live.</p></noscript>"
+    core.Res { headers: guarded(screen_csp()), body: document("Browser", html"", body).replace("</body></html>", "${core.script_tag(SCREEN_SCRIPT)}</body></html>") }
+}
+/// A file that the page in the browser downloaded, for the person to keep.
+priv fn browser_file(id: str, file: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let (name, data) = core.Host.signin_download(id, file)?
+    attachment(name, data)
+}
+/// Always saved and never shown, since anything can be in it.
+priv fn attachment(name: str, data: Vec<u8>) -> core.Res {
+    let safe: str = ""
+    for c in name.chars() { std.text.push_scalar(mut safe, if c < ' ' || c > '~' || c == '"' || c == '\\' || c == '%' { '_' } else { c }) }
+    let headers = guarded(PAGE_CSP)
+    headers.push(core.Field { name: "Content-Disposition", value: "attachment; filename=\"$safe\"; filename*=UTF-8''${enc(name)}" })
+    core.Res { content_type: "application/octet-stream", headers, bytes: data.clone() }
+}
+
+/// The account whose live view a WebSocket request asks for, if it comes from a page of the dashboard's owner. The server checks the
+/// origin, because browsers send cookies along with a WebSocket from anywhere.
+pub fn live_account(req: core.Req) -> Option<str> needs { core.Host } {
+    let path = segments(req.path) catch { core.Fault { .. } => return .None }
+    if path.len() != 4 || path[0] != "accounts" || path[2] != "browser" || path[3] != "live" { return .None }
+    for token in session_cookies(req.headers) { if core.Host.session(token) { return .Some(path[1].clone()) } }
+    .None
+}
+priv fn last_part(path: str) -> str {
+    let out = path.clone()
+    for p in path.split("/") { if !p.is_empty() { out = p.clone() } }
+    out
+}

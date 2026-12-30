@@ -1,0 +1,71 @@
+/// Files and the cache of a pretend host.
+namespace sdk.testing
+
+priv struct Kept { data: Vec<u8>, kind: str }
+priv struct Shelf { files: std.OrderedMap<str, Kept>, cache: std.OrderedMap<str, str> }
+priv fn new_shelf() -> Shelf { Shelf { files: std.OrderedMap.new(), cache: std.OrderedMap.new() } }
+
+priv fn info_of(name: str, k: Kept) -> sdk.Json {
+    sdk.json(sdk.files.Info { name: name.clone(), size: k.data.len(), kind: k.kind.clone(), changed: "2026-01-02T03:04:05Z" })
+}
+priv fn word(args: sdk.Json, key: str) -> str { args.get(key).as_str() ?? "" }
+priv fn need(s: Shelf, name: str) -> Kept fails { sdk.Error } { s.files.get_cloned(name) ?? fail sdk.not_found("there is no file called $name") }
+
+priv fn file_answer(mut s: Shelf, op: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    let name = word(args, "name")
+    match op {
+        "file.put" => {
+            let old = s.files.get_cloned(name) ?? Kept { data: [], kind: "" }
+            let data: Vec<u8> = if args.get("append").as_bool() ?? false { old.data.clone() } else { [] }
+            for b in std.enc.base64_decode_vec(word(args, "base64"), .Standard) ?? [] { data.push(b) }
+            let kind = word(args, "type")
+            let k = Kept { data, kind: if kind != "" { kind } else if old.kind != "" { old.kind.clone() } else { "application/octet-stream" } }
+            s.files.insert(name.clone(), k.clone())
+            info_of(name, k)
+        },
+        "file.get" => {
+            let all = need(s, name)?.data
+            let from = std.num.min(args.get("offset").as_u64() ?? 0, all.len())
+            let to = std.num.min(all.len(), from + std.num.min(args.get("length").as_u64() ?? all.len(), all.len()))
+            sdk.obj().set("size", all.len()).set("base64", std.enc.base64_str(all[from..to], .Standard))
+        },
+        "file.info" => if s.files.get_cloned(name) is .Some(k) { info_of(name, k) } else { sdk.null() },
+        "file.list" => {
+            let names: Vec<str> = []
+            s.files.for_each { k, _ => if k.starts_with(word(args, "prefix")) && k > word(args, "after") { names.push(k.clone()) } }
+            names.sort()
+            let out: Vec<sdk.Json> = []
+            for n in names { if out.len() < (args.get("limit").as_u64() ?? 100) { out.push(info_of(n, need(s, n)?)) } }
+            sdk.list(out)
+        },
+        "file.copy" => {
+            let k = need(s, word(args, "from"))?
+            if args.get("rename").as_bool() ?? false { let _ = s.files.remove(word(args, "from")) }
+            s.files.insert(word(args, "to"), k.clone())
+            info_of(word(args, "to"), k)
+        },
+        _ => {
+            let _ = s.files.remove(name)
+            sdk.null()
+        },
+    }
+}
+/// Nothing expires in a test, so what was set is always fresh.
+priv fn cache_answer(mut s: Shelf, op: str, args: sdk.Json) -> sdk.Json {
+    let key = "${word(args, "slot")} ${word(args, "account")} ${word(args, "key")}"
+    match op {
+        "cache.get" => {
+            let found = s.cache.contains(key)
+            sdk.obj().set("value", sdk.Json { text: s.cache.get_cloned(key) ?? "null" }).set("found", found).set("fresh", found).set("load", !found)
+        },
+        "cache.set" => {
+            // Without a value it only says that loading failed.
+            if !args.get("value").is_null() { s.cache.insert(key, args.get("value").text.clone()) }
+            sdk.null()
+        },
+        _ => {
+            let _ = s.cache.remove(key)
+            sdk.null()
+        },
+    }
+}

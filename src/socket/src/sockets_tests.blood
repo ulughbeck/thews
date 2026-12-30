@@ -1,0 +1,331 @@
+namespace socket
+
+// A loopback server. What it does depends on the path, and in `/talk` on the message.
+
+const WORKERS: u64 = 24
+priv fn head_of(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+        if end < rx.len() {
+            let head = std.text.from_utf8_lossy(rx.view_range(0, end))
+            rx.consume(end + 4)
+            return head
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { return "" }
+    }
+}
+priv fn value_of(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if core.lower(line).starts_with("$name:") { return line[name.len() + 1..].trim() } }
+    ""
+}
+priv fn frame(fin: bool, kind: u8, data: [u8]) -> std.bytes.Bytes { http.ws_encode_frame(fin, kind, data, .None) }
+/// The next frame, which has to be masked. `.None` when the connection is over.
+priv fn next_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 30_000_000) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                return if frame.masked { .Some(frame) } else { .None }
+            }
+            .Incomplete => if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { return .None }
+            _ => return .None
+        }
+    }
+}
+priv fn talk(fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    while next_frame(fd, mut rx)? is .Some(f) {
+        if f.opcode == 8 {
+            std.sys.Net.send(fd, frame(true, 8, f.payload))?
+            return
+        }
+        if f.opcode == 10 {
+            std.sys.Net.send(fd, frame(true, 1, std.bytes.of_str("pong ${std.text.from_utf8_lossy(f.payload)}")))?
+            continue
+        }
+        match if f.opcode == 1 { std.text.from_utf8_lossy(f.payload) } else { "" } {
+            "ping" => std.sys.Net.send(fd, frame(true, 9, b"are you there"))?
+            "parts" => {
+                for x in [frame(false, 1, b"on\xc3"), frame(true, 9, b"between"), frame(false, 0, b"\xa9"), frame(true, 0, b"!")] { std.sys.Net.send(fd, x)? }
+            }
+            "bye" => {
+                std.sys.Net.send(fd, frame(true, 1, b"last"))?
+                std.sys.Net.send(fd, frame(true, 8, b"\x0f\xa1enough"))?
+                let _ = next_frame(fd, mut rx)?
+                return
+            }
+            "drop" => return
+            "huge" => std.sys.Net.send(fd, b"\x82\x7f\x00\x00\x00\x01\x00\x00\x00\x00")?
+            "masked" => std.sys.Net.send(fd, http.ws_encode_frame(true, 1, b"x", .Some([1, 2, 3, 4])))?
+            "latin" => std.sys.Net.send(fd, frame(true, 1, b"caf\xe9"))?
+            "flood" => {
+                let data = std.bytes.Bytes.new()
+                data.resize(100_000, 'f')
+                for _ in 0u64..300 { std.sys.Net.send(fd, frame(true, 2, data))? }
+                std.sys.Net.send(fd, frame(true, 1, b"after the flood"))?
+            }
+            _ => std.sys.Net.send(fd, frame(true, f.opcode, f.payload))?
+        }
+    }
+}
+priv fn serve_one(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let head = head_of(fd, mut rx)?
+    let parts = head.split(" ")
+    let path = if parts.len() > 1 { parts[1].split("?")[0].clone() } else { "" }
+    let proof = http.websocket_accept_key(value_of(head, "sec-websocket-key"))
+    let hello = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+    match path {
+        "/talk" => {
+            std.sys.Net.send(fd, "$hello$proof\r\n\r\n")?
+            talk(fd, mut rx)?
+        }
+        // The first message comes in the same packet as the answer.
+        "/head" => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("$hello$proof\r\n\r\n")
+            b.push_bytes(frame(true, 1, std.bytes.of_str(head)))
+            std.sys.Net.send(fd, b)?
+            talk(fd, mut rx)?
+        }
+        "/second" => {
+            let offered = value_of(head, "sec-websocket-protocol").split(",")
+            std.sys.Net.send(fd, "$hello$proof\r\nSec-WebSocket-Protocol: ${offered[offered.len() - 1].trim()}\r\nX-More: 1\r\n\r\n")?
+            talk(fd, mut rx)?
+        }
+        "/other" => std.sys.Net.send(fd, "$hello$proof\r\nSec-WebSocket-Protocol: other\r\n\r\n")?
+        "/refused" => std.sys.Net.send(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\nsecret")?
+        "/moved" => std.sys.Net.send(fd, "HTTP/1.1 302 Found\r\nLocation: /talk\r\nContent-Length: 0\r\n\r\n")?
+        "/plain" => std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")?
+        "/forged" => std.sys.Net.send(fd, "${hello}s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")?
+        "/mute" => std.sys.Clock.sleep(std.time.millis(1500))
+        // It's open, and never takes anything.
+        "/stuck" => {
+            std.sys.Net.send(fd, "$hello$proof\r\n\r\n")?
+            std.sys.Clock.sleep(std.time.millis(2500))
+        }
+        _ => {}
+    }
+}
+priv fn worker(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.SeqCst) {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        let _ = try serve_one(fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+priv fn local(port: u16) -> core.NetPolicy { core.NetPolicy { hosts: ["http://127.0.0.1:$port"], private: ["http://127.0.0.1:$port"], timeout_ms: 5000 } }
+priv fn at(port: u16, path: str) -> core.HttpReq { core.HttpReq { url: "http://127.0.0.1:$port$path" } }
+priv fn field(name: str, value: str) -> core.Field { core.Field { name: name.clone(), value: value.clone() } }
+priv fn dial(port: u16, path: str, run: str = "r") -> u64 needs { core.Net } fails { core.Fault } {
+    let o = core.Net.open_socket(run, at(port, path), local(port))?
+    if o.status != 101 { fail core.fault("refused", "${o.status}") }
+    o.id
+}
+priv fn say(id: u64, text: str) needs { core.Net } fails { core.Fault } { core.Net.send_socket("r", id, .Text(text.clone()), 5000)? }
+priv fn hear(id: u64, wait_ms: u64 = 5000) -> str needs { core.Net } {
+    match try core.Net.receive_socket("r", id, wait_ms) {
+        .Ok(.Some(.Text(x))) => "text $x"
+        .Ok(.Some(.Bytes(x))) => "bytes ${std.enc.hex_str(x)}"
+        .Ok(.Some(.Closed { code, reason })) => "closed $code $reason"
+        .Ok(.None) => "nothing"
+        .Err(e) => "${e.code}: ${e.message}"
+    }
+}
+priv fn refusal(r: Result<core.SocketOpened, core.Fault>) -> str { match r { .Ok(x) => "${x.status}", .Err(e) => "${e.code}: ${e.message}" } }
+
+@derive(Copy)
+priv enum Case { Conversation, Hostile, Bounds, Crowd }
+priv fn play(s: Sockets, port: u16, what: Case) needs { core.Net, std.sys.Clock, std.tasks.Tasks } fails { core.Fault } {
+    match what { .Conversation => conversation(port)?, .Hostile => hostile(port)?, .Bounds => bounds(s, port)?, .Crowd => crowd(s, port)? }
+}
+/// Plays one case with a server, and with sockets whose bytes are being moved.
+priv fn moving(s: Sockets, what: Case) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, core.Net, net.Curl } fails { core.Fault } {
+    scope {
+        let moves = fork { work(s) }
+        let done = try { with_server(s, what)? }
+        stop(s)
+        std.tasks.Task.join_ok(move moves)
+        done?
+    }
+}
+priv fn with_server(s: Sockets, what: Case) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, core.Net } fails { core.Fault } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => fail core.fault("internal", "can't listen") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail core.fault("internal", "no port") }
+    let over = std.sync.Atomic.new(false)
+    let done: Result<(), core.Fault> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { tasks.push_linear(fork { worker(listener, over) }) }
+        let done = try play(s, port, what)
+        // A worker of the server stays with a connection until its end.
+        for run in core.Net.socket_runs() { core.Net.end_sockets(run) }
+        over.store(true, .SeqCst)
+        for _ in 0..WORKERS { if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) } }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        done
+    }
+    done?
+}
+
+test "messages, pieces, pings and both ways to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+        let s = open_sockets()
+        defer release(move s)
+        provide { Live(s) } { moving(s, .Conversation)? }
+    }
+}
+priv fn conversation(port: u16) needs { core.Net, std.sys.Clock } fails { core.Fault } {
+    let a = dial(port, "/talk")?
+    assert hear(a, 30) == "nothing"
+    say(a, "héllo")?
+    assert hear(a) == "text héllo"
+    core.Net.send_socket("r", a, .Bytes([0, 255, 7]), 5000)?
+    assert hear(a) == "bytes 00ff07"
+    core.Net.send_socket("r", a, .Bytes([]), 5000)?
+    assert hear(a) == "bytes "
+    // Larger than a frame's short lengths, and than what libcurl takes at once.
+    for n in [126u64, 65_536, 5_000_000] {
+        let long = std.text.repeat("a", n)
+        say(a, long)?
+        assert hear(a) == "text $long"
+    }
+    say(a, "parts")?
+    assert hear(a) == "text oné!" && hear(a) == "text pong between"
+    // Nobody receives when the ping comes. The pong goes out anyway, and the server says so.
+    say(a, "ping")?
+    std.sys.Clock.sleep(std.time.millis(200))
+    assert hear(a, 0) == "text pong are you there"
+    // The end is read after what came before it. Then the socket is gone, and closing it is still fine.
+    say(a, "bye")?
+    std.sys.Clock.sleep(std.time.millis(200))
+    assert (try say(a, "too late")) is .Err(e) && e.code == "conflict"
+    assert hear(a) == "text last" && hear(a) == "closed 4001 enough"
+    assert hear(a).starts_with("not_found: ")
+    core.Net.send_socket("r", a, core.SocketMessage.Closed { code: 1000, reason: "" }, 0)?
+
+    let b = dial(port, "/talk")?
+    assert core.Net.socket_runs() == ["r"]
+    let before = std.sys.Clock.now()
+    core.Net.send_socket("r", b, core.SocketMessage.Closed { code: 3001, reason: "done" }, 0)?
+    assert std.sys.Clock.now() - before < 2_000_000_000
+    assert hear(b).starts_with("not_found: ") && core.Net.socket_runs().is_empty()
+    for x in [(1005u16, ""), (999u16, ""), (1000u16, std.text.repeat("x", 124))] {
+        assert (try core.Net.send_socket("r", b, core.SocketMessage.Closed { code: x.0, reason: x.1.clone() }, 0)) is .Err(e) && e.code == "invalid"
+    }
+    let c = dial(port, "/talk")?
+    say(c, "drop")?
+    assert hear(c) == "closed 1006 the connection was lost"
+}
+
+test "a service that breaks the rules only loses its own socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+        let s = open_sockets()
+        defer release(move s)
+        provide { Live(s) } { moving(s, .Hostile)? }
+    }
+}
+priv fn hostile(port: u16) needs { core.Net } fails { core.Fault } {
+    let fine = dial(port, "/talk")?
+    for x in [("huge", "closed 1009 a message is larger than 8 MB"), ("masked", "closed 1002 the service broke the WebSocket protocol"), ("latin", "closed 1007 a text isn't UTF-8")] {
+        let a = dial(port, "/talk")?
+        say(a, x.0)?
+        assert hear(a) == x.1
+    }
+    // Refusals. The answer's body and the address aren't in them.
+    assert refusal(try core.Net.open_socket("r", at(port, "/refused?key=hunter2"), local(port))) == "401"
+    assert refusal(try core.Net.open_socket("r", at(port, "/moved"), local(port))) == "302"
+    assert refusal(try core.Net.open_socket("r", at(port, "/plain"), local(port))) == "200"
+    assert refusal(try core.Net.open_socket("r", at(port, "/forged"), local(port))).contains("its proof is wrong")
+    assert refusal(try core.Net.open_socket("r", at(port, "/mute"), core.NetPolicy { timeout_ms: 300, ..local(port) })) == "outcome_unknown: the request timed out after it may have been sent"
+    assert refusal(try core.Net.open_socket("r", at(port, "/nothing"), local(port))) == "outcome_unknown: the connection ended after it may have been sent"
+    // Headers and protocols.
+    let req = core.HttpReq { headers: [field("X-Key", "k1"), field("Sec-WebSocket-Protocol", "one, two")], ..at(port, "/second?a=b%20c") }
+    let o = core.Net.open_socket("r", req, local(port))?
+    assert o.status == 101 && o.protocol == "two"
+    assert refusal(try core.Net.open_socket("r", core.HttpReq { url: "http://127.0.0.1:$port/other", ..req.clone() }, local(port))).contains("wasn't offered")
+    assert refusal(try core.Net.open_socket("r", at(port, "/other"), local(port))).starts_with("upstream: ")
+    assert refusal(try core.Net.open_socket("r", core.HttpReq { headers: [field("Sec-WebSocket-Protocol", "a b")], ..at(port, "/talk") }, local(port))).starts_with("invalid: ")
+    let h = core.Net.open_socket("r", core.HttpReq { url: "http://127.0.0.1:$port/head?a=b%20c", ..req.clone() }, local(port))?
+    let head = hear(h.id)
+    assert head.starts_with("text GET /head?a=b%20c HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n")
+    assert head.contains("\r\nX-Key: k1\r\n") && head.contains("\r\nUser-Agent: thews\r\n") && head.contains("\r\nSec-WebSocket-Protocol: one, two")
+    // A caller can't write the handshake, or add a line to it.
+    for f in [("Sec-WebSocket-Key", "hunter2"), ("Sec-WebSocket-Extensions", "hunter2"), ("Host", "hunter2"), ("Upgrade", "hunter2"), ("X-A", "hunter2\r\nX-B: 1")] {
+        let said = refusal(try core.Net.open_socket("r", core.HttpReq { headers: [field(f.0, f.1)], ..at(port, "/talk") }, local(port)))
+        assert said.starts_with("invalid: ") && !said.contains("hunter2")
+    }
+    // The policy is that of requests.
+    assert refusal(try core.Net.open_socket("r", at(port, "/talk"), core.NetPolicy { hosts: ["http://127.0.0.1:$port"] })).starts_with("denied: ")
+    assert refusal(try core.Net.open_socket("r", at(port, "/talk"), core.NetPolicy { private: ["https://127.0.0.1:$port"], hosts: ["http://127.0.0.1:$port"], plain: true })) == "denied: 127.0.0.1 is a private or reserved address"
+    assert refusal(try core.Net.open_socket("r", at(port, "/talk"), core.NetPolicy { hosts: ["https://a.test"] })).contains("is not an allowed origin")
+    say(fine, "still here")?
+    assert hear(fine) == "text still here"
+}
+
+test "what waits is bounded, and a run's sockets are its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+        let s = open_sockets()
+        defer release(move s)
+        provide { Live(s) } { moving(s, .Bounds)? }
+    }
+}
+priv fn bounds(s: Sockets, port: u16) needs { core.Net, std.sys.Clock } fails { core.Fault } {
+    // 30 MB come at once. Not much more than the limit is ever kept, and nothing is lost.
+    let a = dial(port, "/talk")?
+    say(a, "flood")?
+    std.sys.Clock.sleep(std.time.millis(500))
+    let kept = with(s) { t => t.lines[0].unread }
+    assert kept >= MAX_UNREAD && kept < MAX_UNREAD + 16 * net.CHUNK + 200_000
+    for _ in 0u64..300 { assert core.Net.receive_socket("r", a, 5000)? is .Some(.Bytes(x)) && x.len() == 100_000 }
+    assert hear(a) == "text after the flood"
+    assert (try core.Net.send_socket("r", a, .Bytes(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(MAX_MESSAGE + 1))), 1000)) is .Err(e) && e.code == "limit"
+    // One that takes nothing can't hold its app for longer than it wants to wait.
+    let stuck = dial(port, "/stuck")?
+    let big = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(MAX_MESSAGE))
+    let before = std.sys.Clock.now()
+    assert (try core.Net.send_socket("r", stuck, .Bytes(big), 400)) is .Err(e) && e.code == "outcome_unknown"
+    assert std.sys.Clock.now() - before < 1_500_000_000
+    assert hear(stuck).starts_with("not_found: ")
+    // Another run can't touch it, and neither reads nor closes it.
+    assert (try core.Net.receive_socket("other", a, 0)) is .Err(e) && e.code == "not_found"
+    core.Net.send_socket("other", a, core.SocketMessage.Closed { code: 1000, reason: "" }, 0)?
+    say(a, "mine")?
+    assert hear(a) == "text mine"
+    let theirs = dial(port, "/talk", "other")?
+    for _ in 1..MAX_PER_RUN { let _ = dial(port, "/talk")? }
+    assert (try dial(port, "/talk")) is .Err(e) && e.code == "limit"
+    core.Net.end_sockets("r")
+    assert core.Net.socket_runs() == ["other"] && hear(a).starts_with("not_found: ")
+    core.Net.send_socket("other", theirs, .Text("on"), 5000)?
+    assert core.Net.receive_socket("other", theirs, 5000)? == .Some(.Text("on"))
+}
+
+test "many wait at once without holding a thread, and a stop lets all of them go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+        let s = open_sockets()
+        defer release(move s)
+        provide { Live(s) } { moving(s, .Crowd)? }
+    }
+}
+priv fn crowd(s: Sockets, port: u16) needs { core.Net, std.sys.Clock, std.tasks.Tasks } fails { core.Fault } {
+    let counted = std.sync.Atomic.new(0u64)
+    let ids: Vec<u64> = []
+    for i in 0u64..20 { ids.push(dial(port, "/talk", "r$i")?) }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0u64..20 {
+            let id = ids[i]
+            tasks.push_linear(fork { wait_for_end("r$i", id, counted) })
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+        let before = std.sys.Clock.now()
+        stop(s)
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        assert std.sys.Clock.now() - before < 1_000_000_000
+    }
+    assert counted.load(.SeqCst) == 20
+    assert refusal(try core.Net.open_socket("r", at(port, "/talk"), local(port))).contains("stopping")
+}
+priv fn wait_for_end(run: str, id: u64, counted: std.sync.Atomic<u64>) needs { core.Net } {
+    if (try core.Net.receive_socket(run, id, 30_000)) is .Err(e) && e.code == "not_found" { let _ = counted.fetch_add(1, .SeqCst) }
+}

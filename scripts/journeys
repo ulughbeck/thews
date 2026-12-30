@@ -1,0 +1,30 @@
+#!/bin/sh
+# Builds the fixture and the journeys, then runs them against bin/thews. usage: scripts/journeys [--list] [NAME...]
+# THEWS_BIN picks another Thews, and THEWS_BROWSER_ENGINE=none skips the browser journey. Another value is the path of a browser.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin="$root/.tmp/journeys/bin${BUILD_AS:+-$BUILD_AS}"
+dir="$root/.tmp/journeys/run-$$"
+thews="${THEWS_BIN:-$root/bin/thews}"
+[ -x "$thews" ] || { echo "$thews is missing. Run scripts/build first." >&2; exit 1; }
+mkdir -p "$bin" "$dir"
+# Every program of a run has the run's folder in its command line, so nothing outlives the script.
+clean() { pkill -9 -f "$dir/" || :; rm -rf "$dir"; }
+trap clean EXIT
+trap 'exit 130' INT TERM
+"$root/scripts/b" fixture build fixture.main -o "$bin/fixture" >&2
+"$root/scripts/b" journeys build journeys.main -o "$bin/journeys" >&2
+cp "$bin/fixture" "$bin/journeys" "$dir/"
+# A new server first compiles the SDK and its built-in app, which takes longer than most journeys. That happens once here, and again
+# when one of its parts changed. Each journey gets a copy, but `start` begins with nothing.
+warm="$root/.tmp/journeys/warm-$(cd "$root" && { cat "$thews" .tools/blood; find -H sdk apps -type f | LC_ALL=C sort | while read -r f; do echo "$f"; cat "$f"; done; } | shasum -a 256 | cut -c1-16)"
+prepare() {
+  JOURNEYS_WARM="" JOURNEYS_ROOT="$root" JOURNEYS_DIR="$dir" FIXTURE_BIN="$dir/fixture" THEWS_BIN="$thews" THEWS_BROWSER_ENGINE=none "$dir/journeys" --prepare "$dir/ready"
+  find "$root/.tmp/journeys" -maxdepth 1 -name 'warm-*' -mtime +1 -exec rm -rf {} +
+  [ -d "$warm" ] || mv "$dir/ready" "$warm" 2>/dev/null || [ -d "$warm" ] # Another one may have been faster.
+}
+case "$*" in --list|start) warm="";; *) [ -d "$warm" ] || prepare;; esac
+JOURNEYS_WARM="$warm" JOURNEYS_ROOT="$root" JOURNEYS_DIR="$dir" FIXTURE_BIN="$dir/fixture" THEWS_BIN="$thews" \
+  THEWS_BROWSER_ENGINE="${THEWS_BROWSER_ENGINE:-auto}" "$dir/journeys" "$@" &
+# Waiting for a background job lets a signal through at once.
+wait $!

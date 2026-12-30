@@ -1,0 +1,456 @@
+namespace dash
+
+// Turns a JSON Schema into a form and a posted form back into JSON.
+//
+// Fields are named by JSON Pointer under `in`, such as `in/filter/limit`. `to_fields` is what the browser
+// would post for a value, so the same renderer shows defaults, an earlier input and a form with mistakes.
+
+priv const MAX_DEPTH: u64 = 4
+priv const MAX_CONTROLS: u64 = 200
+priv const MISSING: str = "Fill in this field."
+
+priv struct Read { json: str, errors: Vec<core.Field> }
+
+priv fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn child_name(path: str, key: str) -> str { "$path/${key.replace("~", "~0").replace("/", "~1")}" }
+
+priv fn text_of(s: std.json.Value, key: str) -> str {
+    if s.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Follows local references and drops a `null` alternative. Notes beside them, such as a description, are kept.
+priv fn resolve(s: std.json.Value, root: std.json.Value) -> std.json.Value {
+    let found = target(s, root)
+    if !found.is_object() || found.encode() == s.encode() { return found }
+    let out = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    for key in ["title", "description", "default"] { if s.get_view(key) is .Some(v) { out.push(key, v.to_owned()) } }
+    if found is .Object { keys, values } {
+        for i in 0..keys.len() { if !taken(out.keys, keys.get(i)) { out.push(keys.get(i), values.get(i)) } }
+    }
+    out.finish()
+}
+priv fn taken(keys: buf<str>, key: str) -> bool {
+    for i in 0..keys.len() { if keys.get(i) == key { return true } }
+    false
+}
+priv fn target(s: std.json.Value, root: std.json.Value) -> std.json.Value {
+    let at = s.clone()
+    for _step in 0u64..8 {
+        let ref = text_of(at, "$$ref")
+        if ref.starts_with("#/") {
+            let next = root.clone()
+            let steps = ref[2..].clone()
+            for part in steps.split("/") {
+                let key = part.replace("~1", "/").replace("~0", "~")
+                next = if next.get_view(key) is .Some(v) { v.to_owned() } else { return .Null }
+            }
+            at = next
+            continue
+        }
+        let options = if at.get_view("anyOf") is .Some(v) { v.to_owned() } else if at.get_view("oneOf") is .Some(v) { v.to_owned() } else { return at }
+        let real: Vec<std.json.Value> = []
+        for i in 0..options.len() {
+            if options.at_view(i) is .Some(o) { if text_of(o, "type") != "null" { real.push(o.to_owned()) } }
+        }
+        if real.len() != 1 || options.len() == 1 { return at }
+        let only = real[0].clone()
+        at = only
+    }
+    .Null
+}
+
+priv fn type_of(s: std.json.Value) -> str {
+    let .Some(t) = s.get_view("type") else { return if s.get_view("properties").is_some() { "object" } else { "" } }
+    if t.as_str() is .Some(name) { return name }
+    let found = ""
+    for i in 0..t.len() {
+        let name = if t.at_view(i) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if name == "null" { continue }
+        if !found.is_empty() { return "" }
+        found = name
+    }
+    found
+}
+
+/// The allowed values of an enum or const, or none.
+priv fn choices(s: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if s.get_view("const") is .Some(v) { out.push(v.to_owned()) }
+    if s.get_view("enum") is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(v) { if !v.is_null() { out.push(v.to_owned()) } } }
+    }
+    out
+}
+
+/// How a schema is edited. `Lines` is a list with one item per line, `Checks` a list from a fixed set.
+@derive(Copy, Eq)
+priv enum Control { Group, Choice, Text, Area, Integer, Number, Boolean, Checks, Lines, Json }
+priv fn control(s: std.json.Value, root: std.json.Value, depth: u64) -> Control {
+    if !choices(s).is_empty() { return .Choice }
+    match type_of(s) {
+        "object" => if depth < MAX_DEPTH && has_properties(s) { .Group } else { .Json }
+        "string" => {
+            let max = if s.get_view("maxLength") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            if max > 200 || text_of(s, "format") == "multiline" { .Area } else { .Text }
+        }
+        "integer" => .Integer
+        "number" => .Number
+        "boolean" => .Boolean
+        "array" => {
+            let .Some(raw_item) = s.get_view("items") else { return .Json }
+            let item = resolve(raw_item, root)
+            if !choices(item).is_empty() { return .Checks }
+            match type_of(item) { "string" | "integer" | "number" => .Lines, _ => .Json }
+        }
+        _ => .Json
+    }
+}
+priv fn has_properties(s: std.json.Value) -> bool {
+    if s.get_view("properties") is .Some(p) { p.is_object() && p.len() > 0 } else { false }
+}
+
+priv struct Prop { key: str, schema: std.json.Value, required: bool }
+priv fn props(s: std.json.Value, root: std.json.Value) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    let need: Vec<str> = []
+    if s.get_view("required") is .Some(r) {
+        for i in 0..r.len() { if r.at_view(i) is .Some(v) { need.push(v.as_str() ?? "") } }
+    }
+    let .Some(p) = s.get_view("properties") else { return out }
+    if p is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            out.push(Prop { required: need.contains(key), schema: resolve(values.get(i), root), key })
+        }
+    }
+    out
+}
+
+/// Whether a form can stand in for the JSON. A huge or recursive schema gets the JSON box only.
+priv fn formable(schema: str) -> bool {
+    let .Some(root) = parse_json(schema) else { return false }
+    let s = resolve(root, root)
+    if type_of(s) != "object" { return false }
+    for key in ["anyOf", "oneOf", "allOf", "if", "not", "patternProperties"] { if s.get_view(key).is_some() { return false } }
+    let used: u64 = 0
+    count(s, root, 0, mut used)
+    used <= MAX_CONTROLS
+}
+priv fn count(s: std.json.Value, root: std.json.Value, depth: u64, mut used: u64) {
+    for p in props(s, root) {
+        used += 1
+        if used > MAX_CONTROLS { return }
+        if control(p.schema, root, depth + 1) == .Group { count(p.schema, root, depth + 1, mut used) }
+    }
+}
+
+// ---- JSON to fields ----
+
+priv fn to_fields(schema: str, input: str) -> Vec<core.Field> {
+    let out: Vec<core.Field> = []
+    let .Some(root) = parse_json(schema) else { return out }
+    let .Some(value) = parse_json(input) else { return out }
+    fill(resolve(root, root), root, value, "in", 0, mut out)
+    out
+}
+/// What a new form starts with: each property's `default`.
+priv fn defaults(schema: str) -> Vec<core.Field> {
+    let out: Vec<core.Field> = []
+    let .Some(root) = parse_json(schema) else { return out }
+    preset(resolve(root, root), root, "in", 0, mut out)
+    out
+}
+priv fn preset(s: std.json.Value, root: std.json.Value, path: str, depth: u64, mut out: Vec<core.Field>) {
+    for p in props(s, root) {
+        let at = child_name(path, p.key)
+        if p.schema.get_view("default") is .Some(d) {
+            put(p.schema, root, d, at, depth + 1, mut out)
+        } else if control(p.schema, root, depth + 1) == .Group { preset(p.schema, root, at, depth + 1, mut out) }
+    }
+}
+priv fn fill(s: std.json.Value, root: std.json.Value, value: std.json.Value, path: str, depth: u64, mut out: Vec<core.Field>) {
+    for p in props(s, root) {
+        if value.get_view(p.key) is .Some(v) { put(p.schema, root, v, child_name(path, p.key), depth + 1, mut out) }
+    }
+}
+priv fn put(s: std.json.Value, root: std.json.Value, v: std.json.Value, name: str, depth: u64, mut out: Vec<core.Field>) {
+    let add = v.encode()
+    match control(s, root, depth) {
+        .Group => fill(s, root, v, name, depth, mut out)
+        .Text | .Area => out.push(core.Field { name: name.clone(), value: v.as_str() ?? add })
+        .Checks => {
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(core.Field { name: name.clone(), value: x.encode() }) } }
+        }
+        .Lines => {
+            let lines: Vec<str> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { lines.push(x.as_str() ?? x.encode()) } }
+            out.push(core.Field { name: name.clone(), value: std.text.join(lines, "\n") })
+        }
+        .Choice | .Integer | .Number | .Boolean | .Json => out.push(core.Field { name: name.clone(), value: add })
+    }
+}
+
+/// The fields for an input, or none when the form would lose or change part of it. Required parts may be missing.
+priv fn exact_fields(schema: str, input: str) -> Option<Vec<core.Field>> {
+    if !formable(schema) { return .None }
+    let fields = to_fields(schema, input)
+    let back = from_fields(schema, fields)
+    for f in back.errors { if f.value != MISSING { return .None } }
+    let .Some(a) = parse_json(input) else { return .None }
+    let .Some(b) = parse_json(back.json) else { return .None }
+    if fits(a, b) { .Some(fields) } else { .None }
+}
+/// Whether `b` holds all of `a` and nothing else but empty lists and groups.
+priv fn fits(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        let .Object { keys: more, values: others } = b else { return false }
+        for i in 0..keys.len() {
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !fits(values.get(i), other) { return false }
+        }
+        for i in 0..more.len() { if a.get_view(more.get(i)).is_none() && !blank(others.get(i)) { return false } }
+        return true
+    }
+    same(a, b)
+}
+priv fn blank(v: std.json.Value) -> bool {
+    if v is .Object { values, .. } {
+        for i in 0..values.len() { if !blank(values.get(i)) { return false } }
+        return true
+    }
+    v.is_array() && v.len() == 0
+}
+/// Equal JSON, ignoring the order of keys.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || b.len() != keys.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(other) = b.get_view(keys.get(i)) else { return false }
+            if !same(values.get(i), other) { return false }
+        }
+        return true
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !same(x, y) { return false }
+        }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+// ---- Fields to JSON ----
+
+priv fn from_fields(schema: str, fields: Vec<core.Field>) -> Read {
+    let errors: Vec<core.Field> = []
+    let .Some(root) = parse_json(schema) else { return Read { json: "{}", errors } }
+    let json = object(resolve(root, root), root, fields, "in", 0, mut errors)
+    Read { json, errors }
+}
+priv fn object(s: std.json.Value, root: std.json.Value, fields: Vec<core.Field>, path: str, depth: u64, mut errors: Vec<core.Field>) -> str {
+    let parts: Vec<str> = []
+    for p in props(s, root) {
+        if member(p, root, fields, child_name(path, p.key), depth + 1, mut errors) is .Some(json) {
+            parts.push("${core.quote(p.key)}:$json")
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+/// One property's JSON. `.None` leaves it out, which is what an empty optional field means.
+priv fn member(p: Prop, root: std.json.Value, fields: Vec<core.Field>, name: str, depth: u64, mut errors: Vec<core.Field>) -> Option<str> {
+    let kind = control(p.schema, root, depth)
+    if kind == .Group {
+        if !p.required && !any_under(fields, "$name/") { return .None }
+        return .Some(object(p.schema, root, fields, name, depth, mut errors))
+    }
+    let text = val(fields, name)
+    match kind {
+        .Group => .None
+        .Checks => {
+            let sent = vals(fields, name)
+            if sent.is_empty() { return if p.required { .Some("[]") } else { .None } }
+            let allowed = choices(items(p.schema, root))
+            for v in sent { if !offered(allowed, v) { return wrong(mut errors, name, "Choose from the list.") } }
+            .Some("[${std.text.join(sent, ",")}]")
+        }
+        .Lines => {
+            if text.trim().is_empty() { return if p.required { .Some("[]") } else { .None } }
+            let item = type_of(items(p.schema, root))
+            let out: Vec<str> = []
+            for line in unix(text).split("\n") {
+                if item == "string" {
+                    if !line.is_empty() { out.push(core.quote(line)) }
+                } else if !line.trim().is_empty() {
+                    let .Some(n) = number(line, item == "integer") else { return wrong(mut errors, name, "Enter one number per line.") }
+                    out.push(n)
+                }
+            }
+            .Some("[${std.text.join(out, ",")}]")
+        }
+        _ if text.is_empty() => if p.required { wrong(mut errors, name, MISSING) } else { .None }
+        .Choice => if offered(choices(p.schema), text) { .Some(text) } else { wrong(mut errors, name, "Choose from the list.") }
+        .Boolean => if text == "true" || text == "false" { .Some(text) } else { wrong(mut errors, name, "Choose yes or no.") }
+        .Integer => if number(text, true) is .Some(n) { .Some(n) } else { wrong(mut errors, name, "Enter a whole number.") }
+        .Number => if number(text, false) is .Some(n) { .Some(n) } else { wrong(mut errors, name, "Enter a number.") }
+        .Json => if parse_json(text) is .Some(v) { .Some(v.encode()) } else { wrong(mut errors, name, "Enter valid JSON.") }
+        .Text | .Area => .Some(core.quote(unix(text)))
+    }
+}
+priv fn wrong(mut errors: Vec<core.Field>, name: str, message: str) -> Option<str> {
+    errors.push(core.Field { name: name.clone(), value: message.clone() })
+    .None
+}
+priv fn items(s: std.json.Value, root: std.json.Value) -> std.json.Value {
+    if s.get_view("items") is .Some(i) { resolve(i, root) } else { .Null }
+}
+priv fn offered(allowed: Vec<std.json.Value>, json: str) -> bool {
+    for a in allowed { if a.encode() == json { return true } }
+    false
+}
+priv fn any_under(fields: Vec<core.Field>, prefix: str) -> bool {
+    for f in fields { if f.name.starts_with(prefix) && !f.value.is_empty() { return true } }
+    false
+}
+/// JSON's own spelling of a number, unchanged, so nothing is rounded.
+priv fn number(typed: str, whole: bool) -> Option<str> {
+    let text = typed.trim()
+    let .Some(v) = parse_json(text) else { return .None }
+    if !v.is_number() || (whole && (text.contains(".") || text.contains("e") || text.contains("E"))) { return .None }
+    .Some(text)
+}
+/// Browsers send CRLF from a text area.
+priv fn unix(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+// ---- Form ----
+
+priv fn schema_form(schema: str, fields: Vec<core.Field>, errors: Vec<core.Field>) -> html.Html {
+    let .Some(root) = parse_json(schema) else { return html"" }
+    let s = resolve(root, root)
+    if props(s, root).is_empty() { return html"<p class='muted small'>This doesn't need any input.</p>" }
+    controls(s, root, fields, errors, "in", 0, true)
+}
+priv fn controls(s: std.json.Value, root: std.json.Value, fields: Vec<core.Field>, errors: Vec<core.Field>, path: str, depth: u64, needed: bool) -> html.Html {
+    let out = html""
+    for p in props(s, root) {
+        let name = child_name(path, p.key)
+        let title = text_of(p.schema, "title")
+        let label = if title.is_empty() { p.key.clone() } else { title }
+        let hint = text_of(p.schema, "description")
+        let error = val(errors, name)
+        let required = needed && p.required
+        let value = val(fields, name)
+        let base = Input { name: name.clone(), label: label.clone(), value: value.clone(), hint: hint.clone(), error: error.clone(), optional: !p.required }
+        match control(p.schema, root, depth + 1) {
+            .Group => {
+                let inner = controls(p.schema, root, fields, errors, name, depth + 1, required)
+                let more = if hint.is_empty() { html"" } else { html"<p class='hint'>${hint}</p>" }
+                out.add(html"<fieldset class='group nest'><legend>${label}${if p.required { html"" } else { html" <span class='opt'>optional</span>" }}</legend>$more$inner</fieldset>")
+            }
+            .Choice => out.add(menu(base, [Choice { label: label_of(v), value: v.encode() } for v in choices(p.schema)], required))
+            .Boolean => out.add(menu(base, [Choice { value: "true", label: "Yes" }, Choice { value: "false", label: "No" }], required))
+            .Checks => {
+                let sent = vals(fields, name)
+                let boxes = html""
+                for v in choices(items(p.schema, root)) { boxes.add(pick("checkbox", name, v.encode(), label_of(v), "", sent.contains(v.encode()))) }
+                let more = if hint.is_empty() { html"" } else { html"<p class='hint'>${hint}</p>" }
+                let bad = if error.is_empty() { html"" } else { html"<p class='err bad small'>${error}</p>" }
+                out.add(html"<fieldset class='group nest'><legend>${label}${if p.required { html"" } else { html" <span class='opt'>optional</span>" }}</legend>$more$boxes$bad</fieldset>")
+            }
+            .Lines => out.add(input(Input { kind: "area", hint: join_hint(hint, "One per line."), extra: html" rows='3'", loose: !required, ..base }))
+            .Json => out.add(input(Input { kind: "area", mono: true, hint: join_hint(hint, "JSON."), extra: html" rows='4' spellcheck='false'", loose: !required, ..base }))
+            .Area => out.add(input(Input { kind: "area", loose: !required, ..base }))
+            .Integer => out.add(input(Input { kind: "number", extra: html"${bounds(p.schema)} step='1'", loose: !required, ..base }))
+            .Number => out.add(input(Input { kind: "number", extra: html"${bounds(p.schema)} step='any'", loose: !required, ..base }))
+            .Text => {
+                let long = value.contains("\n")
+                let kind = match text_of(p.schema, "format") { "email" => "email", "uri" => "url", "date" => "date", _ => "text" }
+                out.add(input(Input { kind: if long { "area" } else { kind }, loose: !required, ..base }))
+            }
+        }
+    }
+    out
+}
+priv fn join_hint(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { "$a $b" } }
+priv fn label_of(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+priv fn bounds(s: std.json.Value) -> html.Html {
+    let out = html""
+    if s.get_view("minimum") is .Some(v) { if v.is_number() { out.add(html" min='${html.raw(v.encode())}'") } }
+    if s.get_view("maximum") is .Some(v) { if v.is_number() { out.add(html" max='${html.raw(v.encode())}'") } }
+    out
+}
+priv fn menu(f: Input, options: Vec<Choice>, required: bool) -> html.Html {
+    let id = "f-${enc(f.name)}"
+    let list = html"<option value=''>${if f.optional { "Not set" } else { "Choose a value" }}</option>"
+    for o in options {
+        list.add(html"<option value='${html.raw(o.value)}'${if o.value == f.value { " selected" } else { "" }}>${o.label}</option>")
+    }
+    let notes = html""
+    let refs = ""
+    if !f.hint.is_empty() {
+        notes.add(html"<p class='hint' id='$id-h'>${f.hint}</p>")
+        refs.push("$id-h ")
+    }
+    if !f.error.is_empty() {
+        notes.add(html"<p class='err' id='$id-e'>${f.error}</p>")
+        refs.push("$id-e")
+    }
+    let attrs = html"${if refs.is_empty() { html"" } else { html" aria-describedby='${refs.trim()}'" }}${if f.error.is_empty() { html"" } else { html" aria-invalid='true'" }}${if required { " required" } else { "" }}"
+    html"<div class='fld'><label for='$id'>${f.label}${if f.optional { html" <span class='opt'>optional</span>" } else { html"" }}</label><select id='$id' name='${html.raw(f.name)}'$attrs>$list</select>$notes</div>"
+}
+
+// ---- Editor ----
+
+/// An input being written, as a form or as JSON. `problem` is about the whole input.
+priv struct Draft { form: bool, fields: Vec<core.Field> = [], json: str = "{}", errors: Vec<core.Field> = [], problem: str = "" }
+
+priv fn new_draft(schema: str) -> Draft {
+    if formable(schema) { Draft { form: true, fields: defaults(schema) } } else { Draft { form: false } }
+}
+/// Starts from an earlier input.
+priv fn draft_from(schema: str, input: str) -> Draft {
+    if exact_fields(schema, input) is .Some(fields) { return Draft { form: true, fields } }
+    Draft { form: false, json: pretty(input) }
+}
+/// Reads what `editor` posted. The bool says whether `json` is ready to send.
+priv fn read_draft(form: Vec<core.Field>, schema: str) -> (Draft, bool) {
+    let wish = val(form, "action")
+    if val(form, "mode") == "form" && formable(schema) {
+        let mine = [f.clone() for f in form if f.name.starts_with("in/")]
+        let r = from_fields(schema, mine)
+        if wish == "json" {
+            let wrong = false
+            for f in r.errors { if f.value != MISSING { wrong = true } }
+            if !wrong { return (Draft { form: false, json: pretty(r.json) }, false) }
+        }
+        let ready = r.errors.is_empty()
+        let problem = if ready { "" } else { "Fix the marked ${if r.errors.len() == 1 { "field" } else { "fields" }}." }
+        return (Draft { form: true, fields: mine, json: r.json, errors: r.errors, problem }, ready)
+    }
+    let text = unix(val(form, "json"))
+    if parse_json(text).is_none() { return (Draft { form: false, json: text, problem: "Enter valid JSON." }, false) }
+    if wish == "form" {
+        if exact_fields(schema, text) is .Some(fields) { return (Draft { form: true, fields }, false) }
+        return (Draft { form: false, json: text, problem: "This input has parts the form can't show, so it stays as JSON." }, false)
+    }
+    (Draft { form: false, json: text }, true)
+}
+/// The controls. The hidden first button makes Enter submit, not switch to JSON.
+priv fn editor(schema: str, d: Draft) -> html.Html {
+    let modes = if !formable(schema) { html"" } else {
+        html"<div class='seg' role='group' aria-label='Input format'>${mode("form", "Form", d.form)}${mode("json", "JSON", !d.form)}</div>"
+    }
+    let body = if d.form { schema_form(schema, d.fields, d.errors) } else {
+        input(Input { kind: "area", name: "json", label: "JSON", value: d.json.clone(), mono: true, error: d.problem.clone(), extra: html" rows='9' spellcheck='false'" })
+    }
+    let bad = if d.form && !d.problem.is_empty() { html"<p class='bad small' role='alert'>${d.problem}</p>" } else { html"" }
+    html"<button name='action' value='send' class='sr' tabindex='-1' aria-hidden='true'></button><input type='hidden' name='mode' value='${if d.form { "form" } else { "json" }}'><div class='row sp'><h2>Input</h2>$modes</div>$body$bad"
+}
+priv fn mode(value: str, label: str, on: bool) -> html.Html {
+    if on { html"<span aria-current='true'>$label</span>" } else { html"<button name='action' value='$value' formnovalidate>$label</button>" }
+}

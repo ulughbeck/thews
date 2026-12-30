@@ -1,0 +1,220 @@
+/// Video and sound of the page that a person uses. Pictures alone are too heavy to be smooth and silent, so the hidden browser gets a
+/// page of Thews' own that films the tab in front and compresses it. It does nothing while no person looks. Pictures
+/// come first and go on wherever this doesn't work, so nothing here can keep a page from being seen.
+namespace engine
+
+/// `session` is the filming page, which has `said` that it's there. `turn` numbers what it was told to film, and `tab` is that
+/// page. `on` says that video arrives, so pictures aren't needed. `others` are pages that could still turn out to be the filming one.
+struct Film { session: str = "", said: bool = false, turn: u64 = 0, tab: str = "", on: bool = false, parts: Vec<Part> = [], others: Map<str, str> = Map.new() }
+/// A piece of video or sound, as Base64. `at` is the browser's `looks` when it came.
+priv struct Part { at: u64, kind: u8, key: bool, n: u64, data: str }
+const VIDEO: u8 = 1
+const VIDEO_VP8: u8 = 2
+const SOUND: u8 = 3
+const MAX_PARTS: u64 = 96
+
+/// The page's ID follows from this key. Nobody has the other half, and nothing is signed with it.
+const FILM_KEY: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAhe7mK0JUf5wGyxCe/RmQ4XS7CBI16X5gt+M7eMP7AwAbjk86cdGaIf2/uTAFdb0ERT7Bm0h8pG5icopGqOWs6/HJkor5Y05HmE4m1MJluk/xwmfOXU6EZu2xxFwXfaI66VGd4Yb1pG6JkL7Ddyg/x0RGL1Kl/MfZgVqfQTf8X9D4DxkyxUy4T9FnQgDnf9hPbXxQo5dEDLm5BmjXIv0smUA4fI/cntw/V4d9zy7Hskszh1UwFun9XLfVfOBgZ+YVo1q66+8PyfUYIQbT/i6uruG8bQp24NGXfZ+r/Nm4Q1k9k37twLWD8P3FZA+F+8Kh50AP1DTjILhDQZei0hA4MQIDAQAB"
+const FILM_ID: str = "hjobncgjpkgmheeeafnicpealgdnhefi"
+const FILM_PAGE: str = "chrome-extension://$FILM_ID/film.html"
+
+priv fn film_arguments(dir: str) -> Vec<str> { ["--disable-extensions-except=$dir/film", "--load-extension=$dir/film", "--allowlisted-extension-id=$FILM_ID"] }
+priv fn put_film(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = "{\"manifest_version\":3,\"name\":\"Thews\",\"version\":\"1\",\"key\":\"$FILM_KEY\",\"permissions\":[\"tabCapture\",\"offscreen\",\"debugger\"],\"background\":{\"service_worker\":\"start.js\"},\"content_security_policy\":{\"extension_pages\":\"default-src 'self'\"}}"
+    std.sys.Fs.create_dir_mode("$dir/film", 0o700)?
+    for (name, text) in [("manifest.json", manifest), ("start.js", FILM_START.clone()), ("film.html", "<!doctype html><script src=\"film.js\"></script>"), ("film.js", FILM_SCRIPT.clone())] {
+        std.sys.Fs.write("$dir/film/$name", std.bytes.of_str(text))?
+    }
+}
+
+/// Films the tab in front from now on, in its size now.
+priv fn roll(mut s: State, i: u64) {
+    let c: view Chrome = s.chromes[i]
+    if !c.person || !c.film.said { return }
+    let .Some(k) = c.at(c.front) else { return }
+    let (tab, target, profile, session, size) = (c.front.clone(), c.tabs[k].target.clone(), c.profile.clone(), c.film.session.clone(), c.size_of(k))
+    s.chromes[i].film.turn += 1
+    s.chromes[i].film.tab = tab
+    s.chromes[i].film.on = false
+    s.chromes[i].film.parts = []
+    let (w, h) = (size.width.to_f64() * size.scale, size.height.to_f64() * size.scale)
+    // H.264 has no name for anything larger.
+    let by = std.num.min(1.0, (9_000_000.0 / (w * h)).sqrt())
+    let rate = std.num.clamp(w * h * 5.0, 8_000_000.0, 20_000_000.0).to_u64()
+    let q = "{\"turn\":${s.chromes[i].film.turn},\"target\":${core.quote(target)},\"width\":${(w * by).to_u64()},\"height\":${(h * by).to_u64()},\"rate\":$rate,\"codecs\":${core.quote(size.video)}}"
+    let _ = s.send(profile, session, "Runtime.evaluate", "{\"expression\":${core.quote("film($q)")},\"userGesture\":true}")
+}
+/// The person is gone. What a run does later isn't filmed.
+priv fn cut(mut s: State, i: u64) {
+    if s.chromes[i].film.said {
+        let (profile, session) = (s.chromes[i].profile.clone(), s.chromes[i].film.session.clone())
+        let _ = s.send(profile, session, "Runtime.evaluate", "{\"expression\":\"stop()\"}")
+    }
+    s.chromes[i].film.turn += 1
+    s.chromes[i].film.tab = ""
+    s.chromes[i].film.on = false
+    s.chromes[i].film.parts = []
+}
+/// How far the person's own browser is with showing it, or that it needs a whole picture again.
+priv fn film_hand(mut s: State, i: u64, n: u64, key: bool) {
+    if !s.chromes[i].film.on { return }
+    let (profile, session) = (s.chromes[i].profile.clone(), s.chromes[i].film.session.clone())
+    let _ = s.send(profile, session, "Runtime.evaluate", "{\"expression\":\"seen($n,$key)\"}")
+}
+
+/// What the filming page says.
+priv fn film_says(mut s: State, i: u64, text: str, now: i64) fails { std.json.Bad } {
+    let p = std.json.Cursor.new(std.bytes.of_str(text))
+    if p.opt_bool("ready")? is .Some(_) {
+        s.chromes[i].film.said = true
+        roll(mut s, i)
+        return
+    }
+    if p.u64_or("turn", 0)? != s.chromes[i].film.turn { return }
+    let .Some(k) = s.chromes[i].at(s.chromes[i].film.tab) else { return }
+    let (profile, session, size) = (s.chromes[i].profile.clone(), s.chromes[i].tabs[k].session.clone(), s.chromes[i].size_of(k))
+    if p.opt_bool("over")? is .Some(_) {
+        if s.chromes[i].film.on { for (method, params) in view_commands(size, s.blood, s.chromes[i].tabs[k].is_persons()) { let _ = s.send(profile, session, method, params) } }
+        s.chromes[i].film.on = false
+        return
+    }
+    let kind = p.u64_or("kind", 0)?.to_u8()
+    s.chromes[i].looks += 1
+    let at = s.chromes[i].looks
+    if kind != SOUND {
+        if !s.chromes[i].film.on {
+            s.chromes[i].film.on = true
+            let _ = s.send(profile, session, "Page.stopScreencast", "")
+        }
+        s.chromes[i].tabs[k].view = View { film: true, came: now }
+    }
+    s.chromes[i].film.parts.push(Part { at, kind, key: p.opt_bool("key")? == .Some(true), n: p.u64_or("n", 0)?, data: p.str_or("data", "")? })
+    while s.chromes[i].film.parts.len() > MAX_PARTS { let _ = try s.chromes[i].film.parts.remove(0) }
+}
+/// Everything newer than `mark`. Someone who starts to look begins with a whole picture.
+priv fn film_since(f: Film, mark: u64) -> Vec<Part> {
+    let from = 0u64
+    if mark == 0 { for k in 0..f.parts.len() { if f.parts[k].key { from = k } } }
+    [f.parts[k].clone() for k in from..f.parts.len() if f.parts[k].at > mark]
+}
+/// A part as the person's browser gets it: what it is, whether it's a whole picture, and its number, in six bytes before the data.
+priv fn film_bytes(p: Part) -> Vec<u8> {
+    let out: Vec<u8> = [p.kind, if p.key { 1 } else { 0 }, (p.n >> 24 & 255).to_u8(), (p.n >> 16 & 255).to_u8(), (p.n >> 8 & 255).to_u8(), (p.n & 255).to_u8()]
+    out.push_bytes(std.enc.base64_decode_vec(p.data, .Standard) ?? [])
+    out
+}
+
+const FILM_START: str = r#"const open = async () => { if (!(await chrome.offscreen.hasDocument())) await chrome.offscreen.createDocument({ url: 'film.html', reasons: ['USER_MEDIA'], justification: 'The live view' }); };
+chrome.runtime.onMessage.addListener((target, from, reply) => {
+  chrome.debugger.getTargets().then((all) => chrome.tabCapture.getMediaStreamId({ targetTabId: all.find((t) => t.type === 'page' && t.id === target).tabId })).then(reply, () => reply(''));
+  return true;
+});
+open();"#
+/// `film` starts anew, `seen` says which part the person has seen, and `stop` ends it. A new part is made only while few are on their
+/// way, so a slow connection gets fewer and coarser ones instead of old ones.
+const FILM_SCRIPT: str = r#"const tell = (what) => thewsFilm(JSON.stringify(what)), nap = (ms) => new Promise((r) => setTimeout(r, ms));
+const text = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768)); return btoa(s); };
+const read = async (track, each) => { const from = new MediaStreamTrackProcessor({ track }).readable.getReader(); for (let x; !(x = await from.read()).done; ) await each(x.value); };
+let turn = 0, end = () => {}, seen = () => {};
+const stop = () => { turn = 0; end(); end = seen = () => {}; };
+
+const film = async (q) => {
+  stop();
+  turn = q.turn;
+  for (let tries = 0; tries < 7 && turn === q.turn; tries++) {
+    // Another view of the same tab may still be ending, or the tab may only be starting.
+    try { return await start(q); } catch { await nap(50 * 2 ** tries); }
+  }
+  if (turn === q.turn) tell({ turn, over: true });
+};
+const start = async (q) => {
+  const id = await chrome.runtime.sendMessage(q.target);
+  if (!id) throw 0;
+  // A Mac's own encoder leaves out half of the pictures.
+  const from = { chromeMediaSource: 'tab', chromeMediaSourceId: id }, about = (codec, width, height, bitrate) => ({ codec, width, height, bitrate, framerate: 60, latencyMode: 'realtime', hardwareAcceleration: 'prefer-software', contentHint: 'text', ...(codec[0] === 'a' && { avc: { format: 'annexb' } }) });
+  let codec = '';
+  for (const c of q.codecs.split(',')) if (c && !codec && (await VideoEncoder.isConfigSupported(about(c, q.width & ~1, q.height & ~1, q.rate))).supported) codec = c;
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { mandatory: from }, video: !!codec && { mandatory: { ...from, minWidth: 2, maxWidth: q.width, minHeight: 2, maxHeight: q.height, maxFrameRate: 60 } } });
+  const sound = new AudioContext({ sampleRate: 48000 }), quit = () => { for (const t of stream.getTracks()) t.stop(); sound.close(); };
+  if (turn !== q.turn) return quit();
+  end = quit;
+  const heard = sound.createMediaStreamDestination();
+  sound.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(heard);
+  hear(q, heard.stream.getAudioTracks()[0]);
+  if (codec) see(q, stream.getVideoTracks()[0], codec, about); else tell({ turn, over: true });
+  stream.getTracks()[0].onended = async () => { if (turn === q.turn) { await nap(500); if (turn === q.turn) film(q); } };
+};
+
+// Two channels with 16 bits, 20 ms at a time. Silence isn't sent.
+const hear = (q, track) => {
+  const box = new Int16Array(1920), bytes = new Uint8Array(box.buffer);
+  let n = 0, loud = false;
+  read(track, (a) => {
+    const sides = [0, Math.min(1, a.numberOfChannels - 1)].map((planeIndex) => { const p = new Float32Array(a.numberOfFrames); a.copyTo(p, { planeIndex, format: 'f32-planar' }); return p; });
+    a.close();
+    for (let i = 0; i < sides[0].length; i++) {
+      for (const side of sides) { box[n] = Math.max(-1, Math.min(1, side[i])) * 32767; loud ||= box[n] !== 0; n++; }
+      if (n === box.length) { if (loud && turn === q.turn) tell({ turn, kind: 3, data: text(bytes) }); n = 0; loud = false; }
+    }
+  }).catch(() => {});
+};
+
+const see = (q, track, codec, about) => {
+  let last, fresh = false, whole = true, size = '', w = 0, h = 0, n = 0, clock = 0, rate = q.rate, quick = Infinity, tuned = 0, came = 0;
+  const way = new Map();
+  track.contentHint = 'detail';
+  const tune = (to) => { to = Math.round(Math.max(1e6, Math.min(q.rate, to))); if (to !== rate) { rate = to; encoder.configure(about(codec, w, h, rate)); } tuned = performance.now(); };
+  const encoder = new VideoEncoder({
+    output(chunk) {
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      if (turn !== q.turn) return;
+      way.set(++n, { at: performance.now(), size: data.length });
+      tell({ turn, kind: codec === 'vp8' ? 2 : 1, key: chunk.type === 'key', n, data: text(data) });
+    },
+    error() { if (turn === q.turn) { stop(); tell({ turn: q.turn, over: true }); } },
+  });
+  const pump = () => {
+    if (turn !== q.turn || !fresh || encoder.encodeQueueSize > 1) return;
+    let bytes = 0;
+    for (const x of way.values()) bytes += x.size;
+    if (way.size > 15 || (way.size > 1 && bytes > 250000)) return;
+    const { x, y, width, height } = last.visibleRect;
+    [w, h] = [width & ~1, height & ~1];
+    if (size !== (size = w + 'x' + h)) { encoder.configure(about(codec, w, h, rate)); whole = true; }
+    const frame = new VideoFrame(last, { timestamp: (clock = Math.max(clock + 1, Math.round(performance.now() * 1000))), visibleRect: { x, y, width: w, height: h }, displayWidth: w, displayHeight: h });
+    encoder.encode(frame, { keyFrame: whole });
+    frame.close();
+    fresh = whole = false;
+  };
+  encoder.ondequeue = pump;
+  end = ((before) => () => { before(); last?.close(); if (encoder.state !== 'closed') encoder.close(); })(end);
+  seen = (to, key) => {
+    const now = performance.now(), sent = way.get(to);
+    for (const k of [...way.keys()]) if (k <= to) way.delete(k);
+    if (sent) {
+      const took = now - sent.at;
+      quick = Math.min(quick + 0.05, took);
+      if (took > quick + 100) { if (now - tuned > 300) tune(rate * 0.7); } else if (now - tuned > 1000) tune(rate * 1.2);
+    }
+    if (key) { way.clear(); whole = fresh = !!last; }
+    pump();
+  };
+  // After a pause the browser can send the same thing again, for instance because of the sharp picture.
+  const same = async (a, b) => {
+    if (a.allocationSize() !== b.allocationSize()) return false;
+    const [x, y] = [a, b].map((f) => new Uint32Array(Math.ceil(f.allocationSize() / 4)));
+    await Promise.all([a.copyTo(x), b.copyTo(y)]);
+    return x.every((v, i) => v === y[i]);
+  };
+  read(track, async (frame) => {
+    const paused = performance.now() - came > 100;
+    came = performance.now();
+    if (turn !== q.turn || (last && paused && (await same(last, frame).catch(() => false)))) return frame.close();
+    last?.close();
+    last = frame;
+    fresh = true;
+    pump();
+  }).catch(() => {});
+};
+tell({ ready: true });"#

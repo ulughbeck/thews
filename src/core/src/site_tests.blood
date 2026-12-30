@@ -1,0 +1,9 @@
+namespace core
+
+test "a site is what someone registered" {
+    for (host, site) in [("app.example.com", "example.com"), ("example.com", "example.com"), ("a.b.example.co.uk", "example.co.uk"), ("me.github.io", "me.github.io"), ("github.io", ""), ("com", ""), ("127.0.0.1", ""), ("[::1]", ""), ("localhost", "")] {
+        assert registered(host) == site
+    }
+    assert same_site("api.example.com", "www.example.com") && same_site("127.0.0.1", "127.0.0.1") && same_site("localhost", "localhost")
+    assert !same_site("a.github.io", "b.github.io") && !same_site("127.0.0.1", "127.0.0.2") && !same_site("example.com", "notexample.com") && !same_site("accounts.google.com", "example.com")
+}

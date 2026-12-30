@@ -1,0 +1,83 @@
+/// Runs any browser steps on the fixture's pages, and watches one of them.
+namespace app
+
+const A: str = "SITE_A"
+const SLOT: str = "site"
+
+@derive(std.Json, sdk.Schema)
+pub struct ActInput { account: str, path: str, steps: Vec<sdk.Json> }
+@derive(std.Json, sdk.Schema)
+pub struct ReadInput { account: str }
+@derive(std.Json, sdk.Schema)
+pub struct Toured { before: str, message: str, reply: str, echoes: Vec<str>, picture: sdk.Json, session: str }
+@derive(std.Json, sdk.Schema)
+pub struct Noticed { runs: u64, sources: Vec<str>, text: str, gap: bool, refused: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Lab"
+            accounts: [sdk.SlotDef { name: SLOT, title: "Site", provider: "lab-site", hosts: [A], methods: [sdk.auth.browser()], many: true }]
+            tools: [
+                sdk.tool<ActInput, sdk.Json>("act", "Opens a page and does the steps.", .Write)
+                sdk.tool<ReadInput, Toured>("tour", "Uses a page with code between its steps.", .Write)
+                sdk.tool<ReadInput, str>("read", "Reads the notes page without a browser.", .Read)
+                sdk.tool<ReadInput, Noticed>("noticed", "Says what the watched page brought.", .Read)
+            ]
+            watchers: [sdk.WatcherDef { name: "ticks", title: "Ticks", account: SLOT, url: "/app", selector: "#ticks" }]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "act" => {
+                let i: ActInput = input.read()?
+                let records = false
+                for s in i.steps { if s.get("op").as_str()? == "network" { records = true } }
+                let p = sdk.browser.open(SLOT, i.path, account: i.account, network: records)?
+                let out: Vec<sdk.Json> = []
+                for s in i.steps {
+                    let op = s.get("op").as_str()?
+                    let looks = op is "goto" | "wait" | "hover" | "scroll" | "snapshot" | "text" | "screenshot" | "network" | "webmcp.list" | "wait_response" | "where"
+                    out.push(if looks { p.look(op, s)? } else { p.act(op, s)? })
+                }
+                sdk.list(out)
+            }
+            "tour" => sdk.json(tour(input.read<ReadInput>()?.account)?)
+            "read" => sdk.json(sdk.site.get(SLOT, "$A/notes", account: input.read<ReadInput>()?.account.clone())?.text)
+            "noticed" => {
+                let kept: Option<Noticed> = sdk.kv.get("seen/${input.read<ReadInput>()?.account}")?
+                sdk.json(kept ?? Noticed { runs: 0, sources: [], text: "", gap: false, refused: "" })
+            }
+            _ => fail sdk.no("tool", name)
+        }
+    }
+    fn watcher(_name: str, a: sdk.Activity) -> sdk.Json fails { sdk.Error } {
+        let kept: Option<Noticed> = sdk.kv.get("seen/${a.account}")?
+        let n = kept ?? Noticed { runs: 0, sources: [], text: "", gap: false, refused: "" }
+        let p = a.open_page()
+        n.runs += 1
+        n.gap = n.gap || a.gap
+        for e in a.events { if !n.sources.contains(e.source) { n.sources.push(e.source.clone()) } }
+        n.text = p.text("#ticks")?
+        if (try p.goto("/notes")) is .Err(e) { n.refused = e.code.clone() }
+        sdk.kv.set("seen/${a.account}", n)?
+        sdk.null()
+    }
+}
+/// What each step finds decides about the next one.
+fn tour(account: str) -> Toured needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let p = sdk.browser.open(SLOT, "/app", account: account.clone())?
+    p.wait("body[data-ready=true]")?
+    let before = p.text("#message")?
+    let reply = p.response_to(sdk.browser.Match { path: "/app/message.json" }) { try p.click("#load") }?
+    let echoes: Vec<str> = []
+    for word in reply.body.split("\"") { if word.starts_with("Loaded") {
+        for part in word.split(" ") {
+            p.fill("#name", part)?
+            echoes.push(p.text("#echo")?)
+        }
+    } }
+    let shot = p.screenshot(format: "webp")?
+    let user = p.evaluate<str>("return document.querySelector('#user').textContent")?
+    Toured { before, message: p.text("#message")?, reply: reply.body, echoes, picture: sdk.json(shot), session: user }
+}

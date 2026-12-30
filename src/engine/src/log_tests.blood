@@ -1,0 +1,66 @@
+/// What the log makes of Chromium's events, without a browser.
+namespace engine
+
+const HERE: str = "https://a.test"
+priv fn heard(mut l: Log, method: str, params: str) -> str fails { std.json.Bad } {
+    l.event("Network.$method", std.json.Cursor.new(std.bytes.of_str(params)), "s", Rules { hosts: [HERE.clone(), "https://*.a.test"] }, 5)?
+}
+priv fn asked(id: str, url: str, method: str, kind: str, body: str) -> str {
+    let sent = if body == "" { "" } else { ",\"postData\":${core.quote(body)},\"hasPostData\":true" }
+    "{\"requestId\":\"$id\",\"type\":\"$kind\",\"request\":{\"url\":\"$url\",\"method\":\"$method\",\"headers\":{\"Content-Type\":\"application/json\",\"X-Csrf-Token\":\"tok-abcdefgh1234\"}$sent}}"
+}
+
+test "requests are followed from the first event to the last" {
+    let l = Log { on: true }
+    l.step = 3
+    let _ = heard(mut l, "requestWillBeSent", asked("1", "$HERE/api?q=1", "POST", "Fetch", "{\"n\":1}"))?
+    assert l.entries.len() == 1 && l.entries[0].seq == 1 && l.entries[0].step == 3 && l.entries[0].sent == "{\"n\":1}"
+    assert core.header(l.entries[0].headers, "content-type") == .Some("application/json")
+    let _ = heard(mut l, "responseReceived", "{\"requestId\":\"1\",\"response\":{\"status\":201,\"mimeType\":\"application/json\",\"headers\":{\"Set-Cookie\":\"a=1\\nb=2\"}}}")?
+    assert l.entries[0].status == 201 && l.entries[0].replied.len() == 2 && !l.rests(10_000, 0)
+    assert heard(mut l, "loadingFinished", "{\"requestId\":\"1\",\"encodedDataLength\":12.0}")? == "1"
+    assert l.entries[0].done && l.rests(10_000, 500) && !l.rests(100, 500)
+    l.got_body("1", true, "{\"body\":\"{\\\"token\\\":\\\"secret-0123456789\\\"}\",\"base64Encoded\":false}")
+    assert l.entries[0].body.contains("secret-0123456789")
+}
+test "redirects, failures, other hosts and sockets" {
+    let l = Log {}
+    let _ = heard(mut l, "requestWillBeSent", asked("1", "$HERE/old", "GET", "Fetch", ""))?
+    let _ = heard(mut l, "requestWillBeSent", asked("1", "$HERE/new", "GET", "Fetch", "").replace("\"type\"", "\"redirectResponse\":{\"status\":302,\"headers\":{}},\"type\""))?
+    assert l.entries.len() == 2 && l.entries[0].status == 302 && l.entries[0].done && !l.entries[1].done
+    let _ = heard(mut l, "loadingFailed", "{\"requestId\":\"1\",\"errorText\":\"net::ERR_FAILED\"}")?
+    assert l.entries[1].failed == "net::ERR_FAILED" && l.entries[0].failed == ""
+    for kind in ["Image", "Fetch", "Image"] { let _ = heard(mut l, "requestWillBeSent", asked("9", "https://cdn.other.test/x", "GET", kind, ""))? }
+    assert l.entries.len() == 2 && l.blocked.len() == 1 && l.blocked[0].origin == "https://cdn.other.test" && l.blocked[0].kinds.len() == 2
+    let _ = heard(mut l, "webSocketCreated", "{\"requestId\":\"5\",\"url\":\"wss://live.a.test/feed?x=1\"}")?
+    let _ = heard(mut l, "webSocketFrameReceived", "{\"requestId\":\"5\",\"response\":{\"payloadData\":\"hi\"}}")?
+    let _ = heard(mut l, "webSocketCreated", "{\"requestId\":\"6\",\"url\":\"wss://spy.test/\"}")?
+    assert l.sockets.len() == 1 && l.sockets[0].count == 1 && l.sockets[0].frames.is_empty() && l.blocked.len() == 2
+}
+test "a reply is found by host, path, method and what was sent" {
+    let e = Entry { id: "1", session: "s", seq: 1, step: 0, kind: "XHR", method: "POST", url: "https://api.a.test/list?page=2", status: 200 }
+    let any = Want { host: "https://*.a.test", path: "/list", method: "", fields: [], since: .None }
+    assert fits(any, e, HERE) && !fits(Want { host: "", ..any.clone() }, e, HERE) && fits(Want { host: "", ..any.clone() }, e, "https://api.a.test")
+    assert !fits(Want { method: "GET", ..any.clone() }, e, HERE) && !fits(Want { path: "/lis", ..any.clone() }, e, HERE)
+    assert fits(Want { path: "/list?page=2", ..any.clone() }, e, HERE) && !fits(Want { path: "/list?page=3", ..any.clone() }, e, HERE)
+    assert !fits(any, Entry { kind: "Image", ..e.clone() }, HERE) && !fits(any, Entry { status: 302, ..e.clone() }, HERE)
+    let form = "--b\r\nContent-Disposition: form-data; name=\"channel\"\r\n\r\nC1\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\ndata\r\n--b--\r\n"
+    let pairs = body_pairs(form, "multipart/form-data; boundary=b")
+    assert pairs.len() == 2 && pairs[0].value == "C1" && pairs[1].value == "[file]"
+    let url = body_pairs("a=1+2&b=%C3%A9", "application/x-www-form-urlencoded")
+    assert url[0].value == "1 2" && url[1].value == "é"
+}
+test "a report names credentials and never shows them" {
+    let l = Log { on: true }
+    let _ = heard(mut l, "requestWillBeSent", asked("1", "$HERE/api/list?key=sk-0123456789", "POST", "Fetch", "{\"operationName\":\"List\",\"cursor\":\"next-0123456789abc\"}"))?
+    let _ = heard(mut l, "requestWillBeSent", asked("2", "$HERE/api/list?key=sk-0123456789", "POST", "Fetch", "{\"operationName\":\"List\",\"cursor\":\"other\"}"))?
+    l.entries[0].body = "{\"items\":[1,2,3,4],\"sid\":\"session-value-123\",\"next\":{\"accessToken\":\"tok-abcdefgh1234\"}}"
+    let jar: Vec<Cookie> = [Cookie { name: "sid", value: "session-value-123" }]
+    let kept = Kept { localStorage: [["auth", "{\"csrf\":\"tok-abcdefgh1234\"}"]], sessionStorage: [["k", "key is sk-0123456789 ok"]] }
+    let text = report(l, jar, kept)
+    for secret in ["tok-abcdefgh1234", "sk-0123456789", "session-value-123"] { assert !text.contains(secret) }
+    assert text.contains("localStorage key auth: csrf") && text.contains("sessionStorage key k: after ") && text.contains("next.accessToken") && text.contains("\"count\":2")
+    assert text.contains("next-0123456789abc") && text.contains("…2 more")
+    let v = std.json.Value.parse(text)?
+    assert v.get_view("credentials") is .Some(c) && c.len() == 2
+}

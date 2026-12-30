@@ -1,0 +1,66 @@
+/// When something happens by the calendar: five cron fields read in a time zone. A time that the clocks skip in spring counts as
+/// the moment they jump, and one that comes twice in autumn counts once, unless the schedule runs every hour anyway.
+namespace host
+
+/// `hourly` is set when the hour field starts with `*`.
+@derive(Copy)
+priv struct Cron { rule: schedule.CronSchedule, hourly: bool }
+
+priv fn parse_cron(text: str) -> Cron fails { core.Fault } {
+    let f = [p.clone() for p in text.replace("\t", " ").split(" ") if !p.is_empty()]
+    if f.len() != 5 { fail core.fault("invalid", "a cron rule has five fields: minute, hour, day of the month, month and day of the week, such as 0 9 * * MON-FRI") }
+    let rule = schedule.CronSchedule.parse(std.text.join(f, " ")) catch { schedule.CronError { kind, field, .. } => {
+        if kind == .ImpossibleDate { fail core.fault("invalid", "the rule ${core.cut(text, 60)} names a day that never comes") }
+        let (i, what, takes): (u64, str, str) = match field {
+            .Minute => (0, "minute", "0 to 59"), .Hour => (1, "hour", "0 to 23"), .DayOfMonth => (2, "day of the month", "1 to 31"), .Month => (3, "month", "1 to 12")
+            .DayOfWeek => (4, "day of the week", "0 to 6"), .Expression => fail core.fault("invalid", "the cron rule ${core.cut(text, 60)} can't be read")
+        }
+        fail core.fault("invalid", "the cron rule's $what can't be read: ${core.cut(f[i], 60)}. It takes $takes")
+    } }
+    Cron { rule, hourly: f[1].starts_with("*") }
+}
+priv fn cron_number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 3 { return .None }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return .None } }
+    (try std.num.parse_u64(s)).ok()
+}
+/// The first time after `now`, in seconds since 1970.
+priv fn cron_next(c: Cron, z: time.TimeZone, now: i64) -> Option<i64> {
+    let (gap, fold): (schedule.GapPolicy, schedule.FoldPolicy) = if c.hourly { (.Skip, .Both) } else { (.ShiftForward, .First) }
+    c.rule.next_after_with_offset(now * 1_000_000_000, { ns => z.offset_at(std.i64.div_floor(ns, 1_000_000_000)).offset_secs }, gap, fold).map({ move ns => ns / 1_000_000_000 })
+}
+
+// ---- Time zones ----
+
+priv const ZONE_FOLDERS: [str; 4] = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo"]
+priv fn zone_name_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("/") || s.contains("..") || s.ends_with("/") { return false }
+    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || "/_+-".contains(s[i..i + 1].clone())) { return false } }
+    std.text.is_ascii_alpha(s.byte(0))
+}
+/// The file of a zone from the computer's own database, by its IANA name.
+priv fn zone_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { core.Fault } {
+    if !zone_name_ok(name) { fail core.fault("invalid", "a time zone is a name such as Europe/Berlin or UTC, not ${core.cut(name, 60)}") }
+    let any = false
+    for dir in ZONE_FOLDERS {
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        any = true
+        let raw = std.sys.Fs.read("$dir/$name") catch { std.sys.IoError { .. } => continue }
+        if raw.len() <= time.MAX_TZIF_BYTES { return raw }
+    }
+    if !any { fail core.fault("unsupported", "this computer has no time zone database. Install the package tzdata, or use UTC") }
+    fail core.fault("invalid", "there is no time zone called $name")
+}
+/// A zone by its name. An empty one is UTC.
+priv fn zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { core.Fault } {
+    if name.is_empty() || name == "UTC" { return time.TimeZone.utc() }
+    let raw = zone_file(name)?
+    time.TimeZone.parse(raw) catch { _ => fail core.fault("invalid", "the time zone $name can't be read on this computer") }
+}
+/// The computer's own zone, or UTC when it doesn't say.
+priv fn local_zone() -> str needs { std.sys.Fs } {
+    let to = std.sys.Fs.read_link("/etc/localtime") catch { std.sys.IoError { .. } => return "UTC" }
+    let at = to.find("zoneinfo/") ?? return "UTC"
+    let name = to[at + 9..to.len()].clone()
+    if zone_name_ok(name) { name } else { "UTC" }
+}

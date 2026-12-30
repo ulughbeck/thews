@@ -1,0 +1,42 @@
+namespace app
+
+test "tasks are added, listed by day, finished and removed" {
+    provide { sdk.testing.Fake([]) } {
+        assert list(.All)?.is_empty()
+        let _ = add(AddInput { title: "Someday" })?
+        let bins = add(AddInput { title: " Bins ", due: "2026-01-01" })?
+        assert bins.title == "Bins" && bins.id == 2
+        assert [t.id for t in list(.Open)?] == [2, 1]
+        assert settle(2, Answer { done: true, note: "it's done" })?.note == "it's done"
+        assert list(.Open)?.len() == 1 && list(.Done)?[0].done
+        assert remove(2)?.title == "Bins"
+        assert (try remove(2)).err() is .Some(e) && e.code == "not_found"
+        assert (try settle(2, Answer { done: true })).is_err()
+    }
+}
+test "overdue tasks are announced" {
+    provide { sdk.testing.Fake([]) } {
+        assert overdue()?.is_empty()
+        let _ = add(AddInput { title: "Bins", due: "2026-01-01" })?
+        let _ = add(AddInput { title: "Taxes", due: "2026-04-01" })?
+        assert overdue()?.len() == 1
+        let ops = sdk.testing.Sent.ops()
+        assert ops[ops.len() - 1] == "event.publish"
+    }
+}
+test "a follow-up waits, asks and stores the answer" {
+    provide { sdk.testing.Fake([("ask", r#"{"done":true,"note":"ok"}"#)]) } {
+        let _ = add(AddInput { title: "Bins", due: "2026-01-01" })?
+        let t = follow_up(FollowInput { id: 1, minutes: 2 })?
+        assert t.done && t.note == "ok"
+        assert sdk.testing.Sent.ops()[1] == "sleep"
+        assert sdk.testing.Sent.args(1).get("ms").as_u64()? == 120000
+        assert sdk.testing.Sent.args(3).get("detail").as_str()? == "It was due on 2026-01-01."
+    }
+}
+test "bad input is refused" {
+    provide { sdk.testing.Fake([]) } {
+        assert (try add(AddInput { title: "x", due: "soon" })).err() is .Some(e) && e.code == "invalid"
+        assert from_note("Groceries")?.is_none()
+    }
+}

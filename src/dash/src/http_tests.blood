@@ -1,0 +1,22 @@
+namespace dash
+
+test "forms decode" {
+    let f = parse_form("a=1+2&b=%3Cx%3E&a=3&c&d=%E2%82%AC")?
+    assert val(f, "a") == "1 2"
+    assert vals(f, "a").len() == 2
+    assert val(f, "b") == "<x>"
+    assert has(f, "c") && !has(f, "e")
+    assert val(f, "d") == "€"
+    assert (try parse_form("a=%zz")).is_err()
+    assert (try parse_form("a=%ff")).is_err()
+}
+test "redirects stay on this server" {
+    assert local_path("/activity/run_1?live=0") == "/activity/run_1?live=0"
+    for bad in ["//evil.example", "https://evil.example", "/\\evil.example", "/a\r\nSet-Cookie: x", "", "evil", "/\t/evil.example", "/pair?code=1", "/ui/x/"] {
+        assert local_path(bad) == "/"
+    }
+}
+test "session cookies" {
+    let h: Vec<core.Field> = [core.Field { name: "Cookie", value: "a=b; thews_session=one; thews_session=two; thews_session=bad value; xthews_session=no" }]
+    assert session_cookies(h) == ["one", "two"]
+}

@@ -1,0 +1,58 @@
+namespace dash
+
+/// A JSON Schema as a list of fields that a person can read: name, kind, whether it's needed, and what it's for.
+priv fn shape(schema: str, nothing: str) -> html.Html {
+    let .Some(root) = parse_json(schema) else { return html"<p class='muted small'>$nothing</p>" }
+    let top = resolve(root, root)
+    let fields = shape_fields(top, root, 0)
+    if !fields.is_empty() { return fields }
+    let kind = kind_words(top, root, 0)
+    if kind == "object" || kind == "anything" { html"<p class='muted small'>$nothing</p>" } else { html"<p class='small'>${capital(kind)}</p>" }
+}
+priv fn shape_fields(s: std.json.Value, root: std.json.Value, depth: u64) -> html.Html {
+    let list = props(s, root)
+    let rows = html""
+    if depth < 5 {
+        for p in list {
+            let f = resolve(p.schema, root)
+            let about = text_of(f, "description")
+            let first = if f.get_view("default") is .Some(d) && !d.is_null() { html"<p class='muted small'>Starts as <code>${core.cut(label_of(d.to_owned()), 60)}</code></p>" } else { html"" }
+            // A list of objects shows the fields of one.
+            let inner = if type_of(f) == "array" { items(f, root) } else { f.clone() }
+            let need = if p.required { html"<span class='eff e-w'>Required</span>" } else { html"<span class='opt'>Optional</span>" }
+            let label = humanized(p.key)
+            let same = core.lower(label).replace(" ", "") == core.lower(p.key)
+            let more = shape_fields(inner, root, depth + 1)
+            let below = if more.is_empty() { html"" } else { html"<details class='in'${if depth < 1 { " open" } else { "" }}><summary>${plural(props(inner, root).len(), "field")}${if type_of(f) == "array" { " in each item" } else { "" }}</summary>$more</details>" }
+            rows.add(html"<li><div class='row sp'><p><strong>${label}</strong>${if same { html"" } else { html" <code class='muted'>${p.key}</code>" }}</p><p class='row'><span class='eff'>${capital(kind_words(f, root, 0))}</span>$need</p></div>${if about.is_empty() { html"" } else { html"<div class='muted'>${markdown(about)}</div>" }}$first$below</li>")
+        }
+    }
+    if rows.is_empty() { html"" } else { html"<ul class='shape'>$rows</ul>" }
+}
+/// Such as `text`, `list of numbers` or `one of: web, mobile`.
+priv fn kind_words(s: std.json.Value, root: std.json.Value, depth: u64) -> str {
+    let some = choices(s)
+    if !some.is_empty() {
+        let names = [label_of(some[i]) for i in 0..std.num.min(some.len(), 12)]
+        return "one of: ${std.text.join(names, ", ")}${if some.len() > 12 { " and ${some.len() - 12} more" } else { "" }}"
+    }
+    match type_of(s) {
+        "string" => match text_of(s, "format") { "date" => "date", "date-time" => "date and time", "email" => "email address", "uri" => "web address", _ => "text" }
+        "integer" => limits(s, "whole number")
+        "number" => limits(s, "number")
+        "boolean" => "yes or no"
+        "null" => "nothing"
+        "array" => if depth > 3 { "list" } else { "list of ${kind_words(resolve(items(s, root), root), root, depth + 1)}" }
+        "object" => "object"
+        _ => "anything"
+    }
+}
+priv fn limits(s: std.json.Value, what: str) -> str {
+    let low = if s.get_view("minimum") is .Some(x) { x.encode() } else { "" }
+    let high = if s.get_view("maximum") is .Some(x) { x.encode() } else { "" }
+    // The bounds of a 32 or 64-bit type say nothing to a person.
+    if high.len() > 9 { high = "" }
+    if low.len() > 9 || (low == "0" && high.is_empty()) { low = "" }
+    if !low.is_empty() && !high.is_empty() { "$what from $low to $high" } else if !low.is_empty() { "$what of at least $low" } else if !high.is_empty() { "$what up to $high" } else { what.clone() }
+}
+priv fn capital(s: str) -> str { if s.is_empty() || !std.text.is_ascii_lower(s.byte(0)) { s.clone() } else { "${std.text.ascii_upper_str(s[0..1].clone())}${s[1..]}" } }

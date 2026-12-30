@@ -1,0 +1,109 @@
+namespace web
+
+/// The query or body that filling `fields` (JSON) sends, or the fault's code and message.
+priv fn sent(html: str, fields: str, button: str) -> str {
+    let s = load("https://a.test/dir/page?old=1#x", 200, html)
+    try {
+        let r = submit(s, "0", inputs(fields)?, button)?
+        if r.method == "GET" { r.url } else { r.body }
+    } catch { core.Fault { code, message } => "$code: $message" }
+}
+priv fn target(html: str) -> core.HttpReq fails { core.Fault } { submit(load("https://a.test/dir/page?old=1#x", 200, html), "", [], "")? }
+
+test "GET replaces the query and POST sends a body" {
+    assert sent("<form action='/s?a=1&b=2#frag'><input name=q value='x y&z=é'></form>", "{}", "") == "https://a.test/s?q=x+y%26z%3D%C3%A9"
+    let r = target("<form method=post action=''><input name=q value=1></form>")?
+    assert r.method == "POST" && r.url == "https://a.test/dir/page?old=1" && r.body == "q=1"
+    assert core.header(r.headers, "content-type") == .Some("application/x-www-form-urlencoded")
+    assert core.header(r.headers, "origin") == .Some("https://a.test")
+    assert core.header(r.headers, "referer") == .Some("https://a.test/dir/page?old=1")
+}
+test "a cross-origin action is visible to the caller and gets no page address" {
+    let r = target("<base href='https://evil.test/'><form method=post action=steal><input name=q value=1></form>")?
+    assert r.url == "https://evil.test/steal"
+    assert core.header(r.headers, "referer") == .Some("https://a.test/")
+    assert core.header(r.headers, "origin") == .Some("https://a.test")
+    assert load("https://a.test/", 200, "<form action='//evil.test/x'></form>").page().forms[0].action == "https://evil.test/x"
+    // An empty action is the page itself, even with a hostile base.
+    assert target("<base href='https://evil.test/'><form method=post></form>")?.url == "https://a.test/dir/page?old=1"
+}
+test "a script or data action is refused" {
+    for a in ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "mailto:a@a.test"] {
+        assert sent("<form method=post action='$a'><input name=q></form>", "{}", "").starts_with("unsupported:")
+    }
+}
+test "successful controls" {
+    let html = "<form method=post><input name=t value=1><input value=noname><input name=d value=x disabled><fieldset disabled><legend><input name=l value=in></legend><input name=fd value=x></fieldset><input type=checkbox name=c1 checked><input type=checkbox name=c2 value=v><input type=radio name=r value=1 checked><input type=radio name=r value=2 checked><select name=s><option disabled>z<option>a<option>b</select><select name=m multiple><option selected>1<option>2<option selected>3</select><textarea name=a>x\ny</textarea><input type=reset name=rs value=x><input type=button name=b value=x><input type=submit name=go value=Go><input type=submit name=go2 value=Two><input type=file name=f></form>"
+    assert sent(html, "{}", "") == "t=1&l=in&c1=on&r=2&s=a&m=1&m=3&a=x%0D%0Ay&go=Go&f="
+    assert sent(html, "{}", "Two") == "t=1&l=in&c1=on&r=2&s=a&m=1&m=3&a=x%0D%0Ay&go2=Two&f="
+    assert sent(html, "{\"c1\":false,\"c2\":true,\"r\":1,\"s\":\"b\",\"m\":[\"2\"],\"a\":\"\",\"t\":\"a\\r\\nb\"}", "go") == "t=ab&l=in&c2=v&r=1&s=b&m=2&a=&go=Go&f="
+}
+test "an image button sends coordinates" {
+    assert sent("<form method=post><input type=image name=i></form>", "{}", "") == "i.x=0&i.y=0"
+    assert sent("<form method=post><input type=image alt=Go></form>", "{}", "Go") == "x=0&y=0"
+}
+test "a hidden default beside a checkbox" {
+    let html = "<form method=post><input type=hidden name=ok value=0><input type=checkbox name=ok value=1></form>"
+    assert sent(html, "{}", "") == "ok=0"
+    assert sent(html, "{\"ok\":true}", "") == "ok=0&ok=1"
+}
+test "bad input is refused with a clear fault" {
+    let html = "<form method=post><input name=a><input name=ro readonly><input name=d disabled><input type=file name=f><select name=s><option>x<option disabled>y</select><input type=radio name=r value=1><input type=radio name=r value=2><button name=b>Go</button><button name=b2 disabled>No</button></form>"
+    assert sent(html, "{\"zz\":1}", "") == "invalid: This form has no field \"zz\". Its fields: a, ro, d, f, s, r."
+    assert sent(html, "{\"ro\":1}", "").contains("read-only")
+    assert sent(html, "{\"d\":1}", "").contains("disabled")
+    assert sent(html, "{\"f\":\"x\"}", "").starts_with("unsupported:")
+    assert sent(html, "{\"s\":\"nope\"}", "").contains("Its options: x, y")
+    assert sent(html, "{\"s\":\"y\"}", "").contains("disabled")
+    assert sent(html, "{\"r\":\"3\"}", "").contains("Its choices: 1, 2")
+    assert sent(html, "{\"a\":[\"1\",\"2\"]}", "").contains("takes one value")
+    assert sent(html, "{\"b\":1}", "").contains("is a button")
+    assert sent(html, "{}", "b2").contains("disabled")
+    assert sent(html, "{}", "nope").starts_with("not_found:")
+    assert sent(html, "[1]", "").starts_with("invalid:")
+    assert sent(html, "{\"a\":{}}", "").starts_with("invalid:")
+    assert sent(html, "{", "").starts_with("invalid:")
+}
+test "required fields" {
+    let html = "<form method=post><input name=a required><input type=checkbox name=c required><select name=s required><option value=''>Pick<option>x</select><input type=radio name=r value=1 required><input type=radio name=r value=2><button formnovalidate name=draft>Draft</button></form>"
+    assert sent("$html", "{}", "Draft") == "a=&s=&draft="
+    let strict = html.replace(" formnovalidate", "")
+    assert sent(strict, "{}", "") == "invalid: Missing required fields: a, c, s, r."
+    assert sent(strict, "{\"a\":\"1\",\"c\":true,\"s\":\"x\",\"r\":\"2\"}", "") == "a=1&c=on&s=x&r=2&draft="
+}
+test "a button can change the request" {
+    let html = "<form action=/a><input name=q value=1><button name=x value=1>A</button><button formaction=/b formmethod=post name=y value=2>B</button></form>"
+    assert sent(html, "{}", "A") == "https://a.test/a?q=1&x=1"
+    let r = submit(load("https://a.test/", 200, html), "", [], "B")?
+    assert r.method == "POST" && r.url == "https://a.test/b" && r.body == "q=1&y=2"
+}
+test "multipart and dialog forms are unsupported" {
+    assert sent("<form method=post enctype='multipart/form-data'><input name=a></form>", "{}", "").starts_with("unsupported:")
+    assert sent("<form method=dialog></form>", "{}", "").starts_with("unsupported:")
+}
+test "picking a form" {
+    let s = load("https://a.test/", 200, "<form id=a><input name=x value=1></form><form name=b><input name=x value=2></form>")
+    assert submit(s, "b", [], "")?.url == "https://a.test/?x=2"
+    assert submit(s, "0", [], "")?.url == "https://a.test/?x=1"
+    for f in ["", "2", "zz"] {
+        let failed = try { submit(s, f, [], "")?.url } catch { core.Fault { code, .. } => code }
+        assert failed == (if f.is_empty() { "invalid" } else { "not_found" })
+    }
+}
+test "names and values can't break out of the encoding" {
+    assert sent("<form method=post><input name='a&b=c\r\nX: 1' value='&x=1%00'></form>", "{}", "") == "a%26b%3Dc%0D%0AX%3A+1=%26x%3D1%2500"
+}
+test "too many fields or too much data" {
+    let many = load("https://a.test/", 200, "<form>${std.text.repeat("<input name=a value=b>", 6000)}</form>")
+    assert (try { submit(many, "", [], "")?.url } catch { core.Fault { code, .. } => code }) == "limit"
+    let s = load("https://a.test/", 200, "<form method=post><input name=a></form>")
+    let big: Vec<Input> = [Input { name: "a", values: [std.text.repeat("x", 1100000)] }]
+    assert (try { submit(s, "", big, "")?.url } catch { core.Fault { code, .. } => code }) == "limit"
+}
+
+test "passwords, codes and card numbers are for the person" {
+    for field in ["<input type=password name=a>", "<input name=a autocomplete='one-time-code'>", "<input name=a autocomplete='section-x cc-number'>", "<input name=a autocomplete='current-password'>"] {
+        assert sent("<form method=post action=/in>$field<input name=b></form>", "{\"a\":\"hunter2\"}", "").starts_with("reconnect_required: only the person")
+        assert !sent("<form method=post action=/in>$field<input name=b></form>", "{\"b\":\"x\"}", "").contains("reconnect")
+    }
+}

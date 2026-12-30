@@ -1,0 +1,23 @@
+namespace app
+
+priv fn page(text: str) -> (str, str) { ("site.get", sdk.obj().set("status", 200u64).set("title", "Shop").set("text", text).text) }
+
+test "a page is watched, and only real changes are told" {
+    provide { sdk.testing.Fake([page("Lamp 20\nChair 50"), page("Lamp 20\nChair 50"), page("Lamp 15\nChair 50"), ("site.get", r#"{"status":503}"#), page("Lamp 15\nChair 50")]) } {
+        assert watch(WatchInput { url: "https://shop.test/" })?.title == "Shop"
+        assert check()?.is_empty()
+        let c = check()?
+        assert c.len() == 1 && c[0].added == ["Lamp 15"] && c[0].removed == ["Lamp 20"]
+        assert check()?.is_empty() && list()?[0].problem.contains("503")
+        assert check()?.is_empty() && list()?[0].problem == "" && list()?[0].changed != ""
+        assert sdk.testing.Sent.ops().contains("event.publish")
+    }
+}
+test "it can look at some lines only, and refuses what it can't watch" {
+    provide { sdk.testing.Fake([page("Lamp 20\nChair 50"), page("Chair 50"), ("site.get", r#"{"status":200,"text":"","needs_js":true}"#)]) } {
+        let _ = watch(WatchInput { url: "https://shop.test/", about: "lamp" })?
+        assert (try watch(WatchInput { url: "https://shop.test/2", about: "lamp" })).err() is .Some(e) && e.message.contains("no line")
+        assert (try watch(WatchInput { url: "https://shop.test/3" })).err() is .Some(e) && e.message.contains("scripts")
+        assert (try watch(WatchInput { url: "shop.test" })).is_err()
+    }
+}

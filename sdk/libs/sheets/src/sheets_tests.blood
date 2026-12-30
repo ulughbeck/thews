@@ -1,0 +1,96 @@
+namespace sheets
+
+test "CSV is read and written" {
+    assert read_csv("a,b\r\n\"x, \"\"y\"\"\",\n\n1,\"two\nlines\"")? == [["a", "b"], ["x, \"y\"", ""], ["1", "two\nlines"]]
+    assert read_csv("\u{feff}a;b", ";")? == [["a", "b"]] && read_csv("")?.is_empty()
+    assert write_csv([["a", "b,c"], ["\"", " d"]])? == "a,\"b,c\"\r\n\"\"\"\", d\r\n"
+    for wrong in ["", ",,", "é", "\"", "\n"] { assert (try read_csv("a", wrong)).is_err() && (try write_csv([], wrong)).is_err() }
+    assert (try read_csv("a,\"b")).is_err()
+}
+priv fn some_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(6) { out.push(["a", "é", " ", ",", "\"", "\n", "<", "&", "]]>", "日", "'", ";", "0"][t.pick(13)]) }
+    out
+}
+test "written CSV is read back" {
+    verify.property(seed: 61, trials: 400) { mut t =>
+        let rows: Vec<Vec<str>> = []
+        for _ in 0..t.pick(5) {
+            let row = [some_text(mut t) for _ in 0..1 + t.pick(4)]
+            if row.len() > 1 || !row[0].is_empty() { rows.push(row) }
+        }
+        let by = [",", ";", "\t"][t.pick(3)]
+        (try read_csv((try write_csv(rows, by)).ok() ?? "?", by)).ok() == .Some(rows)
+    }
+}
+test "a written Excel file is read back" {
+    verify.property(seed: 62, trials: 150) { mut t =>
+        let tables: Vec<Table> = []
+        let wanted: Vec<Vec<Vec<str>>> = []
+        for n in 0..1 + t.pick(3) {
+            let rows: Vec<Vec<Cell>> = []
+            let texts: Vec<Vec<str>> = []
+            for _ in 0..t.pick(5) {
+                let row: Vec<Cell> = []
+                let text: Vec<str> = []
+                for _ in 0..t.pick(5) {
+                    match t.pick(5) {
+                        0 => { row.push(.Empty); text.push("") }
+                        1 => { let s = some_text(mut t); row.push(.Text(s.clone())); text.push(s) }
+                        2 => { let x = t.int_span(-100_000, 100_000).to_f64() / 8.0; row.push(.Number(x)); text.push("$x") }
+                        3 => { let b = t.bool(); row.push(.Yes(b)); text.push("$b") }
+                        _ => {
+                            let at = std.time.Timestamp { ns: t.int_span(-2_000_000, 4_000_000) * 1_009_000_000_000 }
+                            let s = std.time.format_civil(std.time.utc(at), if t.bool() { "%Y-%m-%d" } else { "%Y-%m-%dT%H:%M:%S" })
+                            row.push(.Date(s.clone()))
+                            text.push(s)
+                        }
+                    }
+                }
+                while !text.is_empty() && text[text.len() - 1].is_empty() { text.truncate(text.len() - 1) }
+                rows.push(row)
+                texts.push(text)
+            }
+            while !texts.is_empty() && texts[texts.len() - 1].is_empty() { texts.truncate(texts.len() - 1) }
+            tables.push(Table { name: "Sheet & <$n>", rows })
+            wanted.push(texts)
+        }
+        let back = (try read_xlsx((try write_xlsx(tables)).ok() ?? [])).ok() ?? []
+        [s.rows.clone() for s in back] == wanted && [s.name.clone() for s in back] == [t.name.clone() for t in tables]
+    }
+}
+priv fn made(parts: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    for (name, text) in parts { z.put(name, std.bytes.of_str(text), .Deflated)? }
+    zip.Archive.to_bytes(z)
+}
+priv fn excel(cells: str, more: str = "") -> Vec<u8> fails { zip.Error } {
+    made([
+        ("_rels/.rels", "<Relationships><Relationship Id='rId1' Type='http://x/officeDocument' Target='xl/workbook.xml'/></Relationships>")
+        ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='rId3' Type='http://x/sharedStrings' Target='/xl/sharedStrings.xml'/><Relationship Id='rId1' Type='http://x/worksheet' Target='worksheets/sheet1.xml'/><Relationship Id='rId2' Type='http://x/styles' Target='styles.xml'/></Relationships>")
+        ("xl/workbook.xml", "<workbook xmlns:r='r'>$more<sheets><sheet name='Q1 &amp; Q2' sheetId='7' r:id='rId1'/></sheets></workbook>")
+        ("xl/sharedStrings.xml", "<sst><si><t>Name</t></si><si><r><t>Ap</t></r><r><rPr/><t xml:space='preserve'>ple </t></r><rPh><t>no</t></rPh></si><si/></sst>")
+        ("xl/styles.xml", "<styleSheet><numFmts><numFmt numFmtId='170' formatCode='[Red]\"day\" #,##0'/><numFmt numFmtId='171' formatCode='d\\.\\ mmm\\ yyyy;@'/><numFmt numFmtId='172' formatCode='[h]:mm'/></numFmts><cellStyleXfs><xf numFmtId='14'/></cellStyleXfs><cellXfs><xf numFmtId='0'/><xf numFmtId='14'/><xf numFmtId='22'/><xf numFmtId='170'/><xf numFmtId='171'/><xf numFmtId='172'/><xf numFmtId='4'/></cellXfs></styleSheet>")
+        ("xl/worksheets/sheet1.xml", "<worksheet><cols/><sheetData>$cells</sheetData></worksheet>")
+    ])?
+}
+test "a file as Excel saves it" {
+    let s = read_xlsx(excel("<row r='2'><c r='B2' t='s'><v>0</v></c><c r='D2' t='s'><v>1</v></c><c r='E2' s='9'/></row><row r='4'><c r='A4' s='1'><v>46204</v></c><c r='B4' s='2'><v>46204.375</v></c><c r='C4' s='3'><v>1234.5</v></c><c r='D4' s='4'><v>46204</v></c><c r='E4' s='5'><v>0.5</v></c><c r='F4' s='6'><v>0.1</v></c><c r='G4' t='b'><v>1</v></c><c r='H4' t='e'><v>#N/A</v></c><c r='I4' t='str'><f>A1&amp;\"x\"</f><v>a &lt; b</v></c><c r='J4'><v>1.5E-3</v></c><c r='K4' t='s'><v>99</v></c><c><v>7</v></c></row>")?)?
+    assert s.len() == 1 && s[0].name == "Q1 & Q2"
+    assert s[0].rows == [[], ["", "Name", "", "Apple "], [], ["2026-07-01", "2026-07-01T09:00:00", "1234.5", "2026-07-01", "12:00:00", "0.1", "true", "#N/A", "a < b", "0.0015", "", "7"]]
+    assert read_xlsx(excel("<row><c s='1'><v>0</v></c></row>", "<workbookPr date1904='1'/>")?)?[0].rows == [["1904-01-01"]]
+}
+priv fn one(name: str, c: Cell) -> bool { (try write_xlsx([Table { name: name.clone(), rows: [[c.clone()]] }])).is_ok() }
+test "files that can't be read or written say why" {
+    assert (try read_xlsx(std.bytes.of_str("a,b"))).is_err() && (try read_xlsx([])).is_err() && (try read_xlsx(made([("a", "b")])?)).is_err()
+    let whole = excel("<row r='1'><c r='A1'><v>1</v></c></row>")?
+    for i in 0..whole.len() { if i % 7 == 0 { let _ = try read_xlsx(whole.view_of()[0..i]) } }
+    // Few bytes that stand for very many cells, or for a place that no sheet has.
+    let wide = std.text.join(["<row><c r='XFD${i + 1}'><v>1</v></c></row>" for i in 0u64..400], "")
+    assert (try read_xlsx(excel(wide)?)).is_err() && (try read_xlsx(excel("<row r='99999999999'><c><v>1</v></c></row>")?)).is_err()
+    assert read_xlsx(excel("<row><c r='ZZZZZ1'><v>1</v></c><c r='A1'><v>2</v></c><c r='A1'><v>3</v></c></row>")?)?[0].rows == [["2"]]
+    assert one("ok", .Date("2026-07-01T09:00")) && one("ok", .Date("2026-07-01T09:00:00Z")) && one("日本", .Text("\u{1}ok"))
+    for (name, c) in [("", Cell.Empty), ("a/b", .Empty), ("'a", .Empty), ("a".repeat(32), .Empty), ("a", .Date("1900-01-01")), ("a", .Date("soon")), ("a", .Number(1.0 / 0.0)), ("a", .Text("x".repeat(40_000)))] { assert !one(name, c) }
+    assert (try write_xlsx([])).is_err() && (try write_xlsx([Table { name: "A", rows: [] }, Table { name: "a", rows: [] }])).is_err()
+    assert column(0) == "A" && column(25) == "Z" && column(26) == "AA" && column(16_383) == "XFD" && column_of("XFD9") == .Some(16_383)
+}

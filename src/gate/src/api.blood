@@ -1,0 +1,437 @@
+namespace gate
+
+/// What an agent connection may use, within its apps. The owner can use these too.
+@derive(Copy, Eq)
+pub enum AgentRoute {
+    GetWhoami, GetCapabilities, GetSkills, GetSkillsOne, GetTools, GetToolsOne, PostCall,
+    PostExecute, PostWorkflows, GetRunsOne, PostRunsCancel, GetApps, PostApps, GetAppsOne, GetAppsSource,
+    PutAppsSource, GetAppsRevisions, PostAppsDeploy, GetAppsVersions, PostAppsActivate, PostImport,
+    GetCatalog, PostInstall,
+}
+/// What only the owner may use. `owner_answer` takes an `Owner`, so an agent's caller can't reach these.
+@derive(Copy, Eq)
+pub enum OwnerRoute {
+    GetStatus, PostPair, GetRuns, GetRunsSteps, PatchAppsOne, DeleteAppsOne, PostAppsCopy,
+    GetApprovals, GetApprovalsOne, PostApprovalsOne, GetAccounts, PostAccounts, PatchAccountsOne,
+    DeleteAccountsOne, PostAccountsSignin, PostAccountsSigninFinish, PostAccountsOauth, PostOauth, GetAppsLinks, PostAppsLinks,
+    DeleteAppsLinks, GetAppsSchedules, PatchAppsSchedulesOne, PostAppsSchedulesRun, GetAppsWebhooks,
+    PatchAppsWebhooksOne, GetConnections, PostConnections, PutConnectionsOne, PostConnectionsToken, DeleteConnectionsOne,
+}
+pub const AGENT_ROUTES: [(AgentRoute, str, str); 23] = [
+    (.GetWhoami, "GET", "/api/whoami"),
+    (.GetCapabilities, "GET", "/api/capabilities"),
+    (.GetSkills, "GET", "/api/skills"),
+    (.GetSkillsOne, "GET", "/api/skills/:app/:name"),
+    (.GetTools, "GET", "/api/tools"),
+    (.GetToolsOne, "GET", "/api/tools/:path"),
+    (.PostCall, "POST", "/api/call"),
+    (.PostExecute, "POST", "/api/execute"),
+    (.PostWorkflows, "POST", "/api/workflows"),
+    (.GetRunsOne, "GET", "/api/runs/:id"),
+    (.PostRunsCancel, "POST", "/api/runs/:id/cancel"),
+    (.GetApps, "GET", "/api/apps"),
+    (.PostApps, "POST", "/api/apps"),
+    (.GetAppsOne, "GET", "/api/apps/:slug"),
+    (.GetAppsSource, "GET", "/api/apps/:slug/source"),
+    (.PutAppsSource, "PUT", "/api/apps/:slug/source"),
+    (.GetAppsRevisions, "GET", "/api/apps/:slug/revisions"),
+    (.PostAppsDeploy, "POST", "/api/apps/:slug/deploy"),
+    (.GetAppsVersions, "GET", "/api/apps/:slug/versions"),
+    (.PostAppsActivate, "POST", "/api/apps/:slug/activate"),
+    (.PostImport, "POST", "/api/import"),
+    (.GetCatalog, "GET", "/api/catalog"),
+    (.PostInstall, "POST", "/api/install"),
+]
+pub const OWNER_ROUTES: [(OwnerRoute, str, str); 31] = [
+    (.GetStatus, "GET", "/api/status"),
+    (.PostPair, "POST", "/api/pair"),
+    (.GetRuns, "GET", "/api/runs"),
+    (.GetRunsSteps, "GET", "/api/runs/:id/steps"),
+    (.PatchAppsOne, "PATCH", "/api/apps/:slug"),
+    (.DeleteAppsOne, "DELETE", "/api/apps/:slug"),
+    (.PostAppsCopy, "POST", "/api/apps/:slug/copy"),
+    (.GetApprovals, "GET", "/api/approvals"),
+    (.GetApprovalsOne, "GET", "/api/approvals/:id"),
+    (.PostApprovalsOne, "POST", "/api/approvals/:id"),
+    (.GetAccounts, "GET", "/api/accounts"),
+    (.PostAccounts, "POST", "/api/accounts"),
+    (.PatchAccountsOne, "PATCH", "/api/accounts/:id"),
+    (.DeleteAccountsOne, "DELETE", "/api/accounts/:id"),
+    (.PostAccountsSignin, "POST", "/api/accounts/:id/signin"),
+    (.PostAccountsSigninFinish, "POST", "/api/accounts/:id/signin/finish"),
+    (.PostAccountsOauth, "POST", "/api/accounts/:id/oauth"),
+    (.PostOauth, "POST", "/api/oauth"),
+    (.GetAppsLinks, "GET", "/api/apps/:slug/links"),
+    (.PostAppsLinks, "POST", "/api/apps/:slug/links"),
+    (.DeleteAppsLinks, "DELETE", "/api/apps/:slug/links"),
+    (.GetAppsSchedules, "GET", "/api/apps/:slug/schedules"),
+    (.PatchAppsSchedulesOne, "PATCH", "/api/apps/:slug/schedules/:name"),
+    (.PostAppsSchedulesRun, "POST", "/api/apps/:slug/schedules/:name/run"),
+    (.GetAppsWebhooks, "GET", "/api/apps/:slug/webhooks"),
+    (.PatchAppsWebhooksOne, "PATCH", "/api/apps/:slug/webhooks/:name"),
+    (.GetConnections, "GET", "/api/connections"),
+    (.PostConnections, "POST", "/api/connections"),
+    (.PutConnectionsOne, "PUT", "/api/connections/:id"),
+    (.PostConnectionsToken, "POST", "/api/connections/:id/token"),
+    (.DeleteConnectionsOne, "DELETE", "/api/connections/:id"),
+]
+
+/// Reading and changing how apps are built, which is a right of its own.
+priv fn is_managing(r: AgentRoute) -> bool {
+    match r {
+        .PostApps | .GetAppsSource | .PutAppsSource | .GetAppsRevisions | .PostAppsDeploy | .GetAppsVersions | .PostAppsActivate | .PostImport | .PostInstall => true
+        .GetWhoami | .GetCapabilities | .GetCatalog | .GetSkills | .GetSkillsOne | .GetTools | .GetToolsOne | .PostCall | .PostExecute | .PostWorkflows => false
+        .GetRunsOne | .PostRunsCancel | .GetApps | .GetAppsOne => false
+    }
+}
+
+/// Proof that the caller is the owner.
+priv struct Owner { priv caller: core.Caller }
+priv fn Owner.check(who: core.Caller) -> Owner fails { core.Fault } {
+    if who.kind != "owner" { fail core.fault("denied", "Only the owner can do this, in the dashboard or with the thews command.") }
+    Owner { caller: who.clone() }
+}
+
+/// The decoded values of the pattern's `:name` parts, or `.None` if the path doesn't match.
+priv fn match_path(pattern: str, path: str) -> Option<Vec<str>> {
+    let want = pattern.split("/")
+    let got = path.split("/")
+    if want.len() != got.len() { return .None }
+    let out: Vec<str> = []
+    for i in 0..want.len() {
+        if want[i].starts_with(":") {
+            let v = unescape(got[i])
+            if v == "" { return .None }
+            out.push(v)
+        } else if want[i] != got[i] { return .None }
+    }
+    .Some(out)
+}
+priv fn unescape(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+/// A query parameter, or empty.
+priv fn param(query: str, name: str) -> str {
+    for pair in query.split("&") {
+        let at = pair.find("=") ?? pair.len()
+        let key = ""
+        std.enc.push_percent_decode_form_lossy(mut key, pair[0..at])
+        if key == name && at < pair.len() {
+            let value = ""
+            std.enc.push_percent_decode_form_lossy(mut value, pair[at + 1..])
+            return value
+        }
+    }
+    ""
+}
+priv fn number(query: str, name: str, fallback: u64) -> u64 fails { core.Fault } {
+    let text = param(query, name)
+    if text == "" { return fallback }
+    std.num.parse_u64(text) ?? fail core.fault("invalid", "$name must be a number.")
+}
+
+priv const MAX_WAIT_MS: u64 = 50000
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NewApp { slug: str, title: str = "", files: Vec<core.SourceFile> = [] }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SaveBody { files: Vec<core.SourceFile>, note: str = "", base: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CallBody { path: str, @std.Json(raw) input: str = "{}", wait_ms: u64 = MAX_WAIT_MS }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ThewsBody { source: str, wait_ms: u64 = MAX_WAIT_MS }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FlowBody { app: str, name: str, @std.Json(raw) input: str = "{}" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AppPatch { title: Option<str> = .None, policy: Option<str> = .None, asks: Option<Vec<str>> = .None }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ImportBody { slug: str, title: str = "", kind: str, url: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InstallBody { entry: str, slug: str = "", title: str = "" }
+/// `link` is where the person signs in first, and then there's no app yet.
+@derive(std.Json)
+priv struct Installed { @std.Json(omit_empty) app: Option<core.App>, @std.Json(omit_empty) link: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VersionBody { version: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SlugBody { slug: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AnswerBody { answer: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AccountBody { app: str, slot: str, method: str, label: str = "", fields: Vec<core.Field> = [] }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LabelBody { label: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OauthBody { app: str, slot: str, method: str, label: str = "", client_id: str, client_secret: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkBody { slot: str, account: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScheduleBody { enabled: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebhookBody { enabled: bool, secret: str = "" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConnectBody {
+    name: str, apps: Vec<str> = [], limits: Vec<core.Limit> = [], manage: bool = false, approvals: str = "", tools: str = "", expires: str = ""
+}
+priv fn access(id: str, b: ConnectBody) -> core.Connection {
+    core.Connection { id: id.clone(), name: b.name.clone(), apps: b.apps.clone(), limits: b.limits.clone(), manage: b.manage, approvals: b.approvals.clone(), tools: b.tools.clone(), expires: b.expires.clone() }
+}
+
+@derive(std.Json)
+priv struct Okay { ok: bool = true }
+@derive(std.Json)
+priv struct UrlReply { url: str }
+/// An empty `revision` builds the working source.
+@derive(std.Json)
+priv struct DeployBody { revision: str = "" }
+@derive(std.Json)
+priv struct CodeReply { code: str, url: str }
+@derive(std.Json)
+priv struct TextReply { text: str }
+
+priv fn done() -> str { std.json.encode(Okay {}) }
+
+priv fn api(req: core.Req) -> core.Res needs { core.Host, gate.Skills } {
+    let who = caller(req) catch { core.Fault { .. } => return unauthorized() }
+    let elsewhere = false
+    for (route, method, path) in AGENT_ROUTES {
+        if match_path(path, req.path) is .Some(args) {
+            if method == req.method { return respond(try agent_answer(who, route, args, req)) }
+            elsewhere = true
+        }
+    }
+    for (route, method, path) in OWNER_ROUTES {
+        if match_path(path, req.path) is .Some(args) {
+            if method == req.method { return respond(try { owner_answer(Owner.check(who)?, route, args, req)? }) }
+            elsewhere = true
+        }
+    }
+    let res = fail_res(core.fault("not_found", "No such API route."))
+    if elsewhere { res.status = 405 }
+    res
+}
+priv fn respond(r: Result<str, core.Fault>) -> core.Res {
+    match r {
+        .Ok(body) => json_res(200, body)
+        .Err(f) => fail_res(f)
+    }
+}
+
+/// Hides apps outside an agent's scope the same way as apps that don't exist.
+priv fn visible(who: core.Caller, slug: str) fails { core.Fault } {
+    if !who.sees(slug) { fail core.fault("not_found", "No app named ${core.cut(slug, 60)}.") }
+}
+/// Source and versions show, and changes reach, more than a part of an app.
+priv fn whole(who: core.Caller, slug: str) fails { core.Fault } {
+    if !who.has_all(slug) { fail core.fault("denied", "This connection has only some accounts or tools of $slug, so it can't change the app or read its source. The owner can give it all of them in the dashboard, under Connections.") }
+}
+priv fn visible_apps(who: core.Caller) -> Vec<core.App> needs { core.Host } {
+    let out: Vec<core.App> = []
+    for a in core.Host.apps() { if who.sees(a.slug) { out.push(a.clone()) } }
+    out
+}
+/// An app as the caller may know it, without the tools it can't use.
+priv fn for_caller(who: core.Caller, a: core.App) -> core.App {
+    let x = a.clone()
+    if a.manifest is .Some(m) {
+        let kept = m.clone()
+        kept.tools.retain({ t => who.permits(a.slug, t) })
+        x.manifest = .Some(kept)
+    }
+    x
+}
+priv fn may_create(who: core.Caller, slug: str) fails { core.Fault } {
+    if !core.slug_ok(slug) {
+        fail core.fault("invalid", "A slug is up to 48 lowercase letters, digits, - or _, starting with a letter.")
+    }
+    if !who.sees(slug) || slug == core.BUILT_IN { fail core.fault("denied", "This connection can't create an app named $slug.") }
+}
+/// Without a title, the host takes the one that the document gives, or the address.
+priv fn import_app(who: core.Caller, b: ImportBody) -> core.App needs { core.Host } fails { core.Fault } {
+    may_create(who, b.slug)?
+    core.Host.import_app(who, b.slug, b.title, b.kind, b.url)?
+}
+priv fn create(who: core.Caller, b: NewApp) -> core.App needs { core.Host } fails { core.Fault } {
+    may_create(who, b.slug)?
+    check_files(b.files)?
+    if b.files.is_empty() { fail core.fault("invalid", "Give the app's files, with app.blood among them.") }
+    core.Host.create_app(who, b.slug, if b.title == "" { b.slug.clone() } else { b.title.clone() }, b.files)?
+}
+/// Without the path of the compiled module, which is the server's own business.
+priv fn deploy(who: core.Caller, slug: str, revision: str) -> core.Built needs { core.Host } fails { core.Fault } {
+    let b = core.Host.deploy(who, slug, revision)?
+    b.module = ""
+    b
+}
+priv fn wait_of(ms: u64) -> u64 { if ms > MAX_WAIT_MS { MAX_WAIT_MS } else { ms } }
+
+priv fn agent_answer(who: core.Caller, route: AgentRoute, args: Vec<str>, req: core.Req) -> str needs { core.Host, gate.Skills } fails { core.Fault } {
+    let id = args.get_cloned(0) ?? ""
+    let second = args.get_cloned(1) ?? ""
+    if is_managing(route) && !who.manages() { fail core.fault("denied", "This connection can use apps, but not build or manage them.") }
+    if req.path.starts_with("/api/apps/") {
+        visible(who, id)?
+        if is_managing(route) { whole(who, id)? }
+    }
+    match route {
+        .GetWhoami => std.json.encode(who)
+        .GetCapabilities => std.json.encode(core.Host.status().capabilities)
+        .GetSkills => std.json.encode(all_skills(who))
+        .GetSkillsOne => std.json.encode(TextReply { text: read_skill(who, id, second, param(req.query, "file"))? })
+        .GetTools => std.json.encode(core.Host.search(who, param(req.query, "q"), number(req.query, "limit", 50)?))
+        .GetToolsOne => std.json.encode(core.Host.describe(who, id)?)
+        .PostCall => {
+            let b = decode<CallBody>(req.body)?
+            std.json.encode(core.Host.call(who, b.path, b.input, wait_of(b.wait_ms))?)
+        }
+        .PostExecute => {
+            let b = decode<ThewsBody>(req.body)?
+            std.json.encode(core.Host.execute(who, b.source, wait_of(b.wait_ms))?)
+        }
+        .PostWorkflows => {
+            let b = decode<FlowBody>(req.body)?
+            visible(who, b.app)?
+            std.json.encode(core.Host.start_workflow(who, b.app, b.name, b.input)?)
+        }
+        .GetRunsOne => std.json.encode(core.Host.wait(who, id, wait_of(number(req.query, "wait_ms", 0)?))?)
+        .PostRunsCancel => {
+            core.Host.cancel(who, id)?
+            done()
+        }
+        .GetApps => std.json.encode([for_caller(who, a) for a in visible_apps(who)])
+        .PostApps => std.json.encode(create(who, decode<NewApp>(req.body)?)?)
+        .GetAppsOne => std.json.encode(for_caller(who, core.Host.app(id)?))
+        .GetAppsSource => std.json.encode(core.Host.source(id, param(req.query, "revision"))?)
+        .PutAppsSource => {
+            let b = decode<SaveBody>(req.body)?
+            check_files(b.files)?
+            std.json.encode(core.Host.save_source(who, id, b.files, b.note, b.base)?)
+        }
+        .GetAppsRevisions => std.json.encode(core.Host.revisions(id)?)
+        .PostAppsDeploy => std.json.encode(deploy(who, id, if req.body.trim() == "" { "" } else { decode<DeployBody>(req.body)?.revision })?)
+        .GetAppsVersions => std.json.encode(core.Host.versions(id)?)
+        .PostAppsActivate => {
+            core.Host.activate(who, id, decode<VersionBody>(req.body)?.version)?
+            std.json.encode(Okay {})
+        }
+        .PostImport => std.json.encode(import_app(who, decode<ImportBody>(req.body)?)?)
+        .GetCatalog => {
+            let all = core.Host.catalog()
+            if all.problem != "" { fail core.fault("unsupported", all.problem) }
+            let found = core.find_entries(all.entries, param(req.query, "q"))
+            std.json.encode([found[i].clone() for i in 0..std.num.min(100, found.len())])
+        }
+        .PostInstall => {
+            let b = decode<InstallBody>(req.body)?
+            let all = core.Host.catalog().entries
+            may_create(who, if b.slug != "" { b.slug.clone() } else if all.find_index({ e => e.id == b.entry }) is .Some(i) { all[i].slug.clone() } else { fail core.fault("not_found", "The catalog has no such app.") })?
+            let got = core.Host.add_from_catalog(who, b.entry, b.slug, b.title)?
+            std.json.encode(Installed { app: got.app.clone(), link: got.link.clone() })
+        }
+    }
+}
+
+priv fn owner_answer(by: Owner, route: OwnerRoute, args: Vec<str>, req: core.Req) -> str needs { core.Host } fails { core.Fault } {
+    let id = args.get_cloned(0) ?? ""
+    let second = args.get_cloned(1) ?? ""
+    match route {
+        .GetStatus => std.json.encode(core.Host.status())
+        .PostPair => {
+            let code = core.Host.new_pair_code()
+            std.json.encode(CodeReply { code: code, url: "${core.Host.status().address}/pair?code=$code" })
+        }
+        .GetRuns => std.json.encode(core.Host.runs(core.RunFilter {
+            app: param(req.query, "app"), status: param(req.query, "status"), via: param(req.query, "via"), q: param(req.query, "q")
+            effect: param(req.query, "effect"), hours: number(req.query, "hours", 0)?, limit: number(req.query, "limit", 50)?
+        }))
+        .GetRunsSteps => std.json.encode(core.Host.run_steps(id)?)
+        .PatchAppsOne => {
+            let b = decode<AppPatch>(req.body)?
+            let now = core.Host.app(id)?
+            if b.asks is .Some(tools) { let _ = core.Host.ask_before(id, tools)? }
+            std.json.encode(core.Host.update_app(id, b.title ?? now.title, b.policy ?? now.policy)?)
+        }
+        .DeleteAppsOne => {
+            core.Host.delete_app(id)?
+            done()
+        }
+        .PostAppsCopy => std.json.encode(core.Host.copy_app(id, decode<SlugBody>(req.body)?.slug)?)
+        .GetApprovals => std.json.encode(core.Host.approvals(param(req.query, "status")))
+        .GetApprovalsOne => std.json.encode(core.Host.approval(id)?)
+        .PostApprovalsOne => std.json.encode(core.Host.answer(by.caller, id, decode<AnswerBody>(req.body)?.answer)?)
+        .GetAccounts => std.json.encode(core.Host.accounts())
+        .PostAccounts => {
+            let b = decode<AccountBody>(req.body)?
+            std.json.encode(core.Host.add_account(b.app, b.slot, b.method, b.label, b.fields)?)
+        }
+        .PatchAccountsOne => {
+            core.Host.rename_account(id, decode<LabelBody>(req.body)?.label)?
+            done()
+        }
+        .DeleteAccountsOne => {
+            core.Host.delete_account(id)?
+            done()
+        }
+        .PostAccountsSignin => {
+            core.Host.signin_start(id)?
+            done()
+        }
+        .PostAccountsSigninFinish => std.json.encode(core.Host.signin_finish(id)?)
+        .PostAccountsOauth => std.json.encode(UrlReply { url: core.Host.oauth_again(id)? })
+        .PostOauth => {
+            let b = decode<OauthBody>(req.body)?
+            std.json.encode(UrlReply { url: core.Host.oauth_start(b.app, b.slot, b.method, b.label, b.client_id, b.client_secret)? })
+        }
+        .GetAppsLinks => std.json.encode(core.Host.links(id)?)
+        .PostAppsLinks => {
+            let b = decode<LinkBody>(req.body)?
+            core.Host.link(id, b.slot, b.account)?
+            done()
+        }
+        .DeleteAppsLinks => {
+            let b = decode<LinkBody>(req.body)?
+            core.Host.unlink(id, b.slot, b.account)?
+            done()
+        }
+        .GetAppsSchedules => std.json.encode(core.Host.schedules(id)?)
+        .PatchAppsSchedulesOne => {
+            core.Host.set_schedule(id, second, decode<ScheduleBody>(req.body)?.enabled)?
+            done()
+        }
+        .PostAppsSchedulesRun => std.json.encode(core.Host.run_schedule(id, second)?)
+        .GetAppsWebhooks => std.json.encode(core.Host.webhooks(id)?)
+        .PatchAppsWebhooksOne => {
+            let b = decode<WebhookBody>(req.body)?
+            core.Host.set_webhook(id, second, b.enabled, b.secret)?
+            done()
+        }
+        .GetConnections => std.json.encode(core.Host.connections())
+        .PostConnections => std.json.encode(core.Host.add_connection(access("", decode<ConnectBody>(req.body)?))?)
+        .PutConnectionsOne => std.json.encode(core.Host.update_connection(access(id, decode<ConnectBody>(req.body)?))?)
+        .PostConnectionsToken => std.json.encode(core.Host.renew_connection(id)?)
+        .DeleteConnectionsOne => {
+            core.Host.delete_connection(id)?
+            done()
+        }
+    }
+}

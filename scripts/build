@@ -1,0 +1,19 @@
+#!/bin/sh
+# Builds bin/thews, the linker for apps, and on Linux bin/thews-confine for the build sandbox. usage: scripts/build [--dev]
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+mode=--release
+case "${1:-}" in "") ;; --dev) mode=--dev;; *) echo "usage: scripts/build [--dev]" >&2; exit 2;; esac
+[ -x "$root/.tools/blood" ] || { echo "The tools are missing. Run scripts/setup first." >&2; exit 1; }
+bin="${THEWS_BIN_DIR:-$root/bin}"
+mkdir -p "$bin" "$root/.tmp"
+# Each result replaces the old one only once it's complete, so a failed build keeps what worked.
+build() {
+  "$root/scripts/b" "$1" build "$2" "$mode" -o "$3.new"
+  mv -f "$3.new" "$3"
+}
+build server server.main "$bin/thews"
+# Blood finds it by this name, beside itself.
+build wasmld wasmld.main "$root/.tools/wasm-ld"
+[ "$(uname -s)" = Darwin ] || build confine confine.main "$bin/thews-confine"
+echo "Built $bin/thews. Start it with: bin/thews serve"

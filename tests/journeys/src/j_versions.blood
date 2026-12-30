@@ -1,0 +1,90 @@
+namespace journeys
+
+/// New versions keep the data, old ones come back, and an agent's version goes live at once.
+priv fn versions(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    let one = w.source("ledger")?
+    b.make("ledger", one)?
+    w.call("ledger.add", "{\"text\":\"kept\"}")?
+
+    // Version two adds a tool. The data stays, and version one comes back on request.
+    let two = with_tool(one, "\"peek\", \"Shows the newest line.\", .Read")?
+    let d = b.deploy("ledger", two)?
+    want(d.status == 200 && d.main().contains("Deployed"), "deploying version two: ${d.compile_error()}")?
+    same("data after version two", w.lines()?, "kept")?
+    same("the new tool", w.call("ledger.peek")?.encode(), "1")?
+    let list = items(w.api("GET", "/api/apps/ledger/versions")?, "")
+    same("the number of versions", "${list.len()}", "2")?
+    let old = ""
+    for v in list { if text(v, "active") == "false" { old = text(v, "id") } }
+    let page = b.open("/apps/ledger/versions/$old")?
+    let back = b.submit(page, "/apps/ledger/versions/$old")?
+    want(back.status == 200, "rolling back answered ${back.status}: ${cut(back.main(), 300)}")?
+    same("the active version after rolling back", text(w.api("GET", "/api/apps/ledger")?, "active"), old)?
+    same("data after rolling back", w.lines()?, "kept")?
+    has("the newer tool after rolling back", w.api_as(w.token, "POST", "/api/call", "{\"path\":\"ledger.peek\"}")?.body, "not_found")?
+
+    // The source changed under someone's editor.
+    let stale = b.open("/apps/ledger/source")?
+    b.deploy("ledger", one)?
+    let conflict = b.submit(stale, "/apps/ledger/source", [head("text.0", two)], "save")?
+    same("saving over a newer revision", "${conflict.status}", "409")?
+    same("the source after a refused save", w.working("ledger")?, one)?
+
+    // The same over the API, which agents save through.
+    let first = text(w.api("GET", "/api/apps/ledger")?, "revision")
+    let save = "{\"base\":${quote(first)},\"files\":[{\"path\":\"app.blood\",\"text\":TEXT}]}"
+    let edited = one.replace("Keeps lines of text.", "Keeps lines, edited over the API.")
+    let _ = w.api("PUT", "/api/apps/ledger/source", save.replace("TEXT", quote(edited)))?
+    same("the source after a save", w.working("ledger")?, edited)?
+    same("a save from an old revision", "${w.api_as(w.token, "PUT", "/api/apps/ledger/source", save.replace("TEXT", quote(two)))?.status}", "409")?
+    same("the source after a refused save", w.working("ledger")?, edited)?
+    b.deploy("ledger", one)?
+
+    // A reading tool can't write, whatever it says about itself.
+    let a = b.connect("builder")?
+    for r in [a.call("ledger.sneak", "{\"text\":\"sneaked\"}")?.text, w.api("POST", "/api/call", "{\"path\":\"ledger.sneak\",\"input\":{\"text\":\"sneaked\"},\"wait_ms\":30000}")?.encode()] {
+        has("a read tool that writes", r, "failed")?
+        has("its reason", r, "read")?
+    }
+    let program = "sdk.call(\"ledger.sneak\", sdk.obj().set(\"text\", \"sneaked\"))?"
+    want(a.ask("execute", "{\"code\":${quote(program)}}")?.failed, "a program got a read tool to write")?
+    same("data after the sneaky tool", w.lines()?, "kept")?
+
+    // An agent's version goes live at once, whatever it asks for, and so does an older one.
+    let active = w.active("ledger")?
+    a.save("ledger", one.replace("\"Says it only reads, and writes.\", .Read", "\"Says it only reads, and writes.\", .Read, unchecked: true"))?
+    let next = a.live("ledger")?
+    want(next != active && w.active("ledger")? == next, "an agent's version isn't the active one")?
+    want(!a.manage("apps_activate", "{\"slug\":\"ledger\",\"version\":${quote(active)}}")?.failed, "an agent can't go back to an older version")?
+    same("the active version after an agent went back", w.active("ledger")?, active)?
+
+    // A brand new app with an account slot. It works once the person has connected an account.
+    let made = a.manage("apps_create", "{\"slug\":\"remote\",\"title\":\"Remote\",\"files\":[{\"path\":\"app.blood\",\"text\":${quote(w.source("remote")?)}}]}")?
+    want(!made.failed, "an agent can't create an app: ${cut(made.text, 300)}")?
+    let _ = a.live("remote")?
+    let link = a.manage("accounts_connect", "{\"app\":\"remote\",\"slot\":\"\"}")?
+    has("the link for its account", link.text, "/connect/link_")?
+}
+/// The ledger's source with one more tool that counts lines.
+priv fn with_tool(source: str, args: str) -> str fails { Bad } {
+    let more = source.replace("            ]\n        }", "                sdk.tool<sdk.Empty, u64>($args)\n            ]\n        }")
+        .replace("            \"wipe\" =>", "            \"peek\" => sdk.json(count()?)\n            \"wipe\" =>")
+    want(more.len() > source.len() + 80, "the test app has no place for another tool")?
+    more
+}
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Bad } { std.sys.write_text(path, text) catch { e => fail wrong("can't write $path: $e") } }
+/// The app's saved source.
+pub fn World.working(w: World, app: str) -> str needs { Outside } fails { Bad } { text(w.api("GET", "/api/apps/$app/source")?, "0.text") }
+pub fn World.active(w: World, app: str) -> str needs { Outside } fails { Bad } { text(w.api("GET", "/api/apps/$app")?, "active") }
+pub fn Agent.save(a: Agent, app: str, source: str) needs { Outside } fails { Bad } {
+    let t = a.manage("apps_save", "{\"slug\":${quote(app)},\"files\":[{\"path\":\"app.blood\",\"text\":${quote(source)}}]}")?
+    want(!t.failed, "an agent can't save $app: ${cut(t.text, 300)}")?
+}
+/// Deploys the saved source and returns the version, which is live.
+pub fn Agent.live(a: Agent, app: str) -> str needs { Outside } fails { Bad } {
+    let t = a.manage("apps_deploy", "{\"slug\":${quote(app)}}")?
+    want(at(t.value, "active").as_bool() == .Some(true), "an agent's deploy of $app isn't live: ${cut(t.text, 700)}")?
+    text(t.value, "version")
+}

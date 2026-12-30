@@ -1,0 +1,92 @@
+namespace dash
+
+priv fn webhook_boxes(c: Ctx, v: AppView) -> html.Html needs { core.Host } fails { core.Fault } {
+    let out = html""
+    for w in core.Host.webhooks(v.app.slug)? {
+        let title = titled(w.title, w.name)
+        let to = "${v.base}/webhooks/${enc(w.name)}"
+        let last = if w.last.is_empty() { html"<span>Nothing has arrived yet</span>" } else { html"<a class='u' href='/activity/${enc(w.last)}'>Last delivery</a>" }
+        let body = if w.account.is_empty() { html"<p class='meta'><span>${check_words(w)}</span>$last</p><pre class='code copy gapup' tabindex='0'>${w.url}</pre>" } else { html"<p class='meta'><span>Registers itself for each account</span>$last</p>${hook_accounts(c, v, w)}" }
+        out.add(html"<section class='box p'><div class='row sp'><div class='row'><h2>$title</h2>${hook_state(w)}</div>${button(to, "Set up", "o s")}</div>$body</section>")
+    }
+    out
+}
+priv fn hook_state(w: core.Webhook) -> html.Html { if w.enabled { html"<span class='pill ok'>Enabled</span>" } else { html"<span class='pill'>Off</span>" } }
+priv fn check_words(w: core.Webhook) -> str { if w.verify == "none" { "Doesn't check who sends" } else if w.has_secret { "Checks signatures" } else { "Needs its secret" } }
+/// Another service can't reach an address that only this computer has.
+priv fn reach_note() -> html.Html needs { core.Host } {
+    let address = core.Host.status().address
+    if !address.contains("://127.0.0.1") && !address.contains("://localhost") { return html"" }
+    notice(.Warn, "Only this computer can reach these addresses", html"For services on the internet, run Thews at a public address and set <code>THEWS_URL</code>. The hosting guide says how.")
+}
+priv fn hook_accounts(c: Ctx, v: AppView, w: core.Webhook) -> html.Html {
+    if w.links.is_empty() { return html"<p class='muted small gapup'>${if w.enabled { "No account is registered. Link one under Accounts, and it registers itself within a minute." } else { "Turned off. No account is registered." }} <a class='u' href='${v.base}/accounts'>Accounts</a></p>" }
+    let rows = html""
+    for l in w.links {
+        let (tone, words): (Tone, str) = match l.state {
+            "active" => (.Good, "Registered"), "registering" => (.Plain, "Registering…"), "removing" => (.Plain, "Removing…"), "left" => (.Bad, "Couldn't be removed"), _ => (.Bad, "Failed")
+        }
+        let why = if l.error.is_empty() { html"" } else { html"<p class='bad small wrap'>${l.error}</p>" }
+        let again = if l.state != "failed" && l.state != "left" { html"" } else {
+            form(c, "${v.base}/webhooks/${enc(w.name)}", "row", html"${hidden("account", l.account)}<button class='btn o s' name='action' value='retry'>Try again<span class='sr'> for ${l.label}</span></button>")
+        }
+        let run = if l.run.is_empty() { html"" } else { html"<a class='u small' href='/activity/${enc(l.run)}'>See the run</a>" }
+        rows.add(html"<li><div><strong class='name'>${l.label}</strong> ${pill(tone, words)}$why$run</div>$again</li>")
+    }
+    html"<ul class='box list tight gapup'>$rows</ul>"
+}
+
+priv fn find_hook(v: AppView, name: str) -> core.Webhook needs { core.Host } fails { core.Fault } {
+    for w in core.Host.webhooks(v.app.slug)? { if w.name == name { return w.clone() } }
+    fail core.fault("not_found", "This app has no webhook with that name.")
+}
+/// The way through setting one up by hand, step by step. `shown` is a secret that the person asked to see.
+priv fn hook_page(c: Ctx, v: AppView, name: str, shown: str, problem: html.Html, status: u16) -> core.Res needs { core.Host } fails { core.Fault } {
+    let w = find_hook(v, name)?
+    let to = "${v.base}/webhooks/${enc(name)}"
+    let title = titled(w.title, w.name)
+    let guide = if w.guide.is_empty() { html"" } else { html"<section class='box p'>${markdown(w.guide)}</section>" }
+    let switch = form(c, to, "row", if w.enabled { html"<button class='btn o s' name='action' value='off'>Turn off</button>" } else { html"<button class='btn' name='action' value='on'>Turn on</button>" })
+    let steps = html""
+    if !w.account.is_empty() {
+        steps.add(step("Link an account", html"<p class='hint'>When you link an account to this app, the app tells the service where to send. Unlinking takes that back.</p>${hook_accounts(c, v, w)}"))
+    } else {
+        steps.add(step("Copy the address to the service", html"<p class='hint'>Look for webhooks in its settings. Treat the address like a password.</p><pre class='code copy' tabindex='0'>${w.url}</pre>"))
+        if w.verify != "none" { steps.add(step(if w.made { "Copy the secret to the service" } else { "Copy the service's secret here" }, secret_step(c, v, w, to, shown))) }
+    }
+    steps.add(step(if w.enabled { "It's on" } else { "Turn it on" }, html"<div class='row'>${hook_state(w)}$switch</div>${if w.verify == "none" { html"<p class='hint gapup'>This webhook doesn't check signatures. Anyone who learns the address can send to it.</p>" } else { html"" }}"))
+    let seen = if w.last.is_empty() { html"<p class='hint'>Send a test from the service. When it arrives, you'll see it here.</p>" } else {
+        let r = core.Host.run(w.last) catch { core.Fault { .. } => core.Run { id: w.last.clone(), kind: "webhook", status: "done" } }
+        html"<a class='row' href='/activity/${enc(r.id)}'>${state_pill(state_of(r))}<span class='small muted'>${when(c.now, r.created)}</span></a>"
+    }
+    steps.add(step("See the last delivery", seen))
+    show_app(c, v, .Automation, title, html"<div class='body t'>${back("${v.base}/automation", "Automation")}${heading(title, "How the service reaches this app.", html"")}$problem${reach_note()}$guide<ol class='steps'>$steps</ol></div>", status)
+}
+priv fn step(title: str, body: html.Html) -> html.Html { html"<li><h2>$title</h2>$body</li>" }
+priv fn secret_step(c: Ctx, v: AppView, w: core.Webhook, to: str, shown: str) -> html.Html {
+    if !shown.is_empty() { return html"<pre class='code copy' tabindex='0'>$shown</pre><p class='hint'>The service signs with this, so that nobody else can send in its name.</p>" }
+    if !w.secret.is_empty() && !w.made { return html"<p class='hint'>It signs with the app's setting <a class='u' href='${v.base}/settings'>${w.secret}</a>${if w.has_secret { ", which is set." } else { ", which isn't set yet." }}</p>" }
+    if w.made { return html"<p class='hint'>Thews made one for this webhook.</p>${form(c, to, "row", html"<button class='btn o s' name='action' value='show'>Show the secret</button>")}" }
+    form(c, to, "f", html"${input(Input { kind: "password", name: "secret", label: "Signing secret", hint: if w.has_secret { "One is saved. Enter another to replace it." } else { "Deliveries are refused until it's saved." } })}<div class='row'><button class='btn o s' name='action' value='secret'>Save secret</button></div>")
+}
+priv fn hook_post(c: Ctx, v: AppView, name: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    if val(c.form, "action") is "watch" | "unwatch" {
+        core.Host.set_watch(v.app.slug, name, val(c.form, "account"), val(c.form, "action") == "watch")?
+        return go("${v.base}/automation?done=saved")
+    }
+    let w = find_hook(v, name)?
+    try {
+        match val(c.form, "action") {
+            "on" => core.Host.set_webhook(v.app.slug, name, true, "")?
+            "off" => core.Host.set_webhook(v.app.slug, name, false, "")?
+            "secret" => {
+                if val(c.form, "secret").trim().is_empty() { fail core.fault("invalid", "Enter the signing secret.") }
+                core.Host.set_webhook(v.app.slug, name, w.enabled, val(c.form, "secret").trim())?
+            }
+            "show" => return hook_page(c, v, name, core.Host.webhook_secret(v.app.slug, name)?, html"", 200)?
+            "retry" => core.Host.retry_webhook(v.app.slug, name, val(c.form, "account"))?
+            _ => fail core.fault("invalid", "Choose what to do with this webhook.")
+        }
+        go("${v.base}/webhooks/${enc(name)}?done=saved")
+    } catch { core.Fault { code, message } => hook_page(c, v, name, "", fault_notice(core.fault(code, message)), problem(code).status)? }
+}

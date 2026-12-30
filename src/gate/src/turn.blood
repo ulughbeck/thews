@@ -1,0 +1,226 @@
+/// The runs behind one tool call: waiting for them, asking the person through their client, and stopping them when the call is
+/// cancelled.
+namespace gate
+
+/// The MCP request that a tool answers.
+priv struct Turn {
+    who: core.Caller
+    /// Names the request among the ones under way, for cancelling it. Empty for one that can't be.
+    key: str = "", modern: bool = false
+    /// The prompts that the client can show: a form, or a page to open.
+    form: bool = false, url: bool = false
+    /// Whether it shows apps' pages.
+    pages: bool = false
+    /// What a client of the current revision sends back after `input_required`.
+    answers: str = "", state: str = ""
+}
+priv struct Slot { path: str, run: Option<core.Run> = .None, fault: Option<core.Fault> = .None }
+/// `tried` has the requests that the client was already asked about. `until` is when to stop waiting, or 0 for the usual time.
+priv struct Job { slots: Vec<Slot>, many: bool = false, offset: u64 = 0, tried: Vec<str> = [], until: u64 = 0 }
+
+/// How long a client gets to answer a prompt. After that the request stays open in the dashboard.
+priv const PROMPT_MS: u64 = 900000
+priv const BEAT_MS: u64 = 15000
+
+priv fn going(s: Slot) -> bool { if s.run is .Some(r) { active(r.status) } else { false } }
+priv fn active(status: str) -> bool { status == "queued" || status == "running" }
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn wants_prompts(t: Turn) -> bool { t.who.approvals == "native" && (t.form || t.url) }
+
+/// Whether the client gave the call up. Only the current revision takes a closed connection for that.
+priv fn cancelled(t: Turn) -> bool needs { gate.Wire, gate.Marks } { (t.key != "" && gate.Marks.up(t.key)) || (t.modern && gate.Wire.gone()) }
+priv fn refresh(t: Turn, mut s: Slot, wait_ms: u64) needs { core.Host } {
+    let .Some(r) = s.run.clone() else { return }
+    match try core.Host.wait(t.who, r.id, wait_ms) {
+        .Ok(got) => { s.run = .Some(got) }
+        .Err(f) => {
+            s.run = .None
+            s.fault = .Some(f)
+        }
+    }
+}
+/// Stops what is still going. A request that waits for the person ends with it.
+priv fn stop_all(t: Turn, mut slots: Vec<Slot>) needs { core.Host } {
+    for s in mut slots {
+        let .Some(r) = s.run.clone() else { continue }
+        let _ = try core.Host.cancel(t.who, r.id)
+        refresh(t, mut s, 0)
+    }
+}
+/// Waits in short slices, so that a pause, a cancelled call and a stopping server show up quickly.
+priv fn settle(t: Turn, mut slots: Vec<Slot>, until: u64) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    loop {
+        let busy: u64 = 0
+        for s in slots { if going(s) { busy += 1 } }
+        if cancelled(t) { return stop_all(t, mut slots) }
+        if busy == 0 || now_ms() >= until || std.tasks.scope_cancelled() { return }
+        let began = now_ms()
+        for s in mut slots { if going(s) { refresh(t, mut s, if busy == 1 { 300 } else { 100 }) } }
+        if now_ms() - began < 20 { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+/// Everything after the runs have started. The answer has their results, or what the person is asked.
+priv fn conclude(t: Turn, move j: Job) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    settle(t, mut j.slots, if j.until > 0 { j.until } else { now_ms() + MAX_WAIT_MS })
+    if wants_prompts(t) {
+        if t.modern {
+            let asks = questions(t, mut j)
+            if asks != "" { return Reply { content: [], asks } }
+        } else { prompt(t, mut j) }
+    }
+    render(t, j)
+}
+
+// ---- Prompts ----
+
+/// The next request that the client can show, with whether it's a form.
+priv fn next_request(t: Turn, j: Job) -> Option<(u64, core.Approval, bool)> needs { core.Host } {
+    for i in 0..j.slots.len() {
+        let .Some(r) = j.slots[i].run.clone() else { continue }
+        if r.status != "waiting" || j.tried.contains(r.approval) { continue }
+        let a = core.Host.approval(r.approval) catch { core.Fault { .. } => continue }
+        let form = t.form && (a.kind != "input" || flat_form(a.schema))
+        if form || t.url { return .Some((i, a, form)) }
+    }
+    .None
+}
+@derive(std.Json)
+priv struct FormPrompt { mode: str = "form", message: str, @std.Json(raw, rename: "requestedSchema") schema: str }
+@derive(std.Json)
+priv struct UrlPrompt { mode: str = "url", message: str, url: str, @std.Json(rename: "elicitationId") id: str }
+@derive(std.Json)
+priv struct Prompt { jsonrpc: str = "2.0", id: str, method: str = "elicitation/create", @std.Json(raw) params: str }
+@derive(std.Json)
+priv struct Notice { jsonrpc: str = "2.0", method: str, @std.Json(raw) params: str }
+@derive(std.Json)
+priv struct PromptAnswer { action: str = "", @std.Json(raw) content: str = "" }
+
+priv fn prompt_params(a: core.Approval, form: bool) -> str needs { core.Host } {
+    let message = request_text(a, 100000)
+    if form { return std.json.encode(FormPrompt { message, schema: if a.kind == "input" { a.schema.clone() } else { "{\"type\":\"object\",\"properties\":{}}" } }) }
+    std.json.encode(UrlPrompt { message: "$message\n\nThe answer is given in Thews' dashboard.", url: link_to(a), id: a.id.clone() })
+}
+/// What is asked, with a call's arguments. Long ones are shortened, and the text says so.
+priv fn request_text(a: core.Approval, room: u64) -> str {
+    if a.kind == "input" { return "${if a.title == "" { "${a.app} has a question" } else { a.title }}${if a.detail == "" { "" } else { "\n\n${core.cut(a.detail, room)}" }}" }
+    let shown = std.json.format_pretty(a.detail) ?? a.detail.clone()
+    let what = if a.title == "" { "${a.app}.${a.tool}" } else { a.title.clone() }
+    if shown == "" || shown == "{}" { return "Approve $what?" }
+    if shown.len() <= room { "Approve $what?\n\nArguments:\n$shown" } else { "Approve $what?\n\nArguments, shortened for review. Approving runs the call with the complete arguments:\n${core.cut(shown, room)}\n… (the rest is not shown)" }
+}
+priv fn link_to(a: core.Approval) -> str needs { core.Host } { "${core.Host.status().address}/approvals/${a.id}" }
+
+/// Asks over the open response, one request at a time, and waits for the answers. They come in as requests of their own, which
+/// `take_answer` passes to the host.
+priv fn prompt(t: Turn, mut j: Job) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    while next_request(t, j) is .Some((i, a, form)) {
+        j.tried.push(a.id.clone())
+        let id = "${if form { "ask" } else { "open" }}-${a.id}"
+        if !gate.Wire.event(std.json.encode(Prompt { id, params: prompt_params(a, form) })) { return }
+        await_answer(t, mut j.slots[i], a.id)
+        gate.Marks.lower("prompt|${a.id}")
+        if !form { let _ = gate.Wire.event(std.json.encode(Notice { method: "notifications/elicitation/complete", params: "{\"elicitationId\":${core.quote(a.id)}}" })) }
+        settle(t, mut j.slots, now_ms() + MAX_WAIT_MS)
+    }
+}
+/// Until the run goes on, the client says it can't ask, or the time is over.
+priv fn await_answer(t: Turn, mut s: Slot, request: str) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    let until = now_ms() + PROMPT_MS
+    let beat = now_ms() + BEAT_MS
+    loop {
+        refresh(t, mut s, 300)
+        let .Some(r) = s.run.clone() else { return }
+        if r.status != "waiting" || r.approval != request || gate.Marks.up("prompt|$request") || cancelled(t) || gate.Wire.gone() || now_ms() >= until { return }
+        if now_ms() >= beat {
+            if !gate.Wire.beat() { return }
+            beat = now_ms() + BEAT_MS
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+/// The client's answer to a prompt, sent as a JSON-RPC response with the ID that the prompt had.
+priv fn take_answer(who: core.Caller, id: str, result: str) needs { core.Host, gate.Marks } {
+    let form = id.starts_with("ask-")
+    if who.approvals != "native" || !(form || id.starts_with("open-")) { return }
+    let request = id[(id.find("-") ?? 0) + 1..].clone()
+    let a = std.json.decode<PromptAnswer>(if result == "" { "{}" } else { result.clone() }) ?? PromptAnswer {}
+    // Opening the page isn't an answer yet.
+    if !form && a.action == "accept" { return }
+    if !form || !apply_answer(who, request, a) { gate.Marks.raise("prompt|$request") }
+}
+/// Whether the host took it. Dismissing a prompt counts as a no.
+priv fn apply_answer(who: core.Caller, request: str, a: PromptAnswer) -> bool needs { core.Host } {
+    let asked = core.Host.approval(request) catch { core.Fault { .. } => return false }
+    let text = match a.action {
+        "accept" => if asked.kind == "input" { if a.content == "" { "{}" } else { a.content.clone() } } else { "approve" }
+        "decline" | "cancel" => "deny"
+        _ => return false
+    }
+    (try core.Host.answer(who, request, text)) is .Ok(_)
+}
+
+/// Whether a client can show a schema as a form: an object with plain fields, choices and lists of choices.
+priv fn flat_form(schema: str) -> bool {
+    let v = std.json.Value.parse(schema) catch { std.json.Bad { .. } => return false }
+    if text_member(v, "type") != "object" { return false }
+    let .Some(p) = v.get_view("properties") else { return true }
+    let .Object { keys, values } = p else { return false }
+    for i in 0..values.len() {
+        let f = values.get(i)
+        let plain = ["string", "number", "integer", "boolean"].to_vec().contains(text_member(f, "type"))
+        let choices = text_member(f, "type") == "array" && f.get_view("items") is .Some(x) && (x.get_view("enum").is_some() || x.get_view("anyOf").is_some())
+        if !plain && !choices { return false }
+    }
+    true
+}
+priv fn text_member(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+// ---- The current revision: the client asks again with the answers ----
+
+@derive(std.Json)
+priv struct HeldSlot { path: str = "", run: str = "", fault: Option<core.Fault> = .None }
+/// What `requestState` holds. The client can change it, but a run only ever answers its own connection.
+@derive(std.Json)
+priv struct Held { slots: Vec<HeldSlot>, many: bool = false, offset: u64 = 0, tried: Vec<str> = [] }
+@derive(std.Json)
+priv struct InputRequest { method: str = "elicitation/create", @std.Json(raw) params: str }
+
+/// The fields of an `input_required` result, or empty when there's nothing left to ask.
+priv fn questions(t: Turn, mut j: Job) -> str needs { core.Host } {
+    let asks: Vec<str> = []
+    while next_request(t, j) is .Some((_, a, form)) {
+        j.tried.push(a.id.clone())
+        asks.push("${core.quote(a.id)}:${std.json.encode(InputRequest { params: prompt_params(a, form) })}")
+    }
+    if asks.is_empty() { return "" }
+    let held = Held { slots: [HeldSlot { path: s.path.clone(), run: if s.run is .Some(r) { r.id.clone() } else { "" }, fault: s.fault.clone() } for s in j.slots], many: j.many, offset: j.offset, tried: j.tried.clone() }
+    "\"inputRequests\":{${std.text.join(asks, ",")}},\"requestState\":${core.quote(std.enc.base64_str(std.json.encode(held), .UrlNoPad))}"
+}
+/// Goes on with the runs that a client was asked about. `.None` when this is a call of its own.
+priv fn resumed(t: Turn) -> Option<Job> needs { core.Host } fails { core.Fault } {
+    if t.state == "" { return .None }
+    let bad = core.fault("invalid", "requestState isn't one that this server gave out.")
+    let raw = std.enc.base64_decode_vec(t.state, .UrlNoPad) catch { std.Malformed { .. } => fail bad }
+    let held = std.json.decode<Held>(std.text.from_utf8_lossy(raw)) catch { std.json.Bad { .. } => fail bad }
+    if held.slots.len() > 20 { fail bad }
+    for id in held.tried {
+        let given = raw_field(t.answers, id)
+        if given == "" { continue }
+        let a = std.json.decode<PromptAnswer>(given) ?? PromptAnswer {}
+        // A page that was opened is answered there.
+        let asked = core.Host.approval(id) catch { core.Fault { .. } => continue }
+        if a.action == "accept" && asked.kind == "input" && !flat_form(asked.schema) { continue }
+        let _ = apply_answer(t.who, id, a)
+    }
+    let j = Job { slots: [], many: held.many, offset: held.offset, tried: held.tried.clone() }
+    for h in held.slots {
+        let s = Slot { path: h.path.clone(), fault: h.fault.clone() }
+        if h.run != "" {
+            s.run = .Some(core.Run { id: h.run.clone(), kind: "tool" })
+            refresh(t, mut s, 0)
+        }
+        j.slots.push(s)
+    }
+    .Some(j)
+}

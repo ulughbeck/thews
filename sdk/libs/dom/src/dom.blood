@@ -1,0 +1,436 @@
+/// Reads HTML into a tree, as a browser would, and finds things in it. `select.blood` has the part that apps use.
+namespace dom
+
+pub struct Attr { name: str, value: str }
+
+/// Text when `tag` is empty. Nodes are in document order, so a subtree is `[i, end)`.
+pub struct Node {
+    tag: str = "", text: str = "", attrs: Vec<Attr> = [], parent: u64 = 0, end: u64 = 0
+    /// Position among the parent's elements, from 1.
+    nth: u64 = 0
+    /// The form this belongs to, which misnested markup can put outside its parents. `NONE` without one.
+    owner: u64 = NONE
+}
+
+/// Node 0 is always `html`. `truncated` means the input went over a limit and the rest was dropped.
+pub struct Doc { nodes: Vec<Node> = [], truncated: bool = false }
+
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const MAX_HTML: u64 = 4194304
+const MAX_NODES: u64 = 100000
+const MAX_DEPTH: u64 = 256
+const MAX_ATTRS: u64 = 64
+const MAX_NAME: u64 = 64
+
+priv struct Open { node: u64, tag: str, kids: u64 = 0 }
+priv struct Build {
+    nodes: Vec<Node> = [], open: Vec<Open> = [], form: u64 = NONE, head: bool = false, body: bool = false
+    /// Start tags left off the stack because of the depth limit.
+    deep: u64 = 0
+    templates: u64 = 0
+}
+
+/// Never fails: anything a browser would accept gives a tree, and work is linear in the input.
+pub fn parse(input: str) -> Doc {
+    let n = if input.len() > MAX_HTML { input.floor_char_boundary(MAX_HTML) } else { input.len() }
+    let b = Build {}
+    b.nodes.push(Node { tag: "html" })
+    b.open.push(Open { node: 0, tag: "html" })
+    let at: u64 = 0
+    while at < n && b.nodes.len() < MAX_NODES {
+        if input.byte(at) != '<' {
+            let end = std.text.find_byte_in(input, at, n, '<')
+            text(mut b, decode(input[at..end].clone(), .Data))
+            at = end
+            continue
+        }
+        let c: u8 = if at + 1 < n { input.byte(at + 1) } else { 0 }
+        if std.text.is_ascii_alpha(c) {
+            at = start_tag(mut b, input, at + 1, n)
+        } else if c == '/' {
+            let d: u8 = if at + 2 < n { input.byte(at + 2) } else { 0 }
+            if std.text.is_ascii_alpha(d) {
+                let e = name_end(input, at + 2, n)
+                close(mut b, std.text.ascii_lower_str(input[at + 2..e].clone()))
+                at = attributes(input, e, n).1
+            } else {
+                at = skip_past(input, at + 2, n)
+            }
+        } else if c == '!' {
+            at = if std.text.matches_at(input, at, "<!--") { comment(input, at + 4, n) } else { skip_past(input, at + 2, n) }
+        } else if c == '?' {
+            at = skip_past(input, at + 2, n)
+        } else {
+            text(mut b, "<")
+            at += 1
+        }
+    }
+    let i = b.nodes.len()
+    while i > 0 {
+        i -= 1
+        let end = std.num.max(b.nodes[i].end, i + 1)
+        b.nodes[i].end = end
+        let p = b.nodes[i].parent
+        if end > b.nodes[p].end { b.nodes[p].end = end }
+    }
+    Doc { nodes: b.nodes, truncated: n < input.len() || at < n }
+}
+
+// ---- Tokens ----
+
+/// White space as HTML counts it.
+pub fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+priv fn skip_past(s: str, at: u64, n: u64) -> u64 {
+    if at >= n { return n }
+    std.num.min(std.text.find_byte_in(s, at, n, '>') + 1, n)
+}
+priv fn name_end(s: str, from: u64, n: u64) -> u64 {
+    let i = from
+    while i < n && !blank(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+    i
+}
+/// Returns the position after a comment whose text starts at `from`.
+priv fn comment(s: str, from: u64, n: u64) -> u64 {
+    if from < n && s.byte(from) == '>' { return from + 1 }
+    if from + 1 < n && s.byte(from) == '-' && s.byte(from + 1) == '>' { return from + 2 }
+    let i = from
+    while i + 2 < n {
+        if s.byte(i) == '-' && s.byte(i + 1) == '-' {
+            if s.byte(i + 2) == '>' { return i + 3 }
+            if s.byte(i + 2) == '!' && i + 3 < n && s.byte(i + 3) == '>' { return i + 4 }
+        }
+        i += 1
+    }
+    n
+}
+/// Returns the attributes and the position after `>`. The first of two equal names wins.
+priv fn attributes(s: str, from: u64, n: u64) -> (Vec<Attr>, u64) {
+    let out: Vec<Attr> = []
+    let i = from
+    while i < n {
+        while i < n && (blank(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+        if i >= n { break }
+        if s.byte(i) == '>' { return (out, i + 1) }
+        let start = i
+        i += 1
+        while i < n && !blank(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' && s.byte(i) != '=' { i += 1 }
+        let stop = i
+        while i < n && blank(s.byte(i)) { i += 1 }
+        let from_value: u64 = 0
+        let to_value: u64 = 0
+        if i < n && s.byte(i) == '=' {
+            i += 1
+            while i < n && blank(s.byte(i)) { i += 1 }
+            if i < n && (s.byte(i) == '"' || s.byte(i) == '\'') {
+                from_value = i + 1
+                to_value = std.text.find_byte_in(s, i + 1, n, s.byte(i))
+                i = std.num.min(to_value + 1, n)
+            } else {
+                from_value = i
+                while i < n && !blank(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                to_value = i
+            }
+        }
+        if out.len() < MAX_ATTRS && stop - start <= MAX_NAME {
+            let raw = s[start..stop].clone()
+            let name = std.text.ascii_lower_str(raw)
+            if !out.any({ a => a.name == name }) {
+                out.push(Attr { name, value: decode(s[from_value..to_value].clone(), .Attribute) })
+            }
+        }
+    }
+    (out, n)
+}
+priv fn start_tag(mut b: Build, s: str, from: u64, n: u64) -> u64 {
+    let e = name_end(s, from, n)
+    let tag = if e - from <= MAX_NAME { std.text.ascii_lower_str(s[from..e].clone()) } else { "unknown" }
+    let (attrs, after) = attributes(s, e, n)
+    // A tag cut off by the end of the input is dropped, as in a browser.
+    if after == n && s.byte(n - 1) != '>' { return n }
+    let raw = is_raw(tag)
+    let node = open(mut b, tag, attrs)
+    if tag == "plaintext" {
+        text(mut b, s[after..n].clone())
+        return n
+    }
+    if !raw { return after }
+    let end = raw_end(s, after, n, tag)
+    let from_text = if tag == "textarea" && after < end && s.byte(after) == '\n' { after + 1 } else { after }
+    if node != NONE && from_text < end {
+        let body = s[from_text..end].clone()
+        let decoded = if tag == "textarea" || tag == "title" { decode(body, .Data) } else { body }
+        b.nodes.push(Node { text: decoded, parent: node, owner: b.nodes[node].owner })
+    }
+    if node != NONE { close(mut b, tag) }
+    if end >= n { n } else { attributes(s, end + 2 + tag.len(), n).1 }
+}
+/// Finds `</tag` for an element whose content isn't markup. Without one the element runs to the end.
+priv fn raw_end(s: str, from: u64, n: u64, tag: str) -> u64 {
+    let at = std.text.find_byte_in(s, from, n, '<')
+    while at < n {
+        let e = at + 2 + tag.len()
+        if e < n && s.byte(at + 1) == '/' && fold_at(s, at + 2, tag) {
+            let c = s.byte(e)
+            if blank(c) || c == '/' || c == '>' { return at }
+        }
+        at = std.text.find_byte_in(s, at + 1, n, '<')
+    }
+    n
+}
+priv fn fold_at(s: str, at: u64, lower: str) -> bool {
+    for i in 0..lower.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
+// ---- Tree ----
+
+/// Replaces character references. In an attribute, `&copy=1` and `&copyx` are left alone.
+priv fn decode(s: str, where_: html.DecodeContext) -> str { if s.contains("&") { html.decode_entities_in(s, where_) } else { s.clone() } }
+
+priv fn is_void(t: str) -> bool {
+    match t {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" | "basefont" | "bgsound" | "frame" | "keygen" => true
+        _ => false
+    }
+}
+priv fn is_raw(t: str) -> bool {
+    match t { "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes" => true, _ => false }
+}
+priv fn is_head(t: str) -> bool {
+    match t { "title" | "meta" | "link" | "script" | "style" | "base" | "noscript" | "template" | "basefont" | "bgsound" | "noframes" => true, _ => false }
+}
+pub fn is_table(t: str) -> bool { match t { "table" | "tbody" | "thead" | "tfoot" | "tr" => true, _ => false } }
+pub fn is_heading(t: str) -> bool { match t { "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true, _ => false } }
+priv fn is_format(t: str) -> bool {
+    match t { "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true, _ => false }
+}
+/// Block elements that end an open paragraph.
+pub fn is_block(t: str) -> bool {
+    if is_heading(t) { return true }
+    match t {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "dd" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "header" | "hgroup" | "hr" | "li" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "listing" | "search" | "section" | "summary" | "table" | "ul" => true
+        _ => false
+    }
+}
+/// Elements an end tag inside them can't reach past.
+priv fn is_wall(t: str) -> bool {
+    match t { "html" | "table" | "td" | "th" | "caption" | "template" | "marquee" | "object" | "applet" => true, _ => false }
+}
+priv fn is_special(t: str) -> bool { is_wall(t) || is_block(t) || is_table(t) || t == "button" || t == "body" || t == "head" || t == "select" }
+
+priv fn top(b: Build) -> view str { b.open[b.open.len() - 1].tag }
+/// Pops through position `i` of the stack. `html` stays.
+priv fn pop_to(mut b: Build, i: u64) {
+    while b.open.len() > i && b.open.len() > 1 {
+        if top(b) == "template" { b.templates -= 1 }
+        b.open.truncate(b.open.len() - 1)
+    }
+    b.deep = 0
+}
+priv fn enter_body(mut b: Build) {
+    if b.body { return }
+    pop_to(mut b, 1)
+    b.head = true
+    b.body = true
+    let _ = push(mut b, "body", [], true)
+}
+priv fn push(mut b: Build, tag: str, move attrs: Vec<Attr>, stay: bool) -> u64 {
+    if b.nodes.len() >= MAX_NODES { return NONE }
+    let last = b.open.len() - 1
+    b.open[last].kids += 1
+    let node = b.nodes.len()
+    let nth = b.open[last].kids
+    b.nodes.push(Node { tag: tag.clone(), attrs, parent: b.open[last].node, nth, owner: b.form })
+    if stay {
+        if b.open.len() < MAX_DEPTH {
+            if tag == "template" { b.templates += 1 }
+            b.open.push(Open { node, tag: tag.clone() })
+        } else { b.deep += 1 }
+    }
+    node
+}
+priv fn text(mut b: Build, s: str) {
+    if s.is_empty() { return }
+    let empty = s.trim_view().is_empty()
+    if !b.body && b.templates == 0 && top(b) != "noscript" {
+        if empty { return }
+        enter_body(mut b)
+    }
+    let parent = b.open[b.open.len() - 1].node
+    let last = b.nodes.len() - 1
+    if b.nodes[last].tag.is_empty() && b.nodes[last].parent == parent && last > 0 {
+        b.nodes[last].text.push(s)
+        return
+    }
+    if b.nodes.len() < MAX_NODES { b.nodes.push(Node { text: s.clone(), parent, owner: b.form }) }
+}
+
+/// Closes the nearest open `a` or `c`, unless one of the walls comes first. `through` lists the special elements it may close.
+priv fn close_item(mut b: Build, a: str, c: str) {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let t: view str = b.open[i].tag
+        if t == a || t == c {
+            pop_to(mut b, i)
+            return
+        }
+        if is_special(t) && t != "address" && t != "div" && t != "p" { return }
+    }
+}
+/// Closes the nearest open `tag` in scope.
+priv fn close_scoped(mut b: Build, tag: str) {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        if b.open[i].tag == tag {
+            pop_to(mut b, i)
+            return
+        }
+        if is_wall(b.open[i].tag) || b.open[i].tag == "button" { return }
+    }
+}
+/// Pops to the open table, or to the first of `a`, `c` and `d` inside it. False without a table.
+priv fn table_context(mut b: Build, a: str, c: str, d: str) -> bool {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let t: view str = b.open[i].tag
+        if t == "table" || t == a || t == c || t == d {
+            pop_to(mut b, i + 1)
+            return true
+        }
+        if t == "template" { return false }
+    }
+    false
+}
+
+/// Adds an element, first closing whatever its start tag closes. Returns its node, or `NONE` if it was ignored.
+priv fn open(mut b: Build, tag: str, move attrs: Vec<Attr>) -> u64 {
+    if tag == "html" {
+        if b.nodes[0].attrs.is_empty() { b.nodes[0].attrs = attrs }
+        return NONE
+    }
+    if tag == "head" {
+        if b.head { return NONE }
+        b.head = true
+        return push(mut b, tag, attrs, true)
+    }
+    if tag == "body" || tag == "frameset" {
+        if b.body { return NONE }
+        enter_body(mut b)
+        let last = b.nodes.len() - 1
+        if b.nodes[last].tag == "body" { b.nodes[last].attrs = attrs }
+        return last
+    }
+    if !b.body && b.templates == 0 {
+        if is_head(tag) {
+            if !b.head {
+                b.head = true
+                push(mut b, "head", [], true)
+            }
+        } else if top(b) != "noscript" || is_block(tag) || tag == "form" || tag == "input" {
+            enter_body(mut b)
+        }
+    }
+    if b.deep == 0 {
+        if is_block(tag) { close_scoped(mut b, "p") }
+        if is_heading(tag) && is_heading(top(b)) { pop_to(mut b, b.open.len() - 1) }
+        match tag {
+            "li" => close_item(mut b, "li", "li"),
+            "dd" | "dt" => close_item(mut b, "dd", "dt"),
+            "button" => close_scoped(mut b, "button"),
+            "a" => close_item(mut b, "a", "a"),
+            "option" => { if top(b) == "option" { pop_to(mut b, b.open.len() - 1) } },
+            "optgroup" => {
+                if top(b) == "option" { pop_to(mut b, b.open.len() - 1) }
+                if top(b) == "optgroup" { pop_to(mut b, b.open.len() - 1) }
+            },
+            "input" | "select" | "textarea" => close_item(mut b, "select", "select"),
+            "table" => { if is_table(top(b)) { close_scoped(mut b, "table") } },
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" => { if !table_context(mut b, "table", "table", "table") { return NONE } },
+            "col" => { if !table_context(mut b, "colgroup", "colgroup", "colgroup") { return NONE } },
+            "tr" => {
+                if !table_context(mut b, "tbody", "thead", "tfoot") { return NONE }
+                if top(b) == "table" { push(mut b, "tbody", [], true) }
+            },
+            "td" | "th" => {
+                if !table_context(mut b, "tr", "tr", "tr") { return NONE }
+                if top(b) == "table" { push(mut b, "tbody", [], true) }
+                if top(b) != "tr" { push(mut b, "tr", [], true) }
+            },
+            _ => {}
+        }
+    }
+    if tag == "form" && b.templates == 0 {
+        if b.form != NONE { return NONE }
+        let node = push(mut b, tag, attrs, true)
+        b.form = node
+        return node
+    }
+    push(mut b, tag, attrs, !is_void(tag))
+}
+
+priv fn close(mut b: Build, tag: str) {
+    if tag == "html" || tag == "body" || is_void(tag) { return }
+    if b.deep > 0 {
+        b.deep -= 1
+        return
+    }
+    if tag == "head" {
+        if top(b) == "head" { pop_to(mut b, 1) }
+        return
+    }
+    if tag == "form" && b.templates == 0 {
+        let form = b.form
+        b.form = NONE
+        let i = b.open.len()
+        while i > 1 {
+            i -= 1
+            if b.open[i].node == form { drop_open(mut b, i) }
+        }
+        return
+    }
+    let i = b.open.len()
+    let passed = false
+    while i > 1 {
+        i -= 1
+        let t: view str = b.open[i].tag
+        if t == tag {
+            // `<b><p></b>`: the end tag ends `b` only, and the paragraph stays open.
+            if passed && is_format(tag) { drop_open(mut b, i) } else { pop_to(mut b, i) }
+            return
+        }
+        if t == "table" || t == "template" { return }
+        if is_wall(t) && !is_table(tag) { return }
+        if tag == "li" && (t == "ul" || t == "ol") { return }
+        if is_special(t) {
+            if !is_special(tag) && !is_format(tag) { return }
+            passed = true
+        }
+    }
+}
+priv fn drop_open(mut b: Build, i: u64) { let _ = b.open.remove(i) ?? Open { node: 0, tag: "" } }
+
+// ---- Reading the tree ----
+
+/// The attribute's value, or empty.
+pub fn Node.attr(n: Node, name: str) -> view str {
+    for i in 0..n.attrs.len() { if n.attrs[i].name == name { return n.attrs[i].value } }
+    ""
+}
+pub fn Node.has(n: Node, name: str) -> bool {
+    for a in n.attrs { if a.name == name { return true } }
+    false
+}
+/// The nearest `tag` around node `i`, or `NONE`.
+pub fn Doc.around(d: Doc, i: u64, tag: str) -> u64 {
+    let at = i
+    while at > 0 {
+        at = d.nodes[at].parent
+        if d.nodes[at].tag == tag { return at }
+    }
+    NONE
+}

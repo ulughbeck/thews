@@ -1,0 +1,136 @@
+namespace sdk
+
+priv layer TestApp: App needs { Host } {
+    fn manifest() -> Manifest {
+        Manifest { title: "T", tools: [tool<TIn, Vec<TOut>>("a", "A", .Destructive, approval: .Always)] }
+    }
+    fn tool(name: str, input: Json) -> Json fails { Error } {
+        match name {
+            "add" => {
+                let i: TIn = input.read()?
+                kv.set("k", i.title)?
+                json(kv.get<str>("k")?)
+            },
+            "trap" => json(sql.query<TOut>("select 1")?),
+            _ => fail no("tool", name),
+        }
+    }
+    fn approval(name: str, input: Json) -> Decision fails { Error } { if input.read<TIn>()?.title == "x" { .Ask } else { fail no("approval rule", name) } }
+}
+
+/// Feeds lines to one entry and returns what it wrote.
+priv struct Wire { lines: Vec<str>, at: u64, out: str }
+priv layer Fed(w: std.sync.Shared<std.sync.Mutex<Wire>>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let line = std.sync.Shared.with_mutex(w) { mut w =>
+            let l = w.lines.get_cloned(w.at) ?? ""
+            w.at += 1
+            l
+        }
+        into.push_str(line)
+        line.len()
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(w) { mut w => w.out.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+test "entries speak the protocol" {
+    let gone = "{\"entry\":\"tool\",\"name\":\"add\",\"input\":{\"title\":\"x\"}}\n"
+    let cases: Vec<(Vec<str>, str)> = [
+        (["{\"entry\":\"tool\",\"name\":\"add\",\"input\":{\"tit", "le\":\"x\\ny\"}}\n", "{\"ok\":null}\n", "{\"ok\":\"v\"}\n"],
+            "{\"op\":\"kv.set\",\"args\":{\"key\":\"k\",\"value\":\"x\\ny\"}}\n{\"op\":\"kv.get\",\"args\":{\"key\":\"k\"}}\n{\"op\":\"return\",\"args\":{\"value\":\"v\"}}\n"),
+        (["{\"entry\":\"tool\",\"name\":\"zz\"}\n"], "\"code\":\"not_found\""),
+        (["{\"entry\":\"tool\",\"name\":\"add\",\"input\":{}}\n"], "title"),
+        ([gone.clone(), "{\"error\":{\"code\":\"limit\",\"message\":\"full\"}}\n"], "{\"op\":\"fail\",\"args\":{\"code\":\"limit\",\"message\":\"full\"}}\n"),
+        ([gone.clone()], "closed the connection"),
+        ([gone.replace("\"tool\"", "\"approval\"")], "{\"op\":\"return\",\"args\":{\"value\":\"ask\"}}\n"),
+        (["{\"entry\":\"describe\"}\n"], "\"effect\":\"destructive\",\"approval\":\"always\"")
+    ]
+    for c in cases {
+        let w = std.sync.Shared.new_mutex(Wire { lines: c.0.clone(), at: 0, out: "" })
+        provide { Fed(w), Pipe, TestApp } { let _ = serve() }
+        let out = std.sync.Shared.with_mutex(w) { mut w => w.out.clone() }
+        std.sync.Shared.release_mutex(move w)
+        if !out.contains(c.1) { dbg(out.clone()) }
+        assert out.contains(c.1)
+    }
+}
+test "http replies" {
+    let a = http.response(raw("{\"status\":200,\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"}],\"body\":\"[1]\"}")?)?
+    assert a.header("x-a") == "1" && a.header("x-b") == ""
+    assert a.json<Vec<u64>>()?.len() == 1
+    let e = (try http.Response.check(http.Response { status: 404, headers: [], body: "no" })).err()
+    assert e is .Some(x) && x.code == "not_found"
+    for (status, code) in [(400u64, "invalid"), (403, "denied"), (409, "conflict"), (429, "busy"), (500, "upstream")] {
+        let r = http.Response { status, headers: [http.Header { name: "Retry-After", value: "30" }], body: "no" }
+        assert (try http.Response.check(move r)).err() is .Some(x) && x.code == code && x.message.contains("retry-after: 30")
+    }
+}
+test "a used-up rate limit is busy, not a refusal" {
+    let r = http.Response { status: 403, headers: [http.Header { name: "X-RateLimit-Remaining", value: "0" }], body: "" }
+    assert (try http.Response.check(move r)).err() is .Some(x) && x.code == "busy"
+}
+test "a reply that can't be read after a change isn't tried again" {
+    provide { testing.Fake([("http.fetch", r#"{"status":204}"#), ("http.fetch", r#"{"status":201,"body":"made"}"#)]) } {
+        assert http.send_json<Json, Json>("POST", "https://a.test", obj())?.is_null()
+        assert (try http.send_json<Json, Json>("POST", "https://a.test", obj())).err() is .Some(x) && x.code == "outcome_unknown"
+    }
+}
+priv fn count(key: str) -> u64 needs { Host } fails { Error } {
+    let n = kv.get<u64>(key)? ?? 0
+    kv.set(key, n + 1)?
+    n + 1
+}
+priv fn look(slot: str) -> u64 needs { Read } fails { Error } { sql.query<TOut>("select", [json(slot)])?.len() }
+test "the fake host answers and records" {
+    provide { testing.Fake([("sql.query", "[]"), ("sql.query", "{\"error\":{\"code\":\"limit\",\"message\":\"no\"}}")]) } {
+        assert count("b")? == 1 && count("b")? == 2 && count("a")? == 1
+        assert kv.list("")?.len() == 2 && kv.list("", 1)?[0].key == "a"
+        assert look("s")? == 0
+        assert (try look("s")).err() is .Some(e) && e.code == "limit"
+        assert (try look("s")).err() is .Some(e) && e.message.contains("There's no scripted reply")
+        assert testing.Sent.ops()[1] == "kv.set" && testing.Sent.args(1).get("value").as_u64()? == 1
+        assert testing.Sent.args(99).is_null()
+    }
+}
+test "schedule helpers" {
+    assert daily("x", 7, 5).daily == "07:05"
+    assert every("x", 60, input: obj().set("a", 1u64)).input == "{\"a\":1}"
+}
+
+priv fn stolen() needs { Read } fails { Error } { let _ = Read.op("kv.set", obj())? }
+test "reading can't be used for changing" { provide { testing.Fake([]) } { assert (try stolen()).is_err() && (try Read.op("mcp.call", obj())).is_err() } }
+
+priv fn ask_socket(text: str) -> str needs { Host } fails { Error } {
+    let s = socket.open("wss://a.test/v1", slot: "a", protocols: ["v1"])?
+    s.send_json(text)?
+    s.send_bytes([1, 2])?
+    let said = ""
+    loop {
+        match s.receive(500)? {
+            .None => said.push("-")
+            .Some(.Text(x)) => said.push(x)
+            .Some(.Bytes(b)) => said.push("${b.len()}")
+            .Some(.Closed { code, reason }) => {
+                s.close()?
+                return "$said $code $reason ${s.protocol}"
+            }
+        }
+    }
+}
+test "a socket's messages have their types, and only looking works without sdk.Send" {
+    let script: Vec<(str, str)> = [
+        ("socket.open", "{\"id\":7,\"protocol\":\"v1\"}"), ("socket.send", "null"), ("socket.send", "null"), ("socket.receive", "null"), ("socket.receive", "{\"kind\":\"text\",\"body\":\"hé\"}")
+        ("socket.receive", "{\"kind\":\"text\",\"body\":\"\",\"base64\":\"aMOp\"}"), ("socket.receive", "{\"kind\":\"bytes\",\"body\":\"\",\"base64\":\"//8A\"}"), ("socket.receive", "{\"kind\":\"bytes\",\"body\":\"\"}")
+        ("socket.receive", "{\"kind\":\"closed\",\"code\":4001,\"reason\":\"bye\"}"), ("socket.close", "null")
+    ]
+    provide { testing.Fake(script) } {
+        assert ask_socket("a\"b")? == "-héhé30 4001 bye v1"
+        assert testing.Sent.args(0).text == "{\"slot\":\"a\",\"account\":\"\",\"url\":\"wss://a.test/v1\",\"headers\":{},\"protocols\":[\"v1\"]}"
+        assert testing.Sent.args(1).get("body").as_str()? == "\"a\\\"b\"" && testing.Sent.args(2).get("base64").as_str()? == "AQI="
+        for op in ["socket.open", "socket.send"] { assert (try Read.op(op, obj())) is .Err(e) && e.code == "denied" }
+    }
+}

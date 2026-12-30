@@ -1,0 +1,155 @@
+/// WebSockets that apps open to services. The rules are those of a request, from the same functions: who the account is, where its
+/// credential may go, and what is hidden in what comes back. `core.Net` keeps the connections.
+namespace host
+
+const OPEN_MS: u64 = 30_000
+const SEND_MS: u64 = 60_000
+
+/// What the host remembers of an open socket: where it leads, and whose secrets to put in and to hide.
+pub struct HeldSocket { run: str, url: str, sender: Sender }
+
+/// The address with the scheme that the rules are written for: `wss` is `https`, and `ws` is `http`.
+priv fn as_web(url: str) -> str {
+    for x in [("wss://", "https://"), ("ws://", "http://")] {
+        if url.len() > x.0.len() && url.is_char_boundary(x.0.len()) && core.lower(url[0..x.0.len()]) == x.0 { return "${x.1}${url[x.0.len()..]}" }
+    }
+    url.clone()
+}
+/// For the run's page.
+priv fn socket_detail(op: str, args: std.json.Value) -> str {
+    if op == "socket.open" { return hush(as_web(gets(args, "url"))).replace("https://", "wss://").replace("http://", "ws://") }
+    if op != "socket.send" { return getj(args, "id") }
+    let bytes = gets(args, "kind") == "bytes"
+    // Messages can hold secrets, so there's only their size.
+    "${getj(args, "id")}, ${if bytes { gets(args, "base64").len() / 4 * 3 } else { gets(args, "body").len() }} bytes${if bytes { "" } else { " of text" }}"
+}
+/// A step's time limit counts here too.
+priv fn time_left(ctx: Ctx, ms: u64) -> u64 needs { std.sys.Clock } { if ctx.until > 0 { std.num.clamp(ctx.until - now_ms(), 1, ms.to_i64()).to_u64() } else { ms } }
+
+priv fn socket_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    match op {
+        "socket.open" => open_socket(c, ctx, args)?
+        "socket.send" => {
+            core.Net.send_socket(ctx.run.id, getn(args, "id", 0), message_of(c, ctx, args)?, time_left(ctx, SEND_MS))?
+            "null"
+        }
+        "socket.receive" => {
+            let id = getn(args, "id", 0)
+            let got = core.Net.receive_socket(ctx.run.id, id, time_left(ctx, std.num.min(getn(args, "wait_ms", 10_000), 60_000)))?
+            let hide = if held(c, ctx, id) is .Some(h) { sender_forms(h.sender) } else { [] }
+            if got is .Some(.Closed { .. }) { let _ = with_live(c) { l => l.sockets.remove(id) } }
+            show_message(got, hide)
+        }
+        _ => {
+            let id = getn(args, "id", 0)
+            core.Net.send_socket(ctx.run.id, id, core.SocketMessage.Closed { code: std.num.min(getn(args, "code", 1000), 5000).to_u16(), reason: gets(args, "reason") }, 0)?
+            if held(c, ctx, id).is_some() { let _ = with_live(c) { l => l.sockets.remove(id) } }
+            "null"
+        }
+    }
+}
+priv fn held(c: Core, ctx: Ctx, id: u64) -> Option<HeldSocket> {
+    let found = with_live(c) { l => l.sockets.lookup(id) }
+    if found is .Some(h) && h.run == ctx.run.id { .Some(h.clone()) } else { .None }
+}
+/// Ends a run's sockets, whether it's over or somebody stopped it.
+priv fn drop_sockets(c: Core, run: str) needs { core.Net } {
+    core.Net.end_sockets(run)
+    with_live(c) { l => forget_sockets(mut l.sockets, run) }
+}
+priv fn forget_sockets(mut all: Map<u64, HeldSocket>, run: str) { all.retain { _k, h => h.run != run } }
+/// Ends sockets whose run is over, however it ended.
+priv fn end_sockets(c: Core) needs { core.Net, std.sys.Fs } fails { core.Fault } {
+    for id in core.Net.socket_runs() {
+        if row(c, "SELECT 1 FROM runs WHERE id=? AND status IN ($LIVE_STATES)", [txt(id)])?.is_none() { drop_sockets(c, id) }
+    }
+}
+
+priv fn open_socket(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
+    if s.account is .Some(a) {
+        if a.kind == .Browser { fail core.fault("invalid", "this slot holds a site profile. Its WebSockets open in a page, with browser.open") }
+        uses(c, ctx, a)?
+    }
+    let req = core.HttpReq { url: as_web(gets(args, "url")), headers: read_headers(args)? }
+    let offered = texts_of(args, "protocols")
+    if !offered.is_empty() { req.headers.push(core.Field { name: "Sec-WebSocket-Protocol", value: std.text.join(offered, ", ") }) }
+    fill_secrets(c, ctx, mut s, mut req)?
+    s.wait_ms = time_left(ctx, OPEN_MS)
+    let tried = try shake_hands(c, ctx, mut s, req)
+    let o = match tried {
+        .Ok(x) => x.clone()
+        .Err(e) => fail core.fault(e.code, redact(e.message, sender_forms(s)))
+    }
+    if o.status != 101 {
+        if s.account is .Some(a) && a.state == "refused" { fail core.fault("reconnect_required", "the service no longer takes ${a.label}, so the owner has to connect it again") }
+        let why = "the service answered ${o.status} instead of opening a WebSocket"
+        fail core.fault("upstream", if o.status >= 300 && o.status < 400 { "$why. A redirect isn't followed, so use the address that it leads to" } else { why })
+    }
+    with_live(c) { l => l.sockets.insert(o.id, HeldSocket { run: ctx.run.id.clone(), url: req.url.clone(), sender: s.clone() }) }
+    "{\"id\":${o.id},\"protocol\":${core.quote(redact(o.protocol, sender_forms(s)))}}"
+}
+/// Like `send`, but there's one address and nothing to follow.
+priv fn shake_hands(c: Core, ctx: Ctx, mut s: Sender, req: core.HttpReq) -> core.SocketOpened needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let url = net.parse(req.url)?
+    let inside = !s.hosts.is_empty()
+    let renewed = set_out(c, mut s, url)?
+    loop {
+        let policy = pass_for(c, s, url, inside)?
+        let out = core.HttpReq { url: url.text(), ..req.clone() }
+        if inside && s.account is .Some(a) { sign(a, s.creds, now_ms(), mut out)? }
+        let o = core.Net.open_socket(ctx.run.id, out, policy)?
+        // As with a request, a 401 means that the service did nothing yet.
+        if o.status == 401 && inside && !renewed && s.account is .Some(a) && a.kind == .OAuth && renewable(a.method, s.creds) {
+            renew_sender(c, mut s, a)?
+            renewed = true
+            continue
+        }
+        if inside { note_answer(c, mut s, o.status)? }
+        return o
+    }
+}
+
+/// The app's message. A text gets secrets in the places that a request's body would: settings by their stand-ins, and the account's
+/// where its method replaces a text in the body. Both only on a socket to where they may go.
+priv fn message_of(c: Core, ctx: Ctx, args: std.json.Value) -> core.SocketMessage needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if gets(args, "kind") == "bytes" { return .Bytes(content_of(args, "body")?) }
+    let data = content_of(args, "body")?
+    let text = std.text.from_utf8(data) catch { std.Malformed { .. } => fail core.fault("invalid", "a text message has to be UTF-8") }
+    let id = getn(args, "id", 0)
+    let .Some(h) = held(c, ctx, id) else { return .Text(text) }
+    let kind = if text.trim().starts_with("{") || text.trim().starts_with("[") { "application/json" } else { "text/plain" }
+    let req = core.HttpReq { method: "POST", url: h.url.clone(), body: text, headers: [core.Field { name: "Content-Type", value: kind }] }
+    let s = h.sender.clone()
+    let known = s.used.len()
+    fill_secrets(c, ctx, mut s, mut req)?
+    let url = net.parse(h.url)?
+    for hosts in s.bound { if !is_allowed(url, hosts) { fail core.fault("denied", "the message has a secret setting that may not go to ${url.origin()}") } }
+    if s.account is .Some(a) && a.kind == .Custom {
+        let first = req.clone()
+        for p in a.method.places { if p.place == "body" { place(p, fill(p.value, s.creds, first, now_ms())?, mut req) } }
+    }
+    // The service may repeat it later.
+    if s.used.len() > known { with_live(c) { l => l.sockets.insert(id, HeldSocket { sender: s.clone(), ..h.clone() }) } }
+    .Text(req.body.clone())
+}
+/// What came, without the secrets in `hide`, or null.
+priv fn show_message(got: Option<core.SocketMessage>, hide: Vec<str>) -> str {
+    let .Some(m) = got else { return "null" }
+    let out = "{\"kind\":"
+    match m {
+        .Text(x) => {
+            out.push("\"text\",")
+            push_content(mut out, redact_body(x, hide), [])
+        }
+        .Bytes(x) => {
+            let bytes = x.clone()
+            let _ = scrub(mut bytes, hide)
+            out.push("\"bytes\",")
+            push_content(mut out, "", bytes)
+        }
+        .Closed { code, reason } => out.push("\"closed\",\"code\":$code,\"reason\":${core.quote(redact(reason, hide))}")
+    }
+    out.push("}")
+    out
+}

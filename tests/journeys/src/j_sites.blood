@@ -1,0 +1,132 @@
+namespace journeys
+
+/// Two people's sessions on one site, with no browser anywhere.
+priv fn sites(mut w: World) needs { Outside } fails { Bad } {
+    let stop = std.sync.Atomic.new(false)
+    let dir = w.dir.clone()
+    let (r, seen) = scope {
+        let t = fork { spy(dir, stop) }
+        let r = try site_steps(mut w)
+        stop.store(true, .SeqCst)
+        (r, std.tasks.Task.join_ok(move t))
+    }
+    r?
+    same("browser processes seen during the journey", std.text.join(seen.browsers, "; "), "")?
+    want(seen.guests > 0, "the watch for processes saw no app run, so it would have missed a browser too")?
+}
+priv struct Seen { browsers: Vec<str> = [], guests: u64 = 0 }
+/// Looks at everything under this journey's server until told to stop.
+priv fn spy(dir: str, stop: std.sync.Atomic<bool>) -> Seen needs { Outside } {
+    let out = Seen {}
+    while !stop.load(.SeqCst) {
+        let all = processes() ?? []
+        let known: Vec<u64> = []
+        for p in all { if p.args.contains("$dir/data") { known.push(p.pid) } }
+        for p in under(all, known) {
+            if p.args.contains("wasmtime") { out.guests += 1 }
+            if is_browser(p) && out.browsers.len() < 5 { out.browsers.push(cut(p.args, 200)) }
+        }
+        // An app can come and go in a few milliseconds.
+        nap(3)
+    }
+    out
+}
+priv fn is_browser(p: Proc) -> bool {
+    let low = std.text.lower(p.args)
+    for x in ["webkit", "gecko", "firefox", "chrom", "safari", "webdriver", "webview", "helium"] { if low.contains(x) { return true } }
+    false
+}
+priv fn site_steps(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("reader", w.source("reader")?)?
+    has("Settings without a browser", b.open("/settings")?.main(), "Turned off")?
+    let ids: Vec<str> = []
+    for who in ["Alice", "Bob"] {
+        let here = "/apps/reader/accounts/site"
+        let p = b.submit(b.open(here)?, here, [head("label", who)])?
+        let id = opened(p)?
+        ids.push(id.clone())
+        // Without a browser there's no page to sign in with, and the window says so.
+        let l = w.live(b, id)?
+        let end = now_ms() + 10_000
+        let told = try { while l.ended == "" { l.next(end)?; want(now_ms() < end, "the window doesn't say that there is no browser")? } }
+        let why = l.ended.clone()
+        l.close()
+        told?
+        has("the window without a browser", why, "need a browser")?
+    }
+    let (alice, bob) = (ids[0].clone(), ids[1].clone())
+    has("notes before signing in", w.site("notes", alice, "")?.encode(), "/login")?
+
+    // An app can't fill in a password. The person gets a link that goes straight to the browser of that profile.
+    let typed = w.api("POST", "/api/call", "{\"path\":\"reader.form\",\"input\":{\"account\":${quote(alice)},\"user\":\"alice\",\"password\":\"alice-pass\"},\"wait_ms\":50000}")?
+    let told = text(typed, "error")
+    has("a password in a form", typed.encode(), "only the person may enter passwords")?
+    let from = told.find("/connect/link_") ?? fail wrong("there's no link in: ${cut(told, 400)}")
+    let rest = told[from..].clone()
+    let link = rest.split(" ")[0].clone()
+    let there = b.open(link)?
+    same("where the link leads", there.url, "/accounts/$alice/browser")?
+
+    // Signing in with the site's CSRF field and cookie.
+    has("a wrong password", w.site_with("enter", alice, "\"user\":\"alice\",\"password\":\"nope\"")?.encode(), "Wrong username or password")?
+    for (id, user) in [(alice.clone(), "alice"), (bob.clone(), "bob")] {
+        let p = w.site_with("enter", id, "\"user\":\"$user\",\"password\":\"$user-pass\"")?
+        has("$user after signing in", text(p, "text"), "Welcome note for $user")?
+    }
+    has("Bob's note", text(w.site("add", bob, "bob was here")?, "text"), "bob was here")?
+    has("Alice's note", text(w.site("add", alice, "alice & <co>")?, "text"), "alice & <co>")?
+    let hers = text(w.site("notes", alice, "")?, "text")
+    let his = text(w.site("notes", bob, "")?, "text")
+    has("Alice's notes", hers, "alice & <co>")?
+    has("Bob's notes", his, "bob was here")?
+    lacks("Alice's notes", hers, "bob")?
+    lacks("Bob's notes", his, "alice")?
+
+    // The port isn't part of a cookie's scope, but the slot names one origin, so the other gets nothing.
+    let before = w.seen()?.len()
+    let crossed = w.site("cross", alice, "")?
+    let there: u64 = 0
+    let log = w.seen()?
+    for i in before..log.len() {
+        if text(log[i], "port") == "${w.b_port}" {
+            there += 1
+            same("cookies that followed a redirect to another origin", at(log[i], "cookies").encode(), "[]")?
+            same("credentials that followed it", at(log[i], "credentials").encode(), "[]")?
+        }
+    }
+    want(there > 0 || text(crossed, "error") != "", "the cross-origin redirect neither arrived nor failed: ${cut(crossed.encode(), 300)}")?
+    same("reading the other origin", text(w.site("other", alice, "")?, "error"), "denied")?
+    let loop_ = w.site("circle", alice, "")?
+    want(text(loop_, "error") != "", "an endless redirect gave ${cut(loop_.encode(), 300)}")?
+
+    // Cookies stay with the host, also when an app asks for the raw answer.
+    let raw = w.site("raw", alice, "")?
+    has("the raw answer", raw.encode(), "status")?
+    lacks("the raw answer", raw.encode(), "fixture-session-")?
+    let fresh = w.site("raw_login", alice, "")?
+    lacks("a raw answer that sets a cookie", std.text.lower(text(fresh, "headers")), "fixture_csrf=")?
+
+    // A page that needs scripts says so, and the ways around it say what's missing.
+    let js = w.site("page", alice, "/app")?
+    same("needs_js of a scripted page", text(js, "needs_js"), "true")?
+    want(text(js, "js_reason") != "", "the scripted page gives no reason")?
+    same("needs_js of a plain page", text(w.site("page", alice, "/notes")?, "needs_js"), "false")?
+    has("the JSON behind the scripted page", w.site("json", alice, "/app/data.json")?.encode(), "alice")?
+    same("a page without a browser", text(w.site("browser", alice, "")?, "error"), "unsupported")?
+
+    // The site forgets one session. The other goes on, also after a restart.
+    has("expiring Alice's session", w.site("expire", alice, "")?.encode(), "status")?
+    has("Alice after her session expired", text(w.site("notes", alice, "")?, "url"), "/login")?
+    let _ = w.halt(15)?
+    w.serve()?
+    has("Bob after a restart", text(w.site("notes", bob, "")?, "text"), "bob was here")?
+    w.not_on_disk("fixture-session-")?
+    want(!(std.sys.Fs.exists("${w.data}/profiles") ?? false) || (std.sys.Fs.list("${w.data}/profiles") ?? []).is_empty(), "a browser profile folder was made")?
+}
+/// Runs one of the reader's tools for a profile.
+pub fn World.site(w: World, tool: str, account: str, given: str) -> std.json.Value needs { Outside } fails { Bad } { w.site_with(tool, account, "\"text\":${quote(given)}")? }
+pub fn World.site_with(w: World, tool: str, account: str, more: str) -> std.json.Value needs { Outside } fails { Bad } {
+    w.call("reader.$tool", "{\"account\":${quote(account)},$more}")?
+}

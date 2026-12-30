@@ -1,0 +1,74 @@
+/// Keeps what GitHub reports about your repositories, and passes it on as an event. The host checks each delivery's signature.
+namespace app
+
+/// `about` says in a few words what happened.
+@derive(std.Json, sdk.Schema)
+pub struct Delivery { id: str, event: str, repo: str, about: str, at: str }
+@derive(std.Json, sdk.Schema)
+pub struct RecentInput {
+    /// Only this kind, such as `push`, `issues` or `release`.
+    event: str = ""
+    limit: u64 = 20
+}
+
+pub const RECENT: sdk.Tool<RecentInput, Vec<Delivery>> = sdk.Tool { name: "recent" }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "GitHub events", description: "Keeps what happens in your GitHub repositories."
+            tools: [RECENT.def("Lists what happened, newest first.", .Read)]
+            webhooks: [sdk.hooks.github("incoming", title: "GitHub", made: true, guide: GUIDE)]
+            events: ["received"]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name { "recent" => sdk.json(recent(input.read()?)?), _ => fail sdk.no("tool", name) }
+    }
+    fn webhook(name: str, req: sdk.WebhookRequest) -> sdk.Answer fails { sdk.Error } {
+        match name { "incoming" => sdk.hooks.text(receive(req)?), _ => fail sdk.no("webhook", name) }
+    }
+}
+
+const GUIDE: str = """
+    1. On GitHub, open the repository, then **Settings**, **Webhooks** and **Add webhook**.
+    2. Put the address below into *Payload URL*, and choose `application/json` as *Content type*.
+    3. Put the secret below into *Secret*, and choose which events to send.
+    """
+
+/// GitHub asks once with `ping` whether anyone's there. A repeat of a delivery doesn't get here, because the host knows its ID.
+pub fn receive(req: sdk.WebhookRequest) -> str needs { sdk.Host } fails { sdk.Error } {
+    let event = req.header("X-GitHub-Event")
+    if event == "" { fail sdk.invalid("This isn't from GitHub") }
+    if event == "ping" { return "pong" }
+    let body: sdk.Json = req.json()?
+    let at = sdk.now()?
+    let d = Delivery { id: req.header("X-GitHub-Delivery"), event, repo: text(body.get("repository").get("full_name")), about: about(body), at }
+    sdk.kv.set("at/${d.at}/${d.id}", d)?
+    sdk.publish("received", d)?
+    "kept"
+}
+/// The first of the texts that say most, whatever the event is.
+priv fn about(b: sdk.Json) -> str {
+    let action = text(b.get("action"))
+    for name in ["issue", "pull_request", "release", "discussion", "workflow_run"] {
+        let x = b.get(name)
+        let title = if text(x.get("title")) == "" { text(x.get("name")) } else { text(x.get("title")) }
+        if title != "" { return "$action: $title" }
+    }
+    let message = text(b.get("head_commit").get("message"))
+    if message != "" { sdk.cut(message, 200) } else { action }
+}
+priv fn text(j: sdk.Json) -> str { j.as_str() ?? "" }
+
+pub fn recent(i: RecentInput) -> Vec<Delivery> needs { sdk.Read } fails { sdk.Error } {
+    let all = sdk.kv.list("at/", 1000)?
+    let out: Vec<Delivery> = []
+    let left = all.len()
+    while left > 0 && out.len() < i.limit {
+        left -= 1
+        let d: Delivery = all[left].value.read()?
+        if i.event == "" || d.event == i.event { out.push(d) }
+    }
+    out
+}

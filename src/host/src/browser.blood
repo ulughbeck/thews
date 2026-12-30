@@ -1,0 +1,313 @@
+/// Pages in the profile's browser, for apps and for the person who signs in.
+namespace host
+
+const SIGNIN_MS: i64 = 120_000
+/// How long a closed window may take to come back, such as after a reload or a short loss of the network.
+const LEAVE_MS: i64 = 1500
+/// How often a browser that's in use gives its cookies to the saved session.
+const SYNC_MS: i64 = 30_000
+
+/// Everything this host can do for a site, and where it runs.
+priv fn capabilities(c: Core) -> Vec<core.Capability> needs { core.Engine } {
+    let out: Vec<core.Capability> = []
+    for n in ["http.fetch", "site.get", "site.submit", "site.fetch", "site.storage"] { out.push(core.Capability { name: n.clone(), path: "browser-free", state: "available" }) }
+    out.push(core.Capability { name: "private network", path: "browser-free", state: if c.opt.out.any { "available" } else { "unavailable" }, note: if c.opt.out.any { "apps can reach this computer and your network" } else { "only public addresses, and those in THEWS_PRIVATE_ORIGINS. Set THEWS_PRIVATE_NETWORK=on for the rest" } })
+    out.push(core.Capability { name: "programs", path: "browser-free", state: if c.opt.programs { "available" } else { "unavailable" }, note: if c.opt.programs { "apps can start any program as you" } else { "off, because other computers can reach this server. Set THEWS_PROGRAMS=on to allow it" } })
+    for x in core.Engine.capabilities() { out.push(x.clone()) }
+    out
+}
+priv fn need_engine() needs { core.Engine } fails { core.Fault } {
+    let s = core.Engine.status()
+    if s.state is "none" | "broken" { fail core.fault("unsupported", "${s.problem} The site.* ops work without a browser".trim()) }
+}
+
+priv struct Profile { account: AccountRow, slot: core.SlotDef }
+priv fn profile_for(c: Core, ctx: Ctx, args: std.json.Value) -> Profile needs { std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    let s = slot_of(ctx.manifest, gets(args, "slot"))?
+    let .Some(a) = linked(c, ctx, s, gets(args, "account"))? else { fail core.fault("account_required", "the owner has to connect a profile for '${s.name}' in the dashboard first") }
+    if a.kind != .Browser { fail core.fault("invalid", "this slot doesn't hold a site profile") }
+    Profile { account: a, slot: s }
+}
+/// What a page of this profile may show and what its browser needs to start.
+priv fn profile_page(c: Core, a: AccountRow, hosts: Vec<str>, url: str) -> core.ProfilePage needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let now = account_row(c, a.id)?
+    let start = if a.site == core.ANYWHERE && (url.is_empty() || url.starts_with("/")) { "about:blank" } else if url.is_empty() { "${a.site}/" } else if url.starts_with("/") && !url.starts_with("//") { "${a.site}$url" } else { url.clone() }
+    core.ProfilePage { profile: a.id.clone(), url: start, hosts: hosts.clone(), home: home_of(a), cookies: engine_cookies(jar_of(now)?, now_ms() / 1000) }
+}
+/// Empty for a profile that isn't for one site.
+priv fn home_of(a: AccountRow) -> str { if a.site == core.ANYWHERE { "" } else { a.site.clone() } }
+priv fn jar_of(a: AccountRow) -> web.Jar needs { core.Vault } fails { core.Fault } { if a.jar.is_empty() { web.Jar.new() } else { web.Jar.parse(a.jar.open("jar:${a.id}")?.reveal())? } }
+/// The jar's live cookies in the form `Engine.cookies` returns.
+priv fn engine_cookies(jar: web.Jar, now: i64) -> str {
+    let out: Vec<str> = []
+    for x in jar.cookies {
+        if x.expires != -1 && x.expires <= now { continue }
+        let part = if x.partition.is_empty() { "" } else { ",\"partitionKey\":${x.partition}" }
+        out.push("{\"name\":${core.quote(x.name)},\"value\":${core.quote(x.value)},\"domain\":${core.quote(if x.host_only { x.domain } else { ".${x.domain}" })},\"path\":${core.quote(x.path)},\"secure\":${x.secure},\"httpOnly\":${x.http_only},\"expires\":${x.expires},\"sameSite\":${core.quote(x.same_site)}$part}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// ---- Steps ----
+
+/// What a page shows without the profile's cookies: the ones from before, and the ones it got meanwhile.
+priv fn veiled_page(c: Core, id: str, before: Vec<str>, out: Result<str, core.Fault>) -> str needs { core.Vault, core.Engine, std.sys.Fs } fails { core.Fault } {
+    let hide = before.clone()
+    for f in live_forms(c, id) { if !hide.contains(f) { hide.push(f.clone()) } }
+    hide.sort_by { a, b => b.len().cmp(a.len()) }
+    if out is .Ok(text) { check_keys(text, hide)? }
+    veiled(out, hide)?
+}
+/// The forms of the secrets in the cookies that the browser has now.
+priv fn live_forms(c: Core, id: str) -> Vec<str> needs { core.Vault, core.Engine, std.sys.Fs } {
+    try {
+        let .Some(text) = core.Engine.cookies(id)? else { return jar_forms(c, id) ?? [] }
+        let jar = web.Jar.new()
+        let _ = jar.import(text, 0)?
+        hidden_forms(jar_secrets(jar))
+    } catch { core.Fault { .. } => [] }
+}
+/// Opens a page that the run uses step by step. It stays until the run ends.
+priv fn browser_open(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    need_engine()?
+    let p = profile_for(c, ctx, args)?
+    uses(c, ctx, p.account)?
+    if p.account.site == core.ANYWHERE && !gets(args, "url").contains("://") { fail core.fault("invalid", "this profile isn't for one site, so give the page's whole address") }
+    let page = profile_page(c, p.account, slot_reach(p.slot, p.account.site), gets(args, "url"))?
+    let id = core.Engine.open(core.ProfilePage { owner: ctx.run.id.clone(), fresh: is_true(args, "fresh"), network: is_true(args, "network"), by: worker_name(c, ctx), ..page })?
+    "{\"page\":${core.quote(id)},\"account\":${core.quote(p.account.id)}}"
+}
+/// What the person calls whoever works in a page: the agent, or the app when it runs by itself.
+priv fn worker_name(c: Core, ctx: Ctx) -> str needs { std.sys.Fs } {
+    if ctx.run.caller.kind == "agent" {
+        let found = row(c, "SELECT name FROM connections WHERE id=?", [txt(ctx.run.caller.id)]) ?? .None
+        return if found is .Some(r) { r.s(0) } else { "Agent" }
+    }
+    ctx.manifest.title.clone()
+}
+/// One step in a page that this run opened.
+priv fn browser_act(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    // The page answers only to the run that opened it. The account is for hiding its cookies, so a wrong one is refused.
+    let id = gets(args, "account")
+    let a = account_row(c, id)?
+    let is_linked = false
+    for s in ctx.manifest.accounts { if row(c, "SELECT 1 FROM links WHERE app=? AND slot=? AND account=?", [txt(ctx.run.app), txt(s.name), txt(id)])?.is_some() { is_linked = true } }
+    if !is_linked || !as_now(c, ctx.run.caller)?.uses(ctx.run.slug, id) { fail core.fault("account_required", "the profile isn't linked to this app any more") }
+    let hide = jar_forms(c, a.id)?
+    let out = try act_with_files(c, ctx, gets(args, "page"), gets(args, "op"), args)
+    veiled_page(c, a.id, hide, out)?
+}
+/// Files come from the app's own and go there, so they never pass through its memory.
+priv fn act_with_files(c: Core, ctx: Ctx, page: str, op: str, args: std.json.Value) -> str needs { core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let step = page_step(op) ?? fail core.fault("unsupported", "there is no browser step called ${core.cut(op, 40)}")
+    let owner = page_owner(ctx, page, step)?
+    let uid = ctx.run.app.clone()
+    match step {
+        .Upload => {
+            let files: Vec<str> = []
+            let temps: Vec<str> = []
+            let given = try {
+                for x in list_of(args, "files") {
+                    let stored = gets(x, "file")
+                    let path = if !stored.is_empty() { whole_file(c, uid, stored)? } else {
+                        let blob = new_blob(c, uid)?
+                        temps.push(blob.clone())
+                        let data = content_of(x, "text")?
+                        std.sys.Fs.write_atomic(blob_path(c, uid, blob), data) catch { std.sys.IoError { .. } => fail unwritable() }
+                        blob_path(c, uid, blob)
+                    }
+                    let parts = (if gets(x, "name").is_empty() { stored } else { gets(x, "name") }).split("/")
+                    files.push("{\"path\":${core.quote(path)},\"name\":${core.quote(parts[parts.len() - 1])}}")
+                }
+                core.Engine.act(owner, page, op, "{\"selector\":${core.quote(gets(args, "selector"))},\"files\":[${std.text.join(files, ",")}]}")?
+            }
+            // The browser has links or copies of its own.
+            for t in temps { drop_blob(c, uid, t) }
+            given?
+        }
+        .Download => {
+            // Fetching the file is one change and keeping it another.
+            if !gets(args, "save").is_empty() && (ctx.run.leash == .Read || ctx.run.leash == .Unchecked) { fail core.fault("denied", forbidden(ctx.run.leash, .Host, .None)) }
+            let got = parse_json(core.Engine.act(owner, page, op, args.encode())?, "the download")?
+            let blob = new_blob(c, uid)?
+            errdefer drop_blob(c, uid, blob)
+            let to = blob_path(c, uid, blob)
+            std.sys.Fs.rename(gets(got, "path"), to) catch { _ => { let _ = std.sys.Fs.copy_file(gets(got, "path"), to) catch { std.sys.IoError { .. } => fail unwritable() } } }
+            let name = gets(args, "save")
+            let size = getn(got, "size", 0)
+            if name.is_empty() {
+                if size > MAX_PART { fail core.fault("limit", "the file is over 24 MB. Save it with `save`") }
+                let data = std.sys.Fs.read(to) catch { std.sys.IoError { .. } => fail unwritable() }
+                drop_blob(c, uid, blob)
+                return "{\"name\":${core.quote(gets(got, "name"))},\"size\":$size,\"base64\":\"${std.enc.base64_str(data, .Standard)}\"}"
+            }
+            check_name(name)?
+            let info = save_download(c, uid, FileRow { name, blob: blob.clone(), size, kind: kind_or(gets(args, "type"), "application/octet-stream"), changed: now_ms() })?
+            "{\"name\":${core.quote(gets(got, "name"))},\"size\":$size,\"file\":$info}"
+        }
+        _ => core.Engine.act(owner, page, op, args.encode())?
+    }
+}
+// ---- One session with and without the browser ----
+
+/// Copies cookies and localStorage out of a running browser, so `site.*` ops can use the session. Its cookies are the whole truth,
+/// because `site.*` ops give theirs to it as well. False when there's nothing to copy.
+priv fn save_session(c: Core, id: str) -> bool needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let done = try {
+        let .Some(text) = core.Engine.cookies(id)? else { return false }
+        let jar = web.Jar.new()
+        let _ = jar.import(text, now_ms() / 1000)?
+        save_jar(c, id, jar)?
+        save_storage(c, id)?
+    }
+    done.is_ok()
+}
+/// Keeps `localStorage` by site. Sites that no page showed keep what was saved before.
+priv fn save_storage(c: Core, id: str) needs { core.Engine, core.Vault, std.sys.Fs } fails { core.Fault } {
+    let now = parse_json(core.Engine.storage(id)?, "the storage")?
+    if !(now is .Object { keys, .. } && keys.len() > 0) { return }
+    let a = account_row(c, id)?
+    let old = if a.storage.is_empty() { std.json.Value.Null } else { parse_json(a.storage.open("storage:$id")?.reveal(), "the saved storage")? }
+    let o = std.json.object()
+    if old is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i).contains("://") && now.get_view(keys.get(i)).is_none() { o.push(keys.get(i), values.get(i).clone()) } } }
+    if now is .Object { keys, values } { for i in 0..keys.len() { o.push(keys.get(i), values.get(i).clone()) } }
+    let _ = exec(c, "UPDATE accounts SET storage=? WHERE id=?", [host.vault.plain(std.json.ObjectBuilder.finish(move o).encode()).seal("storage:$id")?.value(), txt(id)])?
+}
+/// Ends a profile's browser and keeps everything that it has. False when it no longer said what that is.
+priv fn put_away(c: Core, id: str) -> bool needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let saved = save_session(c, id)
+    let _ = try core.Engine.quit(id, true)
+    saved
+}
+/// A run that ended lets go of its pages, which then wait for the next run.
+priv fn leave_pages(c: Core, run_id: str) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } { for id in core.Engine.leave(run_id) { let _ = save_session(c, id) } }
+/// Looks after browsers: call it about once a second, and not from a worker, because ending one takes a moment.
+pub fn tend(c: Core) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    for id in core.Engine.owners() {
+        if !id.starts_with("run_") { continue }
+        let live = try row(c, "SELECT 1 FROM runs WHERE id=? AND status IN ($LIVE_STATES)", [txt(id)])
+        if live is .Ok(r) && r.is_none() { leave_pages(c, id) }
+    }
+    for id in core.Engine.idle() { let _ = put_away(c, id) }
+    let now = now_ms()
+    let due = with_live(c) { l => if now - l.synced < SYNC_MS && l.synced <= now { false } else {
+        l.synced = now
+        true
+    } }
+    if due { for id in core.Engine.running() { let _ = save_session(c, id) } }
+    let over = with_live(c) { l => [k.clone() for k in l.signins.keys() if (l.signins.lookup(k) ?? Signin {}).expires <= now] }
+    // Closing the window is all that the person does when they're done.
+    for id in over { if (try signin_finish(c, id)) is .Err(_) { end_signin(c, id, true) } }
+}
+
+// ---- Sign-in by the person ----
+
+/// Opens the site for the person to use from the dashboard, in `signin_look`. Runs go on beside them.
+priv fn signin_start(c: Core, id: str) needs { core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = account_row(c, id)?
+    if a.kind != .Browser { fail core.fault("invalid", "this account doesn't sign in through a browser") }
+    need_engine()?
+    core.Engine.fetch()?
+    let until = now_ms() + SIGNIN_MS
+    with_live(c) { l => {
+        let now = l.signins.lookup(id) ?? Signin {}
+        l.signins.insert(id.clone(), Signin { expires: until, ..now })
+    } }
+}
+priv fn signin_leave(c: Core, id: str) needs { std.sys.Clock } {
+    let until = now_ms() + LEAVE_MS
+    with_live(c) { l => if l.signins.lookup(id) is .Some(s) { l.signins.insert(id.clone(), Signin { expires: until, ..s.clone() }) } }
+}
+/// The sign-in that is open. Using it gives the person more time.
+priv fn signin_of(c: Core, id: str) -> Signin needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + SIGNIN_MS
+    let found = with_live(c) { l =>
+        let s = l.signins.lookup(id) ?? return Option<Signin>.None
+        s.expires = until
+        l.signins.insert(id.clone(), s.clone())
+        .Some(s)
+    }
+    found ?? fail core.fault("conflict", "no sign-in is open for this account. Start it again")
+}
+/// What the person sees now. The first look opens the browser, which can mean waiting for its download.
+priv fn signin_look(c: Core, id: str, mark: u64, wait_ms: u64) -> core.Sight needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = signin_of(c, id)?
+    if !s.open {
+        let now = core.Engine.status()
+        if now.state == "fetching" {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(wait_ms, 300).to_i64()))
+            return core.Sight { mark: 0, about: "{\"fetching\":{\"got\":${now.got},\"size\":${now.size}}}" }
+        }
+        if now.state != "ready" { fail core.fault("unsupported", now.problem) }
+        open_signin(c, id, s.size)?
+    }
+    core.Engine.person_look(id, mark, wait_ms)?
+}
+/// The page of a step that only the person can do. What follows a `?` could be secret and stays out of the database.
+priv fn stopped_at(ctx: Ctx, args: std.json.Value) -> str needs { core.Engine } {
+    let page = gets(args, "page")
+    let url = if page.is_empty() { gets(args, "url") } else {
+        try { gets(parse_json(core.Engine.act(page_owner(ctx, page, .Where)?, page, "where", "{}")?, "the page")?, "url") } catch { core.Fault { .. } => "" }
+    }
+    url.split("?")[0].split("#")[0].clone()
+}
+/// Where the browser opens for the person: the first time where a run stopped, and otherwise at the site's start.
+priv fn needed_at(c: Core, a: AccountRow) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT page FROM connects WHERE account=? AND page<>'' AND expires>? ORDER BY n DESC LIMIT 1", [txt(a.id), int(now_ms())])? else { return "" }
+    let _ = exec(c, "UPDATE connects SET page='' WHERE account=?", [txt(a.id)])?
+    let page = r.s(0)
+    if page.starts_with("${a.site}/") || a.site == core.ANYWHERE && page.starts_with("https://") { page } else { "" }
+}
+priv fn open_signin(c: Core, id: str, size: core.ViewSize) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    // Two looks at once open it only once.
+    let held = lease(c, "signin:$id", 60_000)?
+    defer release(c, move held)
+    if signin_of(c, id)?.open { return }
+    let a = account_row(c, id)?
+    core.Engine.person_open(core.ProfilePage { owner: "person", ..profile_page(c, a, a.hosts, needed_at(c, a)?)? }, size)?
+    let now = with_live(c) { l =>
+        let s = l.signins.lookup(id) ?? return size.clone()
+        l.signins.insert(id.clone(), Signin { open: true, ..s.clone() })
+        s.size
+    }
+    // The window may have changed while the browser started.
+    if now != size { core.Engine.person_hand(id, "size", std.json.encode(now))? }
+}
+priv fn signin_hand(c: Core, id: str, op: str, args: str) needs { core.Engine, std.sys.Clock } fails { core.Fault } {
+    let s = signin_of(c, id)?
+    if s.open { core.Engine.person_hand(id, op, args)?; return }
+    // The page opens in the size of the person's window.
+    if op == "size" { if (try std.json.decode<core.ViewSize>(args)) is .Ok(size) { with_live(c) { l => l.signins.insert(id.clone(), Signin { size: size.clone(), ..s.clone() }) } } }
+}
+priv fn signin_file(c: Core, id: str, name: str, data: Vec<u8>, done: bool) needs { core.Engine, std.sys.Clock } fails { core.Fault } {
+    let _ = signin_of(c, id)?
+    core.Engine.person_file(id, name, data, done)?
+}
+const MAX_DOWNLOAD: u64 = 268_435_456
+priv fn signin_download(c: Core, id: str, file: str) -> (str, Vec<u8>) needs { core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let _ = signin_of(c, id)?
+    let (path, name) = core.Engine.person_download(id, file)?
+    let size = (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail core.fault("not_found", "that file isn't there any more") }).len
+    if size > MAX_DOWNLOAD { fail core.fault("limit", "the file is over ${MAX_DOWNLOAD / 1_048_576} MB, which is too much to hand on") }
+    (name, std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail core.fault("not_found", "that file isn't there any more") })
+}
+priv fn signin_finish(c: Core, id: str) -> core.Account needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = signin_of(c, id)?
+    if !s.open { fail core.fault("conflict", "the browser hasn't opened yet") }
+    if !save_session(c, id) { fail core.fault("upstream", "the browser didn't hand over the session. Try signing in again") }
+    with_live(c) { l => let _ = l.signins.remove(id) }
+    // The browser stays for a while, so an app that waited for this goes on at once.
+    if (try core.Engine.person_leave(id)) is .Err(_) { core.Engine.quit(id, true)? }
+    mark_account(c, id, "ready", "")?
+    close_profile_links(c, id)?
+    show_account(account_row(c, id)?)
+}
+/// Closes a sign-in that nobody finishes. What happened in it is kept, unless the person cancelled it.
+priv fn end_signin(c: Core, id: str, keep: bool) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let was = with_live(c) { l => l.signins.remove(id) }
+    if !(was is .Some(s) && s.open) { return }
+    if !keep { let _ = try core.Engine.quit(id, false); return }
+    let saved = save_session(c, id)
+    let _ = try core.Engine.person_leave(id)
+    if saved { let _ = try mark_account(c, id, "ready", "") }
+}

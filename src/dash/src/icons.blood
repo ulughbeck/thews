@@ -1,0 +1,34 @@
+namespace dash
+
+/// Only ever a picture: the policy keeps even an opened one from running scripts or loading anything.
+priv const ICON_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+
+/// A site's logo, which the browser loads by itself, or the first letter of the name. The page's script takes away a logo that fails to
+/// load, and the letter behind it shows.
+priv fn logo(url: str, id: str, name: str, large: bool) -> html.Html {
+    let size = if large { " l" } else { "" }
+    let (first, color) = core.letter_of(id, name)
+    // The baseline puts capitals in the middle, whichever font draws them.
+    let other = html"<svg viewBox='0 0 64 64' aria-hidden='true'><rect width='64' height='64' fill='$color'/><text x='32' y='42.5' fill='#fff' font-size='30' font-weight='650' text-anchor='middle'>$first</text></svg>"
+    if url.is_empty() { return html"<span class='icon web$size'>$other</span>" }
+    html"<span class='icon web$size'><img src='${html.raw(url)}' alt=''${if large { html"" } else { html" loading='lazy'" }} width='32' height='32'>$other</span>"
+}
+priv fn app_picture(a: core.App, large: bool) -> html.Html {
+    let own = if a.manifest is .Some(m) { m.drawn() } else { false }
+    if !own { return logo(a.logo(), a.slug, a.title, large) }
+    let at = "/apps/${enc(a.slug)}/icon?v=${enc(a.active)}"
+    let dark = if a.manifest is .Some(m) && !m.icon_dark.is_empty() { html"<source srcset='${html.raw("$at&dark=1")}' media='(prefers-color-scheme: dark)'>" } else { html"" }
+    html"<picture class='pic${if large { " l" } else { "" }}'>$dark<img src='${html.raw(at)}' alt=''${if large { html"" } else { html" loading='lazy'" }} width='${if large { 44u64 } else { 34 }}' height='${if large { 44u64 } else { 34 }}'></picture>"
+}
+/// The picture that the app brings.
+priv fn icon_file(c: Ctx, v: AppView) -> core.Res fails { core.Fault } {
+    let own = if (val(c.query, "dark") == "1" && !v.m.icon_dark.is_empty()) || v.m.icon.is_empty() { v.m.icon_dark.clone() } else { v.m.icon.clone() }
+    let comma = own.find(",") ?? 0
+    let bytes = if own.starts_with("data:") && comma > 0 { std.enc.base64_decode_vec(own[comma + 1..own.len()].clone(), .Standard) ?? [] } else { [] }
+    if bytes.is_empty() { fail core.fault("not_found", "This app has no picture of its own.") }
+    let r = core.Res { content_type: if own.starts_with("data:image/png") { "image/png" } else { "image/svg+xml" }, headers: guarded(ICON_CSP) }
+    // The address changes with the version, so a browser may keep it.
+    for h in mut r.headers { if h.name == "Cache-Control" { h.value = "private, max-age=86400" } }
+    r.bytes = bytes
+    r
+}

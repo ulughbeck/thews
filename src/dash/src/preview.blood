@@ -1,0 +1,70 @@
+namespace dash.preview
+
+priv const PAGES: [(str, str, str); 52] = [
+    ("schedule-new", "/apps/desk/new-schedule?tool=search_issues", ""), ("schedule-edit", "/apps/desk/schedules/stale", ""), ("webhook-setup", "/apps/desk/webhooks/chat", "action=show"), ("skill-edit", "/apps/desk/skills/triage?edit=1", "")
+    ("add-program", "/add/program", ""), ("setting-refused", "/apps/desk/setup", "set.team=x&action=check:team")
+    ("app-activity", "/apps/desk/activity", ""), ("not-found", "/apps/gone", "")
+    ("apps", "/", ""), ("add", "/add", ""), ("add-scratch", "/add/scratch", ""), ("add-mcp", "/add/mcp", "")
+    ("draft-changes", "/apps/desk/draft", ""), ("app-accounts", "/apps/desk/accounts", ""), ("connect-token", "/apps/desk/accounts/tracker", "")
+    ("connect-oauth", "/apps/desk/accounts/tracker?method=oauth", ""), ("connect-leave", "/apps/desk/accounts/tracker", "method=oauth&label=Me&client_id=x")
+    ("tools", "/apps/desk", ""), ("tool", "/apps/desk/tools/create_issue?from=run_1", ""), ("tool-errors", "/apps/desk/tools/create_issue", "mode=form&action=send&in/priority=x&in/assignee/role=lead")
+    ("tool-json", "/apps/desk/tools/create_issue", "mode=form&action=json&in/priority=3&in/title=Hi"), ("skills", "/apps/desk/skills", ""), ("workflows", "/apps/desk/workflows", "")
+    ("automation", "/apps/desk/automation", ""), ("app-run", "/apps/desk/activity/run_1", ""), ("source", "/apps/desk/source", ""), ("draft", "/apps/desk/versions/draft", ""), ("version-changes", "/apps/desk/versions/ver_3?show=changes", ""), ("skill", "/apps/desk/skills/triage", ""), ("workflow", "/apps/desk/workflows?name=weekly_report", ""), ("source-errors", "/apps/desk/source", "")
+    ("source-conflict", "/apps/desk/source", ""), ("history", "/apps/desk/history", ""), ("revision", "/apps/desk/history/rev_2", ""), ("versions", "/apps/desk/versions", "")
+    ("version-old", "/apps/desk/versions/ver_1", ""), ("app-settings", "/apps/desk/settings", ""), ("undeployed", "/apps/digest", ""), ("accounts", "/accounts", "")
+    ("account", "/accounts/acc_1", ""), ("account-browser", "/accounts/acc_3?open=1", ""), ("approval", "/approvals/apr_1", "")
+    ("question", "/approvals/apr_2", ""), ("activity", "/activity", ""), ("run", "/activity/run_1", ""), ("run-live", "/activity/run_3", "")
+    ("allow-program", "/oauth/authorize?response_type=code&client_id=client_9&redirect_uri=http%3A%2F%2F127.0.0.1%3A4000%2Fcallback&state=s&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256", "")
+    ("connections", "/connections", ""), ("connection", "/connections/con_2", ""), ("connection-new", "/connections/new", ""), ("connection-token", "/connections/new", "name=Laptop&scope=all"), ("settings", "/settings", "")
+]
+
+/// Writes the sample pages to the folder given as the argument.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: preview FOLDER")
+        return 2
+    }
+    try { write_all(args[0])? } catch { std.sys.IoError { path, .. } => {
+        std.sys.Stdio.eprintln("preview: can't write $path")
+        return 1
+    } }
+    0
+}
+
+priv fn write_all(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    let now = (std.time.parse_rfc3339(dash.FAKE_NOW) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0 } }).ns
+    let state = std.sync.Shared.new_mutex(dash.fake())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { dash.FakeHost(state) } {
+        for name in ["dash.css", "icon.svg"] { std.sys.write_text("$dir/assets/$name", dash.handle_at(core.Req { method: "GET", path: "/assets/$name" }, now).body)? }
+        std.sys.write_text("$dir/pair.html", local(dash.handle_at(core.Req { method: "GET", path: "/pair" }, now).body))?
+        std.sys.write_text("$dir/pair-link.html", local(dash.handle_at(core.Req { method: "GET", path: "/pair", query: "code=demo-code" }, now).body))?
+        std.sys.write_text("$dir/oauth.html", local(dash.handle_at(core.Req { method: "GET", path: "/oauth/callback", query: "state=s1&code=c" }, now).body))?
+        for p in PAGES {
+            let body = p.2.clone()
+            if p.0 == "source-errors" { body = "count=1&base=rev_3&path.0=app.blood&action=deploy&text.0=${escape(broken())}" }
+            if p.0 == "source-conflict" { body = "count=1&base=rev_2&path.0=app.blood&action=save&text.0=${escape(broken())}" }
+            let log = if p.0 == "source-errors" { "[check] rejected type_mismatch: expected `sdk.Json`, found `str` (app.Main.tool)\n  --> app.blood:6:9\n   |\n6  |         i.title\n   |         ^^^^^^^\nerror: 1 definition(s) refused" } else { "" }
+            // Fresh data, so one page's changes don't show on the next.
+            std.sync.Shared.with_mutex(state) { mut s => {
+                s = dash.fake()
+                s.build_log = log.clone()
+                if p.0 == "draft-changes" {
+                    s.files.insert("rev_9", [core.SourceFile { path: f.path.clone(), text: f.text.replace("Makes an issue", "Opens an issue") } for f in s.files.lookup("rev_2") ?? []])
+                    for a in mut s.apps { if a.slug == "desk" { a.revision = "rev_9" } }
+                }
+            } }
+            std.sys.write_text("$dir/${p.0}.html", local(dash.handle_at(dash.sample(p.1, body), now).body))?
+        }
+    }
+}
+priv fn broken() -> str { "namespace app\n\npub layer Main: sdk.App needs { sdk.Host } {\n    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {\n        let i: NewIssue = input.read()?\n        i.title\n    }\n}\n" }
+priv fn escape(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+/// Pages opened as files need relative asset links.
+priv fn local(html: str) -> str { html.replace("='/assets/", "='assets/").replace("http-equiv='refresh'", "name='refresh'") }

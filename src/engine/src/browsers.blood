@@ -1,0 +1,190 @@
+/// The running browsers, one Chromium for each profile, and the Chrome DevTools Protocol that they speak over a pipe. One task
+/// reads each pipe and keeps `State` up to date. Everyone else sends commands and looks at that.
+namespace engine
+
+/// Give it back with `release`, after `work` has returned.
+pub struct Browsers {
+    priv state: std.sync.Shared<std.sync.Mutex<State>>
+    /// For `work`: a profile whose browser should start, or an empty text for getting the program.
+    priv jobs: std.sync.Channel<str>
+    priv setup: Setup
+}
+pub linear struct State {
+    priv chromes: Vec<Chrome> = [], priv getting: Getting = Getting {}, priv next: u64 = 1, priv closing: bool = false, priv blood: bool = false
+    priv waiting: Vec<Waiting>, priv pipes: Vec<Pipe>
+}
+/// Someone who waits for the answer to a command.
+priv linear struct Waiting { id: u64, profile: str, to: std.sync.Sink<Answer> }
+priv struct Answer { ok: bool, text: str }
+/// Where commands to a browser go.
+priv linear struct Pipe { profile: str, out: std.sync.Sink<str> }
+
+@derive(Copy, Eq)
+priv enum Phase { Starting, Up, Ending, Gone }
+/// A profile's browser. `hosts` are all that it reaches, and any public site too with `open`. Its pages show only what
+/// belongs to the site `home`, when there is one. `person` is set while someone uses it in the dashboard, next to runs that may use it
+/// too. `mine` are the hosts of the person's own pages. They see the tab `front`. While it's `paused`, runs wait, which happened `pauses` times. `since` is when someone last
+/// asked for it, which counts while it has no page yet. `late` are lists of cookies that it gets before anyone may use it. `then` says what to do with answers that nobody waits for.
+struct Chrome {
+    profile: str, phase: Phase = .Starting, why: str = "", dir: str = "", agent: str = "", hosts: Vec<str> = [], home: str = "", open: bool = false, person: bool = false, mine: Vec<str> = [], paused: bool = false, pauses: u64 = 0
+    tabs: Vec<Tab> = [], sessions: Map<str, str> = Map.new(), refused: Vec<str> = [], files: Vec<Download> = []
+    then: Map<u64, Then> = Map.new(), stop: bool = false, since: i64 = 0, late: Vec<str> = [], changed: u64 = 0, front: str = "", size: core.ViewSize = core.ViewSize {}
+    /// For the person's view. `looks` counts what changed, and `about` is what was said last around the picture.
+    zoom: f64 = 1.0, looks: u64 = 0, about: str = "", about_at: u64 = 0, menu: str = "", copied: str = "", copies: u64 = 0, incoming: Vec<FileAt> = [], film: Film = Film {}
+    /// With Blood Browser: when the last picture was asked for, how long it took, and when the person last did something.
+    asked: i64 = 0, took: i64 = 0, hand: i64 = 0
+}
+/// What to do with the answer to a command that the reader itself sent.
+priv enum Then { Ready, Runs(str), Title(str), Body { tab: str, request: str } }
+
+/// A page. `session` is its address in the protocol. `hosts` are what the app that opened it may reach. `owner` is the run that uses it, the person, or empty for one that waits for the next run. `before` is how far its log was when a person paused its run. `by` names who works in it, and `hand` is where they last did something.
+/// `loader` names the document that is loading or shown, `dom` says that it's parsed, `loaded` that everything arrived and `quiet`
+/// that there were no requests for a moment. `runs` says that it heard everything that a new page is told. `answer` is for the next dialog, and `said` has the ones that came.
+struct Tab {
+    id: str, target: str, session: str, owner: str = "", hosts: Vec<str> = [], opener: str = "", url: str = "", title: str = "", loader: str = "", dom: bool = false
+    loaded: bool = false, quiet: bool = false, starts: u64 = 0, crashed: bool = false, used: i64 = 0, runs: bool = false, frames: Vec<str> = [], dialog: Option<Dialog> = .None
+    answer: Option<Reply> = .None, said: Vec<Dialog> = [], chooser: Option<Chooser> = .None, log: Log = Log {}, tools: Vec<PageTool> = []
+    done: Vec<ToolAnswer> = [], dragged: str = "", view: View = View {}, watch: Watch = Watch {}, before: u64 = 0, by: str = "", hand: Option<Hand> = .None
+}
+/// `clicks` counts how often the mouse was pressed.
+priv struct Hand { at: Spot, clicks: u64 }
+/// An alert, a question or the like. The page waits until it's answered.
+priv struct Dialog { kind: str, text: str, usual: str }
+priv struct Reply { accept: bool, text: str }
+priv struct Chooser { node: u64, session: str, many: bool }
+/// A tool that the page offers through WebMCP, and how a call of one ended. `id` is Blood Browser's name for it. Chromium has none.
+priv struct PageTool { name: str, id: str, description: str, input: str }
+priv struct ToolAnswer { id: str, status: str, output: str, error: str }
+priv struct Download { id: str, tab: str, name: str, url: str, got: u64 = 0, size: u64 = 0, state: str = "inProgress" }
+
+pub fn open_browsers(setup: Setup) -> Browsers {
+    Browsers {
+        state: std.sync.Shared.new_mutex(State { waiting: Vec.new_linear<Waiting>(), pipes: Vec.new_linear<Pipe>(), blood: setup.blood })
+        jobs: std.sync.Channel.unbounded<str>(), setup: setup.clone()
+    }
+}
+pub fn release(move b: Browsers) {
+    let Browsers { state, jobs, .. } = move b
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let State { waiting, pipes, .. } = move s
+        Vec.drain_with(move waiting) { move w => drop_waiting(move w) }
+        Vec.drain_with(move pipes) { move p => drop_pipe(move p) }
+    }
+}
+priv fn drop_waiting(move w: Waiting) {
+    let Waiting { to, .. } = move w
+    std.sync.Sink.release(move to)
+}
+priv fn drop_pipe(move p: Pipe) {
+    let Pipe { out, .. } = move p
+    std.sync.Sink.release(move out)
+}
+
+priv fn with<T>(b: Browsers, body: (mut State) -> T from { body } fails E) -> T from body fails E { std.sync.Shared.with_mutex(b.state, body)? }
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+fn State.find(s: State, profile: str) -> Option<u64> {
+    for i in 0..s.chromes.len() { if s.chromes[i].profile == profile { return .Some(i) } }
+    .None
+}
+/// Where a page is: the browser's place and the tab's.
+fn State.place(s: State, page: str) -> Option<(u64, u64)> {
+    for i in 0..s.chromes.len() { if s.chromes[i].at(page) is .Some(k) { return .Some((i, k)) } }
+    .None
+}
+fn Chrome.at(c: Chrome, page: str) -> Option<u64> {
+    for k in 0..c.tabs.len() { if c.tabs[k].id == page { return .Some(k) } }
+    .None
+}
+/// The tab that a session belongs to, which can also be the session of one of its frames or workers.
+fn Chrome.of_session(c: Chrome, session: str) -> Option<u64> { c.at(c.sessions.lookup(session) ?? return .None) }
+
+priv fn gone() -> core.Fault { core.fault("conflict", "the page is closed. Pages close when their run ends, when it waits for long, and when Thews restarts. Open the page again") }
+/// Reads or changes one page's state. What the body finds out goes into variables of the caller's.
+priv fn on_tab(b: Browsers, page: str, body: (mut Tab) -> () from { body }) fails { core.Fault } {
+    let there = with(b) { s =>
+        let .Some((i, k)) = s.place(page) else { return false }
+        body(mut s.chromes[i].tabs[k])
+        true
+    }
+    if !there { fail gone() }
+}
+/// What most steps ask about a page.
+priv struct Facts { url: str, target: str, loader: str, dom: bool, loaded: bool, starts: u64, asks: bool, seq: u64, recorded: bool, dragged: str }
+priv fn facts(b: Browsers, page: str) -> Facts fails { core.Fault } {
+    let found: Option<Facts> = .None
+    on_tab(b, page) { t =>
+        found = .Some(Facts {
+            url: t.url.clone(), target: t.target.clone(), loader: t.loader.clone(), dom: t.dom, loaded: t.loaded, starts: t.starts, asks: t.dialog.is_some(), seq: t.log.seq
+            recorded: t.log.on, dragged: t.dragged.clone()
+        })
+    }?
+    found ?? fail gone()
+}
+priv fn rests(b: Browsers, page: str, quiet_ms: i64 = 500) -> bool needs { std.sys.Clock } fails { core.Fault } {
+    let now = now_ms()
+    let quiet = false
+    on_tab(b, page) { t => quiet = t.loaded && t.log.rests(now, quiet_ms) }?
+    quiet
+}
+
+// ---- Commands ----
+
+/// Queues a command. Its answer goes to whoever is in `waiting` under the returned number.
+fn State.send(mut s: State, profile: str, session: str, method: str, params: str) -> u64 {
+    let id = s.next
+    s.next += 1
+    let line = command_line(id, session, method, params)
+    for p in s.pipes.view_linear() { if p.profile == profile { let _ = p.out.try_send(line.clone()) } }
+    id
+}
+priv fn command_line(id: u64, session: str, method: str, params: str) -> str {
+    "{\"id\":$id,\"method\":${core.quote(method)},\"params\":${if params == "" { "{}" } else { params }}${if session == "" { "" } else { ",\"sessionId\":${core.quote(session)}" }}}"
+}
+/// Sends a command and waits for its answer, as JSON text. An empty `session` speaks to the browser itself.
+priv fn call(b: Browsers, profile: str, session: str, method: str, params: str, ms: u64) -> str fails { core.Fault } {
+    let answers = std.sync.Channel.new<Answer>(1)
+    let id = with(b) { s =>
+        let here = s.find(profile)
+        if here is .Some(i) && (s.chromes[i].phase is .Up | .Starting | .Ending) {
+            let id = s.send(profile, session, method, params)
+            s.waiting.push_linear(Waiting { id, profile: profile.clone(), to: answers.sink() })
+            id
+        } else { 0u64 }
+    }
+    let got: Result<Answer, std.sync.RecvTimeoutError> = if id == 0 { .Err(std.sync.RecvTimeoutError.Closed) } else { answers.recv_timeout(ms * 1_000_000) }
+    std.sync.Channel.release(move answers)
+    match got {
+        .Ok(a) => if a.ok { a.text.clone() } else { fail refusal(method, a.text) }
+        .Err(.Closed) => fail core.fault("conflict", "the browser stopped")
+        .Err(.Timeout) => {
+            with(b) { s => s.forget(id) }
+            fail core.fault("limit", "the browser didn't answer in time")
+        }
+    }
+}
+/// What the browser says about a command that it didn't carry out.
+priv fn refusal(method: str, error: str) -> core.Fault {
+    let c = std.json.Cursor.new(std.bytes.of_str(error))
+    core.fault("upstream", "$method: ${core.cut(c.str_or("message", "refused") ?? "refused", 300)}")
+}
+fn State.forget(mut s: State, id: u64) { if s.taken(id) is .Some(w) { drop_waiting(move w) } }
+fn State.taken(mut s: State, id: u64) -> Option<Waiting> {
+    for i in 0..s.waiting.len() { if s.waiting.view_linear()[i].id == id { return .Some(s.waiting.swap_remove(i) ?? break) } }
+    Option<Waiting>.None
+}
+/// Tells everyone who waits for this browser that no answer will come.
+fn State.hang_up(mut s: State, profile: str) {
+    let i = s.waiting.len()
+    while i > 0 {
+        i -= 1
+        if s.waiting.view_linear()[i].profile == profile { if (try s.waiting.swap_remove(i)) is .Ok(w) { drop_waiting(move w) } }
+    }
+    let k = s.pipes.len()
+    while k > 0 {
+        k -= 1
+        if s.pipes.view_linear()[k].profile == profile { if (try s.pipes.swap_remove(k)) is .Ok(p) { drop_pipe(move p) } }
+    }
+}

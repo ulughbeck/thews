@@ -1,0 +1,6 @@
+/// Reads HTML and finds things in it with CSS selectors. For apps, and for `web`.
+Package {
+    name: "dom", caps: []
+    deps: [Dep { name: "html", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

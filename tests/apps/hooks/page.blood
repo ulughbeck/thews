@@ -1,0 +1,29 @@
+/// What happened lately. New events appear by themselves.
+namespace app
+
+@derive(std.Json) pub struct Page { event: str = "" }
+@derive(std.Json) pub enum Msg { Only(str) }
+
+impl ui.Page<Msg> for Page {
+    fn view(s: Page, mut v: ui.View<Msg>) {
+        v.title("GitHub events", "What happened in your repositories, newest first.")
+        if s.event != "" { v.button("Show all, not only ${s.event}", .Only(""), look: .Quiet) }
+        v.show(RECENT, RecentInput { event: s.event.clone(), limit: 50 }) { mut v, move all =>
+            if all.is_empty() { v.empty("Nothing has arrived yet", "Set the webhook up in the dashboard, under Webhooks on this app's page.") }
+            else {
+                v.table(["When", "Repository", "What", ""]) { mut v => for d in all { delivery(mut v, d) } }
+            }
+        }
+    }
+    fn update(mut s: Page, move msg: Msg, mut _cx: ui.Cx<Msg>) { match move msg { .Only(event) => s.event = move event } }
+}
+
+priv fn delivery(mut v: ui.View<Msg>, d: Delivery) {
+    v.key(d.id)
+    v.tr { mut v =>
+        v.td(d.at)
+        v.td(d.repo)
+        v.td(d.about)
+        v.cell { mut v => v.button(d.event, .Only(d.event.clone()), look: .Quiet) }
+    }
+}

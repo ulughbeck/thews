@@ -1,0 +1,110 @@
+/// The page where the owner lets an MCP client in. The client's request is in the address, and the form repeats it, so
+/// nothing is stored before a yes. A bad request is never sent on by itself: the client's address could be anyone's.
+namespace dash
+
+priv struct Asked { client: core.Client, redirect: str, state: str, challenge: str, resource: str }
+
+/// The session cookie isn't sent when another site opens this page. Following a link from here sends it.
+priv fn from_afar(req: core.Req) -> core.Res {
+    plain("Sign in to Thews", 200, html"<h1>Sign in to Thews</h1><p>Another site wants to connect to your Thews. Continue to see who it is and what it asks for.</p><div class='row'>${button("${req.path}?${req.query}", "Continue", "")}</div>")
+}
+
+/// Fails with a sentence for the person. `denied` and `not_found` come from the client's own details, and then there's
+/// nowhere safe to go back to.
+priv fn asked(fields: Vec<core.Field>) -> Asked needs { core.Host } fails { core.Fault } {
+    let c = core.Host.client(val(fields, "client_id"), val(fields, "redirect_uri"))?
+    Asked { client: c, redirect: val(fields, "redirect_uri"), state: val(fields, "state"), challenge: val(fields, "code_challenge"), resource: val(fields, "resource") }
+}
+/// What OAuth calls a mistake in the request, with words for the page.
+priv fn mistake(fields: Vec<core.Field>) -> Option<(str, str)> {
+    for n in ["response_type", "state", "code_challenge", "code_challenge_method", "resource"] { if vals(fields, n).len() > 1 { return .Some(("invalid_request", "It sent $n twice.")) } }
+    if val(fields, "response_type") != "code" { return .Some(("unsupported_response_type", "It asked for something other than a code.")) }
+    if val(fields, "code_challenge").len() != 43 || val(fields, "code_challenge_method") != "S256" { return .Some(("invalid_request", "It doesn't protect its sign-in with PKCE and S256, which Thews needs.")) }
+    .None
+}
+/// The client's address with the answer in its query.
+priv fn answer_to(a: Asked, more: Vec<(str, str)>) -> str needs { core.Host } {
+    let url = a.redirect.clone()
+    let add = url.contains("?")
+    for (name, value) in more {
+        url.push(if add { "&" } else { "?" })
+        url.push("$name=${enc(value)}")
+        add = true
+    }
+    if !a.state.is_empty() { url.push("&state=${enc(a.state)}") }
+    url.push("&iss=${enc(core.Host.status().address)}")
+    url
+}
+/// Goes to the client's address, which `core.Host.client` found among its own.
+priv fn go_out(url: str) -> core.Res {
+    let headers = guarded(consent_csp(url))
+    headers.push(core.Field { name: "Location", value: url.clone() })
+    core.Res { status: 303, headers, body: "" }
+}
+/// Browsers also check `form-action` where a form's answer leads.
+priv fn consent_csp(redirect: str) -> str {
+    let scheme = core.lower(redirect[0..redirect.find(":") ?? 0])
+    page_csp().replace("form-action 'self'", "form-action 'self' ${if token_ok(scheme.replace(".", "").replace("+", "")) { "$scheme:" } else { "" }}")
+}
+
+priv fn authorize_page(c: Ctx) -> core.Res needs { core.Host } {
+    let a = asked(c.query) catch { core.Fault { code, message } => return cannot(c, core.fault(code, message), "") }
+    if mistake(c.query) is .Some(m) { return cannot(c, core.fault("invalid", "${a.client.name} sent a request that Thews can't accept. ${m.1}"), answer_to(a, [("error", m.0)])) }
+    consent(c, a, html"", 200)
+}
+priv fn cannot(c: Ctx, f: core.Fault, way: str) -> core.Res needs { core.Host } {
+    let p = problem(f.code)
+    let back = if way.starts_with("http") { button(way, "Go back to the program", "o") } else { html"" }
+    show(c, Page { title: "Can't connect", nav: .Connections, status: p.status, body: frame(html"<div class='empty'><h1>This program can't connect</h1><p>${explain(f)}</p><div class='row'>${button("/connections", "Go to Connections", "")}$back</div></div>") })
+}
+
+/// Where the answer goes, in words. The host is what matters, because the name can say anything.
+priv fn whereto(redirect: str) -> html.Html {
+    let rest = redirect[(redirect.find("://") ?? 0) + 3..].clone()
+    let host = rest[0..until(rest, "/?")].clone()
+    let name = if host.starts_with("[") { "[::1]" } else { host[0..host.find(":") ?? host.len()].clone() }
+    if !redirect.starts_with("http") { return html"The app on your device that opens <code>${redirect[0..redirect.find(":") ?? 0]}:</code> links" }
+    if name == "127.0.0.1" || name == "localhost" || name == "[::1]" { return html"A program on the computer you're using now (<code>$host</code>)" }
+    html"The website <code>$host</code>"
+}
+priv fn until(s: str, stops: str) -> u64 {
+    for i in 0..s.len() { if stops.contains(s[i..i + 1]) { return i } }
+    s.len()
+}
+
+priv fn consent(c: Ctx, a: Asked, note: html.Html, status: u16) -> core.Res needs { core.Host } {
+    let given = if c.posted { c.form.clone() } else { c.query.clone() }
+    let keep = html""
+    for n in ["response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource"] { if has(given, n) { keep.add(hidden(n, val(given, n))) } }
+    // A program that connected before can go on with the connection it had.
+    let before: Vec<core.Connection> = [x.clone() for x in core.Host.connections() if x.client == a.client.id]
+    let old = html""
+    let choice = val(c.form, "connection")
+    for i in 0..before.len() {
+        let x = before[i]
+        let reach = if x.apps.is_empty() { "every app" } else { plural(x.apps.len(), "app") }
+        old.add(pick("radio", "connection", x.id, x.name, "Keeps its settings: $reach, approvals ${core.lower(mode_label(x))}", if c.posted { choice == x.id } else { i == 0 }))
+    }
+    let again = if old.is_empty() { html"" } else { html"<fieldset class='group'><legend>Connection</legend>$old${pick("radio", "connection", "", "A new connection", "With the settings below", if c.posted { choice.is_empty() } else { false })}</fieldset>" }
+    let settings = access_fields(c, new_access(a.client.name))
+    let who = if a.client.home.is_empty() { html"This is the name it gave. Thews can't check it." } else { html"Described at <code>${a.client.home}</code>." }
+    let facts = html"<dl class='kv'><dt>Program</dt><dd><strong>${a.client.name}</strong><p class='small muted'>$who</p></dd><dt>Access goes to</dt><dd>${whereto(a.redirect)}</dd></dl>"
+    let buttons = html"<div class='row'><button class='btn' name='action' value='allow'>Allow</button><button class='btn o' name='action' value='deny' formnovalidate>Don't allow</button></div>"
+    let edit = form(c, "/oauth/authorize", "f", html"$keep$again$settings$buttons")
+    let r = show(c, Page { title: "Allow a program", nav: .Connections, status, body: frame(html"<div class='narrow'>${heading("Allow this program to use Thews?", "Only continue if you just started signing in from it.", html"")}$note<div class='stack'><section class='box p'>$facts</section><section class='box p'>$edit</section></div></div>") })
+    for i in 0..r.headers.len() { if r.headers[i].name == "Content-Security-Policy" { r.headers[i].value = consent_csp(a.redirect) } }
+    r
+}
+
+priv fn authorize_post(c: Ctx) -> core.Res needs { core.Host } {
+    let a = asked(c.form) catch { core.Fault { code, message } => return cannot(c, core.fault(code, message), "") }
+    if mistake(c.form) is .Some(m) { return cannot(c, core.fault("invalid", "${a.client.name} sent a request that Thews can't accept. ${m.1}"), "") }
+    if val(c.form, "action") != "allow" { return go_out(answer_to(a, [("error", "access_denied")])) }
+    let x = core.Consent { client: a.client.id.clone(), redirect: a.redirect.clone(), challenge: a.challenge.clone(), resource: a.resource.clone(), connection: val(c.form, "connection") }
+    try {
+        if x.connection.is_empty() {
+            x.access = access_of(c, new_access(""))?
+        }
+        go_out(answer_to(a, [("code", core.Host.allow_client(x)?)]))
+    } catch { core.Fault { code, message } => consent(c, a, fault_notice(core.fault(code, message)), problem(code).status) }
+}

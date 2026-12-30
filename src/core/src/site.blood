@@ -1,0 +1,36 @@
+/// What counts as one website.
+namespace core
+
+/// The host rule of a slot whose profile isn't for one site: every public HTTPS address. Only browser profiles can have it.
+pub const ANYWHERE: str = "https://*"
+
+/// Whether two hosts belong to the same registered name, such as app.example.com and example.com. Addresses only match themselves.
+pub fn same_site(a: str, b: str) -> bool { a == b || (!registered(a).is_empty() && registered(a) == registered(b)) }
+/// The part of a host that someone registered, or empty for an address or a name that nobody can own.
+pub fn registered(host: str) -> str {
+    if host.is_empty() || host.starts_with("[") || (try std.sys.IpAddr.parse(host)).is_ok() { return "" }
+    let labels = host.split(".")
+    let i = labels.len()
+    while i > 0 {
+        i -= 1
+        let name = std.text.join(labels.slice(i, labels.len()), ".")
+        if !public_suffix(name) { return name }
+    }
+    ""
+}
+
+/// Whether anyone can register names under this domain. This is a short list, not the full Public Suffix List: single
+/// labels, the usual second-level names of country domains (`co.uk`, `com.au`), and large hosting domains.
+/// A cookie for a suffix it misses reaches other sites under that suffix, but only within one profile.
+pub fn public_suffix(domain: str) -> bool {
+    let labels = domain.split(".")
+    if labels.len() < 2 { return true }
+    if labels.len() == 2 && labels[1].len() == 2 {
+        match labels[0] { "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "mil" => return true, _ => {} }
+    }
+    match domain {
+        "me.uk" | "ltd.uk" | "plc.uk" | "sch.uk" | "nhs.uk" | "police.uk" | "ne.jp" | "or.jp" | "go.jp" | "ad.jp" | "ed.jp" | "gr.jp" | "lg.jp" | "or.kr" | "re.kr" | "pe.kr" | "go.kr" | "ne.kr" | "id.au" | "asn.au" | "govt.nz" | "gen.nz" | "nom.br" | "gob.mx" | "gob.ar" | "gob.es" | "nom.es" | "gouv.fr" | "or.at" | "gv.at" | "go.th" | "in.th" | "or.th" | "gen.tr" | "web.tr" | "firm.in" | "gen.in" | "ind.in" | "web.za" => true
+        "github.io" | "gitlab.io" | "githubusercontent.com" | "pages.dev" | "workers.dev" | "vercel.app" | "now.sh" | "netlify.app" | "herokuapp.com" | "appspot.com" | "web.app" | "firebaseapp.com" | "run.app" | "cloudfunctions.net" | "azurewebsites.net" | "cloudapp.net" | "azurestaticapps.net" | "cloudfront.net" | "s3.amazonaws.com" | "elasticbeanstalk.com" | "blogspot.com" | "fly.dev" | "onrender.com" | "railway.app" | "up.railway.app" | "deno.dev" | "glitch.me" | "repl.co" | "replit.app" | "replit.dev" | "surge.sh" | "ngrok.io" | "ngrok.app" | "ngrok-free.app" | "myshopify.com" | "wordpress.com" | "wixsite.com" | "webflow.io" | "translate.goog" | "co.com" | "uk.com" | "us.com" | "eu.org" | "uk.net" | "br.com" | "cn.com" | "de.com" => true
+        _ => false
+    }
+}

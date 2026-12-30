@@ -1,0 +1,97 @@
+/// Sends finished runs to an OpenTelemetry collector as OTLP in JSON, when the owner gave its address.
+///
+/// What leaves is names, times, states and the hosts of requests. Not inputs, results, whole addresses, SQL or messages: the collector may
+/// belong to somebody else.
+namespace host
+
+/// `url` is where the traces go, and empty for nowhere. `headers` are sent along, such as a key.
+pub struct Collector { url: str = "", headers: Vec<core.Field> = [] }
+
+/// From the two settings. An address without a path gets the usual one, and headers are `name=value` with commas between them.
+pub fn collector(url: str, headers: str) -> Collector fails { core.Fault } {
+    if url.trim().is_empty() { return Collector {} }
+    let u = net.parse(url.trim()) catch { core.Fault { .. } => fail core.fault("usage", "THEWS_OTLP isn't an address: ${core.cut(url, 100)}") }
+    if u.path.is_empty() || u.path == "/" { u.path = "/v1/traces" }
+    let list: Vec<core.Field> = []
+    for part in headers.split(",") {
+        if part.trim().is_empty() { continue }
+        let at = part.find("=") ?? fail core.fault("usage", "THEWS_OTLP_HEADERS has a part that isn't name=value")
+        list.push(core.Field { name: part[0..at].trim().clone(), value: part[at + 1..].trim().clone() })
+    }
+    Collector { url: u.text(), headers: list }
+}
+
+@derive(std.Json) priv struct OtlpValue { @std.Json(rename: "stringValue") text: str }
+@derive(std.Json) priv struct OtlpAttribute { key: str, value: OtlpValue }
+@derive(std.Json) priv struct OtlpStatus { code: u64, @std.Json(omit_empty) message: str = "" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OtlpSpan {
+    trace_id: str, span_id: str, @std.Json(omit_empty) parent_span_id: str = "", name: str, kind: u64
+    start_time_unix_nano: str, end_time_unix_nano: str, attributes: Vec<OtlpAttribute>, status: OtlpStatus
+}
+@derive(std.Json) priv struct OtlpScope { name: str, version: str }
+@derive(std.Json) priv struct OtlpScoped { scope: OtlpScope, spans: Vec<OtlpSpan> }
+@derive(std.Json) priv struct OtlpResource { attributes: Vec<OtlpAttribute> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OtlpResourced { resource: OtlpResource, scope_spans: Vec<OtlpScoped> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OtlpExport { resource_spans: Vec<OtlpResourced> }
+
+priv fn attribute(key: str, value: str) -> OtlpAttribute { OtlpAttribute { key: key.clone(), value: OtlpValue { text: value.clone() } } }
+
+/// One run with all it called, as a trace. The IDs come from the run's, so sending it twice makes no second one.
+fn otlp_body(root: str, version: str, t: core.Trace) -> str needs { core.Vault } {
+    let trace = core.Vault.sha256(root)[0..32].clone()
+    let spans: Vec<OtlpSpan> = []
+    // The rows that the next one can be inside of, outermost first.
+    let open: Vec<(u64, str)> = []
+    for i in 0..t.spans.len() {
+        let s = t.spans[i]
+        if s.began == 0 { continue }
+        while open.len() > 0 && open[open.len() - 1].0 >= s.depth { let _ = try open.pop() }
+        let own = core.Vault.sha256("$root/$i")[0..16].clone()
+        let more: Vec<OtlpAttribute> = [attribute("thews.kind", s.kind)]
+        if s.kind == "run" { more.push(attribute("thews.run", s.run)) }
+        if !s.host.is_empty() { more.push(attribute("server.address", s.host)) }
+        let bad = s.status == "failed" || s.status == "unknown" || s.status == "denied"
+        spans.push(OtlpSpan {
+            trace_id: trace.clone(), span_id: own.clone(), parent_span_id: if open.is_empty() { "" } else { open[open.len() - 1].1.clone() }
+            // A run is known by its tool. A step's detail stays here, since it can have an address in it.
+            name: if s.kind == "run" && !s.detail.is_empty() { s.detail.clone() } else if s.op.is_empty() { s.kind.clone() } else { s.op.clone() }
+            kind: if s.host.is_empty() { 1 } else { 3 }
+            start_time_unix_nano: "${s.began * 1000}", end_time_unix_nano: "${(s.began + s.took) * 1000}", attributes: more
+            status: OtlpStatus { code: if bad { 2 } else { 0 }, message: if bad { if s.code.is_empty() { s.status.clone() } else { s.code.clone() } } else { "" } }
+        })
+        open.push((s.depth, own))
+    }
+    std.json.encode(OtlpExport { resource_spans: [OtlpResourced {
+        resource: OtlpResource { attributes: [attribute("service.name", "thews"), attribute("service.version", version)] }
+        scope_spans: [OtlpScoped { scope: OtlpScope { name: "thews", version: version.clone() }, spans }]
+    }] })
+}
+
+/// How far back an unsent run may be, and how many rows of one are sent.
+priv const OTLP_BACK_MS: i64 = 86_400_000
+priv const OTLP_ROWS: u64 = 2000
+
+/// Sends what ended since the last time. One that the collector refuses isn't sent again. When it can't be reached, this fails, and the
+/// next call goes on where this one stopped.
+pub fn send_traces(c: Core) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let to = c.opt.collector
+    if to.url.is_empty() { return }
+    let u = net.parse(to.url)?
+    for r in rows(c, "SELECT id FROM runs WHERE traced=0 AND finished>? AND parent='' ORDER BY n LIMIT 50", [int(now_ms() - OTLP_BACK_MS)])? {
+        if is_closing(c) { return }
+        let id = r.s(0)
+        let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }]
+        for h in to.headers { headers.push(h.clone()) }
+        let body = otlp_body(id, c.opt.version, trace_of(c, id, OTLP_ROWS)?)
+        let res = core.Net.fetch(core.HttpReq { method: "POST", url: u.text(), headers, body }, core.NetPolicy { hosts: [u.origin()], private: [u.origin()], plain: u.scheme == "http", max_bytes: 65536, timeout_ms: 10_000 })?
+        if res.status == 429 || res.status >= 500 { fail core.fault("upstream", "${u.origin()} answered ${res.status}") }
+        let _ = exec(c, "UPDATE runs SET traced=1 WHERE id=?", [txt(id)])?
+        if res.status >= 300 { fail core.fault("upstream", "${u.origin()} refused a trace with ${res.status}") }
+    }
+}

@@ -1,0 +1,126 @@
+namespace journeys
+
+/// An agent adds a server that wants a sign-in: the person signs in behind a link, and the app appears with the server's own
+/// tools. Then several accounts, new tools, a sign-in that ends, and one that's given back.
+priv fn connecting(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    let a = b.connect("laptop")?
+    let asked = a.manage("apps_import", "{\"slug\":\"guard\",\"title\":\"Guarded\",\"kind\":\"mcp\",\"url\":${quote("${w.a}/guard/mcp")}}")?
+    want(!asked.failed && asked.text.contains("wants a sign-in"), "importing a guarded server: ${cut(asked.text, 400)}")?
+    let here = connect_path(asked.text)?
+    // Without a session the link is useless.
+    same("the link for a stranger", "${Browser { port: w.port }.open(here)?.status}", "401")?
+    let page = b.open(here)?
+    has("the page behind the link", page.main_text(), "Connect Guarded")?
+    has("who asked", page.main_text(), "laptop asked for this")?
+    want(!page.main_text().contains("Redirect URL") || page.body.contains("<details"), "the page asks for a client although the server registers one")?
+    w.approve(b, page, here, "Bob", "bob")?
+    let end = now_ms() + 400_000
+    loop {
+        let now = b.open(here)?
+        if now.url.starts_with("/apps/") || now.text().contains("is ready to use") { break }
+        want(now.text().contains("Adding Guarded") && now_ms() < end, "the import didn't finish: ${cut(now.text(), 400)}")?
+        nap(300)
+    }
+
+    // The server's tools, one for one, with what they may do.
+    let found = a.ask("search", "{\"app\":\"guard\",\"limit\":50}")?.text
+    for name in ["list_notes", "add_note", "draw_notes", "clear_notes"] { has("the app's tools", found, "guard.$name")? }
+    has("a remote read", a.done("guard.list_notes")?.encode(), "Welcome note for bob")?
+    has("a remote write", a.done("guard.add_note", "{\"text\":\"from an agent\"}")?.encode(), "Added note")?
+    let drawn = a.post(tool_call(9, "call", "{\"calls\":{\"path\":\"guard.draw_notes\",\"input\":{}}}"))?.body
+    want(drawn.contains("\"type\":\"image\"") && drawn.contains("iVBOR") && drawn.contains("notes"), "a picture beside structured content got lost: ${cut(drawn, 600)}")?
+    let (_, stop) = paused(a.call("guard.clear_notes")?)?
+    b.answer(stop, "deny")?
+
+    // A second account, chosen by its name.
+    let there = "/apps/guard/accounts/server"
+    let form = b.open(there)?
+    w.approve(b, form, there, "Alice", "alice")?
+    let which = a.call("guard.list_notes")?
+    want(which.failed && which.text.contains("Alice") && which.text.contains("Bob"), "a call with two accounts didn't say which there are: ${cut(which.text, 400)}")?
+    has("notes of the chosen account", a.done("guard.list_notes", "{\"account\":\"Alice\"}")?.encode(), "Welcome note for alice")?
+    same("registered clients", "${w.count("POST", "/oauth/register")?}", "1")?
+
+    // The server gets another tool.
+    let more = send(Ask { port: w.a_port, method: "POST", path: "/_more-tools" })?
+    same("the fixture's new tool", "${more.status}", "200")?
+    // Asking for it is enough for Thews to look again. It builds the app anew, which takes a minute on a small computer.
+    let end = now_ms() + 240_000
+    while a.call("guard.count_notes", "{\"account\":\"Bob\"}")?.failed {
+        want(now_ms() < end, "the server's new tool never came")?
+        nap(500)
+    }
+    has("the new tool", a.done("guard.count_notes", "{\"account\":\"Bob\"}")?.encode(), "2")?
+
+    // What the server offers beside its tools goes by the app's name.
+    has("its prompts", a.post(rpc(5, "prompts/list", "{}"))?.body, "\"guard.summarize\"")?
+    has("a prompt", a.post(rpc(5, "prompts/get", "{\"name\":\"guard.summarize\",\"arguments\":{\"tone\":\"low\"}}"))?.body, "Sum up the notes of")?
+    has("the choices for it", a.post(rpc(5, "completion/complete", "{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"guard.summarize\"},\"argument\":{\"name\":\"tone\",\"value\":\"l\"}}"))?.body, "loud")?
+    has("its resources", a.post(rpc(5, "resources/list", "{}"))?.body, "app://guard/notes://all")?
+    has("their templates", a.post(rpc(5, "resources/templates/list", "{}"))?.body, "app://guard/notes://{id}")?
+    let read = a.post(rpc(5, "resources/read", "{\"uri\":\"app://guard/notes://all\"}"))?.body
+    has("a resource", read, "notes, read with")?
+    lacks("a resource that repeats the token", read, "fixture-access-")?
+
+    let secrets: Vec<str> = ["fixture-access-", "fixture-refresh-"]
+    nowhere(w, b, secrets)?
+    for s in secrets { w.not_on_disk(s)? }
+
+    // Deleting an account takes its sign-in back.
+    let all = items(w.api("GET", "/api/accounts")?, "")
+    let alice = ""
+    for x in all { if text(x, "label") == "Alice" { alice = text(x, "id") } }
+    let _ = b.submit(b.open("/accounts/$alice")?, "/accounts/$alice/delete")?
+    same("sign-ins given back", "${w.count("POST", "/oauth/revoke")?}", "1")?
+
+    // The provider forgets everything, also the client that registered itself. The agent gets a link for the same account.
+    w.forget_seen()?
+    let gone = a.call("guard.list_notes")?
+    want(gone.failed && gone.text.contains("reconnect_required"), "a call after the sign-in ended: ${cut(gone.text, 400)}")?
+    has("the accounts page", b.open("/accounts")?.main(), "Refused")?
+    let again = connect_path(gone.text)?
+    let p = b.open(again)?
+    has("the page for signing in again", p.main_text(), "Reconnect Bob")?
+    w.approve(b, p, again, "", "bob")?
+    has("notes after signing in again", a.done("guard.list_notes")?.encode(), "Welcome note for bob")?
+    same("accounts at the end", "${items(w.api("GET", "/api/accounts")?, "").len()}", "1")?
+    checks(w, b, a)?
+}
+/// Apps say how to tell that an account works, and whose it is.
+priv fn checks(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    b.make("checked", w.source("checked")?)?
+    let here = "/apps/checked/accounts/keyed"
+    let no = b.submit(b.open(here)?, here, [head("cred.key", "fixture-key-wrong")])?
+    want(no.status == 403 && no.text().contains("nothing was saved"), "a wrong key answered ${no.status}: ${cut(no.text(), 300)}")?
+    let yes = b.submit(b.open(here)?, here, [head("cred.key", "fixture-key-alice")])?
+    same("a good key", "${yes.status}", "200")?
+    has("the keyed notes", a.done("checked.keyed")?.encode(), "Welcome note for alice")?
+    has("where the key was put", w.credentials(w.a_port, "/api/keyed/notes")?, print_of("key-header", "fixture-key-alice"))?
+
+    // This one is checked by the app's own code, once it's saved.
+    let own = "/apps/checked/accounts/api"
+    let _ = b.submit(b.open(own)?, own, [head("label", "Mine"), head("cred.token", "fixture-bearer-bob")])?
+    let seen = "|"
+    for x in items(w.api("GET", "/api/accounts")?, "") { seen.push("${text(x, "label")}=${text(x, "owner")}=${text(x, "state")}|") }
+    want(seen.contains("|alice=alice=ready|") && seen.contains("|Mine=bob=ready|"), "the owners of the accounts: $seen")?
+    has("the account's owner", b.open("/apps/checked/accounts")?.main(), "bob")?
+}
+/// The dashboard path of the connect link in an answer.
+pub fn connect_path(told: str) -> str fails { Bad } {
+    let from = told.find("/connect/link_") ?? fail wrong("there's no connect link in: ${cut(told, 400)}")
+    let end = from + 9
+    while end < told.len() && (std.text.is_ascii_alnum(told.byte(end)) || told.byte(end) == '_') { end += 1 }
+    told[from..end].clone()
+}
+/// Goes through the sign-in that a form leads to. `label` is empty when the account has a name already.
+pub fn World.approve(w: World, b: Browser, page: Page, action: str, label: str, user: str) needs { Outside } fails { Bad } {
+    let next = b.submit(page, action, if label == "" { [] } else { [head("label", label)] })?
+    let to = links(next.body, "${w.a}/oauth/authorize")
+    want(!to.is_empty(), "no link to the provider (${next.status}): ${cut(next.text(), 500)}")?
+    let back = w.provider(to[0], "approve", user)?
+    want(back.status == 200 && back.text().contains("Account connected"), "coming back from the provider gave ${back.status}: ${cut(back.text(), 300)}")?
+}
+/// The readable text of a page without navigation.
+pub fn Page.main_text(p: Page) -> str { p.text() }

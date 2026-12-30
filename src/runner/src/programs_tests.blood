@@ -1,0 +1,134 @@
+/// Starting programs of this computer.
+namespace runner
+
+fn say(p: core.ProgramOutput) -> str { "${std.text.from_utf8_lossy(p.stdout)}|${std.text.from_utf8_lossy(p.stderr)}|${p.running}|${p.code}|${p.signal}" }
+/// Reads until the program ends.
+fn all_of(run: str, id: u64) -> str needs { core.Runner } fails { core.Fault } {
+    let (a, b) = ("", "")
+    loop {
+        let p = core.Runner.read_program(run, id, 5000, true)?
+        a.push(std.text.from_utf8_lossy(p.stdout))
+        b.push(std.text.from_utf8_lossy(p.stderr))
+        if !p.running { return "$a|$b|${p.code}|${p.signal}" }
+    }
+}
+fn shell(script: str) -> core.Program { core.Program { command: "sh", args: ["-c", script.clone()] } }
+fn alive(pid: str) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(std.num.parse_u64(pid.trim()) ?? 0, 0)).is_ok() }
+fn gone(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..100 {
+        if !alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "programs: arguments, folders, variables, input and exit codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.env = ["PATH=/usr/bin:/bin", "A=server", "B=server"]
+        cfg.home = "/usr"
+        let r = open(cfg)?
+        defer close(move r)
+        provide { Local(r) } {
+            let one = core.Runner.start_program("r", core.Program { command: "printf", args: ["%s-%s", "a b", "$$HOME;`x`"] })?
+            assert all_of("r", one)? == "a b-$$HOME;`x`||0|0"
+            assert (try core.Runner.read_program("r", one, 0, true)) is .Ok(p) && !p.running
+            assert all_of("r", core.Runner.start_program("r", shell("pwd; echo oops >&2; exit 7"))?)? == "/usr\n|oops\n|7|0"
+            let vars = shell("echo $$A $$B $$C")
+            vars.env = ["B=app", "C=x=y"]
+            vars.cwd = "/"
+            assert all_of("r", core.Runner.start_program("r", vars.clone())?)? == "server app x=y\n||0|0"
+            vars.clean = true
+            vars.command = "/bin/sh"
+            assert all_of("r", core.Runner.start_program("r", vars)?)? == "app x=y\n||0|0"
+            assert (try core.Runner.start_program("r", core.Program { command: "no-such-program-here" })) is .Err(e) && e.code == "not_found"
+            assert (try core.Runner.start_program("r", core.Program { command: "ls", cwd: "/no/such/folder" })).is_err()
+
+            // Talking back and forth.
+            let cat = core.Runner.start_program("r", core.Program { command: "cat" })?
+            core.Runner.write_program("r", cat, std.bytes.of_str("one\n"), false)?
+            assert say(core.Runner.read_program("r", cat, 5000, true)?) == "one\n||true|0|0"
+            assert say(core.Runner.read_program("r", cat, 50, true)?) == "||true|0|0"
+            // Half a character waits for the rest, unless someone wants the bytes.
+            core.Runner.write_program("r", cat, [0x61, 0xC3], false)?
+            assert core.Runner.read_program("r", cat, 5000, true)?.stdout == [0x61]
+            core.Runner.write_program("r", cat, [0xA9], false)?
+            assert say(core.Runner.read_program("r", cat, 5000, true)?) == "é||true|0|0"
+            core.Runner.write_program("r", cat, [0xFF, 0x00], true)?
+            assert core.Runner.read_program("r", cat, 5000, false)?.stdout == [0xFF, 0x00]
+            assert all_of("r", cat)? == "||0|0"
+            assert (try core.Runner.write_program("r", cat, [1], false)).is_err()
+
+            // More than any pipe holds, both ways at once.
+            let big = core.Runner.start_program("r", core.Program { command: "cat" })?
+            let data: Vec<u8> = []
+            for i in 0u64..3_000_000 { data.push(97 + (i % 26).to_u8()) }
+            core.Runner.write_program("r", big, data, true)?
+            let (n, more) = (0u64, true)
+            while more {
+                let p = core.Runner.read_program("r", big, 5000, false)?
+                assert p.stdout.len() <= MAX_READ
+                n += p.stdout.len()
+                more = p.running
+            }
+            assert n == 3_000_000
+
+            // Another run can't touch it, and signals reach it.
+            let nap = core.Runner.start_program("r", core.Program { command: "sleep", args: ["60"] })?
+            for bad in [(try core.Runner.read_program("other", nap, 0, true)).is_err(), (try core.Runner.signal_program("other", nap, 9)).is_err(), (try core.Runner.signal_program("r", nap, 0)).is_err()] { assert bad }
+            core.Runner.signal_program("r", nap, 15)?
+            assert all_of("r", nap)? == "||0|15"
+        }
+    }
+}
+test "programs end with their run, and take their children along" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            let family = "sleep 61 & echo $$!; sleep 62 & echo $$!; wait"
+            let a = core.Runner.start_program("a", shell(family))?
+            let b = core.Runner.start_program("b", shell(family))?
+            std.sys.Clock.sleep(std.time.millis(300))
+            let mine = std.text.from_utf8_lossy(core.Runner.read_program("a", a, 5000, true)?.stdout).trim().split("\n")
+            let theirs = std.text.from_utf8_lossy(core.Runner.read_program("b", b, 5000, true)?.stdout).trim().split("\n")
+            assert mine.len() == 2 && theirs.len() == 2 && alive(mine[0]) && alive(theirs[1])
+            core.Runner.end_programs("a", .None)
+            assert gone(mine[0]) && gone(mine[1]) && alive(theirs[0])
+            assert core.Runner.program_runs() == ["b"]
+            assert (try core.Runner.read_program("a", a, 0, true)) is .Err(e) && e.code == "not_found"
+
+            // Stopping cuts a read short.
+            let ended = std.sync.Atomic.new(0u64)
+            let t = std.sys.Clock.now()
+            scope {
+                let reader = fork { wait_read(b, ended) }
+                std.sys.Clock.sleep(std.time.millis(200))
+                core.Runner.end_programs("b", .Some(b))
+                std.tasks.Task.join_ok(move reader)
+            }
+            assert ended.load(.SeqCst) == 1 && std.sys.Clock.now() - t < 5_000_000_000
+            assert gone(theirs[0]) && gone(theirs[1]) && core.Runner.program_runs().is_empty()
+
+            // One that ends while its children keep the pipes open.
+            let c = core.Runner.start_program("c", shell("sleep 63 & echo $$!; exit 3"))?
+            let said = all_of("c", c)?
+            assert said.ends_with("|3|0") && gone(said[0..said.find("|") ?? 0].clone())
+        }
+    }
+}
+fn wait_read(id: u64, ended: std.sync.Atomic<u64>) needs { core.Runner } {
+    let _ = try core.Runner.read_program("b", id, 30_000, true)
+    let _ = ended.fetch_add(1, .SeqCst)
+}
+test "a run may use more than a little memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            let b = core.Runner.build("app", fake.app("${HEAD}fn go(n: u64) -> u64 needs { sdk.Host } fails { sdk.Error } { let v: Vec<u64> = std.Vec.filled(50_000_000, n); v[49_999_999] }"))
+            if !b.ok { dbg(b.log.clone()) }
+            assert b.ok && fake.play(b.module, GO, []).value == "9"
+        }
+    }
+}

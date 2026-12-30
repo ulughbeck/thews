@@ -1,0 +1,77 @@
+namespace server
+
+/// Where people reach the server. `origins` are the only ones whose pages may post here, and their hosts are the only
+/// `Host` values it answers to. This computer's own names always work, so commands don't depend on the public address.
+/// `here` is the one that commands and the browser on this computer use.
+pub struct Site { address: str, origins: Vec<str>, here: str = "" }
+pub fn site(port: u16) -> Site { Site { address: "http://127.0.0.1:$port", origins: ["http://127.0.0.1:$port", "http://localhost:$port"], here: "http://127.0.0.1:$port" } }
+
+/// The site at a public address. HTTPS is a proxy's job. Plain HTTP would show the session to everyone on the way, so it's
+/// only for an address on a private network or a VPN.
+pub fn public_site(url: str, port: u16) -> Site fails { core.Fault } {
+    let u = net.parse(url) catch { core.Fault { message, .. } => fail core.fault("usage", "--url isn't a web address: $message") }
+    if u.path != "/" || u.query != "" || url.contains("#") { fail core.fault("usage", "--url can't have a path. Give Thews its own host name.") }
+    if u.scheme != "https" && (!is_ip(u.host) || net.public_address(u.host)) {
+        fail core.fault("usage", "--url must start with https://, or be http:// with a private IP address. Put a proxy with a certificate in front.")
+    }
+    let s = site(port)
+    s.address = u.origin()
+    if !s.origins.contains(s.address) { s.origins.push(s.address.clone()) }
+    s
+}
+priv fn is_ip(host: str) -> bool { (try std.sys.IpAddr.parse(host)).is_ok() }
+priv fn host_part(origin: str) -> str { origin[(origin.find("://") ?? 0) + 3..].clone() }
+
+priv fn plain(status: u16, text: str) -> core.Res { core.Res { status: status, content_type: "text/plain; charset=utf-8", body: "$text\n" } }
+
+/// Refuses requests from other sites, then hands each path to its package.
+priv fn route(req: core.Req, site: Site) -> core.Res needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    // A webhook arrives under whatever name the sender knows, and only its unguessable key gives it access.
+    if req.path.starts_with("/hooks/") { return hook(req) }
+    if !host_ok(req, site) { return plain(421, "This server doesn't answer to that Host.") }
+    if !origin_ok(req, site) { return plain(403, "This request came from another site.") }
+    if req.path == "/health" { return core.Res { content_type: "application/json", body: "{\"ok\":true}" } }
+    if req.path == "/mcp" || req.path.starts_with("/api/") || req.path.starts_with("/git/") || gate.is_docs(req.path) || gate.signs_in(req.path) { return gate.handle(at_origin(req, site)) }
+    let res = dashboard(at_origin(req, site))
+    if core.lower(core.header(req.headers, "host") ?? "") == host_part(site.address) && site.address.starts_with("https://") {
+        for i in 0..res.headers.len() { if core.lower(res.headers[i].name) == "set-cookie" { res.headers[i].value.push("; Secure") } }
+    }
+    res
+}
+
+/// Notes which of the server's addresses the request came to, which `host_ok` has checked.
+priv fn at_origin(req: core.Req, site: Site) -> core.Req {
+    let r = req.clone()
+    let host = core.lower(core.header(req.headers, "host") ?? "")
+    for o in site.origins { if host == host_part(o) { r.origin = o.clone() } }
+    r
+}
+priv fn host_ok(req: core.Req, site: Site) -> bool {
+    let seen: u64 = 0
+    let good = false
+    for h in req.headers {
+        if core.lower(h.name) == "host" {
+            seen += 1
+            good = false
+            for o in site.origins { if core.lower(h.value) == host_part(o) { good = true } }
+        }
+    }
+    seen == 1 && good
+}
+/// Reads may come from anywhere. Changes, and everything on /mcp, need this origin or none at all, except that
+/// sandboxed app pages have the origin `null`.
+priv fn origin_ok(req: core.Req, site: Site) -> bool {
+    if req.method == "GET" && req.path != "/mcp" { return true }
+    let seen = false
+    for h in req.headers {
+        if core.lower(h.name) == "origin" {
+            seen = true
+            if !site.origins.contains(core.lower(h.value)) && !(h.value == "null" && req.path.starts_with("/ui/")) { return false }
+        }
+    }
+    seen || core.header(req.headers, "sec-fetch-site") != .Some("cross-site")
+}
+
+priv fn hook(req: core.Req) -> core.Res needs { core.Host } {
+    core.Host.deliver(req.path["/hooks/".len()..].clone(), req) catch { core.Fault { code, message } => plain(gate.status_of(code), message) }
+}

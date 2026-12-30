@@ -1,0 +1,6 @@
+/// The text of PDFs. For apps.
+Package {
+    name: "pdftext", caps: []
+    deps: [Dep { name: "pdf", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

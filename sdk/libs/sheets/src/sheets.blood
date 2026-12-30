@@ -1,0 +1,49 @@
+/// Tables in files. Reading gives rows of text, whatever the file has:
+///
+///     for sheet in sheets.read_xlsx(sdk.files.read("budget.xlsx")?)? { for row in sheet.rows { .. } }
+///     let rows = sheets.read_csv(text)?
+///
+/// A date in an Excel file comes as `2026-07-01` or `2026-07-01T09:00:00`, a number as `1.5`, and yes or no as `true` or `false`. A formula
+/// is what it gave when the file was saved.
+namespace sheets
+
+/// A file that can't be read, and why.
+@derive(Eq)
+pub struct BadFile { message: str }
+impl Show for BadFile { fn show(x: BadFile, mut s: str) { s.push(x.message) } }
+priv fn bad(why: str) -> BadFile { BadFile { message: why.clone() } }
+
+pub struct Sheet { name: str, rows: Vec<Vec<str>> }
+
+// ---- CSV ----
+
+/// `separator` is one ASCII character. Rows can have different lengths, and empty lines are left out.
+pub fn read_csv(text: str, separator: str = ",") -> Vec<Vec<str>> fails { BadFile } {
+    let o = csv.Options { delimiter: one_byte(separator)? }
+    let data = std.bytes.of_str(text)
+    let at = csv.Cursor.new(csv.bom_len(data), 1)
+    let r = csv.OwnedRecord.new()
+    let out: Vec<Vec<str>> = []
+    while (at.next_record(data, o, mut r) catch { e => fail bad("the CSV can't be read: $e") }) is .Some(_) {
+        let row = [std.text.from_utf8_lossy(r.field(i)) for i in 0..r.len()]
+        if row.len() > 1 || (row.len() == 1 && !row[0].is_empty()) { out.push(row) }
+    }
+    out
+}
+pub fn write_csv(rows: Vec<Vec<str>>, separator: str = ",") -> str fails { BadFile } {
+    let o = csv.Options { delimiter: one_byte(separator)? }
+    let out = std.bytes.Bytes.new()
+    for r in rows {
+        for i in 0..r.len() {
+            if i > 0 { out.push_byte(o.delimiter) }
+            // Quoted, because a line with nothing on it would be no row.
+            if r.len() == 1 && r[0].is_empty() { out.push_str("\"\"") } else { csv.write_field(mut out, r[i], o) }
+        }
+        out.push_str("\r\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => fail bad("the text isn't UTF-8") }
+}
+priv fn one_byte(s: str) -> u8 fails { BadFile } {
+    if s.len() != 1 || s.byte(0) > 127 || s == "\"" || s == "\n" || s == "\r" { fail bad("a separator is one character, such as , or ;") }
+    s.byte(0)
+}

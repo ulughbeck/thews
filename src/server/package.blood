@@ -1,0 +1,32 @@
+/// The `thews` command: the server, its wiring, sign-in links, checks and MCP over stdio.
+Package {
+    name: "server"
+    entry: "server.main"
+    deps: [
+        Dep { name: "core", source: .Path {
+            path: "../core"
+        }, caps: [.Clock, .Random] }
+        Dep { name: "gate", source: .Path {
+            path: "../gate"
+        }, caps: [.Clock, .Fs, .Random] }
+        Dep { name: "dash", source: .Path {
+            path: "../dash"
+        }, caps: [.Clock, .Random, .Fs, .Env, .Stdio] }
+        Dep { name: "net", source: .Path {
+            path: "../net"
+        }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "runner", source: .Path {
+            path: "../runner"
+        }, caps: [.Clock, .Env, .Fs, .Process, .Random] }
+        Dep { name: "engine", source: .Path {
+            path: "../engine"
+        }, caps: [.Clock, .Fs, .Net, .Process, .Random], allow_ffi: true }
+        Dep { name: "host", source: .Path {
+            path: "../host"
+        }, caps: [.Clock, .Random, .Fs, .Stdio, .Net, .Scheduler], allow_ffi: true }
+        Dep { name: "socket", source: .Path {
+            path: "../socket"
+        }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

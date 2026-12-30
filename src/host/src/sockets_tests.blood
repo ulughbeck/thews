@@ -1,0 +1,172 @@
+/// What the host decides about WebSockets. `socket` tests the connections themselves.
+namespace host
+
+priv fn dial_op(slot: str, url: str, more: str = "") -> str { say("socket.open", "{\"slot\":\"$slot\",\"account\":\"\",\"url\":\"$url\",\"headers\":{\"X-Mine\":\"1\",\"Authorization\":\"Bearer mine\"}$more}") }
+priv fn tell_op(id: u64, text: str) -> str { say("socket.send", "{\"id\":$id,\"kind\":\"text\",\"body\":${core.quote(text)}}") }
+priv fn hear_op(id: u64) -> str { say("socket.receive", "{\"id\":$id,\"wait_ms\":0}") }
+priv fn did(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> { std.sync.Shared.with_mutex(f) { x => x.did.clone() } }
+priv fn open_now(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> u64 { std.sync.Shared.with_mutex(f) { x => x.sockets.len() } }
+priv fn dials(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> { [l.clone() for l in sent(f) if l.starts_with("SOCKET ")] }
+/// The number that the fake gives to the first socket of the next run.
+priv fn next_id(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> u64 { std.sync.Shared.with_mutex(f) { x => x.next + 2 } }
+
+test "a socket gets the account's credential by the rules of a request, and never shows it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        assert ask_for(c, core.owner(), "net.write", ops_input([dial_op("api", "wss://api.test/talk")]))?.result.contains("account_required: net needs an account")
+        let id = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?.id
+        let n = next_id(f)
+        let r = ask_for(c, core.owner(), "net.write", ops_input([
+            dial_op("api", "wss://api.test/talk?a=1&token=hunter2", ",\"protocols\":[\"one\",\"two\"]"), tell_op(n, "hello"), hear_op(n), say("socket.send", "{\"id\":$n,\"kind\":\"bytes\",\"base64\":\"AAE=\"}"), hear_op(n), hear_op(n)
+            tell_op(n, "bye"), hear_op(n), hear_op(n), say("socket.close", "{\"id\":99,\"code\":1000,\"reason\":\"\"}")
+        ]))?
+        assert r.status == "done"
+        let line = dials(f)[0]
+        assert line.contains("SOCKET https://api.test/talk?a=1&token=hunter2 ") && line.contains("authorization=Bearer tok-secret-1") && !line.contains("Bearer mine") && line.contains("sec-websocket-protocol=one, two")
+        let out = parse_json(r.result, "result")?
+        let answers = [(out.at_view(i) ?? std.json.Value.Null).encode() for i in 0..out.len()]
+        assert answers[0] == "{\"id\":$n,\"protocol\":\"\"}" && answers[1] == "null"
+        assert answers[2] == "{\"kind\":\"text\",\"body\":\"hello with Bearer [redacted]\"}"
+        assert answers[4].starts_with("{\"kind\":\"bytes\",\"body\":\"\",\"base64\":\"")
+        assert answers[5] == "null"
+        assert answers[7] == "{\"kind\":\"closed\",\"code\":4001,\"reason\":\"no more Bearer [redacted]\"}"
+        assert answers[8].contains("not_found")
+        for x in rows(c, "SELECT detail||reply FROM steps", [])? { assert !x.s(0).contains("tok-secret-1") && !x.s(0).contains(std.enc.base64_str("tok-secret-1", .StandardNoPad)) }
+        // The steps show where it went and how much was said, but not what.
+        let steps = [s.detail.clone() for s in run_steps(c, r.id)?]
+        assert steps[0].starts_with("wss://api.test/talk?a=1") && !steps[0].contains("hunter2")
+        assert steps[1] == "$n, 5 bytes of text" && steps[2] == "$n" && steps[3] == "$n, 3 bytes"
+        assert show_run(run_row(c, r.id)?).accounts == [id.clone()]
+
+        // Where it may not go.
+        let bad = ["wss://evil.test/talk", "ws://api.test/talk", "wss://api.test@evil.test/", "wss://api.test/fail", "wss://api.test/away", "ftp://api.test/"]
+        let no = ask_for(c, core.owner(), "net.write", ops_input([dial_op("api", u) for u in bad]))?.result
+        assert no.contains("denied: https://evil.test isn't one of the slot's hosts") && no.contains("denied: http://api.test isn't one of the slot's hosts") && no.contains("invalid: the URL has a username")
+        assert no.contains("upstream: the server said [redacted]") && no.contains("the service answered 302 instead of opening a WebSocket. A redirect isn't followed") && no.contains("must start with")
+        // An account that the service no longer takes.
+        let gone = ask_for(c, core.owner(), "net.write", ops_input([dial_op("api", "wss://api.test/strict")]))?.result
+        assert gone.contains("reconnect_required: the service no longer takes Mine") && gone.contains("/connect/link_") && account_row(c, id)?.state == "refused"
+        let _ = ask_for(c, core.owner(), "net.write", ops_input([dial_op("api", "wss://api.test/talk")]))?
+        assert account_row(c, id)?.state == "ready"
+        assert open_now(f) == 0 && with_live(c) { l => l.sockets.len() } == 0
+    }
+}
+test "a socket follows the rules for private addresses and renews a token first" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(Options { out: Outbound { listed: ["http://127.0.0.1:4433"] }, ..options() })?
+        defer close(move c)
+        let near: Vec<str> = [dial_op("", "ws://127.0.0.1:4433/talk"), dial_op("api", "ws://127.0.0.1:4433/talk")]
+        install(c, "none", "ops", OPS_APP)?
+        assert ask_for(c, core.owner(), "none.write", ops_input(near))?.result.contains("denied: http://127.0.0.1:4433 is a private address. Only an account slot")
+        assert dials(f).is_empty()
+        install(c, "slotted", "ops", "{\"title\":\"S\",\"tools\":[{\"name\":\"write\",\"effect\":\"write\"}],\"accounts\":[{\"name\":\"api\",\"provider\":\"p\",\"hosts\":[\"http://127.0.0.1:4433\"],\"methods\":[$BEARER],\"optional\":true}]}")?
+        assert ask_for(c, core.owner(), "slotted.write", ops_input(near))?.status == "done"
+        assert dials(f).len() == 1
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let state = query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "client-secret-1")?, "state")
+        let _ = oauth_finish(c, state, "code-1")?
+        let r = ask_for(c, core.owner(), "net.write", ops_input([dial_op("api", "wss://api.test/strict")]))?
+        assert r.result.contains("\"protocol\"") && dials(f)[1].contains("Bearer access-token-2")
+    }
+}
+test "who may use a socket: writing tools, unchecked ones, and no program of an agent" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", PROGRAM_APP)?
+        let dial = dial_op("", "wss://a.test/talk")
+        assert ask_for(c, agent(), "ops.read", ops_input([dial.clone()]))?.result.contains("a read tool can only read")
+        assert ask_for(c, agent(), "ops.read", ops_input([tell_op(1, "x")]))?.result.contains("a read tool can only read")
+        assert dials(f).is_empty()
+        assert ask_for(c, agent(), "ops.write", ops_input([dial.clone()]))?.status == "waiting"
+        let n = next_id(f)
+        assert ask_for(c, agent(), "ops.loose", ops_input([dial.clone(), tell_op(n, "x"), hear_op(n)]))?.result.contains("x with Bearer mine")
+        // The same as for `http.fetch`.
+        for op in [dial, tell_op(1, "x"), hear_op(1), say("socket.close", "{\"id\":1}"), fetch("", "GET", "https://a.test/echo")] {
+            let r = execute(c, agent(), op, 0)?
+            pump(c)?
+            assert run_row(c, r.id)?.result.contains("works only inside an app")
+        }
+        assert dials(f).len() == 1
+        assert harm_of(.SocketReceive, std.json.Value.Null) == .None && harm_of(.SocketClose, std.json.Value.Null) == .None
+        for op in [Op.SocketOpen, Op.SocketSend] { assert starts_first(op, harm_of(op, std.json.Value.Null)) }
+    }
+}
+test "a socket stays while its run waits, and ends with it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let n = next_id(f)
+        let plan = ops_input([dial_op("", "wss://a.test/talk"), tell_op(n, "before"), QUESTION, hear_op(n)])
+        let r = ask_for(c, core.owner(), "ops.write", plan)?
+        assert r.status == "waiting" && open_now(f) == 1
+        tick(c)?
+        assert open_now(f) == 1
+        let _ = answer_request(c, core.owner(), r.approval, "{\"n\":1}")?
+        pump(c)?
+        // The replay didn't open or say anything again.
+        assert shown(c, r.id)?.result.contains("before with Bearer mine") && dials(f).len() == 1 && did(f).len() == 1 && open_now(f) == 0
+
+        // The connection is lost with the server. The app hears that, and nothing is repeated.
+        let n = next_id(f)
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([dial_op("", "wss://a.test/talk"), QUESTION, hear_op(n), tell_op(n, "after")]))?
+        std.sync.Shared.with_mutex(f) { x => x.sockets = Map.new() }
+        let _ = answer_request(c, core.owner(), r.approval, "{\"n\":1}")?
+        pump(c)?
+        assert shown(c, r.id)?.result.ends_with("\"not_found: no socket\",\"not_found: no socket\"]") && dials(f).len() == 2
+
+        // Cancelling ends it at once. A run that ended in another way loses it with the next tick.
+        let wait = ops_input([dial_op("", "wss://a.test/talk"), QUESTION])
+        let r = ask_for(c, core.owner(), "ops.write", wait)?
+        assert open_now(f) == 1
+        cancel(c, core.owner(), r.id)?
+        assert open_now(f) == 0
+        let r = ask_for(c, core.owner(), "ops.write", wait)?
+        settle(c, r.id, .Denied("no"))?
+        assert open_now(f) == 1
+        tick(c)?
+        assert open_now(f) == 0 && with_live(c) { l => l.sockets.len() } == 0
+
+        // A crash in the middle of sending: nobody knows whether it arrived.
+        let r = ask_for(c, core.owner(), "ops.write", wait)?
+        let _ = exec(c, "UPDATE runs SET status='running' WHERE id=?", [txt(r.id)])?
+        begin_step(c, r.id, Step { seq: 9, op: "socket.send", hash: "", detail: "" })?
+        recover(c)?
+        assert run_row(c, r.id)?.status == .Unknown
+        // An opening whose answer was lost says so.
+        assert ask_for(c, core.owner(), "ops.write", ops_input([dial_op("", "wss://a.test/vanish")]))?.result.contains("outcome_unknown")
+    }
+}
+const WHISPER: str = "{\"title\":\"W\",\"settings\":[{\"name\":\"key\",\"kind\":\"secret\",\"hosts\":[\"https://api.test\"]}],\"tools\":[{\"name\":\"write\",\"effect\":\"write\"}]}"
+test "a secret goes into a message only where it belongs" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "w", "whisper", WHISPER)?
+        set_setting(c, "w", "key", .Some("setting\"secret"))?
+        let ok = ask_for(c, core.owner(), "w.write", "{\"url\":\"wss://api.test/talk\"}")?
+        assert did(f) == ["text {\"key\":\"setting\\\"secret\"}"]
+        assert ok.result.contains("[redacted]") && !ok.result.contains("secret\\") && !ok.result.contains("thews-secret-")
+        let no = ask_for(c, core.owner(), "w.write", "{\"url\":\"wss://other.test/talk\"}")?
+        assert no.result.contains("denied: the message has a secret setting that may not go to https://other.test") && did(f).len() == 1
+        // A service that wants the account's token in the first message.
+        install(c, "disc", "ops", net_app("d", "{\"name\":\"k\",\"kind\":\"custom\",\"fields\":[{\"name\":\"key\"}],\"places\":[{\"place\":\"body\",\"name\":\"__KEY__\",\"value\":\"{key}\"}]}"))?
+        let _ = add_account(c, "disc", "api", "k", "", [core.Field { name: "key", value: "body-secret-1" }])?
+        let n = next_id(f)
+        let r = ask_for(c, core.owner(), "disc.write", ops_input([dial_op("api", "wss://api.test/talk"), tell_op(n, "{\"token\":\"__KEY__\"}"), hear_op(n)]))?
+        assert did(f)[1] == "text {\"token\":\"body-secret-1\"}" && r.result.contains("[redacted]") && !r.result.contains("body-secret-1")
+    }
+}

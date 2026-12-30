@@ -1,0 +1,225 @@
+namespace dash
+
+/// Which of the main places a page belongs to.
+@derive(Copy, Eq)
+priv enum Nav { Apps, Activity, Accounts, Connections, Settings }
+/// What the frame around a page says: the app itself, a draft of it, or the code behind it. The color follows.
+@derive(Copy, Eq)
+priv enum Look { Front, Draft, Behind }
+/// The parts of the frame that an app's pages bring. `here` is the app's name for a phone's top bar, `mid` and `end` are the middle and the
+/// right of the bar, `side` is beside the page and `foot` below it, on phones only.
+priv struct Shell { look: Look = .Front, here: html.Html = html.none(), mid: html.Html = html.none(), end: html.Html = html.none(), side: html.Html = html.none(), foot: html.Html = html.none() }
+/// Seconds between two looks at a page on which nothing is under way.
+priv const IDLE: u64 = 5
+/// `asked` is the request that the page itself shows, so that the frame doesn't ask the same thing. On a phone, a page with a list and
+/// something picked from it shows only the list at first, and `listed` says so.
+priv struct Page { title: str, nav: Nav, refresh: u64 = 0, status: u16 = 200, manifest: str = "", shell: Shell = Shell {}, asked: str = "", listed: bool = false, body: html.Html }
+
+priv fn document(title: str, head: html.Html, body: html.Html) -> str {
+    let tab = if title == "Thews" { title } else { "$title · Thews" }
+    let page = html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><title>$tab</title><link rel='stylesheet' href='/assets/dash.css'><link rel='icon' type='image/svg+xml' href='/assets/icon.svg'>$head".text()
+    "$page${core.script_tag(MOVES)}</head><body>${body.text()}${core.script_tag(LIVE)}</body></html>"
+}
+
+priv fn nav_link(current: Nav, to: Nav, glyph: Glyph, extra: html.Html) -> html.Html {
+    let (path, label): (str, str) = match to {
+        .Apps => ("/", "Apps"), .Activity => ("/activity", "Activity"), .Accounts => ("/accounts", "Accounts"), .Connections => ("/connections", "Connections"), .Settings => ("/settings", "Settings")
+    }
+    let on = if current == to { html" aria-current='page'" } else { html"" }
+    html"<a href='$path'$on><span class='ic'>${icon(glyph)}</span>$label$extra</a>"
+}
+/// The four main places: beside the page, and at the bottom of a phone.
+priv fn navigation(on: Nav, waiting: u64) -> html.Html {
+    let hot = if waiting > 0 { html"<span class='hot'>$waiting<b class='sr'> waiting</b></span>" } else { html"" }
+    html"${nav_link(on, .Apps, .Grid, html"")}${nav_link(on, .Activity, .Activity, hot)}${nav_link(on, .Accounts, .User, html"")}${nav_link(on, .Connections, .Plug, html"")}"
+}
+priv fn brand() -> html.Html { html"<svg viewBox='0 0 24 24' width='24' height='24' aria-hidden='true'><circle cx='12' cy='12' r='12' fill='#fff'/><g class='mark'><path d='M6.6 6h10.8v3.6h-1l-.9-2.1h-2.4v8.9l1.3.6v1H9.6v-1l1.3-.6V7.5H8.5l-.9 2.1h-1z'/></g></svg>Thews" }
+/// A round button of the top bar, with an icon and no words.
+priv fn tool_button(href: str, label: str, glyph: Glyph, extra: html.Html) -> html.Html { html"<a class='ib' href='$href' aria-label='${label}' title='${label}'$extra>${icon(glyph)}</a>" }
+
+/// The oldest request that waits, which the frame makes room for on every page. It can be answered from here when all of what will run
+/// fits. A longer one, or a question, has to be opened.
+priv fn request_bar(c: Ctx, p: Page, all: Vec<core.Approval>) -> html.Html needs { core.Host } {
+    let left = [a.clone() for a in all if a.id != p.asked || p.listed]
+    if left.is_empty() { return html"<div id='ask'></div>" }
+    let a = left[left.len() - 1].clone()
+    let r = core.Host.run(a.run) catch { core.Fault { .. } => return html"<div id='ask'></div>" }
+    let to = href(.Approval(a.id.clone()))
+    let who = source_of(r.via, core.Host.connections(), false)
+    let own = r.app == a.app && r.name == a.tool
+    let input = if own { r.input.clone() } else { a.detail.clone() }
+    let whole = !asks(a) && input.len() <= 140 && !input.contains("\n") && (!own || a.detail.is_empty() || pretty(a.detail) == pretty(r.input))
+    let what = if a.tool.is_empty() { html"" } else { html"<span class='mono'>${a.app}.${a.tool}</span>" }
+    let shown = if whole && !input.is_empty() && input != "{}" { html"<code>${input}</code>" } else { html"" }
+    let act = if whole {
+        // Answering leaves the person where they are. A page that came from a form has no address to go back to.
+        let next = if c.posted { "/activity" } else { here_with(c, "", "") }
+        form(c, to, "quick", html"${hidden("next", next)}<button class='btn' name='action' value='approve'>Approve</button><button class='btn o' name='action' value='deny'>Deny</button>")
+    } else { html"<div class='quick'>${button(to, if asks(a) { "Answer" } else { "Review" }, "")}</div>" }
+    let more = if left.len() > 1 { html"<a class='u' href='/activity'>and ${left.len() - 1} more</a>" } else { html"" }
+    let same = if a.id == p.asked { " same" } else { "" }
+    html"<div id='ask' class='on$same' role='status' data-id='${a.id}'><span class='bell'>${icon(.Shield)}</span><div class='what'><a href='$to'><strong>${approval_title(a)}</strong></a><small>$who$what$shown$more</small></div><button type='button' class='ib later' aria-label='Later' title='Later'>${icon(.Close)}</button>$act</div>"
+}
+
+/// A signed-in page. It looks for changes by itself, every few seconds or as often as `refresh` says. While `refresh` isn't 0, that
+/// also happens without the script, by reloading.
+priv fn show(c: Ctx, p: Page) -> core.Res needs { core.Host } {
+    let live = p.refresh > 0 && !c.posted
+    let (look, color): (str, str) = match p.shell.look { .Front => ("front", "#0f2e44"), .Draft => ("draft", "#97480a"), .Behind => ("behind", "#0b1a25") }
+    let head = html"<meta name='theme-color' content='$color'>"
+    if live { head.add(html"<noscript><meta http-equiv='refresh' content='${p.refresh}'></noscript>") }
+    if !p.manifest.is_empty() { head.add(manifest_link(p.manifest)) }
+    let every = if c.posted { html"" } else { html" data-live='${if p.refresh > 0 { p.refresh } else { IDLE }}'" }
+    let waiting = core.Host.approvals("pending")
+    let nav = navigation(p.nav, waiting.len())
+    let s = p.shell.clone()
+    let side = if !s.side.is_empty() { s.side } else if s.look == .Front { html"<nav class='nav' aria-label='Main'>$nav</nav>" } else { html"" }
+    let foot = if s.foot.is_empty() { html"<nav class='tabbar nav' aria-label='Main'>$nav</nav>" } else { s.foot }
+    let end = if s.end.is_empty() { tool_button("/settings", "Settings", .Gear, if p.nav == .Settings { html" aria-current='page'" } else { html"" }) } else { s.end }
+    let app = if s.here.is_empty() { "" } else { " app" }
+    let beside = if side.is_empty() { html"" } else { html"<aside class='side'>$side</aside>" }
+    let top = html"<header class='topbar'><div class='lead'><a class='brand' href='/' aria-label='Thews home'>${brand()}</a>${s.here}</div><div class='mid'>${s.mid}</div><div class='ends'>$end</div></header>"
+    let body = html"<a class='skip' href='#main'>Skip to content</a><div class='frame $look$app'>$top${request_bar(c, p, waiting)}<div class='paper'>$beside<main id='main' class='main' tabindex='-1'$every>${flash(val(c.query, "done"))}${p.body}</main></div><footer class='bottom'>$foot</footer></div>"
+    core.Res { status: p.status, headers: guarded(page_csp()), body: document(p.title, head, body) }
+}
+
+/// This page's address with its filters and one more parameter, or none. What was only said once is left out.
+priv fn here_with(c: Ctx, name: str, value: str) -> str {
+    let parts = ["${enc(f.name)}=${enc(f.value)}" for f in c.query if f.name != "done" && f.name != "ask" && f.name != name]
+    if !name.is_empty() { parts.push("$name=${enc(value)}") }
+    if parts.is_empty() { c.target.clone() } else { "${c.target}?${std.text.join(parts, "&")}" }
+}
+
+/// A page for someone who may not be signed in, such as pairing and the return from a provider's sign-in. It is all frame, and the
+/// first page after it slides its paper in from below. `head` can make the page go on by itself.
+priv fn plain(title: str, status: u16, body: html.Html) -> core.Res {
+    door(title, status, html"", body)
+}
+priv fn door(title: str, status: u16, head: html.Html, body: html.Html) -> core.Res {
+    let page = html"<div class='frame door'><header class='topbar'><div class='brand'>${brand()}</div></header><main class='main' aria-live='polite'><div class='pair'>$body</div></main></div>"
+    core.Res { status, headers: guarded(page_csp()), body: document(title, html"<meta name='theme-color' content='#0f2e44'>$head", page) }
+}
+
+/// Fixed messages, so a link can't put its own words on a page.
+priv fn flash(code: str) -> html.Html {
+    let text = match code {
+        "saved" => "Saved."
+        "deployed" => "Deployed. The new version is active."
+        "activated" => "This version is now active."
+        "undone" => "The data and the version from before are back."
+        "created" => "App created."
+        "connected" => "Account connected."
+        "linked" => "Account linked."
+        "unlinked" => "Account unlinked. It's still saved on the Accounts page."
+        "deleted" => "Deleted."
+        "checked" => "The service was asked. The result is below."
+        "answered" => "Your answer was saved."
+        "cancelled" => "The run was cancelled."
+        _ => return html""
+    }
+    html"<p class='toast' role='status'>${icon(.Check)}$text</p>"
+}
+
+priv fn frame(body: html.Html) -> html.Html { html"<div class='page'>$body</div>" }
+/// Text parameters that take `T: html.Part` accept plain text, which is escaped, or markup.
+priv fn heading<T: html.Part, U: html.Part>(title: T, about: U, actions: html.Html) -> html.Html {
+    let detail = html"$about"
+    let sub = if detail.is_empty() { html"" } else { html"<p>$detail</p>" }
+    let side = if actions.is_empty() { html"" } else { html"<div class='row'>$actions</div>" }
+    html"<header class='top'><div><h1>$title</h1>$sub</div>$side</header>"
+}
+priv fn back(href: str, label: str) -> html.Html { html"<a class='back' href='$href'>${icon(.Left)}${label}</a>" }
+priv fn empty<T: html.Part>(title: str, text: T, actions: html.Html) -> html.Html {
+    let row = if actions.is_empty() { html"" } else { html"<div class='row'>$actions</div>" }
+    html"<div class='empty'><h2>$title</h2><p>$text</p>$row</div>"
+}
+priv fn notice<T: html.Part>(tone: Tone, title: str, about: T) -> html.Html {
+    let text = html"$about"
+    let role = if tone == .Bad { html" role='alert'" } else { html"" }
+    let more = if text.is_empty() { html"" } else { html"<p>$text</p>" }
+    html"<div class='note ${tone_class(tone)}'$role><strong>${title}</strong>$more</div>"
+}
+/// A link that looks like a button.
+priv fn button(href: str, label: str, style: str) -> html.Html { html"<a class='btn $style' href='$href'>$label</a>" }
+
+/// A POST form with its CSRF token.
+priv fn form(c: Ctx, action: str, class: str, body: html.Html) -> html.Html {
+    html"<form method='post' action='$action' class='$class'><input type='hidden' name='csrf' value='${c.csrf}'>$body</form>"
+}
+priv fn hidden(name: str, value: str) -> html.Html { html"<input type='hidden' name='$name' value='${html.raw(value)}'>" }
+priv fn submit(label: str, style: str) -> html.Html { html"<button class='btn $style'>$label</button>" }
+/// A destructive action behind a disclosure that says what it does. Its button has an outline and an icon, so it doesn't
+/// rely on color.
+priv fn confirm<T: html.Part>(c: Ctx, action: str, text: T, label: str) -> html.Html { confirm_with(c, action, text, label, icon(.Trash)) }
+priv fn confirm_with<T: html.Part>(c: Ctx, action: str, text: T, label: str, mark: html.Html) -> html.Html {
+    let body = form(c, action, "", html"<p>$text</p><button class='btn d s'>$mark$label</button>")
+    html"<details class='act'><summary class='bad'>$mark$label…</summary>$body</details>"
+}
+
+priv struct Input {
+    name: str, label: str, value: str = "", hint: str = "", error: str = "", kind: str = "text", optional: bool = false
+    extra: html.Html = html.none(), mono: bool = false
+    /// Not marked optional, but the browser may send it empty.
+    loose: bool = false
+}
+/// A labelled text control. `kind` is an input type or `area`.
+priv fn input(f: Input) -> html.Html {
+    let id = "f-${enc(f.name)}"
+    let notes = html""
+    let refs = ""
+    if !f.hint.is_empty() {
+        notes.add(html"<p class='hint' id='$id-h'>${f.hint}</p>")
+        refs.push("$id-h ")
+    }
+    if !f.error.is_empty() {
+        notes.add(html"<p class='err' id='$id-e'>${f.error}</p>")
+        refs.push("$id-e")
+    }
+    let attrs = html"id='$id' name='${html.raw(f.name)}'${if f.mono { html" class='mono'" } else { html"" }}${if refs.is_empty() { html"" } else { html" aria-describedby='${refs.trim()}'" }}${if f.error.is_empty() { html"" } else { html" aria-invalid='true'" }}${if f.optional || f.loose { "" } else { " required" }}${f.extra}"
+    let control = if f.kind == "area" {
+        html"<textarea $attrs>\n${html.raw(f.value)}</textarea>"
+    } else if f.kind == "password" {
+        html"<input type='password' autocomplete='off' $attrs>"
+    } else { html"<input type='${f.kind}' value='${html.raw(f.value)}' $attrs>" }
+    html"<div class='fld'><label for='$id'>${f.label}${if f.optional { html" <span class='opt'>optional</span>" } else { html"" }}</label>$control$notes</div>"
+}
+priv struct Choice { value: str, label: str }
+/// `none` is the label of an empty first option, or empty for no such option.
+priv fn select(name: str, label: str, none: str, choices: Vec<Choice>, value: str) -> html.Html {
+    let options = if none.is_empty() { html"" } else { html"<option value=''>${none}</option>" }
+    for o in choices {
+        options.add(html"<option value='${html.raw(o.value)}'${if o.value == value { " selected" } else { "" }}>${o.label}</option>")
+    }
+    let id = "f-${enc(name)}"
+    html"<div class='fld'><label for='$id'>${label}</label><select id='$id' name='${html.raw(name)}'>$options</select></div>"
+}
+priv fn pick(kind: str, name: str, value: str, label: str, detail: str, on: bool) -> html.Html {
+    let more = if detail.is_empty() { html"" } else { html"<small>${detail}</small>" }
+    html"<label class='pick'><input type='$kind' name='${html.raw(name)}' value='${html.raw(value)}'${if on { " checked" } else { "" }}><span>${label}$more</span></label>"
+}
+
+/// JSON on several lines, or the text as it is.
+priv fn pretty(text: str) -> str { std.json.format_pretty(text) ?? text.clone() }
+priv fn code(text: str) -> html.Html { html"<pre class='code' tabindex='0'>${text}</pre>" }
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// Relative time with the exact one on hover, since a page can't know the person's time zone.
+priv fn when(now: i64, at: str) -> html.Html {
+    let t = std.time.parse_rfc3339(at) catch { std.Malformed { .. } => return html"$at" }
+    let exact = std.time.format_civil(std.time.utc(t), "%Y-%m-%d %H:%M UTC")
+    let secs = (now - t.ns) / 1_000_000_000
+    let ahead = secs < 0
+    let n = (if ahead { -secs } else { secs }).to_u64()
+    let text = if n < 45 { if ahead { "in a moment" } else { "just now" } } else {
+        let span = if n < 3600 { "${(n + 30) / 60} min" } else if n < 86400 { "${(n + 1800) / 3600} h" } else { plural(n / 86400, "day") }
+        if ahead { "in $span" } else { "$span ago" }
+    }
+    if n >= 604800 { return html"<time datetime='${at}'>$exact</time>" }
+    html"<time datetime='${at}' title='$exact'>$text</time>"
+}
+/// A stored ID short enough to read, whole on hover.
+priv fn short(id: str) -> html.Html {
+    if id.len() <= 14 { return html"<code>${id}</code>" }
+    html"<code title='${id}'>${core.cut(id, 12)}</code>"
+}

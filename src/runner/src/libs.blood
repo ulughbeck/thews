@@ -1,0 +1,31 @@
+/// The packages that every app can use: Blood's own, which `scripts/setup` puts beside the tools, and ours, beside the SDK. They're in each
+/// build, and an app names what it needs, such as `csv.parse_row`. None of them has rights, and what an app doesn't use isn't in its module.
+namespace runner
+
+/// Every file of these packages, as `csv/stream.blood`.
+fn lib_files(cfg: Config) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<core.SourceFile> = []
+    for dir in ["${cfg.tools}/libs", "${cfg.sdk}/libs"] { read_libs(dir, "", mut out)? }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+priv fn read_libs(dir: str, below: str, mut out: Vec<core.SourceFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$dir/$below")? {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { read_libs(dir, "$below${e.name}/", mut out)? }
+        else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { out.push(read_file(dir, "$below${e.name}")?) }
+    }
+}
+fn lib_names(files: Vec<core.SourceFile>) -> Vec<str> { [f.path[0..f.path.len() - 14].clone() for f in files if f.path.ends_with("/package.blood") && f.path.split("/").len() == 2] }
+/// Writes them into the source of a build. Ours name Blood's packages by their release, and here those are in the next folder.
+/// Tests stay behind, and so does what only they need.
+fn lay_out_libs(files: Vec<core.SourceFile>, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        let text = f.text.clone()
+        if f.path.ends_with("/package.blood") {
+            text = std.text.join([l.clone() for l in text.lines() if !l.trim().starts_with("test_deps:")], "\n")
+            for n in lib_names(files) { text = text.replace("name: \"$n\", source: .Blood", "name: \"$n\", source: .Path { path: \"../$n\" }") }
+        }
+        write("$dir/${f.path}", text)?
+    }
+}

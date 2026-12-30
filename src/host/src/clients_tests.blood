@@ -1,0 +1,176 @@
+namespace host
+
+const HERE: str = "http://127.0.0.1:1/mcp"
+const BACK: str = "http://127.0.0.1:5555/cb"
+const VERIFIER: str = "verifier-verifier-verifier-verifier-verifier-1"
+
+test "where a sign-in may be answered" {
+    for ok in ["https://x.test/cb", "http://127.0.0.1:80/cb", "http://localhost/cb?a=1", "http://[::1]:9/cb", "cursor://anysphere.cursor-mcp/oauth/callback", "com.example.app:/oauth"] { assert redirect_ok(ok) }
+    for bad in ["", "http://x.test/cb", "http://10.0.0.1/cb", "https://x.test/#a", "javascript:alert(1)", "data:text/html,x", "file:///etc", "https://u:p@x.test/", "x.y", "ms-msdt:/id", "https://x.test/ b", "https://x.test/\"", "http://127.0.0.1.x.test/"] { assert !redirect_ok(bad) }
+    assert same_redirect("http://127.0.0.1/cb", "http://127.0.0.1:4000/cb") && same_redirect("http://localhost:1/cb", "http://localhost:2/cb")
+    for (known, given) in [("http://127.0.0.1/cb", "http://127.0.0.1:4000/cb2"), ("http://127.0.0.1/cb", "http://localhost/cb"), ("https://x.test/cb", "https://x.test:444/cb"), ("https://x.test/cb", "https://x.test/cb/"), ("http://127.0.0.1/cb", "http://127.0.0.1:1/cb?x=1")] { assert !same_redirect(known, given) }
+}
+/// The rule that decides about a refresh token that comes back.
+test "renewing" {
+    assert renewal(0, false, 100) == .First
+    assert renewal(1000, true, 1000 + RETRY_MS) == .Again && renewal(1000, false, 1000) == .Again
+    assert renewal(1000, false, 1001 + RETRY_MS) == .Replace
+    assert renewal(1000, true, 1001 + RETRY_MS) == .Stolen
+}
+priv fn consent_for(client: str, name: str) -> core.Consent needs { core.Vault } {
+    core.Consent { client: client.clone(), redirect: BACK, challenge: s256(VERIFIER), resource: HERE, access: core.Connection { name: name.clone(), apps: ["ops"], approvals: "browser" } }
+}
+test "signing in" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let x = register_client(c, " Agent\n", ["http://127.0.0.1/cb"])?
+        assert x.name == "Agent"
+        assert (try client(c, x.id, "http://127.0.0.1:9/other")) is .Err(e) && e.code == "denied"
+        assert (try client(c, "client_none", BACK)) is .Err(e) && e.code == "not_found"
+
+        // A yes alone starts nothing.
+        let code = allow_client(c, consent_for(x.id, "Mine"))?
+        assert connections(c)?.is_empty()
+        for r in rows(c, "SELECT code FROM codes", [])? { assert r.s(0) != code }
+        let one = redeem_code(c, x.id, code, BACK, VERIFIER, HERE)?
+        assert one.seconds == 3600
+        let mine = connections(c)?
+        assert mine.len() == 1 && mine[0].name == "Mine" && mine[0].client == x.id
+        for r in rows(c, "SELECT access,refresh FROM token_pairs", [])? { assert r.s(0) != one.access && r.s(1) != one.refresh }
+        let who = signed_in(c, one.access)?
+        assert who.kind == "agent" && who.id == mine[0].id && who.apps == ["ops"] && who.approvals == "browser" && !who.manages()
+        // Each kind of token has its own place.
+        assert (try authenticate(c, one.access)).is_err() && (try signed_in(c, one.refresh)).is_err() && (try authenticate(c, "")).is_err()
+
+        // Signing in again keeps the connection and what it may do.
+        let same = consent_for(x.id, "Ignored")
+        same.connection = mine[0].id.clone()
+        same.access.apps = []
+        let two = redeem_code(c, x.id, allow_client(c, same)?, BACK, VERIFIER, "")?
+        assert connections(c)?.len() == 1 && signed_in(c, two.access)?.apps == ["ops"]
+
+        // The access token ends after an hour, and the refresh token gives the next.
+        advance(t, ACCESS_MS + 1)
+        assert (try signed_in(c, one.access)).is_err()
+        assert (try renew_tokens(c, "client_other", one.refresh, HERE)).is_err()
+        let next = renew_tokens(c, x.id, one.refresh, HERE)?
+        assert signed_in(c, next.access)?.id == who.id
+
+        // Two processes of one client renew at once: both go on.
+        let twin = renew_tokens(c, x.id, one.refresh, HERE)?
+        assert signed_in(c, twin.access)?.id == who.id && signed_in(c, next.access)?.id == who.id
+        // Much later, a copy of a token that was already renewed ends this sign-in and no other.
+        advance(t, RETRY_MS + 1)
+        assert (try renew_tokens(c, x.id, one.refresh, HERE)).is_err()
+        assert (try signed_in(c, next.access)).is_err() && (try signed_in(c, twin.access)).is_err() && (try renew_tokens(c, x.id, next.refresh, HERE)).is_err()
+        let after = renew_tokens(c, x.id, two.refresh, HERE)?
+
+        // The answer got lost and the client comes back tomorrow: nothing was used, so it goes on.
+        advance(t, 20 * 3_600_000)
+        let again = renew_tokens(c, x.id, two.refresh, HERE)?
+        assert (try renew_tokens(c, x.id, after.refresh, HERE)).is_err()
+        assert signed_in(c, again.access)?.id == who.id
+
+        // A run of a signed-in client ends with its connection, and so do its tokens.
+        let r = ask_for(c, signed_in(c, again.access)?, "ops.write", "{}")?
+        delete_connection(c, mine[0].id)?
+        assert run_row(c, r.id)?.status == .Failed
+        assert (try signed_in(c, again.access)).is_err() && (try renew_tokens(c, x.id, again.refresh, HERE)).is_err()
+        assert rows(c, "SELECT 1 FROM signins UNION ALL SELECT 1 FROM token_pairs", [])?.is_empty()
+    }
+}
+test "a code works once, for a minute, and only for its client" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let x = register_client(c, "Agent", [BACK])?
+        let y = register_client(c, "Other", [BACK])?
+        let wrong = "wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong"
+        for (client, back, verifier) in [(y.id.clone(), BACK, VERIFIER), (x.id.clone(), "http://127.0.0.1:5556/cb", VERIFIER), (x.id.clone(), BACK, wrong), (x.id.clone(), BACK, "")] {
+            let code = allow_client(c, consent_for(x.id, "A"))?
+            assert (try redeem_code(c, client, code, back, verifier, HERE)) is .Err(e) && e.code == "denied"
+            // The wrong try used it up.
+            assert (try redeem_code(c, x.id, code, BACK, VERIFIER, HERE)).is_err()
+        }
+        let late = allow_client(c, consent_for(x.id, "A"))?
+        advance(t, CODE_MS + 1)
+        assert (try redeem_code(c, x.id, late, BACK, VERIFIER, HERE)).is_err()
+        assert connections(c)?.is_empty()
+
+        // Using it twice ends what the first use gave.
+        let code = allow_client(c, consent_for(x.id, "A"))?
+        let got = redeem_code(c, x.id, code, BACK, VERIFIER, HERE)?
+        assert signed_in(c, got.access)?.kind == "agent"
+        assert (try redeem_code(c, x.id, code, BACK, VERIFIER, HERE)).is_err()
+        assert (try signed_in(c, got.access)).is_err() && (try renew_tokens(c, x.id, got.refresh, HERE)).is_err()
+
+        for there in ["http://127.0.0.1:1/", "http://127.0.0.1:2/mcp", "https://127.0.0.1:1/mcp", "http://127.0.0.1:1/mcp?x", "http://evil.test/mcp", "mcp"] {
+            let q = consent_for(x.id, "A")
+            q.resource = there.clone()
+            assert (try allow_client(c, q)) is .Err(e) && e.code == "unsupported"
+        }
+        let plain = consent_for(x.id, "A")
+        plain.challenge = VERIFIER
+        assert (try allow_client(c, plain)).is_err()
+        let unlisted = consent_for(x.id, "A")
+        unlisted.redirect = "https://evil.test/cb"
+        assert (try allow_client(c, unlisted)).is_err()
+        let theirs = consent_for(y.id, "A")
+        let all = connections(c)?
+        theirs.connection = all[0].id.clone()
+        assert (try allow_client(c, theirs)) is .Err(e) && e.code == "not_found"
+
+        let out = redeem_code(c, x.id, allow_client(c, consent_for(x.id, "B"))?, BACK, VERIFIER, HERE)?
+        forget_token(c, out.refresh)?
+        assert (try signed_in(c, out.access)).is_err()
+        forget_token(c, "nothing")?
+    }
+}
+test "registering is limited, and unused clients go away" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        assert (try register_client(c, "x", [])).is_err() && (try register_client(c, "x", ["javascript:1"])).is_err()
+        let kept = register_client(c, "", [BACK])?
+        assert kept.name == "An MCP client"
+        let _ = allow_client(c, consent_for(kept.id, "A"))?
+        let many: u64 = 0
+        for i in 0..30 { if (try register_client(c, "x", [BACK])).is_ok() { many += 1 } }
+        assert many == 19
+        for i in 0..12 {
+            advance(t, 60_001)
+            for _ in 0..20 { let _ = register_client(c, "x", [BACK])? }
+        }
+        assert rows(c, "SELECT 1 FROM clients", [])?.len() == 201
+        advance(t, UNUSED_MS + 1)
+        tick(c)?
+        assert rows(c, "SELECT id FROM clients", [])?.len() == 1
+        assert client(c, kept.id, BACK)?.id == kept.id
+
+        // A client that describes itself at an address of its own.
+        let id = "https://app.test/client.json"
+        let app = client(c, id, "http://127.0.0.1:7777/cb")?
+        assert app.name == "AppX" && app.home == "app.test"
+        let _ = client(c, id, BACK)?
+        assert sent(f).len() == 1
+        advance(t, FRESH_MS + 1)
+        let _ = client(c, id, BACK)?
+        assert sent(f).len() == 2
+        assert (try client(c, id, "https://evil.test/cb")).is_err()
+        for bad in ["https://app.test/other.json", "https://app.test/", "https://app.test/missing", "https://app.test/a/../client.json", "http://app.test/client.json", "https://app.test/client.json#x"] { assert (try client(c, bad, BACK)).is_err() }
+    }
+}

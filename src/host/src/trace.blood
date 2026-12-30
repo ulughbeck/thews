@@ -1,0 +1,141 @@
+/// Where a run spent its time, read from the journal. Nothing is recorded for this alone: a step's row has when it began and how long
+/// it took, a run's row when it was made, taken and finished, and a nested run hangs on the step that called it.
+namespace host
+
+/// Rows are counted this far past the limit and no further, so that `left` can say how many there are without reading a huge run to
+/// its end.
+const TRACE_MORE: u64 = 10_000
+/// A gap shorter than this between two steps gets no row of its own. In microseconds.
+const TRACE_GAP: i64 = 1000
+
+priv struct Walk { spans: Vec<core.Span> = [], limit: u64, left: u64 = 0, now: i64 }
+priv fn Walk.full(w: Walk) -> bool { w.left >= TRACE_MORE }
+/// Adds a row, or counts it when the limit is reached. Returns where it is, for a row that is finished later.
+priv fn Walk.add(mut w: Walk, s: core.Span) -> Option<u64> {
+    if w.spans.len() >= w.limit {
+        w.left += 1
+        return .None
+    }
+    w.spans.push(s.clone())
+    .Some(w.spans.len() - 1)
+}
+priv fn span_us(n: i64) -> u64 { if n > 0 { n.to_u64() } else { 0 } }
+
+priv fn trace_of(c: Core, id: str, limit: u64) -> core.Trace needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let w = Walk { limit: if limit == 0 { 500 } else { std.num.min(limit, 5000) }, now: now_us() }
+    trace_run(c, mut w, run_row(c, id)?, 0)?
+    core.Trace { spans: w.spans, left: w.left }
+}
+
+/// The server in a step's line, for the ops that go to one.
+priv fn host_in(op: str, detail: str) -> str {
+    if !(op.starts_with("http.") || op.starts_with("site.") || op.starts_with("mcp.") || op.starts_with("browser.") || op == "socket.open") { return "" }
+    let at = detail.find("://") ?? return ""
+    let end = at + 3
+    while end < detail.len() && !(detail.byte(end) is '/' | '?' | '#' | ' ') { end += 1 }
+    core.cut(detail[at + 3..end].clone(), 200)
+}
+/// The code of a failed step, from the start of its answer.
+priv fn code_in(reply: str) -> str {
+    let mark = "\"code\":\""
+    let at = reply.find(mark) ?? return ""
+    let end = reply.find_from("\"", at + mark.len()) ?? return ""
+    reply[at + mark.len()..end].clone()
+}
+
+/// A run's row, what it waited for before it ran, its steps, and the app's own time in between. `depth` is the run's.
+priv fn trace_run(c: Core, mut w: Walk, r: RunRow, depth: u64) needs { std.sys.Fs } fails { core.Fault } {
+    let began = r.created * 1000
+    // What isn't finished counts up to now, and what a finished run left open up to its end.
+    let end = if r.finished > 0 { r.finished * 1000 } else { w.now }
+    let live = !is_final(r.status)
+    let _ = w.add(core.Span {
+        kind: "run", depth, run: r.id.clone(), op: kind_text(r.kind), detail: if r.slug.is_empty() { r.name.clone() } else { "${r.slug}.${r.name}" }
+        status: state_text(r.status), code: r.code.clone(), began: span_us(began), took: span_us(end - began)
+    })
+    let at = began
+    for a in rows(c, "SELECT status,created,answered FROM approvals WHERE run=? AND seq=-1 ORDER BY n", [txt(r.id)])? {
+        let from = a.i(1) * 1000
+        let to = if a.i(2) > 0 { a.i(2) * 1000 } else { end }
+        let _ = w.add(core.Span { kind: "wait", depth: depth + 1, run: r.id.clone(), op: "approval", status: a.s(0), began: span_us(from), took: span_us(to - from) })
+        at = std.num.max(at, to)
+    }
+    // Before a worker took it. One that never was taken and has ended didn't wait for a worker.
+    let taken = if r.taken > 0 { r.taken } else if live { end } else { at }
+    // A run's own times are in milliseconds, so less than two could be none.
+    if taken - at >= 2 * TRACE_GAP { let _ = w.add(core.Span { kind: "wait", depth: depth + 1, run: r.id.clone(), op: "queued", began: span_us(at), took: span_us(taken - at) }) }
+    at = std.num.max(at, taken)
+    // The row of the `sdk.step` that the next steps are in, when it has one, and when it began.
+    let inside: Option<u64> = .None
+    let opened: i64 = 0
+    let deep = depth + 1
+    let fresh = true
+    let steps = rows(c, "SELECT seq,op,detail,status,child,began,took,parts,CASE WHEN status='failed' THEN substr(reply,1,200) ELSE '' END FROM steps WHERE run=? ORDER BY seq LIMIT ?",
+        [txt(r.id), int((w.limit + TRACE_MORE).to_i64())])?
+    for s in steps {
+        if w.full() { return }
+        let op = s.s(1)
+        let from = s.i(5)
+        let ended = s.s(3) is "done" | "failed"
+        let to = if from == 0 { 0 } else if ended { from + s.i(6) } else { std.num.max(end, from) }
+        if from > 0 && from - at >= TRACE_GAP {
+            let _ = w.add(core.Span { kind: "app", depth: deep, run: r.id.clone(), op: if fresh { "start" } else { "compute" }, began: span_us(at), took: span_us(from - at) })
+        }
+        fresh = false
+        let x = core.Span {
+            kind: "step", depth: deep, run: r.id.clone(), seq: s.i(0).to_u64(), op: op.clone(), detail: s.s(2), host: host_in(op, s.s(2))
+            status: s.s(3), code: code_in(s.s(8)), began: span_us(from), took: span_us(to - from)
+        }
+        match op {
+            "step.begin" => {
+                inside = w.add(core.Span { op: "step", ..x })
+                opened = from
+                deep = depth + 2
+            }
+            "step.end" => {
+                if inside is .Some(i) { w.spans[i] = core.Span { status: "done", took: span_us(to - opened), ..w.spans[i].clone() } }
+                inside = .None
+                deep = depth + 1
+            }
+            "sleep" | "ask" => {
+                let _ = w.add(core.Span { kind: "wait", ..x })
+                // After a pause the app starts again. A short sleep is no pause.
+                fresh = op == "ask" || !ended || s.i(6) > 1_000_000
+            }
+            _ => {
+                let _ = w.add(x)
+                trace_inside(c, mut w, r.id, s, deep + 1)?
+            }
+        }
+        at = std.num.max(at, to)
+    }
+    // A step that never ended lasts as long as the run.
+    if inside is .Some(i) { w.spans[i] = core.Span { status: if live { "started" } else { "failed" }, took: span_us(end - opened), ..w.spans[i].clone() } }
+    if r.taken > 0 && end - at >= TRACE_GAP { let _ = w.add(core.Span { kind: "app", depth: deep, run: r.id.clone(), op: if fresh { "start" } else { "compute" }, began: span_us(at), took: span_us(end - at) }) }
+}
+/// What happened inside one step: the runs of the tools that it called, or the requests of a list.
+priv fn trace_inside(c: Core, mut w: Walk, run_id: str, step: Row, depth: u64) needs { std.sys.Fs } fails { core.Fault } {
+    let parts = step.s(7)
+    let runs: Vec<str> = match step.s(1) {
+        "tools.call" => [step.s(4)]
+        "tools.all" => [x.run.clone() for x in std.json.decode<Vec<Started>>(step.s(4)) ?? []]
+        _ => []
+    }
+    for id in runs {
+        if id.is_empty() || w.full() { continue }
+        // History may have dropped it already.
+        let .Some(found) = row(c, "SELECT $RUN_COLS FROM runs WHERE id=?", [txt(id)])? else { continue }
+        trace_run(c, mut w, run_of(found)?, depth)?
+    }
+    if parts.is_empty() { return }
+    let i: u64 = 0
+    for p in std.json.decode<Vec<Timed>>(parts) ?? [] {
+        if p.began > 0 {
+            let _ = w.add(core.Span {
+                kind: "part", depth, run: run_id.clone(), seq: i, op: "http.fetch", detail: p.detail.clone(), host: host_in("http.fetch", p.detail)
+                status: if p.code.is_empty() { "done" } else { "failed" }, code: p.code.clone(), began: span_us(p.began), took: span_us(p.took)
+            })
+        }
+        i += 1
+    }
+}

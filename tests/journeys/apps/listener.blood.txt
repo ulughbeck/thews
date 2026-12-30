@@ -1,0 +1,22 @@
+/// Remembers one kind of event from the flow app.
+namespace app
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Listener"
+            tools: [sdk.tool<sdk.Empty, Vec<str>>("heard", "Lists what it heard.", .Read)]
+            subscriptions: [sdk.SubscriptionDef { source: "flow", name: "shouted" }]
+        }
+    }
+    fn tool(name: str, _input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        if name != "heard" { fail sdk.no("tool", name) }
+        let out: Vec<str> = []
+        for e in sdk.kv.list("heard/", 1000)? { out.push(e.value.read<str>()?) }
+        sdk.json(out)
+    }
+    fn event(_name: str, event: sdk.Event) -> sdk.Json fails { sdk.Error } {
+        sdk.kv.set("heard/${sdk.now()?}", "${event.source}: ${event.payload.as_str()?}")?
+        sdk.null()
+    }
+}

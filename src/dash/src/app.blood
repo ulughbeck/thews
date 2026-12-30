@@ -1,0 +1,266 @@
+namespace dash
+
+/// `m` is the active version's manifest, or an empty one before the first deploy.
+priv struct AppView { app: core.App, m: core.Manifest, base: str, live: bool }
+
+priv fn load_app(slug: str) -> AppView needs { core.Host } fails { core.Fault } {
+    let app = core.Host.app(slug)?
+    let m = if app.manifest is .Some(x) { x.clone() } else { core.Manifest { title: app.title.clone() } }
+    let live = !app.active.is_empty()
+    AppView { base: "/apps/${enc(app.slug)}", app, m, live }
+}
+
+/// The places inside an app. The last two are behind it.
+@derive(Copy, Eq)
+priv enum Tab { Tools, Accounts, Skills, Automation, Settings, Versions, Activity }
+priv const TABS: [Tab; 5] = [.Tools, .Accounts, .Skills, .Automation, .Settings]
+priv struct TabInfo { label: str, path: str, glyph: Glyph }
+priv fn tab_info(t: Tab) -> TabInfo {
+    match t {
+        .Tools => TabInfo { label: "Tools", path: "", glyph: .Tool }, .Accounts => TabInfo { label: "Accounts", path: "/accounts", glyph: .Key }, .Skills => TabInfo { label: "Skills", path: "/skills", glyph: .Book }
+        .Automation => TabInfo { label: "Automation", path: "/automation", glyph: .Flow }, .Settings => TabInfo { label: "Settings", path: "/settings", glyph: .Gear }
+        .Versions => TabInfo { label: "Versions", path: "/versions", glyph: .Stack }, .Activity => TabInfo { label: "Activity", path: "/activity", glyph: .Activity }
+    }
+}
+/// The app that comes with Thews has nothing of its own to edit.
+priv fn built_in(v: AppView) -> bool { v.app.slug == core.BUILT_IN }
+
+/// What an app's page needs besides its text. `now` is the version that's on screen behind the app.
+priv struct Sheet { title: str = "", status: u16 = 200, refresh: u64 = 0, asked: str = "", listed: bool = false, now: str = "" }
+
+/// `body` goes into the app's frame. An empty title means the tab's own name.
+priv fn show_app(c: Ctx, v: AppView, tab: Tab, title: str, body: html.Html, status: u16 = 200) -> core.Res needs { core.Host } { show_sheet(c, v, tab, body, Sheet { title: title.clone(), status }) }
+priv fn show_sheet(c: Ctx, v: AppView, tab: Tab, body: html.Html, w: Sheet) -> core.Res needs { core.Host } {
+    let name = if w.title.is_empty() { tab_info(tab).label } else { w.title.clone() }
+    let behind = tab is .Versions | .Activity
+    let page = Page {
+        title: "$name · ${v.app.title}", nav: .Apps, status: w.status, refresh: w.refresh, asked: w.asked.clone(), listed: w.listed, manifest: if v.live && v.m.ui { "${v.base}/manifest" } else { "" }
+        shell: if behind { back_shell(c, v, tab, w.now) } else { front_shell(c, v, tab) }
+        body: if behind { html"<h1 class='sr'>${tab_info(tab).label} of ${v.app.title}</h1>$body" } else { html"${missing_parts(v)}$body" }
+    }
+    show(c, page)
+}
+priv fn front_shell(c: Ctx, v: AppView, tab: Tab) -> Shell needs { core.Host } {
+    let links = html""
+    for t in TABS {
+        if built_in(v) && t is .Automation { continue }
+        // An app that needs none has nothing to show there.
+        if t is .Accounts && v.m.accounts.is_empty() { continue }
+        let i = tab_info(t)
+        let n = match t { .Tools => v.m.tools.len(), .Accounts => v.m.accounts.len(), .Skills => v.m.skills.len(), .Automation => automations(v), .Settings | .Versions | .Activity => 0 }
+        links.add(html"<a class='t-${if t == .Settings { "gear" } else { "text" }}' href='${v.base}${i.path}'${if t == tab { html" aria-current='page'" } else { html"" }}>${icon(i.glyph)}<span class='l'>${i.label}</span>${if n == 0 { html"" } else { html"<span class='count'>$n</span>" }}</a>")
+    }
+    let about = if v.app.description.is_empty() { html"" } else { html"<p>${v.app.description}</p>" }
+    let open = if v.live && v.m.ui { html"<a class='pillbar go' href='${v.base}/window' aria-label='Open app' target='_blank' rel='noopener'><span>Open<span class='long'> app</span></span>${icon(.Out)}</a><button type='button' class='ib' id='install' aria-label='Install as app' title='Install as app' hidden>${icon(.Install)}</button>" } else { html"" }
+    Shell {
+        here: html"<a class='here' href='/' aria-label='Back to Apps'>${icon(.Back)}${app_picture(v.app, false)}<b>${v.app.title}</b></a>"
+        side: html"<a class='toapps' href='/'>${icon(.Left)}Apps</a><div class='who'>${app_picture(v.app, true)}<h1>${v.app.title}</h1>$about</div><nav class='nav tabs' aria-label='App navigation'>$links</nav>"
+        mid: if built_in(v) { html"" } else { version_menu(c, v, "") }
+        end: html"$open${if built_in(v) { html"" } else { tool_button("${v.base}/versions", "Code and activity", .Code, html"") }}"
+    }
+}
+/// The frame of what lies behind an app. On a phone, the version on screen is picked in the bar and the places are below.
+priv fn back_shell(c: Ctx, v: AppView, tab: Tab, now: str) -> Shell needs { core.Host } {
+    let places = html""
+    let foot = html""
+    let two: [Tab; 2] = [.Versions, .Activity]
+    for t in two {
+        let i = tab_info(t)
+        let on = if t == tab { html" aria-current='page'" } else { html"" }
+        places.add(html"<a href='${v.base}${i.path}'$on>${i.label}</a>")
+        foot.add(html"<a href='${v.base}${i.path}'$on><span class='ic'>${icon(i.glyph)}</span>${i.label}</a>")
+    }
+    Shell {
+        look: .Behind
+        here: html"<div class='here'>${app_picture(v.app, false)}<b>${v.app.title}</b></div>"
+        mid: html"<nav class='two' aria-label='Behind ${v.app.title}'>$places</nav>${if now.is_empty() { html"" } else { html"<div class='phone'>${version_menu(c, v, now)}</div>" }}"
+        end: tool_button(v.base, "Back to the app", .Close, html" data-front='${v.base}'")
+        foot: html"<nav class='tabbar nav' aria-label='Behind the app'>$foot</nav>"
+    }
+}
+/// The version in use, or the one on screen, and a list of the others. Someone's draft shows as a dot.
+priv fn version_menu(c: Ctx, v: AppView, now: str) -> html.Html needs { core.Host } {
+    let all = sorted_versions(v)
+    let fresh = undeployed(v)
+    if all.is_empty() && now.is_empty() { return html"<a class='pillbar' href='${v.base}/versions'>No version yet</a>" }
+    let at = if now.is_empty() { v.app.active.clone() } else { now.clone() }
+    let name = if at == DRAFT { "Draft" } else { "" }
+    let rows = html""
+    if fresh || at == DRAFT {
+        // From the app, a draft leads to what it changes.
+        let to = if now.is_empty() && fresh { "${v.base}/draft" } else { "${v.base}/versions/$DRAFT" }
+        rows.add(html"<a class='li' href='$to'><div><strong>Draft</strong><small>${when(c.now, last_saved(v))}</small></div>${if fresh { pill(.Warn, "Not deployed") } else { html"" }}</a>")
+    }
+    for i in 0..all.len() {
+        let x = all[i].clone()
+        if x.id == at { name = "Version ${all.len() - i}" }
+        if i < 8 { rows.add(html"<a class='li' href='${v.base}/versions/${enc(x.id)}'><div><strong>Version ${all.len() - i}</strong><small>${version_by(c, x)}</small></div>${if x.id == v.app.active { pill(.Good, "Active") } else { html"" }}</a>") }
+    }
+    if all.len() > 8 { rows.add(html"<a class='li' href='${v.base}/versions'><div><strong>All ${all.len()} versions</strong></div></a>") }
+    if name.is_empty() { name = "No active version" }
+    let mark = if fresh && now.is_empty() { html"<span class='dr'>1 draft</span>" } else { html"" }
+    html"<details class='drop vmenu'><summary class='pillbar'><span>${short_version(name)}</span>$mark${icon(.Down)}</summary><div class='box list'>$rows</div></details>"
+}
+/// A phone has room for `v2` only.
+priv fn short_version(name: str) -> html.Html {
+    if name.starts_with("Version ") { html"<span class='long'>Version </span><span class='brief'>v</span>${name[8..name.len()].clone()}" } else { html"$name" }
+}
+priv fn version_by(c: Ctx, x: core.Version) -> html.Html needs { core.Host } {
+    let who = if x.by == "owner" { html"You" } else { source_of(x.by, core.Host.connections(), false) }
+    html"${if who.is_empty() { html"" } else { html"$who · " }}${when(c.now, x.created)}"
+}
+priv fn automations(v: AppView) -> u64 needs { core.Host } {
+    if !v.live { return 0 }
+    v.m.workflows.len() + (core.Host.schedules(v.app.slug) ?? []).len() + v.m.webhooks.len() + v.m.watchers.len()
+}
+/// Such as `A`, `A and B` or `A, B and C`.
+priv fn listed(names: Vec<str>) -> str {
+    if names.len() < 2 { return std.text.join(names, "") }
+    let last = names.len() - 1
+    "${std.text.join([names[i].clone() for i in 0..last], ", ")} and ${names[last]}"
+}
+/// What keeps the app from working, over each of its pages.
+priv fn missing_parts(v: AppView) -> html.Html needs { core.Host } {
+    if !v.live { return html"" }
+    let out = html""
+    let links = core.Host.links(v.app.slug) ?? []
+    for s in v.m.accounts { if !s.optional && !links.any({ l => l.slot == s.name }) { out.add(html"<p>${icon(.Key)}<span>It needs an account: ${slot_title(s)}.</span> <a class='u' href='${v.base}/accounts/${enc(s.name)}'>Connect one</a></p>") } }
+    let asks: Vec<str> = []
+    for s in core.Host.settings(v.app.slug) ?? [] { if s.missing { asks.push(titled(s.def.title, s.def.name)) } }
+    if !asks.is_empty() { out.add(html"<p>${icon(.Gear)}<span>Fill in ${listed(asks)} to use this app.</span> <a class='u' href='${v.base}/settings'>Open settings</a></p>") }
+    if out.is_empty() { out } else { html"<div class='todo'>$out</div>" }
+}
+priv fn no_version(v: AppView, what: str) -> html.Html {
+    empty("No version yet", "Deploy this app's source to $what.", button("${v.base}/versions", "Open its source", "o"))
+}
+
+priv fn show_view(c: Ctx, v: AppView, view: View) -> core.Res needs { core.Host } fails { core.Fault } {
+    match view {
+        .Accounts => accounts_tab(c, v)?
+        .Connect(slot) => connect_page(c, v, find_slot(v, slot)?, Attempt { method: val(c.query, "method") })?
+        .Tools => tools_tab(c, v)
+        .Tool(name) => tool_open(c, v, find_tool(v, name)?)?
+        .Skills => skills_page(c, v, "")?
+        .Skill(name) => skills_page(c, v, name)?
+        .NewSkill => new_skill(c, v)
+        .Workflows => workflows_tab(c, v)?
+        .Automation => automation_tab(c, v)?
+        .Schedule(name) => edit_schedule(c, v, name)?
+        .NewSchedule => new_schedule(c, v)?
+        .Webhook(name) => hook_page(c, v, name, "", html"", 200)?
+        .Icon => icon_file(c, v)?
+        .Window => app_window(c, v)?
+        .File(name) => {
+            let data = core.Host.app_file(v.app.slug, name)?.1
+            attachment(last_part(name), data)
+        }
+        .WindowAbout => window_about(v)?
+        .Source => source_tab(c, v)?
+        .History => history_tab(c, v)?
+        .Revision(id) => revision_page(c, v, id)?
+        .Versions => versions_tab(c, v, "")?
+        .Version(id) => versions_tab(c, v, id)?
+        .Draft => draft_page(c, v)?
+        .Activity => log_page(c, .Some(v.clone()), "")?
+        .Run(id) => log_page(c, .Some(v.clone()), id)?
+        .Settings => settings_page(c, v, SetupView {})
+    }
+}
+
+priv fn act_on_app(c: Ctx, v: AppView, act: Act) -> core.Res needs { core.Host } fails { core.Fault } {
+    let slug = v.app.slug.clone()
+    match act {
+        .Link => {
+            let account = val(c.form, "account")
+            if account.is_empty() { fail core.fault("invalid", "Choose an account first.") }
+            link_account(v, val(c.form, "slot"), account)?
+            go("${v.base}/accounts?done=linked")
+        }
+        .Unlink => {
+            core.Host.unlink(slug, val(c.form, "slot"), val(c.form, "account"))?
+            go("${v.base}/accounts?done=unlinked")
+        }
+        .Connect(slot) => connect_post(c, v, find_slot(v, slot)?)?
+        .Run(name) => tool_post(c, v, find_tool(v, name)?)
+        .Workflow => {
+            let input = unix(val(c.form, "json"))
+            if parse_json(input).is_none() { fail core.fault("invalid", "Enter valid JSON. The workflow didn't start.") }
+            go(href(.Run(core.Host.start_workflow(core.owner(), slug, val(c.form, "name"), input)?.id)))
+        }
+        .Schedule => schedule_post(c, v)?
+        .SaveSchedule(name) => save_schedule(c, v, name)?
+        .Webhook(name) => hook_post(c, v, name)?
+        .Skill(name) => skill_post(c, v, name)?
+        .Setup => setup_post(c, v)?
+        .StopProgram => {
+            core.Host.stop_app_program(slug, val(c.form, "id"))?
+            go("${v.base}/settings?done=saved")
+        }
+        .Source => source_post(c, v)?
+        .Activate(version) => {
+            core.Host.activate(core.owner(), slug, version)?
+            go("${v.base}/versions?done=activated")
+        }
+        .Undo(version) => {
+            core.Host.undo_version(slug, version)?
+            go("${v.base}/versions?done=undone")
+        }
+        .Settings => {
+            let title = val(c.form, "title").trim()
+            if title.is_empty() { fail core.fault("invalid", "Enter a name for the app.") }
+            let policy = val(c.form, "policy")
+            if policy_of(policy).is_none() { fail core.fault("invalid", "Choose when this app asks you.") }
+            let _ = core.Host.update_app(slug, title, policy)?
+            let _ = core.Host.ask_before(slug, vals(c.form, "asks"))?
+            go("${v.base}/settings?done=saved")
+        }
+        .Copy => go("/apps/${enc(core.Host.copy_app(slug, val(c.form, "slug").trim())?.slug)}?done=created")
+        .Delete => {
+            core.Host.delete_app(slug)?
+            go("/?done=deleted")
+        }
+    }
+}
+/// Links an account, and on a slot for one account drops the previous one afterwards, so a failure keeps it.
+priv fn link_account(v: AppView, slot: str, account: str) needs { core.Host } fails { core.Fault } {
+    let slug = v.app.slug.clone()
+    core.Host.link(slug, slot, account)?
+    for s in v.m.accounts {
+        if s.name != slot || s.many { continue }
+        for l in core.Host.links(slug)? { if l.slot == slot && l.account != account { core.Host.unlink(slug, slot, l.account)? } }
+    }
+}
+
+priv fn slot_title(s: core.SlotDef) -> str { if s.title.is_empty() { s.provider.clone() } else { s.title.clone() } }
+
+priv fn titled(title: str, name: str) -> str { if title.is_empty() { name.clone() } else { title.clone() } }
+
+// ---- Settings ----
+
+@derive(Copy, Eq)
+priv enum Policy { App, Destructive, Writes, Ask }
+priv fn policy_of(s: str) -> Option<Policy> { match s { "app" => .Some(.App), "destructive" => .Some(.Destructive), "writes" => .Some(.Writes), "ask" => .Some(.Ask), _ => .None } }
+priv fn policy_pick(p: Policy, now: Option<Policy>) -> html.Html {
+    let (value, label, about): (str, str, str) = match p {
+        .App => ("app", "When the app asks", "The app marks the tools that need a yes. The rest run")
+        .Destructive => ("destructive", "Also before deleting", "Tools that can delete or overwrite ask too")
+        .Writes => ("writes", "Also before changes", "Tools that change anything ask too")
+        .Ask => ("ask", "Every time", "Every tool that an agent calls asks")
+    }
+    pick("radio", "policy", value, label, about, now is .Some(x) && x == p)
+}
+/// `typed` and `problem` belong to the app's own settings, and `shown` is a value that the person asked to see.
+priv struct SetupView { typed: Vec<core.Field> = [], problem: html.Html = html.none(), shown: core.Field = core.Field { name: "", value: "" }, status: u16 = 200 }
+priv fn settings_page(c: Ctx, v: AppView, w: SetupView) -> core.Res needs { core.Host } {
+    let now = policy_of(v.app.policy)
+    let picks = html"${policy_pick(.App, now)}${policy_pick(.Destructive, now)}${policy_pick(.Writes, now)}${policy_pick(.Ask, now)}"
+    let single = html""
+    for t in v.m.tools { if t.approval != "always" { single.add(html"<label class='pick'><input type='checkbox' name='asks' value='${html.raw(t.name)}'${if v.app.asks.contains(t.name) { " checked" } else { "" }}><span><span class='mono'>${t.name}</span> ${effect_pill(t)}</span></label>") } }
+    if !single.is_empty() { picks.add(html"<details${if v.app.asks.is_empty() { "" } else { " open" }}><summary>And before single tools</summary><div class='inset'>$single</div></details>") }
+    picks.add(html"<p class='hint'>Where an agent gets your yes depends on its connection.</p>")
+    let edit = form(c, "${v.base}/settings", "f", html"${input(Input { name: "title", label: "Name", value: v.app.title.clone() })}<fieldset class='group'><legend>When a call asks for approval</legend>$picks</fieldset><div class='row'>${submit("Save", "")}</div>")
+    let about = html"<dl class='kv'><dt>ID</dt><dd class='mono'>${v.app.slug}</dd><dt>Created</dt><dd>${when(c.now, v.app.created)}</dd>${if v.m.calls.is_empty() { html"" } else { html"<dt>Uses the tools of</dt><dd class='mono wrap'>${std.text.join(v.m.calls, ", ")}</dd>" }}</dl>"
+    let copy = form(c, "${v.base}/copy", "f", html"${input(Input { name: "slug", label: "ID for the copy", value: "${core.cut(v.app.slug, 43)}-copy", mono: true, hint: "Lowercase letters, digits, hyphens and underscores." })}<div class='row'>${submit("Make a copy", "o s")}</div>")
+    let gone = confirm(c, "${v.base}/delete", html"This deletes <strong>${v.app.title}</strong>, its source, versions and saved data. You can't undo it. Accounts stay on the Accounts page.", "Delete app")
+    show_app(c, v, .Settings, "", html"<div class='body t'><h2 class='big'>Settings</h2>${app_settings(c, v, w.typed, w.problem, w.shown)}${app_programs(c, v)}<section class='box p'>$edit</section><section class='box p'><h2>About</h2>$about</section>${if v.app.slug == core.BUILT_IN { html"" } else { html"<section class='box p'><h2>Make a copy</h2><p class='hint'>The copy has its own source and data.</p>$copy</section><section class='box p danger'><h2>Delete app</h2>$gone</section>" }}</div>", w.status)
+}

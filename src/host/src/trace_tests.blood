@@ -1,0 +1,95 @@
+namespace host
+
+/// Each row as `depth kind op`, which is the shape of the tree.
+/// Without the rows for time that nothing accounts for, which are only there when it was long enough.
+priv fn shape(t: core.Trace) -> Vec<str> { ["${x.depth} ${x.kind} ${x.op}" for x in t.spans if x.kind != "app" && x.op != "queued"] }
+priv fn spans_of(t: core.Trace, kind: str, op: str) -> Vec<core.Span> { [x.clone() for x in t.spans if x.kind == kind && x.op == op] }
+priv fn timed(c: Core, id: str, seq: i64) -> (i64, i64) needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT began,took FROM steps WHERE run=? AND seq=?", [txt(id), int(seq)])? else { fail core.fault("not_found", "no such step") }
+    (r.i(0), r.i(1))
+}
+const GET_ECHO: str = "{\"slot\":\"\",\"method\":\"GET\",\"url\":\"https://a.test/echo?q=1\"}"
+const GET_FAIL: str = "{\"slot\":\"\",\"method\":\"GET\",\"url\":\"https://b.test/fail\"}"
+
+test "a trace is the run, its steps, the runs they called and each request of a list, in the order of a tree" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        install(c, "inner", "ops", OPS_APP)?
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([
+            SAVE, tool_call("inner.read", ops_input([LOAD])), say("http.all", "{\"calls\":[$GET_ECHO,$GET_FAIL]}")
+            say("step.begin", "{\"name\":\"load\",\"attempt\":2,\"timeout_ms\":0}"), LOAD, say("step.end", "{\"name\":\"load\"}"), say("nope", "{\"secret\":\"hunter2\"}")
+        ]))?
+        assert r.status == "done"
+        let t = trace_of(c, r.id, 0)?
+        assert shape(t) == [
+            "0 run tool", "1 step kv.set", "1 step tools.call", "2 run tool", "3 step kv.get", "1 step http.all", "2 part http.fetch", "2 part http.fetch"
+            "1 step step", "2 step kv.get", "1 step nope"
+        ]
+        assert t.left == 0
+        let top = t.spans[0].clone()
+        assert top.detail == "ops.write" && top.status == "done"
+        // Everything has a time, inside the run's own, and a row's children are inside the row.
+        for x in t.spans { assert x.began >= top.began && x.began + x.took <= top.began + top.took + 2000 }
+        let call = spans_of(t, "step", "tools.call")[0].clone()
+        let inner = spans_of(t, "run", "tool")[1].clone()
+        assert inner.detail == "inner.read" && inner.run != r.id
+        assert inner.began + 1000 >= call.began && inner.began + inner.took <= call.began + call.took + 1000
+        let parts = spans_of(t, "part", "http.fetch")
+        assert parts[0].seq == 0 && parts[0].host == "a.test" && parts[0].status == "done" && parts[0].detail == "GET https://a.test/echo?q=1"
+        assert parts[1].seq == 1 && parts[1].host == "b.test" && parts[1].status == "failed" && parts[1].code == "upstream"
+        let named = spans_of(t, "step", "step")[0].clone()
+        assert named.detail == "load, attempt 2" && named.status == "done"
+        let within = spans_of(t, "step", "kv.get")[1].clone()
+        assert within.began >= named.began && within.began + within.took <= named.began + named.took
+        // An op that the host doesn't know shows none of what came with it.
+        let odd = spans_of(t, "step", "nope")[0].clone()
+        assert odd.status == "failed" && odd.code == "unsupported" && odd.detail == ""
+        assert !enc(t).contains("hunter2")
+        // The limit cuts the list and says how much is left.
+        let short = trace_of(c, r.id, 3)?
+        assert short.spans.len() == 3 && short.left >= 8
+        assert code_of(try { let _ = trace_of(c, "run_none", 0)?; core.Run { id: "", kind: "" } }) == "not_found"
+    }
+}
+test "a pause is a wait as long as it lasted, a replay changes no times, and time before a worker came is told apart" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let clock = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move clock)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(clock), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = call(c, core.owner(), "ops.write", ops_input([SAVE, QUESTION, LOAD]), 0)?
+        advance(clock, 3000)
+        pump(c)?
+        let first = timed(c, r.id, 0)?
+        assert first.0 > 0
+        let waiting = trace_of(c, r.id, 0)?
+        let queued = spans_of(waiting, "wait", "queued")[0].clone()
+        assert queued.took >= 3_000_000 && queued.took < 4_000_000
+        let asked = spans_of(waiting, "wait", "ask")[0].clone()
+        assert asked.status == "paused" && asked.detail == "Which?"
+        advance(clock, 5000)
+        // It counts up while nobody has answered.
+        assert spans_of(trace_of(c, r.id, 0)?, "wait", "ask")[0].took >= 5_000_000
+        let _ = answer_request(c, core.owner(), run_row(c, r.id)?.approval, "{\"n\":4}")?
+        advance(clock, 2000)
+        pump(c)?
+        assert run_row(c, r.id)?.status == .Done
+        // The app said the first step again, and its row is as it was.
+        assert timed(c, r.id, 0)? == first
+        let done = trace_of(c, r.id, 0)?
+        let answered = spans_of(done, "wait", "ask")[0].clone()
+        assert answered.status == "done" && answered.took >= 5_000_000 && answered.took < 6_000_000
+        // After the answer the app had to start again, which took until a worker came.
+        let again = [x.clone() for x in done.spans if x.kind == "app" && x.op == "start"]
+        let last = again[again.len() - 1].clone()
+        assert last.took >= 2_000_000 && last.began >= answered.began + answered.took
+        assert spans_of(done, "step", "kv.get")[0].began >= answered.began + answered.took
+    }
+}

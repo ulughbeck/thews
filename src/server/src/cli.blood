@@ -1,0 +1,53 @@
+namespace server
+
+/// Every command except `serve`. Returns the exit status.
+pub fn command(e: Thews) -> u8 needs {
+    core.Net, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+} {
+    let data = data_dir(e)
+    try {
+        match e.command {
+            .Serve(_) => 1
+            .Open => open_dashboard(e)?
+            .Start => started(e)?
+            .Stop => stopped(e)?
+            .Restart => {
+                let _ = stop(e)?
+                started(e)?
+            }
+            .Status => status(e)
+            .Upgrade(o) => upgrade(e, o)?
+            .Uninstall(o) => uninstall(e, o.delete_data)?
+            .Pair => {
+                print("${read<Pairing>(ask(data, "POST", "/api/pair", "")?)?.url}\n")
+                0
+            }
+            .Doctor => doctor(root_dir(e), data)
+            .Mcp => {
+                let _ = start(e)?
+                if std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("This command is for agents: put it in an agent's MCP settings, and the agent runs it. It waits for the agent's messages now. Press Ctrl-C to leave.") }
+                proxy(data)
+                0
+            }
+        }
+    } catch { core.Fault { code, message } => {
+        std.sys.Stdio.eprintln("thews: ${safe(message)}")
+        if code == "usage" { 2 } else { 1 }
+    } }
+}
+
+@derive(std.Json)
+priv struct Pairing { url: str }
+
+priv fn print(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+/// Text from apps, without control characters that a terminal would act on.
+priv fn safe(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c == '\n' || c == '\t' || (c >= ' ' && c != 127 && !(c >= 128 && c < 160)) { std.text.push_scalar(mut out, c) } }
+    out
+}
+priv fn cell(s: str, width: u64) -> str {
+    let out = core.cut(safe(s).replace("\n", " "), width)
+    while out.len() < width { out.push(" ") }
+    "$out  "
+}

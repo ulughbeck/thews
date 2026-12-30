@@ -1,0 +1,291 @@
+/// What browsers say, applied to `State` by the one task that reads each pipe. Nothing here waits for anything: a command that an
+/// event calls for is queued, and its answer comes back as another message.
+namespace engine
+
+/// One message. A malformed one is skipped, because the next can still be fine.
+priv fn handle(b: Browsers, profile: str, message: [u8], now: i64) { let _ = try handle_message(b, profile, message, now) }
+priv fn handle_message(b: Browsers, profile: str, message: [u8], now: i64) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(message)
+    if c.opt_u64("id")? is .Some(id) {
+        let failed = c.opt_field("error")?
+        let text = std.text.from_utf8_lossy(if failed is .Some(e) { e.raw()? } else { c.field("result")?.raw()? })
+        let waits = with(b) { s => match move s.taken(id) {
+            .Some(w) => {
+                let _ = w.to.try_send(Answer { ok: failed.is_none(), text: text.clone() })
+                drop_waiting(move w)
+                true
+            }
+            .None => false
+        } }
+        if !waits { with(b) { s => if s.find(profile) is .Some(i) { if s.chromes[i].then.remove(id) is .Some(t) { follow(mut s, i, t, failed.is_none(), text) } } } }
+        return
+    }
+    let .Some(method) = c.opt_str("method")? else { return }
+    let session = c.str_or("sessionId", "")?
+    let .Some(params) = c.opt_field("params")? else { return }
+    with(b) { s => if s.find(profile) is .Some(i) { let _ = try apply(mut s, i, session, method, params, now) } }
+}
+/// Answers that nobody waits for.
+priv fn follow(mut s: State, i: u64, t: Then, ok: bool, text: str) {
+    match t {
+        .Ready => {
+            let cookies: Vec<str> = []
+            for list in std.mem.take(mut s.chromes[i].late) { for c in std.json.decode<Vec<Cookie>>(list) ?? [] { cookies.push(cookie_param(c)) } }
+            if cookies.is_empty() { s.chromes[i].phase = .Up; return }
+            // One by one, so that a bad one takes no other with it. The answer to the last says that all are there.
+            let profile = s.chromes[i].profile.clone()
+            let last = 0u64
+            for c in cookies { last = s.send(profile, "", "Storage.setCookies", "{\"cookies\":[$c]}") }
+            s.chromes[i].then.insert(last, .Ready)
+        }
+        .Runs(tab) => if s.chromes[i].at(tab) is .Some(k) { s.chromes[i].tabs[k].runs = true }
+        .Title(tab) => if s.chromes[i].at(tab) is .Some(k) {
+            let info = std.json.Cursor.new(std.bytes.of_str(text)).opt_field("targetInfo") ?? .None
+            if info is .Some(x) { s.chromes[i].tabs[k].title = core.cut(x.str_or("title", "") ?? "", 256) }
+        }
+        .Body { tab, request } => if s.chromes[i].at(tab) is .Some(k) { s.chromes[i].tabs[k].log.got_body(request, ok, text) }
+    }
+}
+
+priv fn apply(mut s: State, i: u64, session: str, method: str, p: std.json.Cursor, now: i64) fails { std.json.Bad } {
+    match method {
+        "Target.attachedToTarget" => return attached(mut s, i, session, p, now)?
+        "Target.detachedFromTarget" => return detached(mut s, i, p.str_or("sessionId", "")?)
+        "Target.targetInfoChanged" => {
+            let t = p.field("targetInfo")?
+            let target = t.str_or("targetId", "")?
+            for k in 0..s.chromes[i].tabs.len() { if s.chromes[i].tabs[k].target == target {
+                s.chromes[i].tabs[k].title = core.cut(t.str_or("title", "")?, 256)
+            } }
+            // Only the browser says what a page's address is, so no site can pass for the filming page.
+            if t.str_or("url", "")? == FILM_PAGE && s.chromes[i].film.others.lookup(target) is .Some(session) { s.chromes[i].film.session = session }
+            return
+        }
+        "Target.targetCrashed" => {
+            let target = p.str_or("targetId", "")?
+            for k in 0..s.chromes[i].tabs.len() { if s.chromes[i].tabs[k].target == target { s.chromes[i].tabs[k].crashed = true } }
+            return
+        }
+        "Browser.downloadWillBegin" => {
+            let frame = p.str_or("frameId", "")?
+            let tab = ""
+            for t in s.chromes[i].tabs { if t.target == frame || t.frames.contains(frame) { tab = t.id.clone() } }
+            s.chromes[i].files.push(Download { id: p.str_or("guid", "")?, tab, name: plain_name(p.str_or("suggestedFilename", "")?), url: p.str_or("url", "")? })
+            while s.chromes[i].files.len() > 50 { let _ = try s.chromes[i].files.remove(0) }
+            return
+        }
+        "Browser.downloadProgress" => {
+            let id = p.str_or("guid", "")?
+            for f in 0..s.chromes[i].files.len() { if s.chromes[i].files[f].id == id {
+                s.chromes[i].files[f].got = p.f64_or("receivedBytes", 0.0)?.to_u64()
+                s.chromes[i].files[f].size = p.f64_or("totalBytes", 0.0)?.to_u64()
+                s.chromes[i].files[f].state = p.str_or("state", "")?
+            } }
+            return
+        }
+        _ => {}
+    }
+    if session != "" && session == s.chromes[i].film.session {
+        if method == "Runtime.bindingCalled" { film_says(mut s, i, p.str_or("payload", "")?, now)? }
+        return
+    }
+    let .Some(k) = s.chromes[i].of_session(session) else { return }
+    if method.starts_with("Network.") {
+        let own = s.chromes[i].tabs[k].hosts.clone()
+        let rules = if own.is_empty() { Rules { hosts: s.chromes[i].hosts.clone(), open: s.chromes[i].open } } else { Rules { open: own.contains(core.ANYWHERE), hosts: own } }
+        let wanted = s.chromes[i].tabs[k].log.event(method, p, session, rules, now)?
+        if wanted != "" {
+            let profile = s.chromes[i].profile.clone()
+            let id = s.send(profile, session, "Network.getResponseBody", "{\"requestId\":${core.quote(wanted)}}")
+            let tab = s.chromes[i].tabs[k].id.clone()
+            s.chromes[i].then.insert(id, .Body { tab, request: wanted })
+        }
+        s.chromes[i].tabs[k].watch_network(method, p, now)?
+        return
+    }
+    if method == "Fetch.requestPaused" { return let_through(mut s, i, k, session, p)? }
+    if method == "Page.screencastFrame" {
+        let profile = s.chromes[i].profile.clone()
+        // The browser stops sending pictures when it isn't thanked for them.
+        let _ = s.send(profile, session, "Page.screencastFrameAck", "{\"sessionId\":${p.u64_or("sessionId", 0)?}}")
+        if s.chromes[i].film.on && s.chromes[i].tabs[k].id == s.chromes[i].film.tab { return }
+        s.chromes[i].looks += 1
+        let looks = s.chromes[i].looks
+        s.chromes[i].tabs[k].see(p, looks, now)?
+        return
+    }
+    if method == "Page.javascriptDialogOpening" {
+        let d = Dialog { kind: p.str_or("type", "")?, text: core.cut(p.str_or("message", "")?, 4000), usual: core.cut(p.str_or("defaultPrompt", "")?, 4000) }
+        if s.chromes[i].tabs[k].is_persons() || (s.chromes[i].paused && s.chromes[i].tabs[k].is_runs()) {
+            s.chromes[i].tabs[k].dialog = .Some(d)
+            return
+        }
+        // Nobody is there to answer. What only informs is accepted, and a question gets a no, unless the app said otherwise.
+        let r = s.chromes[i].tabs[k].answer.clone() ?? Reply { accept: d.kind == "alert" || d.kind == "beforeunload", text: "" }
+        s.chromes[i].tabs[k].answer = .None
+        s.chromes[i].tabs[k].said.push(d)
+        while s.chromes[i].tabs[k].said.len() > 20 { let _ = try s.chromes[i].tabs[k].said.remove(0) }
+        let profile = s.chromes[i].profile.clone()
+        let _ = s.send(profile, session, "Page.handleJavaScriptDialog", "{\"accept\":${r.accept},\"promptText\":${core.quote(r.text)}}")
+        return
+    }
+    s.chromes[i].tabs[k].page_event(method, p, session, now)?
+    // The browser doesn't tell when a page gets its title, only what it is.
+    if method == "Page.navigatedWithinDocument" || (method == "Page.lifecycleEvent" && (p.str_or("name", "")? is "DOMContentLoaded" | "load" | "networkIdle")) {
+        let (profile, tab) = (s.chromes[i].profile.clone(), s.chromes[i].tabs[k].id.clone())
+        let id = s.send(profile, "", "Target.getTargetInfo", "{\"targetId\":${core.quote(s.chromes[i].tabs[k].target)}}")
+        s.chromes[i].then.insert(id, .Title(tab))
+    }
+}
+
+/// A new page, frame or worker, which waits until it's told to run.
+priv fn attached(mut s: State, i: u64, parent: str, p: std.json.Cursor, now: i64) fails { std.json.Bad } {
+    let session = p.str_or("sessionId", "")?
+    let t = p.field("targetInfo")?
+    let kind = t.str_or("type", "")?
+    let profile = s.chromes[i].profile.clone()
+    let agent = s.chromes[i].agent.clone()
+    // The empty page that `greet` opened. Nobody ever uses it.
+    if kind == "page" && s.chromes[i].phase == .Starting { let _ = s.send(profile, session, "Runtime.runIfWaitingForDebugger", ""); return }
+    if kind == "other" && s.chromes[i].film.session == "" {
+        s.chromes[i].film.others.insert(t.str_or("targetId", "")?, session.clone())
+        for (method, params) in [("Runtime.enable", ""), ("Runtime.addBinding", "{\"name\":\"thewsFilm\"}")] { let _ = s.send(profile, session, method, params) }
+    }
+    if kind == "page" {
+        let target = t.str_or("targetId", "")?
+        let opener = ""
+        let hosts: Vec<str> = []
+        let (owner, by) = ("", "")
+        let from = t.str_or("openerId", "")?
+        for x in s.chromes[i].tabs { if from != "" && x.target == from {
+            opener = x.id.clone()
+            hosts = x.hosts.clone()
+            owner = x.owner.clone()
+            by = x.by.clone()
+        } }
+        let id = page_id(target)
+        s.chromes[i].sessions.insert(session.clone(), id.clone())
+        // A window that a page opens takes its place in front of the person.
+        let follows = opener != "" && s.chromes[i].person && s.chromes[i].front == opener
+        s.chromes[i].tabs.push(Tab { id: id.clone(), target, session: session.clone(), owner, by, hosts, opener, url: t.str_or("url", "")?, used: now })
+        let size = s.chromes[i].size_of(s.chromes[i].tabs.len() - 1)
+        for (method, params) in [
+            ("Emulation.setUserAgentOverride", agent), ("Page.enable", ""), ("Page.setLifecycleEventsEnabled", "{\"enabled\":true}")
+            ("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote(NO_PICKERS)}}"), ("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote(NO_POPUPS)},\"worldName\":\"thews\"}")
+            ("Network.enable", BUFFERS), ("WebMCP.enable", ""), ("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+            // Without devices, a site that asks for a passkey hears no at once instead of waiting for one that can't come.
+            ("WebAuthn.enable", "{\"enableUI\":false}")
+            ("Page.setInterceptFileChooserDialog", "{\"enabled\":true}"), ("Emulation.setDeviceMetricsOverride", metrics(size, 1.0)), ("Target.setAutoAttach", ATTACH)
+        ] { let _ = s.send(profile, session, method, params) }
+        if follows { s.turn_to(i, id) }
+    } else {
+        if s.chromes[i].sessions.lookup(parent) is .Some(tab) { s.chromes[i].sessions.insert(session.clone(), tab) }
+        if kind == "iframe" {
+            for (method, params) in [
+                ("Emulation.setUserAgentOverride", agent), ("Page.enable", ""), ("Page.setInterceptFileChooserDialog", "{\"enabled\":true}")
+                ("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote(NO_PICKERS)}}"), ("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote(NO_POPUPS)},\"worldName\":\"thews\"}")
+            ] { let _ = s.send(profile, session, method, params) }
+        }
+        for (method, params) in [("Network.enable", BUFFERS), ("Target.setAutoAttach", ATTACH)] { let _ = s.send(profile, session, method, params) }
+    }
+    if s.chromes[i].person && s.chromes[i].of_session(session) is .Some(k) && s.chromes[i].tabs[k].is_held() { let _ = s.send(profile, session, HOLD.0, HOLD.1) }
+    let last = s.send(profile, session, "Runtime.runIfWaitingForDebugger", "")
+    if kind == "page" { s.chromes[i].then.insert(last, .Runs(page_id(t.str_or("targetId", "")?))) }
+}
+/// How much of the answers Chromium keeps for whoever asks for them later.
+const BUFFERS: str = "{\"maxTotalBufferSize\":100663296,\"maxResourceBufferSize\":33554432,\"maxPostDataSize\":1048576}"
+priv fn page_id(target: str) -> str { "pg_${core.lower(target)}" }
+
+priv fn detached(mut s: State, i: u64, session: str) {
+    let _ = s.chromes[i].sessions.remove(session)
+    for k in 0..s.chromes[i].tabs.len() {
+        if s.chromes[i].tabs[k].session != session { continue }
+        let old = s.chromes[i].tabs.remove(k) ?? return
+        for x in s.chromes[i].sessions.keys() { if s.chromes[i].sessions.lookup(x) == .Some(old.id.clone()) { let _ = s.chromes[i].sessions.remove(x) } }
+        // A popup gives the view back to the page that opened it.
+        s.settle_view(i, old.opener)
+        return
+    }
+}
+
+/// An event that only concerns one page.
+fn Tab.page_event(mut t: Tab, method: str, p: std.json.Cursor, session: str, now: i64) fails { std.json.Bad } {
+    let own = session == t.session
+    match method {
+        "Page.lifecycleEvent" => {
+            if !own || p.str_or("frameId", "")? != t.target { return }
+            let loader = p.str_or("loaderId", "")?
+            let name = p.str_or("name", "")?
+            if name == "init" || name == "commit" {
+                if t.loader != loader { t.begin(loader) }
+                return
+            }
+            if t.loader != loader { return }
+            match name {
+                "DOMContentLoaded" => t.dom = true
+                "load" => t.loaded = true
+                "networkIdle" => t.quiet = true
+                _ => {}
+            }
+        }
+        "Page.frameStartedNavigating" => if own && p.str_or("frameId", "")? == t.target { t.starts += 1 }
+        "Page.frameNavigated" => {
+            let f = p.field("frame")?
+            let id = f.str_or("id", "")?
+            if own && id == t.target {
+                t.url = "${f.str_or("url", "")?}${f.str_or("urlFragment", "")?}"
+                t.frames = [id]
+                t.dialog = .None
+                t.chooser = .None
+                t.crashed = false
+                let loader = f.str_or("loaderId", "")?
+                if t.loader != loader { t.begin(loader) }
+            } else if !t.frames.contains(id) && t.frames.len() < 500 { t.frames.push(id) }
+        }
+        "Page.navigatedWithinDocument" => if p.str_or("frameId", "")? == t.target {
+            t.url = p.str_or("url", "")?
+        }
+        "Page.javascriptDialogClosed" => {
+            t.dialog = .None
+        }
+        "Page.fileChooserOpened" => {
+            t.chooser = .Some(Chooser { node: p.u64_or("backendNodeId", 0)?, session: session.clone(), many: p.str_or("mode", "")? == "selectMultiple" })
+        }
+        "WebMCP.toolsAdded" => {
+            let list = p.field("tools")?
+            while list.next_elem()? is .Some(x) {
+                if x.str_or("frameId", "")? != t.target || t.tools.len() >= 128 { continue }
+                let name = x.str_or("name", "")?
+                t.tools.retain({ o => o.name != name })
+                t.tools.push(PageTool { name, id: x.str_or("toolId", "")?, description: core.cut(x.str_or("description", "")?, 4000), input: if x.opt_field("inputSchema")? is .Some(j) { std.text.from_utf8_lossy(j.raw()?) } else { "{}" } })
+            }
+        }
+        "WebMCP.toolsRemoved" => {
+            let list = p.field("tools")?
+            while list.next_elem()? is .Some(x) { if x.str_or("frameId", "")? == t.target {
+                let name = x.str_or("name", "")?
+                t.tools.retain({ o => o.name != name })
+            } }
+        }
+        "WebMCP.toolResponded" => {
+            let output = if p.opt_field("output")? is .Some(o) { std.text.from_utf8_lossy(o.raw()?) } else { "null" }
+            t.done.push(ToolAnswer { id: p.str_or("invocationId", "")?, status: p.str_or("status", "")?, output, error: p.str_or("errorText", "")? })
+            while t.done.len() > 20 { let _ = try t.done.remove(0) }
+        }
+        "Input.dragIntercepted" => t.dragged = std.text.from_utf8_lossy(p.field("data")?.raw()?)
+        "Runtime.bindingCalled" => t.signal(p.str_or("name", "")?, p.str_or("payload", "")?, now)
+        _ => {}
+    }
+}
+fn Tab.begin(mut t: Tab, loader: str) {
+    t.loader = loader.clone()
+    t.dom = false
+    t.loaded = false
+    t.quiet = false
+}
+/// The page's own suggestion for a file name can't point outside a folder.
+priv fn plain_name(raw: str) -> str {
+    let name: str = ""
+    for c in raw.chars() { std.text.push_scalar(mut name, if c < ' ' || c == 127 || c == '/' || c == '\\' || c == ':' { '_' } else { c }) }
+    if name.trim() == "" || name == "." || name == ".." { "download" } else { core.cut(name, 200) }
+}

@@ -1,0 +1,264 @@
+/// One browser process: starting it without a window, its pipe, its files, and its end.
+namespace engine
+
+const LAUNCH_MS: i64 = 45_000
+/// Pages may send a lot at once, such as a large answer as Base64.
+const MAX_MESSAGE: u64 = 268_435_456
+
+/// Runs everything that goes on beside the calls: browsers, their proxies and the download. Returns after `stop`.
+pub fn work(b: Browsers) needs { core.Net, core.Vault, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // What a server that was killed left behind. It's from pages that were open, so it isn't encrypted.
+    std.sys.Fs.remove_tree("${b.setup.config.data_dir}/live") ?? ()
+    let todo = std.sync.Channel.unbounded<str>()
+    let over = std.sync.Channel.unbounded<u64>()
+    scope {
+        let open = Vec.new_linear<Errand>()
+        let next = 0u64
+        loop {
+            while over.try_recv() is .Ok(id) { finish_errand(mut open, id) }
+            match b.jobs.recv_timeout(500_000_000) {
+                .Ok(job) => {
+                    let _ = todo.try_send(job.clone())
+                    next += 1
+                    let id = next
+                    open.push_linear(Errand { line: id, task: fork {
+                        do_next(b, todo)
+                        let _ = over.try_send(id)
+                    } })
+                }
+                .Err(.Timeout) => { if with(b, { s => s.closing && s.chromes.is_empty() }) { break } }
+                .Err(.Closed) => break
+            }
+        }
+        Vec.drain_with(move open) { move d => join_errand(move d) }
+    }
+    std.sync.Channel.release(move over)
+    std.sync.Channel.release(move todo)
+}
+priv fn do_next(b: Browsers, todo: std.sync.Channel<str>) needs { core.Net, core.Vault, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Ok(job) = todo.try_recv() else { return }
+    if job == "" { get(b) } else { run_browser(b, job) }
+}
+/// Ends every browser. `quit` each profile first whose state should be kept.
+pub fn stop(b: Browsers) {
+    with(b) { s =>
+        s.closing = true
+        for i in 0..s.chromes.len() { s.chromes[i].stop = true }
+    }
+}
+
+/// Without these it asks for the keychain, with a dialog on macOS, or starts a program for passwords. Every start needs them. Thews keeps
+/// the cookies itself.
+const NO_KEYCHAIN: [str; 2] = ["--use-mock-keychain", "--password-store=basic"]
+/// Everything that Chromium is told at its start. `port` is that of the proxy, which is the only way out of it.
+priv fn arguments(s: Setup, dir: str, port: u16, version: str, films: bool) -> Vec<str> {
+    let out: Vec<str> = [
+        "--headless", "--remote-debugging-pipe", "--user-data-dir=$dir/data", "--no-first-run", "--no-default-browser-check", "--no-startup-window"
+        "--user-agent=${user_agent(version.split(".")[0])}", "--hide-scrollbars", "--disable-audio-output"
+        "--proxy-server=http://127.0.0.1:$port", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"
+        // These would send packets of their own, past the proxy.
+        "--disable-quic", "--dns-prefetch-disable", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp"
+        "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-domain-reliability", "--no-pings", "--disable-breakpad"
+        // Every page is in the background here, and still has to go on.
+        "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows"
+        "--enable-features=WebMCP", "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,HeliumNoise"
+        // Each of these opens a real window on macOS or asks the system for something, headless or not. FedCM would wait for a window that
+        // never comes, and without it sites fall back to their sign-in page.
+        "--deny-permission-prompts", "--disable-blink-features=$NO_WINDOWS"
+        "--disk-cache-size=67108864"
+    ]
+    for x in NO_KEYCHAIN { out.push(x.clone()) }
+    if std.os.target() is .Linux { for x in ["--disable-gpu", "--disable-dev-shm-usage"] { out.push(x.clone()) } }
+    if !s.config.sandbox { out.push("--no-sandbox") }
+    if films { for x in film_arguments(dir) { out.push(x.clone()) } } else { out.push("--disable-extensions") }
+    out
+}
+
+const NO_WINDOWS: str = "WebShare,WebBluetooth,WebUSB,WebHID,WebNFC,Serial,PaymentRequest,Presentation,RemotePlayback,FedCm,EyeDropperAPI,GetDisplayMedia,DocumentPictureInPictureAPI,PictureInPicture,WebAppInstallation,DigitalGoods,FontAccess,ScriptedSpeechSynthesis"
+
+/// Chromium reads commands from 3 and writes answers to 4. The shell connects them and is then replaced by it. Commands go through a
+/// named pipe that only this user can open, because writing them mustn't wait for whoever reads the answers.
+const LAUNCHER: str = "umask 077; mkfifo \"$$1/in\" || exit 1; d=$$1; shift; exec \"$$@\" 3<\"$$d/in\" 4>&1 </dev/null >/dev/null 2>\"$$d/log\""
+
+/// Starts the program with its data and its pipes in `dir`.
+priv fn launch(s: Setup, path: str, version: str, dir: str, port: u16, films: bool = false) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { core.Fault } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", LAUNCHER.clone(), "sh", dir.clone()]
+    for a in locked(s, path, dir, port) { cmd.args.push(a.clone()) }
+    for a in if s.blood { blood_arguments(dir, port) } else { arguments(s, dir, port, version, films) } { cmd.args.push(a.clone()) }
+    let env = s.env.clone()
+    // It keeps a socket in the temporary folder, and Linux allows about 100 bytes for the path of one. So there it's said from here.
+    for v in ["HOME=$dir", if std.os.target() is .Linux { "TMPDIR=." } else { "TMPDIR=$dir" }, "XDG_CONFIG_HOME=$dir", "XDG_CACHE_HOME=$dir", "DBUS_SESSION_BUS_ADDRESS=disabled:"] { env.push(v.clone()) }
+    cmd.env = .Some(env)
+    cmd.cwd = dir.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail core.fault("internal", "The browser didn't start.") }
+}
+/// The pipe for commands, once the shell has made it. Open for both directions, neither side waits for the other to open its end.
+priv fn open_pipe(dir: str, mut child: std.sys.IoChild) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let dead = core.fault("internal", "The browser stopped right after its start.")
+    let until = now_ms() + LAUNCH_MS
+    while !(std.sys.Fs.exists("$dir/in") ?? false) {
+        if (child.try_wait() ?? .None).is_some() || now_ms() > until { fail dead }
+        nap(5)
+    }
+    std.sys.Fs.open("$dir/in", .ReadWrite) catch { _ => fail dead }
+}
+
+/// Runs a profile's browser from its start to its end.
+priv fn run_browser(b: Browsers, profile: str) needs { core.Vault, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let done = try live(b, profile)
+    with(b) { s =>
+        s.hang_up(profile)
+        if s.find(profile) is .Some(i) {
+            // Whoever waits for it to start reads why it didn't. Otherwise it's simply gone.
+            if done is .Err(f) && s.chromes[i].phase == .Starting {
+                s.chromes[i].phase = .Gone
+                s.chromes[i].why = f.message.clone()
+            } else { let _ = try s.chromes.remove(i) }
+        }
+    }
+}
+priv fn live(b: Browsers, profile: str) needs { core.Vault, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let path = program(b.setup)
+    let version = chromium_version(b.setup, path)
+    if version == "" { fail core.fault("internal", "The browser at $path doesn't start. The doctor command says why.") }
+    let open = why_no_lock(b.setup)
+    if open != "" { fail core.fault("unsupported", open) }
+    let dir = "${b.setup.config.data_dir}/live/${core.uid("b")}"
+    let full = core.fault("internal", "The browser's data can't be written. Is the disk full?")
+    std.sys.Fs.make_dir_all("${b.setup.config.data_dir}/live") catch { _ => fail full }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail full }
+    // Chromium can still be writing something as it exits.
+    defer remove_soon(dir)
+    unpack_state(b, profile, "$dir/data")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {}) catch { _ => fail core.fault("internal", "The browser's proxy can't listen.") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => fail core.fault("internal", "The browser's proxy has no port.") }
+    if b.setup.blood { blood_fonts(b, path, dir) } else { first_settings(b, path, version, "$dir/data") }
+    let films = !b.setup.blood
+    if films { put_film(dir) catch { _ => fail full } }
+    let child = launch(b.setup, path, version, dir, port, films)?
+    let talked = try talk(b, profile, dir, version, listener, mut child)
+    // It saves everything when it's asked to close, and has had time for that.
+    let ended = child.wait_within(if talked.is_ok() { 5_000_000_000 } else { 0 }) ?? .None
+    std.sys.IoChild.abort(move child)
+    if talked is .Err(f) {
+        let log = std.sys.Fs.read_text("$dir/log") ?? ""
+        fail if says_no_sandbox(log) { core.fault("unsupported", NO_SANDBOX) } else { f.clone() }
+    }
+    let wanted = with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].phase == .Ending } else { false } }
+    if wanted && ended.is_some() { pack_state(b, profile, "$dir/data")? }
+}
+pub const NO_SANDBOX: str = "Chromium's sandbox doesn't work here, so pages can't open. In Docker, use deploy/compose.yaml or pass --security-opt seccomp=deploy/seccomp.json. On Ubuntu, allow user namespaces for the browser. THEWS_BROWSER_SANDBOX=off runs it without: a page that breaks out of Chromium could then do what Thews can."
+
+priv fn says_no_sandbox(log: str) -> bool { log.contains("No usable sandbox") || log.contains("namespace sandbox") }
+/// Opens the pipe and handles what comes through it until the browser ends.
+priv fn talk(b: Browsers, profile: str, dir: str, version: str, listener: std.os.Fd, mut child: std.sys.IoChild)
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { core.Fault } {
+    let until = now_ms() + LAUNCH_MS
+    let outward = open_pipe(dir, mut child)?
+    defer std.sys.Fs.close_quiet(move outward)
+    let rest = std.sys.Fs.open("$dir/in", .ReadNonBlock) catch { _ => fail core.fault("internal", "The browser's pipe is gone.") }
+    defer std.sys.Fs.close_quiet(move rest)
+    let lines = std.sync.Channel.unbounded<str>()
+    with(b) { s => s.pipes.push_linear(Pipe { profile: profile.clone(), out: lines.sink() }) }
+    let over = std.sync.Atomic.new(false)
+    let written = std.sync.Atomic.new(false)
+    let agent = agent_params(version, if std.os.target() is .MacOs { output("/usr/bin/sw_vers", ["-productVersion"]) } else { "" })
+    let read = scope {
+        let writer = fork {
+            write_lines(lines, outward, over)
+            written.store(true, .SeqCst)
+        }
+        let guard = fork { keep_to_hosts(b, profile, listener, over) }
+        greet(b, profile, dir, agent)
+        let read = try read_messages(b, profile, dir, mut child, until)
+        over.store(true, .SeqCst)
+        std.sync.Channel.close(lines)
+        // A browser that hangs leaves the pipe full, and then the writer waits for someone to read from it.
+        let sink = std.bytes.Bytes.new()
+        while !written.load(.SeqCst) {
+            sink.clear()
+            let _ = try std.sys.Fs.read_some(rest, mut sink)
+            nap(1)
+        }
+        std.tasks.Task.join_ok(move writer)
+        std.tasks.Task.join_ok(move guard)
+        read
+    }
+    std.sync.Channel.release(move lines)
+    read?
+}
+/// The first commands: be told of every page and worker before it runs, and save downloads under names that Thews knows.
+priv fn greet(b: Browsers, profile: str, dir: str, agent: str) {
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        s.chromes[i].dir = dir.clone()
+        s.chromes[i].agent = agent.clone()
+        let _ = s.send(profile, "", "Target.setAutoAttach", ATTACH)
+        let _ = s.send(profile, "", "Target.setDiscoverTargets", "{\"discover\":true}")
+        let _ = s.send(profile, "", "Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"downloadPath\":${core.quote("$dir/files")},\"eventsEnabled\":true}")
+        // On Linux, Chromium forgets session cookies when its last page closes. So this one stays open.
+        let id = s.send(profile, "", "Target.createTarget", "{\"url\":\"about:blank\"}")
+        s.chromes[i].then.insert(id, .Ready)
+    }
+}
+const ATTACH: str = "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":[{\"type\":\"background_page\",\"exclude\":true},{\"type\":\"browser\",\"exclude\":true},{\"type\":\"tab\",\"exclude\":true},{}]}"
+
+/// Each message ends in a zero byte. On a Mac, Blood Browser hangs when more than 8 KB arrive at once, so they go in small pieces.
+priv fn write_lines(lines: std.sync.Channel<str>, to: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    loop {
+        let .Ok(line) = (try lines.recv()) else { return }
+        let data = std.bytes.of_str(line)
+        data.push(0)
+        let at = 0u64
+        while at < data.len() {
+            if over.load(.SeqCst) { return }
+            let end = std.num.min(at + 4096, data.len())
+            if (try std.sys.Fs.write_all(to, data[at..end])).is_err() { return }
+            at = end
+        }
+    }
+}
+priv fn read_messages(b: Browsers, profile: str, dir: str, mut child: std.sys.IoChild, until: i64) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let rx = std.bytes.Bytes.new()
+    let scanned = 0u64
+    let asked = 0i64
+    let first = true
+    loop {
+        let got = try child.read_stdout_within(mut rx, 100_000_000)
+        loop {
+            let at = std.bytes.find_byte(rx, scanned, rx.len(), 0)
+            if at >= rx.len() { break }
+            // Both ends are open by now. Without a name, no program that reads through the folder can take a command away.
+            if first { let _ = try std.sys.Fs.remove("$dir/in"); first = false }
+            handle(b, profile, rx.view_of()[0..at], now_ms())
+            rx.consume(at + 1)
+            scanned = 0
+        }
+        scanned = rx.len()
+        if rx.len() > MAX_MESSAGE { fail core.fault("limit", "The browser sent too much at once.") }
+        if got is .Ok(n) && n > 0 { continue }
+        // Quiet for a moment, or over.
+        let (phase, stop) = with(b) { s => if s.find(profile) is .Some(i) { (s.chromes[i].phase, s.chromes[i].stop) } else { (Phase.Gone, true) } }
+        if !(got is .Err(e) && e.kind is .TimedOut) || (child.try_wait() ?? .None).is_some() {
+            if phase == .Starting { fail core.fault("internal", "The browser stopped right after its start.") }
+            return
+        }
+        let now = now_ms()
+        if phase == .Starting && now > until { fail core.fault("internal", "The browser didn't start in time.") }
+        if stop && asked == 0 {
+            asked = now
+            with(b) { s => let _ = s.send(profile, "", "Browser.close", "") }
+        }
+        if asked > 0 && now - asked > CLOSE_MS { return }
+    }
+}
+const CLOSE_MS: i64 = 15_000
+
+priv fn remove_soon(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..50 {
+        if (try std.sys.Fs.remove_tree(dir)).is_ok() { return }
+        nap(100)
+    }
+}

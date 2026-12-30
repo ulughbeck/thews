@@ -1,0 +1,81 @@
+/// On a Mac the server in the background belongs to launchd: it outlives the program that started it, comes back after a crash, and
+/// starts when its person logs in. That's for the usual data folder. A server with a folder of its own is only a process.
+namespace server
+
+/// Its name there, the file that says how to run it, and the session of the person who is logged in.
+priv struct Agent { label: str, file: str, domain: str }
+
+priv fn agent(e: Thews) -> Option<Agent> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) || e.data.is_some() || std.sys.Env.var("THEWS_DATA").is_some() { return .None }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    let user = output("/usr/bin/id", ["-u"])
+    if user == "" { return .None }
+    let data = data_dir(e)
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(std.sys.Fs.resolve(data) ?? data), mut hash)
+    let label = "thews.${std.enc.hex_str(hash)[0..8]}"
+    .Some(Agent { label: label.clone(), file: "$home/Library/LaunchAgents/$label.plist", domain: "gui/$user" })
+}
+
+priv fn launchctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/launchctl")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+/// Of the variables around `thews start`, what the server needs. The rest may hold secrets of other programs, and this goes into a file.
+/// THEWS_TOKEN is an agent's, for `thews mcp`.
+priv fn kept(name: str) -> bool {
+    name == "PATH" || name == "LANG" || name == "LC_ALL" || name == "BLOOD_CC" || (name.starts_with("THEWS_") && name != "THEWS_TOKEN")
+}
+
+priv fn agent_file(label: str, run: Vec<str>, env: Vec<str>, data: str, log: str) -> str {
+    let words = ""
+    for a in run { words.push("<string>${xml(a)}</string>") }
+    let vars = ""
+    for v in env {
+        let at = v.find("=") ?? continue
+        let name = v[0..at].clone()
+        if kept(name) { vars.push("<key>${xml(name)}</key><string>${xml(v[at + 1..].clone())}</string>") }
+    }
+    // macOS slows down what isn't Interactive, and allows it 256 open files.
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+    <key>Label</key><string>${xml(label)}</string>
+    <key>ProgramArguments</key><array>$words</array>
+    <key>EnvironmentVariables</key><dict>$vars</dict>
+    <key>WorkingDirectory</key><string>${xml(data)}</string>
+    <key>StandardOutPath</key><string>${xml(log)}</string>
+    <key>StandardErrorPath</key><string>${xml(log)}</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>8192</integer></dict>
+    </dict></plist>
+
+    """
+}
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Hands the server to launchd. False when launchd doesn't take it, as when nobody is logged in at the Mac itself.
+priv fn register(a: Agent, text: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(std.path.parent(a.file) ?? "") ?? return false
+    save_private(a.file, text) ?? return false
+    let _ = launchctl(["bootout", "${a.domain}/${a.label}"])
+    // It may still be letting go of the last one.
+    for _ in 0..20 {
+        if launchctl(["bootstrap", a.domain.clone(), a.file.clone()]) { return true }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    take_back(a)
+    false
+}
+priv fn take_back(a: Agent) needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists(a.file) ?? false) { return }
+    let _ = launchctl(["bootout", "${a.domain}/${a.label}"])
+    std.sys.Fs.remove(a.file) ?? ()
+}

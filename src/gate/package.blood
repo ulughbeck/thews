@@ -1,0 +1,19 @@
+Package {
+    name: "gate"
+    deps: [
+        Dep {
+            name: "core"
+            source: .Path {
+                path: "../core"
+            }
+            caps: [.Clock, .Random]
+        }
+        Dep {
+            name: "git"
+            source: .Path {
+                path: "../git"
+            }
+            caps: [.Clock, .Random]
+        }
+    ]
+}

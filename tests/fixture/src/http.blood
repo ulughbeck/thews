@@ -1,0 +1,144 @@
+namespace fixture
+
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_BODY: u64 = 1048576
+/// Only `/blob` takes more.
+pub const MAX_BLOB: u64 = 67108864
+
+@derive(Eq, Show)
+pub struct Pair { name: str, value: str }
+
+/// `bytes` has the body of a request to `/blob`, and `port` is the origin the request came in on, and `other` is the second one.
+pub struct Req { method: str, path: str, query: Vec<Pair> = [], headers: Vec<Pair> = [], body: str = "", bytes: Vec<u8> = [], port: u16 = 0, other: u16 = 0 }
+pub struct Res { status: u16 = 200, content_type: str = "text/html; charset=utf-8", headers: Vec<Pair> = [], body: str = "", bytes: Vec<u8> = [], wait_ms: u64 = 0 }
+
+pub enum Head { More, Bad(u16), Whole { req: Req, body_at: u64, body_len: u64, expects: bool } }
+
+priv fn token_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 || b == ':' || b == '"' || b == '(' || b == ')' || b == ',' || b == '/' { return false }
+    }
+    true
+}
+
+/// Reads a request head from the bytes received so far. Chunked bodies are refused.
+pub fn parse_head(rx: [u8]) -> Head {
+    let end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
+    if end == rx.len() { return if rx.len() > MAX_HEAD { .Bad(431) } else { .More } }
+    if end > MAX_HEAD { return .Bad(431) }
+    let text = std.text.from_utf8_slice(rx[0..end]) catch { std.Malformed { .. } => return .Bad(400) }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !token_ok(first[0]) || !first[1].starts_with("/") || !first[2].starts_with("HTTP/1.") { return .Bad(400) }
+    let headers: Vec<Pair> = []
+    for i in 1..lines.len() {
+        let kv = lines[i].split_once(":") catch { std.NotFound {} => return .Bad(400) }
+        if !token_ok(kv.before) { return .Bad(400) }
+        headers.push(Pair { name: kv.before.clone(), value: kv.after.trim() })
+    }
+    if header(headers, "transfer-encoding") is .Some(_) { return .Bad(411) }
+    let len = std.num.parse_u64(header(headers, "content-length") ?? "0") catch {
+        std.Malformed { .. } => return .Bad(400)
+        std.Overflow { .. } => return .Bad(413)
+    }
+    if len > if first[1].split("?")[0] == "/blob" { MAX_BLOB } else { MAX_BODY } { return .Bad(413) }
+    let target = std.text.Pair { before: first[1].clone(), after: "" }
+    if first[1].contains("?") { target = first[1].split_once("?") ?? target.clone() }
+    let expects = std.text.lower(header(headers, "expect") ?? "") == "100-continue"
+    let req = Req { method: first[0].clone(), path: decode(target.before, false), query: form(target.after), headers: move headers }
+    .Whole { req: move req, body_at: end + 4, body_len: len, expects: expects }
+}
+
+pub fn header(headers: Vec<Pair>, name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) } }
+    .None
+}
+pub fn Req.header(r: Req, name: str) -> str { header(r.headers, name) ?? "" }
+pub fn field(pairs: Vec<Pair>, name: str) -> str {
+    for p in pairs { if p.name == name { return p.value.clone() } }
+    ""
+}
+pub fn Req.q(r: Req, name: str) -> str { field(r.query, name) }
+/// The fields of a form body, or none when the body isn't a form.
+pub fn Req.form(r: Req) -> Vec<Pair> {
+    if std.text.lower(r.header("content-type")).starts_with("application/x-www-form-urlencoded") { form(r.body) } else { [] }
+}
+pub fn Req.origin(r: Req) -> str { "http://127.0.0.1:${r.port}" }
+pub fn Req.other_origin(r: Req) -> str { "http://127.0.0.1:${r.other}" }
+
+/// Percent-decodes, replacing what isn't valid.
+pub fn decode(s: str, plus: bool) -> str {
+    let out = ""
+    if plus { std.enc.push_percent_decode_form_lossy(mut out, s) } else { std.enc.push_percent_decode_lossy(mut out, s) }
+    out
+}
+pub fn encode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+pub fn form(s: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for part in s.split("&") {
+        if part.is_empty() { continue }
+        let kv = part.split_once("=") catch { std.NotFound {} => std.text.Pair { before: part.clone(), after: "" } }
+        out.push(Pair { name: decode(kv.before, true), value: decode(kv.after, true) })
+    }
+    out
+}
+pub fn cookies(r: Req) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for h in r.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "cookie") { continue }
+        for part in h.value.split(";") {
+            let kv = part.trim().split_once("=") catch { std.NotFound {} => continue }
+            out.push(Pair { name: kv.before.trim(), value: kv.after.trim() })
+        }
+    }
+    out
+}
+
+pub fn html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn text(status: u16, body: str) -> Res { Res { status: status, content_type: "text/plain; charset=utf-8", body: body.clone() } }
+pub fn json(status: u16, body: str) -> Res { Res { status: status, content_type: "application/json", body: body.clone() } }
+pub fn json_error(status: u16, code: str, message: str) -> Res {
+    json(status, "{\"error\":{\"code\":${quote(code)},\"message\":${quote(message)}}}")
+}
+pub fn redirect(status: u16, to: str) -> Res {
+    let r = text(status, "Redirecting\n")
+    r.add("Location", to)
+    r
+}
+pub fn not_allowed(allow: str) -> Res {
+    let r = json_error(405, "method_not_allowed", "Allowed: $allow")
+    r.add("Allow", allow)
+    r
+}
+pub fn Res.add(mut r: Res, name: str, value: str) { r.headers.push(Pair { name: name.clone(), value: value.clone() }) }
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 302 => "Found", 303 => "See Other",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        406 => "Not Acceptable", 408 => "Request Timeout", 411 => "Length Required", 413 => "Content Too Large",
+        415 => "Unsupported Media Type", 422 => "Unprocessable Content", 426 => "Upgrade Required", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 502 => "Bad Gateway", _ => "Status"
+    }
+}
+/// The whole response, except `bytes`. Line breaks in a header value become spaces.
+pub fn write(r: Res, head_only: bool) -> str {
+    let out = "HTTP/1.1 ${r.status.to_u64()} ${reason(r.status)}\r\n"
+    if r.status != 204 && r.status != 202 { out.push("Content-Type: ${r.content_type}\r\n") }
+    if r.status != 204 { out.push("Content-Length: ${r.body.len() + r.bytes.len()}\r\n") }
+    for h in r.headers { out.push("${h.name}: ${h.value.replace("\r", " ").replace("\n", " ")}\r\n") }
+    if header(r.headers, "cache-control") is .None { out.push("Cache-Control: no-store\r\n") }
+    out.push("Connection: close\r\n\r\n")
+    if !head_only && r.status != 204 { out.push(r.body) }
+    out
+}

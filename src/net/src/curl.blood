@@ -1,0 +1,490 @@
+namespace net
+
+/// `core.Net` over the system libcurl: `provide { net.Curl, net.CurlNet } { .. }` with `std.sys.Host`.
+/// Each call has a new easy handle. Only the connection can be used again.
+/// A waiting call lends its task slot, so slow servers don't hold up a `PoolTasks` pool.
+pub layer CurlNet: core.Net needs { Curl, std.sys.Dns, std.sys.Clock } {
+    // Once per program, before any thread uses it: older versions can't do this safely at the same time.
+    let pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>> = new_pool()
+    defer close_pool(move pool)
+
+    fn fetch(req: core.HttpReq, policy: core.NetPolicy) -> core.HttpRes fails { core.Fault } {
+        let plan = plan_request(req, policy)?
+        provide { std.mem.Arena } { send(req, policy, plan, pool)? }
+    }
+}
+
+/// A multi handle owns one connection. While a request uses it, nobody else can take it.
+priv struct Idle { multi: u64, origin: str, pin: str, account: str, until: u64 }
+priv const KEEP_NS: u64 = 60_000_000_000
+priv const MAX_IDLE: u64 = 32
+
+priv fn new_pool() -> std.sync.Shared<std.sync.Mutex<Vec<Idle>>> needs { Curl } {
+    assert Curl.global_init(3) == 0
+    std.sync.Shared.new_mutex(Vec.new<Idle>())
+}
+priv fn close_pool(move pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>) needs { Curl } {
+    std.sync.Shared.release_mutex_with(move pool) { move list => for x in list { let _ = Curl.multi_cleanup(x.multi) } }
+}
+/// Libcurl may repeat a request on a stale connection. Never lend one to a write.
+priv fn can_keep(req: core.HttpReq) -> bool {
+    if (req.method != "GET" && req.method != "HEAD") || has_body(req) { return false }
+    for h in req.headers {
+        let name = core.lower(h.name).replace("_", "-")
+        if name == "x-http-method-override" || name == "x-http-method" || name == "x-method-override" { return false }
+    }
+    true
+}
+priv fn take(pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>, plan: Plan, account: str) -> (u64, u64) needs { Curl, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let origin = plan.url.origin()
+    let old: Vec<u64> = []
+    let found = std.sync.Shared.with_mutex(pool) { mut list =>
+        let m = 0u64
+        let until = now + KEEP_NS
+        let i = list.len()
+        while i > 0 {
+            i -= 1
+            let x = list[i]
+            if x.until <= now { old.push(x.multi) }
+            else if m == 0 && x.origin == origin && x.pin == plan.pin && x.account == account { m = x.multi; until = x.until }
+            else { continue }
+            let _ = list.swap_remove(i) ?? break
+        }
+        (m, until)
+    }
+    for m in old { let _ = Curl.multi_cleanup(m) }
+    found
+}
+priv fn keep(pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>, m: u64, plan: Plan, account: str, until: u64) needs { Curl } {
+    let item = Idle { multi: m, origin: plan.url.origin(), pin: plan.pin.clone(), account: account.clone(), until }
+    let drop = std.sync.Shared.with_mutex(pool) { mut list =>
+        let old = if list.len() == MAX_IDLE { (list.swap_remove(0) ?? return m).multi } else { 0u64 }
+        list.push(item.clone())
+        old
+    }
+    if drop != 0 { let _ = Curl.multi_cleanup(drop) }
+}
+
+const MAX_HEADERS: u64 = 262144
+const OUT_OF_MEMORY: str = "out of memory"
+
+/// What is left to do once the policy has agreed to a request. `pin` is empty when the host is an address.
+priv struct Plan { url: Url, pin: str, headers: Vec<core.Field>, deadline: u64 }
+
+/// The system libcurl, and the C memory calls its callback needs.
+pub shareable extern service Curl {
+    fn global_init(flags: i64) -> i32 = "curl_global_init"
+    fn easy_init() -> u64 = "curl_easy_init"
+    fn easy_cleanup(h: u64) = "curl_easy_cleanup"
+    fn set_long(h: u64, opt: i32, ...v: i64) -> i32 = "curl_easy_setopt"
+    fn set_text(h: u64, opt: i32, ...v: std.ffi.CStr) -> i32 = "curl_easy_setopt"
+    fn set_ptr(h: u64, opt: i32, ...v: u64) -> i32 = "curl_easy_setopt"
+    fn set_writer(h: u64, opt: i32, ...v: std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>) -> i32 = "curl_easy_setopt"
+    fn get_long(h: u64, info: i32, ...v: u64) -> i32 = "curl_easy_getinfo"
+    fn send(h: u64, from: u64, n: u64, mut sent: u64) -> i32 = "curl_easy_send"
+    fn recv(h: u64, @ptr mut to: [u8], n: u64, mut got: u64) -> i32 = "curl_easy_recv"
+    fn append(list: u64, s: std.ffi.CStr) -> u64 = "curl_slist_append"
+    fn free_list(list: u64) = "curl_slist_free_all"
+    fn multi_init() -> u64 = "curl_multi_init"
+    fn multi_option(m: u64, opt: i32, ...v: i64) -> i32 = "curl_multi_setopt"
+    fn multi_cleanup(m: u64) -> i32 = "curl_multi_cleanup"
+    fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
+    fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
+    fn multi_perform(m: u64, mut running: i32) -> i32 = "curl_multi_perform"
+    fn multi_result(m: u64, mut left: i32) -> u64 = "curl_multi_info_read"
+    @c_symbol("thews_net_write")
+    fn writer() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn realloc(p: u64, n: u64) -> u64 = "realloc"
+    fn free(p: u64) = "free"
+    fn fopen(path: std.ffi.CStr, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn fclose(file: u64) -> i32 = "fclose"
+    fn fseek(file: u64, at: i64, from: i32) -> i32 = "fseek"
+    fn ftell(file: u64) -> i64 = "ftell"
+    fn fwrite(p: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite"
+    fn fread(p: u64, size: u64, n: u64, file: u64) -> u64 = "fread"
+    fn copy_raw(to: u64, from: u64, n: u64) -> u64 = "memmove"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn load(mut to: Sink, from: u64, n: u64) -> u64 = "memcpy"
+    fn store(to: u64, from: Sink, n: u64) -> u64 = "memcpy"
+    fn load_i32(mut to: i32, from: u64, n: u64) -> u64 = "memcpy"
+    fn load_i64(mut to: i64, from: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// Bytes libcurl has delivered, in C memory because its callback outlives any Blood borrow. With a `file` they go there
+/// instead. `full` is set when they passed `max`, and `broken` when the file took no more.
+@repr(C) @derive(Copy)
+priv struct Sink { data: u64 = 0, len: u64 = 0, cap: u64 = 0, max: u64, full: u64 = 0, file: u64 = 0, broken: u64 = 0 }
+
+/// Libcurl's write and header callback. Any result other than `n` ends the transfer.
+@c_fn("thews_net_write")
+priv fn on_write(p: u64, size: u64, n: u64, sink: u64) -> u64 needs { Curl } {
+    let k = sink_at(sink)
+    if n == 0 { return 0 }
+    if size != 1 || n > k.max - k.len {
+        k.full = 1
+        put_sink(sink, k)
+        return 0
+    }
+    if k.file != 0 {
+        k.len += n
+        if Curl.fwrite(p, 1, n, k.file) != n { k.broken = 1 }
+        put_sink(sink, k)
+        return if k.broken == 1 { 0 } else { n }
+    }
+    if k.len + n > k.cap {
+        let cap = std.num.max(k.cap * 2, k.len + n + 4096)
+        let data = Curl.realloc(k.data, cap)
+        if data == 0 { return 0 }
+        k.data = data
+        k.cap = cap
+    }
+    let _ = Curl.copy_raw(k.data + k.len, p, n)
+    k.len += n
+    put_sink(sink, k)
+    n
+}
+
+priv fn sink_at(sink: u64) -> Sink needs { Curl } {
+    let k = Sink { max: 0 }
+    let _ = Curl.load(mut k, sink, std.mem.size_of<Sink>())
+    k
+}
+priv fn put_sink(sink: u64, k: Sink) needs { Curl } { let _ = Curl.store(sink, k, std.mem.size_of<Sink>()) }
+
+priv fn new_sink(max: u64, file: u64 = 0) -> u64 needs { Curl } fails { core.Fault } {
+    let sink = Curl.malloc(std.mem.size_of<Sink>())
+    if sink == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    put_sink(sink, Sink { max, file })
+    sink
+}
+priv fn drop_sink(sink: u64) needs { Curl } {
+    Curl.free(sink_at(sink).data)
+    Curl.free(sink)
+}
+priv fn sink_bytes(sink: u64) -> std.bytes.Bytes needs { Curl } {
+    let k = sink_at(sink)
+    let out = std.bytes.Bytes.zeroed(k.len)
+    if k.len > 0 { let _ = Curl.copy_out(mut out.slice_mut(0, k.len), k.data, k.len) }
+    out
+}
+
+/// Every check that doesn't need a connection: method, URL, origin, headers and the address behind the name.
+priv fn plan_request(req: core.HttpReq, policy: core.NetPolicy) -> Plan needs { std.sys.Dns, std.sys.Clock } fails { core.Fault } {
+    if policy.timeout_ms == 0 { fail bad("the timeout must be at least 1 ms") }
+    let deadline = std.sys.Clock.now() + std.num.min(policy.timeout_ms, 86400000) * 1000000
+    check_method(req)?
+    let url = parse(req.url)?
+    if !allowed(url.text(), policy.hosts) { fail core.fault("denied", "${url.origin()} is not an allowed origin") }
+    let trusted = listed(url, policy.private)
+    if url.scheme == "http" && !trusted && !policy.plain { fail core.fault("denied", "${url.origin()} needs https") }
+    let headers = checked_headers(req)?
+    let named = literal(url.host)
+    let found: Vec<str> = if named is .Some(ip) { [ip.clone()] } else { lookup(url.host)? }
+    let good: Vec<str> = []
+    for ip in found {
+        if trusted || public_address(ip) { good.push(if ip.contains(":") { "[$ip]" } else { ip.clone() }) }
+    }
+    if good.is_empty() { fail core.fault("denied", "${url.host} is a private or reserved address") }
+    let pin = if named.is_some() { "" } else { "${url.host}:${url.port}:${std.text.join(good, ",")}" }
+    Plan { url, pin, headers, deadline }
+}
+
+priv fn lookup(host: str) -> Vec<str> needs { std.sys.Dns } fails { core.Fault } {
+    std.sys.Dns.resolve(host) catch { _ => fail core.fault("upstream", "could not find the address of $host") }
+}
+
+priv fn check_method(req: core.HttpReq) fails { core.Fault } {
+    let m: view str = req.method
+    if m.len() == 0 || m.len() > 20 || m == "CONNECT" || m == "TRACE" { fail bad("the request method isn't supported") }
+    for i in 0..m.len() { if m.byte(i) < 'A' || m.byte(i) > 'Z' { fail bad("the request method isn't supported") } }
+    if m == "HEAD" && has_body(req) { fail bad("a HEAD request can't have a body") }
+}
+
+priv fn has_body(req: core.HttpReq) -> bool { req.body != "" || !req.bytes.is_empty() || req.file != "" }
+
+/// Headers libcurl or the connection owns, so a caller can't make two servers disagree about one request.
+const OWNED_HEADERS: [str; 11] = [
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
+    "proxy-connection", "proxy-authorization"
+]
+
+/// The headers that may go out. Faults never quote one, since a bad name can hold a pasted secret.
+priv fn checked_headers(req: core.HttpReq) -> Vec<core.Field> fails { core.Fault } {
+    let out: Vec<core.Field> = []
+    for h in req.headers {
+        if !token(h.name) { fail bad("a request header has a bad name") }
+        for i in 0..h.value.len() {
+            let b = h.value.byte(i)
+            if (b < ' ' && b != '\t') || b == 127 { fail bad("a request header value has a control character") }
+        }
+        let name = core.lower(h.name)
+        for o in OWNED_HEADERS { if name == o { fail bad("the $o header can't be set") } }
+        // The response is decoded here, so only this side can say what it accepts.
+        if name == "accept-encoding" { continue }
+        out.push(core.Field { name: h.name.clone(), value: h.value.trim() })
+    }
+    if core.header(req.headers, "user-agent").is_none() { out.push(core.Field { name: "User-Agent", value: "thews" }) }
+    out
+}
+/// Header lines in libcurl's form, and without the ones that it would add by itself.
+priv fn header_lines(headers: Vec<core.Field>) -> Vec<str> {
+    let out = [if h.value == "" { "${h.name};" } else { "${h.name}: ${h.value}" } for h in headers]
+    out.push("Expect:")
+    if core.header(headers, "content-type").is_none() { out.push("Content-Type:") }
+    out
+}
+
+priv fn token(s: str) -> bool {
+    let marks = "!#$%&'*+-.^_`|~"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && (b > 127 || !marks.contains(s[i..i + 1])) { return false }
+    }
+    s.len() > 0
+}
+
+priv fn ctext(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { core.Fault } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail bad("the request has a NUL character") }
+}
+priv fn must(code: i32) fails { core.Fault } {
+    if code != 0 { fail core.fault("internal", "libcurl refused an option ($code)") }
+}
+priv fn list_of(lines: Vec<str>) -> u64 needs { Curl, std.mem.Arena } fails { core.Fault } {
+    let list: u64 = 0
+    for l in lines {
+        let text = ctext(l) catch { e => { Curl.free_list(list); fail e } }
+        let next = Curl.append(list, text)
+        if next == 0 {
+            Curl.free_list(list)
+            fail core.fault("internal", OUT_OF_MEMORY)
+        }
+        list = next
+    }
+    list
+}
+
+/// Opens a file, or gives 0 for an empty path.
+priv fn open_file(path: str, mode: std.ffi.CStr) -> u64 needs { Curl, std.mem.Arena } fails { core.Fault } {
+    if path == "" { return 0 }
+    let f = Curl.fopen(ctext(path)?, mode)
+    if f == 0 { fail core.fault("internal", "can't open the file of a request") }
+    f
+}
+priv fn close_file(f: u64) needs { Curl } { if f != 0 { let _ = Curl.fclose(f) } }
+priv fn length_of(f: u64) -> i64 needs { Curl } {
+    let _ = Curl.fseek(f, 0, 2)
+    let n = Curl.ftell(f)
+    let _ = Curl.fseek(f, 0, 0)
+    n
+}
+
+priv fn send(req: core.HttpReq, policy: core.NetPolicy, plan: Plan, pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>) -> core.HttpRes
+    needs { Curl, std.mem.Arena, std.sys.Clock } fails { core.Fault } {
+    let out = open_file(req.save, c"w+b")?
+    defer close_file(out)
+    let from = open_file(req.file, c"rb")?
+    defer close_file(from)
+    let body = new_sink(policy.max_bytes, out)?
+    defer drop_sink(body)
+    let head = new_sink(MAX_HEADERS)?
+    defer drop_sink(head)
+    let headers = list_of(header_lines(plan.headers))?
+    defer Curl.free_list(headers)
+    let pin = pin_of(plan)?
+    defer Curl.free_list(pin)
+    let data = if req.bytes.is_empty() { c_bytes(req.body)? } else { c_bytes(req.bytes)? }
+    defer Curl.free(data)
+    let size = if from != 0 { length_of(from) } else if req.bytes.is_empty() { req.body.len().to_i64() } else { req.bytes.len().to_i64() }
+    // Made last so that it's released before anything it points to.
+    let h = Curl.easy_init()
+    if h == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    defer Curl.easy_cleanup(h)
+
+    connect_by(h, plan, pin)?
+    must(Curl.set_text(h, 10002, ctext(plan.url.text())?))? // URL
+    must(Curl.set_long(h, 234, 1))? // PATH_AS_IS
+    must(Curl.set_long(h, 285, 0))? // HTTP09_ALLOWED
+    must(Curl.set_long(h, 98, 262144))? // BUFFERSIZE
+    must(Curl.set_long(h, 280, 262144))? // UPLOAD_BUFFERSIZE
+    must(Curl.set_text(h, 10102, c"gzip"))? // ACCEPT_ENCODING
+    must(Curl.set_ptr(h, 10023, headers))? // HTTPHEADER
+    must(Curl.set_writer(h, 20011, Curl.writer()))? // WRITEFUNCTION
+    must(Curl.set_ptr(h, 10001, body))? // WRITEDATA
+    must(Curl.set_writer(h, 20079, Curl.writer()))? // HEADERFUNCTION
+    must(Curl.set_ptr(h, 10029, head))? // HEADERDATA
+    if has_body(req) || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        must(Curl.set_long(h, 47, 1))? // POST
+        must(Curl.set_long(h, 30120, size))? // POSTFIELDSIZE_LARGE
+        // Without POSTFIELDS, libcurl reads the body from READDATA with fread.
+        if from != 0 { must(Curl.set_ptr(h, 10009, from))? } else { must(Curl.set_ptr(h, 10015, data))? } // READDATA, POSTFIELDS
+    }
+    if req.method == "HEAD" { must(Curl.set_long(h, 44, 1))? } else { must(Curl.set_text(h, 10036, ctext(req.method)?))? } // NOBODY, CUSTOMREQUEST
+
+    let reuse = can_keep(req)
+    if reuse { must(Curl.set_long(h, 150, 0))? } // SSL_SESSIONID_CACHE
+    let code = run(h, body, head, pool, plan, policy.account, reuse)?
+    let got = sink_at(body)
+    if got.broken == 1 { fail core.fault("internal", "the answer couldn't be saved. Is the disk full?") }
+    if code != 0 { fail explain(code, h, req, policy, got.full == 1, sink_at(head).full == 1) }
+    let (lines, decoded) = response_headers(std.text.from_utf8_lossy(sink_bytes(head)))
+    let status = info(h, 0x200002).to_u16() // RESPONSE_CODE
+    let res = core.HttpRes { status, url: plan.url.text(), headers: if decoded { without_encoding(lines) } else { lines } }
+    if out != 0 && status >= 200 && status < 300 {
+        // A full disk may only show here.
+        if Curl.fseek(out, 0, 0) != 0 { fail core.fault("internal", "the answer couldn't be saved. Is the disk full?") }
+        res.saved = true
+        res.size = got.len
+        return res
+    }
+    let bytes = if out == 0 { sink_bytes(body) } else { start_of(out)? }
+    res.size = got.len
+    if (try std.bytes.validate_utf8(bytes)).is_ok() { res.body = std.bytes.Bytes.into_str(move bytes) ?? "" } else { res.bytes = std.bytes.Bytes.into_vec(move bytes) }
+    res
+}
+/// Where to connect and whom to trust, the same for everything that leaves here.
+priv fn connect_by(h: u64, plan: Plan, pin: u64) needs { Curl, std.sys.Clock } fails { core.Fault } {
+    must(Curl.set_long(h, 181, if plan.url.scheme == "https" { 2 } else { 1 }))? // PROTOCOLS
+    must(Curl.set_long(h, 52, 0))? // FOLLOWLOCATION
+    must(Curl.set_text(h, 10004, c""))? // PROXY: ignore the environment
+    must(Curl.set_text(h, 10177, c"*"))? // NOPROXY
+    must(Curl.set_long(h, 51, 0))? // NETRC
+    must(Curl.set_long(h, 64, 1))? // SSL_VERIFYPEER
+    must(Curl.set_long(h, 81, 2))? // SSL_VERIFYHOST
+    must(Curl.set_long(h, 32, 6))? // SSLVERSION: TLS 1.2 or newer
+    must(Curl.set_long(h, 99, 1))? // NOSIGNAL
+    must(Curl.set_ptr(h, 10203, pin))? // RESOLVE
+    let now = std.sys.Clock.now()
+    if now + 1000000 > plan.deadline { fail timed_out() }
+    must(Curl.set_long(h, 155, ((plan.deadline - now) / 1000000).to_i64()))? // TIMEOUT_MS
+}
+/// The checked addresses as libcurl's list, or 0 when the host is an address itself. The caller frees it.
+priv fn pin_of(plan: Plan) -> u64 needs { Curl, std.mem.Arena } fails { core.Fault } { if plan.pin == "" { 0 } else { list_of([plan.pin.clone()])? } }
+/// A copy of a request's body for libcurl. Never 0, so that an empty one isn't taken for none.
+priv fn c_bytes(b: [u8]) -> u64 needs { Curl } fails { core.Fault } {
+    let p = Curl.malloc(b.len + 1)
+    if p == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    if b.len > 0 { let _ = Curl.copy_in(p, b, b.len) }
+    p
+}
+/// The start of an answer that went to a file although it was a failure, for its message.
+priv fn start_of(file: u64) -> std.bytes.Bytes needs { Curl } fails { core.Fault } {
+    let p = Curl.malloc(MAX_REFUSAL)
+    if p == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    defer Curl.free(p)
+    let _ = Curl.fseek(file, 0, 0)
+    let n = Curl.fread(p, 1, MAX_REFUSAL, file)
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 { let _ = Curl.copy_out(mut out.slice_mut(0, n), p, n) }
+    out
+}
+const MAX_REFUSAL: u64 = 65536
+
+priv fn info(h: u64, what: i32) -> i64 needs { Curl } {
+    let slot = Curl.malloc(8)
+    if slot == 0 { return 0 }
+    defer Curl.free(slot)
+    if Curl.get_long(h, what, slot) != 0 { return 0 }
+    let n: i64 = 0
+    let _ = Curl.load_i64(mut n, slot, 8)
+    n
+}
+
+/// Drives one transfer and returns its CURLcode. It sleeps between steps rather than waiting inside libcurl,
+/// because only waits that Blood knows about lend the thread's task slot.
+priv fn run(h: u64, body: u64, head: u64, pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>, plan: Plan, account: str, reuse: bool) -> i32
+    needs { Curl, std.sys.Clock } fails { core.Fault } {
+    let (m, until) = if reuse { take(pool, plan, account) } else { (0u64, 0u64) }
+    if m == 0 { m = Curl.multi_init() }
+    if m == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    errdefer Curl.multi_cleanup(m)
+    if reuse { must(Curl.multi_option(m, 6, 1))? } // MAXCONNECTS
+    if Curl.multi_add(m, h) != 0 { fail core.fault("internal", "libcurl did not start the request") }
+    let result = try perform(m, h, body, head)
+    let removed = Curl.multi_remove(m, h)
+    let code = result?
+    if reuse && removed == 0 && code == 0 && std.sys.Clock.now() < until { keep(pool, m, plan, account, until) } else { let _ = Curl.multi_cleanup(m) }
+    code
+}
+/// `body` and `head` are the sinks that show whether something moves, or 0 for a transfer that only connects.
+priv fn perform(m: u64, h: u64, body: u64, head: u64) -> i32 needs { Curl, std.sys.Clock } fails { core.Fault } {
+    let running: i32 = 1
+    let seen: u64 = 0
+    let pause: i64 = 100
+    while running > 0 {
+        if Curl.multi_perform(m, mut running) != 0 { fail core.fault("internal", "libcurl stopped") }
+        let got = if body == 0 { 0 } else { sink_at(body).len + sink_at(head).len + info(h, 0x600007).to_u64() } // SIZE_UPLOAD_T
+        if got != seen { pause = 100 } else { pause = std.num.min(pause * 2, 10000) }
+        seen = got
+        if running > 0 { std.sys.Clock.sleep(std.time.nanos(pause.to_u64() * 1000)) }
+    }
+    let left: i32 = 0
+    let msg = Curl.multi_result(m, mut left)
+    if msg == 0 { fail core.fault("internal", "libcurl gave no result") }
+    // CURLMsg is { int msg; CURL *handle; union { void *; CURLcode } }.
+    let code: i32 = 0
+    let _ = Curl.load_i32(mut code, msg + 16, 4)
+    code
+}
+
+priv fn timed_out() -> core.Fault { core.fault("limit", "the request timed out") }
+
+/// Names the failure without the URL, headers or body.
+priv fn explain(code: i32, h: u64, req: core.HttpReq, policy: core.NetPolicy, big: bool, big_head: bool) -> core.Fault
+    needs { Curl } {
+    if big { return core.fault("limit", "the response is larger than ${policy.max_bytes} bytes") }
+    if big_head { return core.fault("limit", "the response headers are too large") }
+    let why = if code == 28 {
+        timed_out()
+    } else if code == 7 {
+        core.fault("upstream", "could not connect")
+    } else if code == 60 || code == 51 {
+        core.fault("upstream", "the server's certificate is not valid for this address")
+    } else if code == 35 {
+        core.fault("upstream", "the secure connection failed")
+    } else if code == 61 {
+        core.fault("upstream", "the response has an encoding that wasn't asked for")
+    } else {
+        core.fault("upstream", "the request failed (libcurl error $code)")
+    }
+    let reads = req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS"
+    // PRETRANSFER_TIME_T is set just before the request goes out. From then on a write may have worked, so it must not
+    // look safe to retry.
+    if !reads && info(h, 0x600035) > 0 { return core.fault("outcome_unknown", "${why.message} after it may have been sent") }
+    why
+}
+
+/// Fields of the final response, and whether libcurl decoded the body. Skips interim responses and trailers.
+priv fn response_headers(raw: str) -> (Vec<core.Field>, bool) {
+    let out: Vec<core.Field> = []
+    let ended = false
+    let decoded = false
+    for line in raw.lines() {
+        if line.starts_with("HTTP/") {
+            out = []
+            ended = false
+            decoded = false
+            continue
+        }
+        if line == "" { ended = true }
+        let colon = line.find(":") ?? 0
+        if ended || colon == 0 { continue }
+        let name = line[0..colon].trim()
+        if core.lower(name) == "content-encoding" { decoded = true }
+        out.push(core.Field { name, value: line[colon + 1..line.len()].trim() })
+    }
+    (out, decoded)
+}
+
+/// These describe the encoded body, which the caller never sees.
+priv fn without_encoding(fields: Vec<core.Field>) -> Vec<core.Field> {
+    let out: Vec<core.Field> = []
+    for f in fields {
+        let name = core.lower(f.name)
+        if name != "content-encoding" && name != "content-length" { out.push(f.clone()) }
+    }
+    out
+}

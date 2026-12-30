@@ -1,0 +1,407 @@
+namespace gate
+
+priv const MODERN: str = "2026-07-28"
+/// Revisions that start with `initialize`, newest first. 2025-03-26 is the last one with batches.
+priv const LEGACY: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+@derive(std.Json)
+priv struct Msg {
+    jsonrpc: str = "", @std.Json(raw) id: str = "", method: str = "", @std.Json(raw) params: str = "",
+    @std.Json(raw) result: str = "", @std.Json(raw) error: str = ""
+}
+@derive(std.Json)
+priv struct RpcError { code: i64, message: str, @std.Json(raw, omit_empty) data: str = "" }
+@derive(std.Json)
+priv struct RpcReply { jsonrpc: str = "2.0", @std.Json(raw) id: str = "null", @std.Json(raw, omit_empty) result: str = "", @std.Json(omit_empty) error: Option<RpcError> = .None }
+@derive(std.Json)
+priv struct Versions { supported: Vec<str>, requested: str }
+
+@derive(std.Json)
+priv struct Implementation { name: str = "thews", title: str = "Thews", version: str = core.VERSION }
+@derive(std.Json)
+priv struct Meta { @std.Json(rename: "io.modelcontextprotocol/serverInfo") server: Implementation = Implementation {} }
+@derive(std.Json)
+priv struct Empty {}
+@derive(std.Json)
+priv struct Announced { @std.Json(rename: "listChanged") changes: bool = true }
+@derive(std.Json)
+priv struct Extensions { @std.Json(rename: "io.modelcontextprotocol/skills") skills: Empty = Empty {} }
+@derive(std.Json)
+priv struct Capabilities { extensions: Extensions = Extensions {}, tools: Announced = Announced {}, resources: Empty = Empty {}, prompts: Empty = Empty {}, completions: Empty = Empty {}, @std.Json(omit_empty) events: Option<Empty> = .None }
+@derive(std.Json)
+priv struct Initialized {
+    @std.Json(rename: "protocolVersion") version: str, capabilities: Capabilities = Capabilities {},
+    @std.Json(rename: "serverInfo") server: Implementation = Implementation {}, instructions: str
+}
+/// Fields that only the current revision has. They are left out for older clients.
+@derive(std.Json)
+priv struct Extra {
+    @std.Json(rename: "resultType", omit_empty) kind: str = "", @std.Json(rename: "ttlMs", omit_empty) ttl: Option<u64> = .None,
+    @std.Json(rename: "cacheScope", omit_empty) scope: str = "", @std.Json(rename: "_meta") meta: Option<Meta> = .None
+}
+@derive(std.Json)
+priv struct Discovered {
+    @std.Json(rename: "supportedVersions") versions: Vec<str>, capabilities: Capabilities, instructions: str,
+    @std.Json(flatten) extra: Extra
+}
+@derive(std.Json)
+priv struct ToolList { @std.Json(raw) tools: str, @std.Json(rename: "nextCursor", omit_empty) next: str, @std.Json(flatten) extra: Extra }
+@derive(std.Json)
+priv struct ToolResult {
+    @std.Json(raw) content: str, @std.Json(raw, rename: "structuredContent", omit_empty) structured: str, @std.Json(rename: "isError") failed: bool,
+    @std.Json(flatten) extra: Extra
+}
+@derive(std.Json)
+priv struct Resource { uri: str, name: str, description: str, @std.Json(rename: "mimeType") mime: str = "text/markdown" }
+@derive(std.Json)
+priv struct ResourceList { @std.Json(raw) resources: str, @std.Json(flatten) extra: Extra }
+@derive(std.Json)
+priv struct Template { @std.Json(rename: "uriTemplate") uri: str, name: str, description: str, @std.Json(rename: "mimeType") mime: str = "text/markdown" }
+@derive(std.Json)
+priv struct TemplateList { @std.Json(raw, rename: "resourceTemplates") templates: str, @std.Json(flatten) extra: Extra }
+@derive(std.Json)
+priv struct Contents { uri: str, @std.Json(rename: "mimeType") mime: str = "text/markdown", text: str }
+@derive(std.Json)
+priv struct ResourceRead { contents: Vec<Contents>, @std.Json(flatten) extra: Extra }
+
+/// An HTTP status and a body, empty for a notification. `session` goes into a header.
+priv struct Answer { status: u16, body: str, session: str = "" }
+priv fn rpc_error(status: u16, id: str, code: i64, message: str) -> Answer { rpc_error_with(status, id, code, message, "") }
+priv fn rpc_error_with(status: u16, id: str, code: i64, message: str, data: str) -> Answer {
+    let e = RpcError { code: code, message: message.clone(), data: data.clone() }
+    Answer { status: status, body: std.json.encode(RpcReply { id: if id == "" { "null" } else { id.clone() }, error: .Some(e) }) }
+}
+priv fn rpc_ok(id: str, result: str) -> Answer {
+    Answer { status: 200, body: std.json.encode(RpcReply { id: id.clone(), result: result.clone() }) }
+}
+
+/// Whoever connects over MCP is an agent. An owner's token gets no more here than a connection does, so approvals still
+/// reach the person.
+priv fn agent_of(who: core.Caller) -> core.Caller {
+    if who.kind == "agent" { return who.clone() }
+    core.Caller { kind: "agent", id: "mcp", approvals: "model", manage: true }
+}
+
+/// /mcp takes the token of a connection, or an access token from a sign-in.
+priv fn mcp_caller(req: core.Req) -> core.Caller needs { core.Host } fails { core.Fault } {
+    let token = bearer(req)?
+    if token.starts_with("thews_at_") { core.Host.signed_in(token)? } else { core.Host.authenticate(token)? }
+}
+/// Says where a client learns how to sign in.
+priv fn mcp_unauthorized(req: core.Req) -> core.Res needs { core.Host } {
+    let r = unauthorized()
+    let why = if core.header(req.headers, "authorization").is_some() { ", error=\"invalid_token\"" } else { "" }
+    for i in 0..r.headers.len() { if r.headers[i].name == "WWW-Authenticate" { r.headers[i].value = "Bearer resource_metadata=\"${origin_of(req)}$RESOURCE_PATH/mcp\"$why" } }
+    r
+}
+
+/// One Streamable HTTP request. The server keeps no sessions. A session ID only repeats what the client said about itself when it
+/// connected, and tells its requests from those of another client with the same token.
+priv fn mcp(req: core.Req) -> core.Res needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    let who = agent_of(mcp_caller(req) catch { core.Fault { .. } => return mcp_unauthorized(req) })
+    if req.method == "GET" && core.lower(core.header(req.headers, "accept") ?? "").contains("text/event-stream") && gate.Wire.stay() {
+        watch(req, who, "", "")
+        return core.Res {}
+    }
+    if req.method != "POST" {
+        let r = fail_res(core.fault("invalid", "Send MCP messages with POST."))
+        r.status = 405
+        r.headers.push(core.Field { name: "Allow", value: "POST" })
+        return r
+    }
+    let kind = core.lower(core.header(req.headers, "content-type") ?? "").trim()
+    if kind != "application/json" && !kind.starts_with("application/json;") {
+        return json_res(415, rpc_error(415, "", -32600, "Content-Type must be application/json.").body)
+    }
+    let accept = core.lower(core.header(req.headers, "accept") ?? "*/*")
+    if !accept.contains("application/json") && !accept.contains("*/*") && !accept.contains("application/*") {
+        return json_res(406, rpc_error(406, "", -32600, "Accept must allow application/json.").body)
+    }
+    let version = (core.header(req.headers, "mcp-protocol-version") ?? "").trim()
+    let _ = std.json.Doc.parse(req.body) catch { std.json.Bad { .. } => return json_res(400, rpc_error(400, "", -32700, "The body isn't valid JSON.").body) }
+    let a = if req.body.trim().starts_with("[") { batch(who, req, version) } else { message(who, req, version, req.body, false) }
+    // Once part of the answer has gone out as events, the rest has to follow.
+    if gate.Wire.open() && a.body != "" { let _ = gate.Wire.event(a.body) }
+    let r = json_res(a.status, a.body)
+    if a.session != "" { r.headers.push(core.Field { name: "Mcp-Session-Id", value: a.session.clone() }) }
+    r
+}
+
+priv const WATCH_MS: u64 = 2000
+/// Keeps a stream open and says when the caller's tools change. `subscription` is the raw ID of a `subscriptions/listen` request.
+priv fn watch(req: core.Req, who: core.Caller, subscription: str, key: str) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    let more = if subscription == "" { "" } else { "\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$subscription}" }
+    let first = if subscription == "" { gate.Wire.beat() } else { gate.Wire.event(std.json.encode(Notice { method: "notifications/subscriptions/acknowledged", params: "{$more,\"notifications\":{\"toolsListChanged\":true}}" })) }
+    if !first { return }
+    let seen = core.Host.tools_mark(who)
+    let (look, beat) = (now_ms() + WATCH_MS, now_ms() + BEAT_MS)
+    while !gate.Wire.gone() && !(key != "" && gate.Marks.up(key)) && !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if now_ms() >= beat {
+            if !gate.Wire.beat() { return }
+            beat = now_ms() + BEAT_MS
+        }
+        if now_ms() < look { continue }
+        look = now_ms() + WATCH_MS
+        // The connection may have been deleted, or may see other apps by now.
+        let now = agent_of(mcp_caller(req) catch { core.Fault { .. } => return })
+        let mark = core.Host.tools_mark(now)
+        if mark != seen && !gate.Wire.event(std.json.encode(Notice { method: "notifications/tools/list_changed", params: "{$more}" })) { return }
+        seen = mark
+    }
+}
+
+priv fn batch(who: core.Caller, req: core.Req, version: str) -> Answer needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    if version != "" && version != "2025-03-26" {
+        return rpc_error(400, "", -32600, "This protocol revision has no batches. Send one message per request.")
+    }
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(req.body)
+    let count: u64 = 0
+    while (c.next_elem() ?? .None) is .Some(item) {
+        count += 1
+        if count > 20 { return rpc_error(400, "", -32600, "A batch can have at most 20 messages.") }
+        let text = std.text.from_utf8_slice(item.raw() ?? []) ?? ""
+        let a = message(who, req, version, text, true)
+        if a.body != "" { out.push(a.body.clone()) }
+    }
+    if count == 0 { return rpc_error(400, "", -32600, "The batch is empty.") }
+    if out.is_empty() { return Answer { status: 202, body: "" } }
+    Answer { status: 200, body: "[${std.text.join(out, ",")}]" }
+}
+
+priv fn known_legacy(v: str) -> bool {
+    for k in LEGACY { if k == v { return true } }
+    false
+}
+priv fn supported() -> Vec<str> {
+    let out = [MODERN.clone()]
+    for v in LEGACY { out.push(v.clone()) }
+    out
+}
+/// A field of the request's `_meta`, or empty. `.` in the name is part of the key.
+priv fn meta(params: str, key: str) -> str {
+    if params == "" { return "" }
+    let found = try {
+        let m = std.json.Cursor.new(params).opt_field("_meta")? ?? return ""
+        let v = m.opt_field(key)? ?? return ""
+        std.text.from_utf8_slice(v.raw()?)?
+    } catch {
+        std.json.Bad { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    found
+}
+priv fn text_field(params: str, key: str) -> str {
+    if params == "" { return "" }
+    std.json.Cursor.new(params).str_or(key, "") ?? ""
+}
+
+/// What a client can show, as the letters p for apps' pages, f and u. An empty object means forms, as it did before there were URLs.
+priv fn prompts_of(capabilities: str) -> str {
+    let e = raw_field(capabilities, "elicitation")
+    let page = if shows_pages(capabilities) { "p" } else { "" }
+    if !e.starts_with("{") { return page }
+    let url = raw_field(e, "url") != ""
+    "$page${if raw_field(e, "form") != "" || !url { "f" } else { "" }}${if url { "u" } else { "" }}"
+}
+/// `s-LETTERS-RANDOM`.
+priv fn session_prompts(id: str) -> str {
+    let parts = id.split("-")
+    if parts.len() == 3 && parts[0] == "s" { parts[1].clone() } else { "" }
+}
+/// Names a request among the ones under way, from what the client calls it and itself.
+priv fn flight_key(who: core.Caller, req: core.Req, id: str) -> str { "cancel|${who.id}|${core.cut(core.header(req.headers, "mcp-session-id") ?? core.header(req.headers, "thews-client") ?? "", 80)}|${core.cut(id, 200)}" }
+
+priv fn message(who: core.Caller, req: core.Req, version: str, text: str, batched: bool) -> Answer needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    let m = std.json.decode<Msg>(text) catch { std.json.Bad { .. } => return rpc_error(400, "", -32600, "That isn't a JSON-RPC message.") }
+    if m.jsonrpc != "2.0" { return rpc_error(400, "", -32600, "jsonrpc must be \"2.0\".") }
+    if m.method == "" {
+        if m.id != "" && (m.result != "" || m.error != "") {
+            take_answer(who, std.json.decode<str>(m.id) ?? "", m.result)
+            return Answer { status: 202, body: "" }
+        }
+        return rpc_error(400, "", -32600, "The message has no method.")
+    }
+    if m.id == "" {
+        let id = raw_field(m.params, "requestId")
+        if m.method == "notifications/cancelled" && id != "" { gate.Marks.raise(flight_key(who, req, id)) }
+        return Answer { status: 202, body: "" }
+    }
+    let first = m.id.byte(0)
+    if first != '"' && first != '-' && !(first >= '0' && first <= '9') { return rpc_error(400, "", -32600, "id must be a string or a number.") }
+    if m.params != "" && !m.params.starts_with("{") { return rpc_error(400, m.id, -32602, "params must be an object.") }
+
+    if m.method == "initialize" {
+        if batched { return rpc_error(400, m.id, -32600, "initialize can't be part of a batch.") }
+        let asked = text_field(m.params, "protocolVersion")
+        let v = if known_legacy(asked) { asked } else { LEGACY[0].clone() }
+        let a = rpc_ok(m.id, std.json.encode(Initialized { version: v.clone(), instructions: instructions(who) }))
+        let prompts = prompts_of(raw_field(m.params, "capabilities"))
+        // Pages to open came with the last revision that has sessions.
+        a.session = "s-${if v == LEGACY[0] { prompts } else { prompts.replace("u", "") }}-${core.uid("mcp")[4..]}"
+        return a
+    }
+    let asked = meta(m.params, "io.modelcontextprotocol/protocolVersion")
+    let modern = asked != "" || m.method == "server/discover" || (version != "" && !known_legacy(version))
+    if modern {
+        if check_modern(req, version, asked, m) is .Some(a) { return a }
+    }
+    let key = flight_key(who, req, m.id)
+    let prompts = if batched { "" } else if modern { prompts_of(meta(m.params, "io.modelcontextprotocol/clientCapabilities")) } else { session_prompts(core.header(req.headers, "mcp-session-id") ?? "") }
+    let t = Turn {
+        who: who.clone(), key: key.clone(), modern, form: prompts.contains("f"), url: prompts.contains("u"), pages: prompts.contains("p")
+        answers: raw_field(m.params, "inputResponses"), state: if modern { text_field(m.params, "requestState") } else { "" }
+    }
+    // A cancellation that came too late for an earlier request with this ID doesn't count.
+    gate.Marks.lower(key)
+    let a = if m.method == "subscriptions/listen" && modern { listen(req, who, m, key) } else { dispatch(t, m) }
+    gate.Marks.lower(key)
+    a
+}
+priv fn listen(req: core.Req, who: core.Caller, m: Msg, key: str) -> Answer needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    let wants = raw_field(raw_field(m.params, "notifications"), "toolsListChanged") == "true"
+    if !gate.Wire.stay() { return rpc_error(503, m.id, -32603, "Too many clients are listening.") }
+    if wants { watch(req, who, m.id, key) }
+    rpc_ok(m.id, "{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${m.id}}}")
+}
+
+/// What the 2026-07-28 revision requires of each request: its version and capabilities in `_meta`, mirrored headers.
+priv fn check_modern(req: core.Req, version: str, asked: str, m: Msg) -> Option<Answer> {
+    let want = std.json.decode<str>(if asked == "" { "\"\"" } else { asked.clone() }) ?? ""
+    for v in [version.clone(), want.clone()] {
+        if v != "" && v != MODERN {
+            let data = std.json.encode(Versions { supported: supported(), requested: v.clone() })
+            return .Some(rpc_error_with(400, m.id, -32022, "Unsupported protocol version", data))
+        }
+    }
+    if version == "" { return .Some(rpc_error(400, m.id, -32020, "Header mismatch: MCP-Protocol-Version is missing.")) }
+    if want == "" { return .Some(rpc_error(400, m.id, -32602, "_meta must have io.modelcontextprotocol/protocolVersion.")) }
+    if !meta(m.params, "io.modelcontextprotocol/clientCapabilities").starts_with("{") {
+        return .Some(rpc_error(400, m.id, -32602, "_meta must have io.modelcontextprotocol/clientCapabilities."))
+    }
+    if (core.header(req.headers, "mcp-method") ?? "") != m.method {
+        return .Some(rpc_error(400, m.id, -32020, "Header mismatch: Mcp-Method doesn't match the method."))
+    }
+    let key = if m.method == "tools/call" || m.method == "prompts/get" { "name" } else if m.method == "resources/read" { "uri" } else { "" }
+    if key != "" && header_value(core.header(req.headers, "mcp-name") ?? "") != text_field(m.params, key) {
+        return .Some(rpc_error(400, m.id, -32020, "Header mismatch: Mcp-Name doesn't match params.$key."))
+    }
+    .None
+}
+/// Decodes the `=?base64?..?=` form for values that don't fit in a header.
+priv fn header_value(v: str) -> str {
+    if !v.starts_with("=?base64?") || !v.ends_with("?=") || v.len() < 11 { return v.clone() }
+    let out = std.buf.new<u8>()
+    let _ = std.enc.base64_decode(v[9..v.len() - 2], .Standard, mut out) catch { std.Malformed { .. } => return "" }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn extra(modern: bool, ttl: Option<u64>, scope: str) -> Extra {
+    if !modern { return Extra {} }
+    Extra { kind: "complete", ttl: ttl, scope: scope.clone(), meta: .Some(Meta {}) }
+}
+
+/// The methods this server answers once a revision is settled. `initialize` comes before that.
+@derive(Copy, Eq)
+priv enum Method { Discover, Ping, ToolsList, ToolsCall, ResourcesList, TemplatesList, ResourcesRead, EventsList, EventsSubscribe, EventsUnsubscribe, PromptsList, PromptsGet, Complete, SkillsList, SkillsGet }
+priv const METHODS: [(Method, str); 15] = [
+    (.Discover, "server/discover"), (.Ping, "ping"), (.ToolsList, "tools/list"), (.ToolsCall, "tools/call"),
+    (.ResourcesList, "resources/list"), (.TemplatesList, "resources/templates/list"), (.ResourcesRead, "resources/read"),
+    (.EventsList, "events/list"), (.EventsSubscribe, "events/subscribe"), (.EventsUnsubscribe, "events/unsubscribe"),
+    (.PromptsList, "prompts/list"), (.PromptsGet, "prompts/get"), (.Complete, "completion/complete"),
+    (.SkillsList, "skills/list"), (.SkillsGet, "skills/get"),
+]
+/// What came with the current revision.
+priv fn is_new(m: Method) -> bool { m is .EventsList | .EventsSubscribe | .EventsUnsubscribe }
+priv fn method_of(name: str, modern: bool) -> Option<Method> {
+    // The stateless revision has no ping.
+    for (m, wire) in METHODS { if wire == name && !(modern && m == .Ping) && !(is_new(m) && !modern) { return .Some(m) } }
+    .None
+}
+
+priv fn dispatch(t: Turn, m: Msg) -> Answer needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    let (who, modern) = (t.who.clone(), t.modern)
+    let list = extra(modern, .Some(60000), "private")
+    let cursor = text_field(m.params, "cursor")
+    if m.method.ends_with("/list") && m.method != "tools/list" && m.method != "skills/list" && cursor != "" { return rpc_error(200, m.id, -32602, "Unknown cursor.") }
+    let .Some(method) = method_of(m.method, modern) else {
+        return rpc_error(if modern { 404 } else { 200 }, m.id, -32601, "Method not found: ${core.cut(m.method, 80)}")
+    }
+    match method {
+        .Discover => rpc_ok(m.id, std.json.encode(Discovered { versions: supported(), capabilities: Capabilities { events: .Some(Empty {}) }, instructions: instructions(who), extra: list }))
+        .Ping => rpc_ok(m.id, "{}")
+        .ToolsList => {
+            let at: u64 = if cursor == "" { 0 } else { std.num.parse_u64(cursor) ?? return rpc_error(200, m.id, -32602, "Unknown cursor.") }
+            let (tools, next) = with_pages(t, tool_page(who, at))
+            rpc_ok(m.id, std.json.encode(ToolList { tools, next, extra: list }))
+        }
+        .ToolsCall => {
+            let name = text_field(m.params, "name")
+            let args = raw_field(m.params, "arguments")
+            let given = if args == "" { "{}" } else { args }
+            let r = if tool_of(name) is .Some(x) {
+                tool(t, x, given)
+            } else if app_of(who, name) is .Some(a) {
+                app_tool(t, a, given)
+            } else if page_of(t, name) is .Some(a) {
+                open_page(a, given)
+            } else if direct_of(who, name) is .Some(path) {
+                direct_tool(t, path, given)
+            } else { return rpc_error(200, m.id, -32602, "Unknown tool: ${core.cut(name, 80)}") }
+            if r.asks != "" { return rpc_ok(m.id, "{\"resultType\":\"input_required\",${r.asks},\"_meta\":${std.json.encode(Meta {})}}") }
+            rpc_ok(m.id, std.json.encode(ToolResult { content: "[${std.text.join(r.content, ",")}]", structured: r.structured, failed: r.failed, extra: extra(modern, .None, "") }))
+        }
+        .ResourcesList => {
+            let out: Vec<str> = offered(who, "resource")
+            for s in all_skills(who) {
+                out.push(std.json.encode(Resource { uri: skill_uri(s.app, s.name, core.SKILL_FILE), name: s.name.clone(), description: s.description.clone() }))
+            }
+            rpc_ok(m.id, std.json.encode(ResourceList { resources: "[${std.text.join(out, ",")}]", extra: list }))
+        }
+        .TemplatesList => {
+            let one = Template { uri: "skill://{app}/{name}/{+file}", name: "skill", description: "A file of an app's skill, such as SKILL.md." }
+            let all = offered(who, "template")
+            all.push(std.json.encode(one))
+            rpc_ok(m.id, std.json.encode(TemplateList { templates: "[${std.text.join(all, ",")}]", extra: list }))
+        }
+        .PromptsList => rpc_ok(m.id, std.json.encode(PromptList { prompts: "[${std.text.join(offered(who, "prompt"), ",")}]", extra: list }))
+        .PromptsGet => server_prompt(who, m, modern)
+        .Complete => server_completion(who, m, modern)
+        .SkillsList => {
+            let at: u64 = if cursor == "" { 0 } else { std.num.parse_u64(cursor) ?? return rpc_error(200, m.id, -32602, "Unknown cursor.") }
+            rpc_ok(m.id, std.json.encode(skill_entries(who, at)))
+        }
+        .SkillsGet => {
+            let got = one_skill(who, text_field(m.params, "uri")) catch { core.Fault { code, message } => return rpc_error(200, m.id, if code == "not_found" { -32602 } else { -32603 }, message) }
+            rpc_ok(m.id, std.json.encode(got))
+        }
+        .EventsList => rpc_ok(m.id, std.json.encode(EventList { events: event_defs(who), extra: list }))
+        .EventsSubscribe => events_subscribe(who, m)
+        .EventsUnsubscribe => events_unsubscribe(who, m)
+        .ResourcesRead => {
+            let uri = text_field(m.params, "uri")
+            if uri.starts_with(PAGE_URI) { return page_resource(who, m.id, uri, list) }
+            if uri.starts_with(SERVER_URI) { return server_resource(who, m.id, uri, list) }
+            let text = skill_resource(who, uri) catch { core.Fault { code, message } =>
+                return rpc_error(200, m.id, if code != "not_found" { -32603 } else if modern { -32602 } else { -32002 }, message)
+            }
+            rpc_ok(m.id, std.json.encode(ResourceRead { contents: [Contents { uri: uri, mime: text_mime(uri), text: text }], extra: list }))
+        }
+    }
+}
+priv fn raw_field(params: str, key: str) -> str {
+    if params == "" { return "" }
+    try {
+        let v = std.json.Cursor.new(params).opt_field(key)? ?? return ""
+        std.text.from_utf8_slice(v.raw()?)?
+    } catch {
+        std.json.Bad { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+/// The `thews` skill, which clients show the agent when it connects.
+priv fn instructions(who: core.Caller) -> str needs { core.Host, gate.Skills } {
+    let mode = if who.approvals == "automatic" { "Your connection is on Automatic: nothing asks the user before a call, except before an app is deleted, so ask them yourself before you delete, send or pay for something.\n\n" } else { "" }
+    "${apps_line(who)}$mode${core.read_skill(gate.Skills.read("thews", "") ?? "").text}"
+}

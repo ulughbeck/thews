@@ -1,0 +1,299 @@
+namespace host
+
+const OAUTH_MS: i64 = 900_000
+/// What providers answer for a refresh token that can never be used again, beside `invalid_grant`. Some send it with a 200 or a
+/// 401. Every other refusal is about the client or a passing problem, so it doesn't end the sign-in.
+const ENDED: [str; 11] = [
+    "invalid_grant", "refresh_token_already_used", "refresh_token_not_found", "session_expired", "session_not_found", "bad_refresh_token"
+    "invalid_refresh_token", "token_revoked", "TOKEN_EXPIRED", "USER_CREDENTIALS_CHANGED", "login_required"
+]
+/// Parameters of the sign-in address that only the host sets.
+const OWN_PARAMS: [str; 11] = [
+    "response_type", "client_id", "redirect_uri", "state", "scope", "code_challenge", "code_challenge_method", "nonce", "resource", "request", "request_uri"
+]
+
+/// 256 random bits as hex.
+priv fn secret_token(prefix: str) -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) ?? []
+    assert bytes.len() == 32
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+priv fn redirect_uri(c: Core) -> str { "${c.opt.address}/oauth/callback" }
+
+priv fn add_query(mut url: str, name: str, value: str) {
+    url.push(if !url.contains("?") { "?" } else if url.ends_with("?") || url.ends_with("&") { "" } else { "&" })
+    std.enc.push_percent(mut url, name, .Component)
+    url.push("=")
+    std.enc.push_percent(mut url, value, .Component)
+}
+
+// ---- Clients ----
+
+/// A client may be used only at the addresses it was made for, so an app can't send one's secret elsewhere.
+priv fn server_key(s: host.vault.Server) -> str { "${s.authorize_url} ${s.token_url}" }
+priv struct Client { row: str = "", id: str, secret: host.vault.ClientSecret }
+
+const CLIENT_COLS: str = "id,kind,client_id,server,created,used,sealed"
+priv fn client_of_row(r: Row) -> core.OAuthClient {
+    let url = net.parse(r.s(3)[(r.s(3).find(" ") ?? 0) + 1..]) catch { core.Fault { .. } => net.Url { scheme: "", host: "", port: 0, path: "", query: "" } }
+    core.OAuthClient { id: r.s(0), kind: r.s(1), client_id: r.s(2), provider: url.host.clone(), created: iso(r.i(4)), used: iso(r.i(5)) }
+}
+priv fn oauth_clients(c: Core) -> Vec<core.OAuthClient> needs { std.sys.Fs } fails { core.Fault } {
+    [client_of_row(r) for r in rows(c, "SELECT $CLIENT_COLS FROM oauth_clients ORDER BY used DESC, n DESC", [])?]
+}
+/// The last used first. A registered one works only while this server keeps its address.
+priv fn clients_for(c: Core, s: host.vault.Server) -> Vec<Row> needs { std.sys.Fs } fails { core.Fault } {
+    rows(c, "SELECT $CLIENT_COLS FROM oauth_clients WHERE server=? AND (kind='entered' OR redirect=?) ORDER BY kind='registered', used DESC, n DESC", [txt(server_key(s)), txt(redirect_uri(c))])?
+}
+priv fn delete_oauth_client(c: Core, id: str) needs { std.sys.Fs } fails { core.Fault } {
+    if exec(c, "DELETE FROM oauth_clients WHERE id=?", [txt(id)])? == 0 { fail core.fault("not_found", "there is no such client") }
+}
+/// Returns its row's ID. A client that's already there gets the new secret.
+priv fn keep_client(c: Core, s: host.vault.Server, kind: str, x: Client) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let at = now_ms()
+    let old = row(c, "SELECT id FROM oauth_clients WHERE server=? AND client_id=?", [txt(server_key(s)), txt(x.id)])?
+    let id = if old is .Some(r) { r.s(0) } else { core.uid("cli") }
+    let sealed = x.secret.seal(id)?
+    if old.is_some() { let _ = exec(c, "UPDATE oauth_clients SET sealed=?, used=? WHERE id=?", [sealed.value(), int(at), txt(id)])? } else {
+        let _ = exec(c, "INSERT INTO oauth_clients(id,server,kind,client_id,sealed,redirect,created,used) VALUES(?,?,?,?,?,?,?,?)", [txt(id), txt(server_key(s)), txt(kind), txt(x.id), sealed.value(), txt(redirect_uri(c)), int(at), int(at)])?
+    }
+    id
+}
+/// The client for a sign-in: the one the person chose or entered, a saved one, or one that registers now.
+priv fn choose_client(c: Core, s: Service, m: core.AuthMethod, f: core.ConnectForm) -> Client needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let wanted = m.oauth.client_auth.clone()
+    if !f.client_id.trim().is_empty() {
+        let secret = f.client_secret.trim()
+        if secret.is_empty() && !among(wanted, ["", "none"]) { fail core.fault("invalid", "this service's clients have a secret. Enter it too") }
+        let auth = if secret.is_empty() { "none" } else if !among(wanted, ["", "none"]) { wanted } else { secret_auth(s, m) }
+        return Client { id: f.client_id.trim(), secret: host.vault.ClientSecret { secret: host.vault.plain(secret), auth } }
+    }
+    for r in clients_for(c, s.server)? {
+        if !f.client.is_empty() && r.s(0) != f.client { continue }
+        return Client { row: r.s(0), id: r.s(2), secret: host.vault.open_client(host.vault.stored(r.s(6)), r.s(0))? }
+    }
+    if !f.client.is_empty() { fail core.fault("not_found", "that client was removed. Choose another one") }
+    if s.register.is_empty() || m.oauth.grant == "client_credentials" { fail core.fault("invalid", "enter a client ID. This service doesn't let Thews register itself") }
+    let got = register_at(c, s, wanted, redirect_uri(c))?
+    let x = Client { id: got.id.clone(), secret: got.secret.clone() }
+    x.row = keep_client(c, s.server, "registered", x)?
+    x
+}
+/// How a client with a secret proves itself. RFC 8414 says that a server which lists nothing takes Basic. A method that only
+/// has addresses says nothing either, and there the form is what most services take.
+priv fn secret_auth(s: Service, m: core.AuthMethod) -> str {
+    if s.auth_methods.contains("client_secret_post") || m.oauth.discover.is_empty() { "post" } else { "basic" }
+}
+/// Which clients there are for a method, and whether one has to be entered.
+priv fn setup_of(c: Core, m: core.AuthMethod) -> core.OAuthSetup needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = find_service(c, m) catch { core.Fault { message, .. } => return core.OAuthSetup { redirect: redirect_uri(c), scopes: m.scopes.clone(), secret: true, problem: message } }
+    let saved = [client_of_row(r) for r in clients_for(c, s.server)?]
+    let machine = m.oauth.grant == "client_credentials"
+    core.OAuthSetup {
+        automatic: !machine && (!saved.is_empty() || !s.register.is_empty()), clients: saved, redirect: redirect_uri(c), scopes: s.server.scopes.clone()
+        secret: machine || !among(m.oauth.client_auth, ["", "none"])
+    }
+}
+
+// ---- Signing in ----
+
+/// Remembers a sign-in and returns the provider's address for it.
+priv fn begin_oauth(c: Core, p: host.vault.Pending, uid: str, label: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = p.server.clone()
+    let o = p.method.oauth.clone()
+    let state = secret_token("")
+    let hash = core.Vault.sha256(state)
+    let sealed = p.seal(hash)?
+    let _ = exec(c, "INSERT INTO oauth(state,app,slot,method,label,sealed,expires) VALUES(?,?,?,?,?,?,?)", [txt(hash), txt(uid), txt(p.slot.name), txt(p.method.name), txt(label), sealed.value(), int(now_ms() + OAUTH_MS)])?
+    let digest = std.enc.hex_decode_vec(core.Vault.sha256(p.verifier.reveal())) ?? []
+    let url = s.authorize_url.clone()
+    add_query(mut url, "response_type", "code")
+    add_query(mut url, "client_id", p.client_id)
+    add_query(mut url, "redirect_uri", p.redirect)
+    if !s.scopes.is_empty() { add_query(mut url, "scope", if o.separator.is_empty() { s.scopes } else { s.scopes.replace(" ", o.separator) }) }
+    if !s.resource.is_empty() { add_query(mut url, "resource", s.resource) }
+    for x in o.params { if !among(x.name, OWN_PARAMS.to_vec()) { add_query(mut url, x.name, x.value) } }
+    add_query(mut url, "state", state)
+    if !o.no_pkce {
+        add_query(mut url, "code_challenge", std.enc.base64_str(digest, .UrlNoPad))
+        add_query(mut url, "code_challenge_method", "S256")
+    }
+    url
+}
+/// The provider's answer. A state works once, even when the exchange then fails.
+priv fn take_answer(c: Core, state: str) -> (str, str, host.vault.Pending) needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let hash = core.Vault.sha256(state)
+    let at = now_ms()
+    let taken: Option<Row> = .None
+    atomically(c) { d => try {
+        taken = one(mut d, "SELECT app,label,sealed FROM oauth WHERE state=? AND expires>?", [txt(hash), int(at)])?
+        let _ = run(mut d, "DELETE FROM oauth WHERE state=?", [txt(hash)])?
+    } }?
+    let .Some(r) = taken else { fail core.fault("denied", "this sign-in link has expired or was already used. Start again") }
+    (r.s(0), r.s(1), host.vault.open_pending(host.vault.stored(r.s(2)), hash)?)
+}
+/// Exchanges the code. RFC 9207: an answer that names another provider means that someone mixed two sign-ins up.
+priv fn exchange(c: Core, p: host.vault.Pending, code: str, iss: str) -> host.vault.Creds needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = p.server.clone()
+    if !s.issuer.is_empty() && !iss.is_empty() && !same_issuer(iss, s.issuer) { fail core.fault("denied", "the answer came from ${tidy(iss, 200)}, not from ${s.issuer}. Start again") }
+    if s.iss && iss.is_empty() { fail core.fault("denied", "the answer doesn't say which service it came from. Start again") }
+    let form: Vec<core.Field> = [core.Field { name: "grant_type", value: "authorization_code" }, core.Field { name: "code", value: code.clone() }, core.Field { name: "redirect_uri", value: p.redirect.clone() }]
+    if !p.method.oauth.no_pkce { form.push(core.Field { name: "code_verifier", value: p.verifier.reveal() }) }
+    let x = token_request(c, p.method, form, host.vault.Creds { client_id: p.client_id.clone(), client_secret: p.client_secret.clone(), server: s.clone() }) catch { core.Fault { code, message } => {
+        if message.contains("invalid_client") { let _ = drop_registered(c, s, p.client_id)? }
+        fail core.Fault { code, message }
+    } }
+    if p.client.is_empty() {
+        let _ = keep_client(c, s, "entered", Client { id: p.client_id.clone(), secret: host.vault.ClientSecret { secret: p.client_secret.clone(), auth: s.auth.clone() } })?
+    } else { let _ = exec(c, "UPDATE oauth_clients SET used=? WHERE id=?", [int(now_ms()), txt(p.client)])? }
+    x
+}
+/// Puts new credentials into an account, which keeps its ID and links.
+priv fn replace_creds(c: Core, id: str, x: host.vault.Creds) needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    // A renewal that is under way must not put its older token back.
+    let key = "refresh:$id"
+    let held = lease(c, key, 45_000)?
+    defer release(c, move held)
+    if exec(c, "UPDATE accounts SET sealed=?, state='ready', problem='' WHERE id=?", [x.seal(id)?.value(), txt(id)])? == 0 { fail core.fault("not_found", "that account was deleted") }
+}
+
+priv fn form_field(mut form: str, name: str, value: str) {
+    if !form.is_empty() { form.push("&") }
+    form.push("$name=")
+    std.enc.push_percent(mut form, value, .Form)
+}
+/// Where a sign-in's tokens come from. Accounts from before this was stored have it only in their method.
+priv fn server_of(m: core.AuthMethod, x: host.vault.Creds) -> host.vault.Server {
+    if !x.server.token_url.is_empty() { return x.server.clone() }
+    host.vault.Server { authorize_url: m.authorize_url.clone(), token_url: m.token_url.clone(), scopes: m.scopes.clone(), auth: if x.client_secret.is_empty() { "none" } else { "post" } }
+}
+priv fn basic_client(x: host.vault.Creds, raw: bool) -> host.vault.Plain {
+    if raw { return host.vault.plain("${x.client_id}:${x.client_secret.reveal()}") }
+    let pair = ""
+    std.enc.push_percent(mut pair, x.client_id, .Form)
+    pair.push(":")
+    std.enc.push_percent(mut pair, x.client_secret.reveal(), .Form)
+    host.vault.plain(pair)
+}
+
+/// Asks the token address. It comes from what is stored with the account, never from a newer app version.
+priv fn token_request(c: Core, m: core.AuthMethod, fields: Vec<core.Field>, old: host.vault.Creds) -> host.vault.Creds needs { core.Net, core.Vault, std.sys.Clock } fails { core.Fault } {
+    let s = server_of(m, old)
+    let o = m.oauth.clone()
+    let all = fields.clone()
+    let headers: Vec<core.Field> = [core.Field { name: "Accept", value: "application/json" }]
+    let sent: Vec<host.vault.Plain> = cred_secrets(m, old)
+    for f in fields { if among(f.name, ["code", "code_verifier", "refresh_token"]) { sent.push(host.vault.plain(f.value)) } }
+    if s.auth == "basic" || s.auth == "basic_raw" {
+        let pair = basic_client(old, s.auth == "basic_raw")
+        sent.push(pair.clone())
+        headers.push(core.Field { name: "Authorization", value: "Basic ${std.enc.base64_str(pair.reveal(), .Standard)}" })
+    } else {
+        all.push(core.Field { name: "client_id", value: old.client_id.clone() })
+        if !old.client_secret.is_empty() { all.push(core.Field { name: "client_secret", value: old.client_secret.reveal() }) }
+    }
+    if !s.resource.is_empty() { all.push(core.Field { name: "resource", value: s.resource.clone() }) }
+    let body = ""
+    if o.tokens == "json" {
+        let j = std.json.object()
+        for f in all { j.push(f.name, jstr(f.value)) }
+        body = std.json.ObjectBuilder.finish(move j).encode()
+    } else { for f in all { form_field(mut body, f.name, f.value) } }
+    headers.push(core.Field { name: "Content-Type", value: if o.tokens == "json" { "application/json" } else { "application/x-www-form-urlencoded" } })
+    let url = net.parse(s.token_url)?
+    need_secure(url, c.opt.out)?
+    let res = core.Net.fetch(core.HttpReq { method: "POST", url: url.text(), headers, body }, core.NetPolicy { hosts: [url.origin()], private: if c.opt.out.trusts(url) { [url.origin()] } else { [] } })?
+    let top = std.json.Value.parse(res.body) catch { e => std.json.Value.Null }
+    let v = granted(top, o.reply)
+    let access = gets(v, "access_token")
+    if res.status >= 300 || access.is_empty() {
+        // The provider got the secrets just now, so its error could repeat one.
+        let code = redact(tidy(gets(top, "error"), 60), hidden_forms(sent))
+        let why = redact(oauth_said(top), hidden_forms(sent))
+        fail core.fault(if ENDED.to_vec().contains(code) { "denied" } else { "upstream" }, "the provider refused the token request (${res.status}${if why.is_empty() { "" } else { ", $why" }})")
+    }
+    let next = gets(v, "refresh_token")
+    let life = getn(v, "expires_in", 0).to_i64()
+    host.vault.Creds {
+        access: host.vault.plain(access), refresh: if next.is_empty() { old.refresh.clone() } else { host.vault.plain(next) }
+        expires: if life > 0 { now_ms() + std.num.min(life, 315_360_000) * 1000 } else { 0 }
+        client_id: old.client_id.clone(), client_secret: old.client_secret.clone(), server: s
+    }
+}
+/// The part of a reply that holds the tokens. Slack puts a person's own token below `authed_user`.
+priv fn granted(top: std.json.Value, path: str) -> std.json.Value {
+    if path.is_empty() || (!gets(top, "access_token").is_empty() && !gets(top, "scope").is_empty()) { return top.clone() }
+    let at = top.clone()
+    for part in path.split(".") {
+        let next = if at.get_view(part) is .Some(x) { x.to_owned() } else { return top.clone() }
+        at = next
+    }
+    at
+}
+/// A client that signs in as itself, without a person and without a refresh token.
+priv fn machine_grant(c: Core, m: core.AuthMethod, x: host.vault.Creds) -> host.vault.Creds needs { core.Net, core.Vault, std.sys.Clock } fails { core.Fault } {
+    let form: Vec<core.Field> = [core.Field { name: "grant_type", value: "client_credentials" }]
+    let scopes = server_of(m, x).scopes
+    if !scopes.is_empty() { form.push(core.Field { name: "scope", value: if m.oauth.separator.is_empty() { scopes.clone() } else { scopes.replace(" ", m.oauth.separator) } }) }
+    token_request(c, m, form, x)?
+}
+priv fn is_machine(m: core.AuthMethod) -> bool { m.oauth.grant == "client_credentials" }
+/// Whether a new access token can be had without the person.
+priv fn renewable(m: core.AuthMethod, x: host.vault.Creds) -> bool { is_machine(m) || !x.refresh.is_empty() }
+
+/// Renews an access token. Only one task does it per account. The others wait and take its result.
+priv fn refresh(c: Core, a: AccountRow, stale: host.vault.Plain) -> host.vault.Creds needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let key = "refresh:${a.id}"
+    let held = lease(c, key, 45_000)?
+    defer release(c, move held)
+    let current = creds_of(account_row(c, a.id)?)?
+    if !core.Vault.same(current.access.reveal(), stale.reveal()) { return current }
+    if !renewable(a.method, current) { fail signed_out(c, a, "its token has expired and can't be renewed")? }
+    let x = try { if is_machine(a.method) { machine_grant(c, a.method, current)? } else {
+        token_request(c, a.method, [core.Field { name: "grant_type", value: "refresh_token" }, core.Field { name: "refresh_token", value: current.refresh.reveal() }], current)?
+    } } catch { core.Fault { code, message } => {
+        if code == "denied" { fail signed_out(c, a, message)? }
+        if message.contains("invalid_client") && drop_registered(c, server_of(a.method, current), current.client_id)? {
+            // The provider forgot the client that registered itself, which only a new sign-in with a new one can fix.
+            mark_account(c, a.id, "refused", message)?
+            fail needs_signin(a)
+        }
+        fail core.fault(code, "${a.label}: $message. The sign-in is kept, so try again later")
+    } }
+    let _ = exec(c, "UPDATE accounts SET sealed=? WHERE id=?", [x.seal(a.id)?.value(), txt(a.id)])?
+    x
+}
+/// Forgets a client that registered itself and that the provider no longer knows. The next sign-in makes a new one.
+priv fn drop_registered(c: Core, s: host.vault.Server, id: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    exec(c, "DELETE FROM oauth_clients WHERE server=? AND client_id=? AND kind='registered'", [txt(server_key(s)), txt(id)])? > 0
+}
+/// Marks an account whose sign-in is over.
+priv fn signed_out(c: Core, a: AccountRow, why: str) -> core.Fault needs { std.sys.Fs } fails { core.Fault } {
+    mark_account(c, a.id, "expired", why)?
+    needs_signin(a)
+}
+priv fn needs_signin(a: AccountRow) -> core.Fault { core.fault("reconnect_required", "the owner has to sign in to ${a.label} again") }
+
+/// Asks the provider to forget a sign-in. Nothing depends on the answer, so a failure doesn't keep the account from being deleted.
+priv fn revoke(c: Core, a: AccountRow) needs { core.Net, core.Vault, std.sys.Clock } {
+    let _ = try revoke_token(c, a)
+}
+priv fn revoke_token(c: Core, a: AccountRow) needs { core.Net, core.Vault, std.sys.Clock } fails { core.Fault } {
+    let x = creds_of(a)?
+    let s = server_of(a.method, x)
+    let token = if x.refresh.is_empty() { x.access.clone() } else { x.refresh.clone() }
+    if s.revoke_url.is_empty() || token.is_empty() { return }
+    let url = net.parse(s.revoke_url)?
+    need_secure(url, c.opt.out)?
+    let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+    let form = ""
+    form_field(mut form, "token", token.reveal())
+    form_field(mut form, "token_type_hint", if x.refresh.is_empty() { "access_token" } else { "refresh_token" })
+    if s.auth == "basic" || s.auth == "basic_raw" {
+        headers.push(core.Field { name: "Authorization", value: "Basic ${std.enc.base64_str(basic_client(x, s.auth == "basic_raw").reveal(), .Standard)}" })
+    } else {
+        form_field(mut form, "client_id", x.client_id)
+        if !x.client_secret.is_empty() { form_field(mut form, "client_secret", x.client_secret.reveal()) }
+    }
+    let _ = core.Net.fetch(core.HttpReq { method: "POST", url: url.text(), headers, body: form }, document_policy(c, url))?
+}

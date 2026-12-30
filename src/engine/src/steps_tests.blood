@@ -1,0 +1,39 @@
+/// What needs no browser: reading steps and keys, and who may go where.
+namespace engine
+
+priv fn step_code(op: str, args: str) -> str { if (try step_of(op, args)) is .Err(f) { f.code.clone() } else { "ok" } }
+
+test "steps are checked before anything happens" {
+    for (op, args) in [
+        ("goto", "{\"url\":\"/a\"}"), ("click", "{\"selector\":\"#a\"}"), ("fill", "{\"selector\":\"#a\",\"text\":\"\"}"), ("press", "{\"key\":\"ControlOrMeta+Shift+k\"}"), ("wait", "{\"idle\":true}")
+        ("screenshot", "{\"format\":\"webp\"}"), ("scroll", "{\"x\":0,\"y\":-300}"), ("drag", "{\"from\":\"#a\",\"to\":\"#b\"}"), ("where", ""), ("wait_response", "{\"path\":\"/api\",\"host\":\"https://*.a.test\",\"fields\":{\"op\":\"List\",\"cursor\":\"\"}}")
+    ] { if step_code(op, args) != "ok" { std.test.fail_msg("$op $args: ${step_code(op, args)}") } }
+    for (op, args) in [
+        ("goto", "{}"), ("click", "{\"selector\":\"\"}"), ("click", "{\"selector\":5}"), ("fill", "{\"selector\":\"#a\"}"), ("press", "{\"key\":\"Nope\"}"), ("press", "{\"key\":\"Hyper+a\"}"), ("wait", "{}")
+        ("wait", "{\"idle\":true,\"selector\":\"#a\"}"), ("screenshot", "{\"format\":\"gif\"}"), ("scroll", "{\"x\":1e9,\"y\":0}"), ("wait_response", "{\"path\":\"api\"}"), ("wait_response", "{\"path\":\"/a\",\"host\":\"a.test\"}")
+        ("upload", "{\"selector\":\"#a\",\"files\":[]}"), ("click", "["), ("click", "5")
+    ] { if step_code(op, args) != "invalid" { std.test.fail_msg("$op $args: ${step_code(op, args)}") } }
+    assert step_code("format_disk", "{}") == "unsupported" && step_code("eval", "\"${std.text.repeat("x", 1_100_000)}\"") == "limit"
+}
+priv fn typed(name: str) -> Key { key_of(name) ?? Key { key: "nothing", code: "", number: 0 } }
+test "keys are what a US keyboard sends" {
+    let a = typed("Shift+a")
+    assert a.key == "A" && a.code == "KeyA" && a.text == "A" && a.modifiers == SHIFT
+    let copy = typed("Control+c")
+    assert copy.text == "" && copy.modifiers == CONTROL && typed("+").key == "+" && typed("é").text == "é" && typed("F5").code == "F5"
+    for bad in ["", "ab", "F13", "Shift+", "Foo+a"] { assert key_of(bad).is_none() }
+}
+test "a page reaches its hosts and shows its own site" {
+    let r = Rules { hosts: ["https://shop.example", "https://*.cdn.example", "http://127.0.0.1:9"], home: "https://shop.example" }
+    assert may_show(r, "https://shop.example/a") && may_ask(r, "https://x.cdn.example/a.js") && !may_show(r, "https://x.cdn.example/a.js")
+    for no in ["https://evil.example/", "http://shop.example/", "https://shop.example.evil.test/", "https://cdn.example/", "file:///etc/passwd", "about:blank", "https://shop.example:8443/"] { assert !may_ask(r, no) }
+    // A person signing in goes to any public site, but not into the network that Thews is in.
+    let open = Rules { hosts: r.hosts.clone(), open: true }
+    for yes in ["https://accounts.example/", "https://a.example:444/", "https://shop.example/", "http://127.0.0.1:9/"] { assert may_ask(open, yes) }
+    for no in ["http://accounts.example/", "https://10.0.0.1/", "https://[::1]/", "https://router.local/", "https://localhost/", "https://intranet/", "http://127.0.0.1:10/"] { assert !may_ask(open, no) }
+}
+test "sizes and brands stay sane" {
+    let s = sane(core.ViewSize { width: 1, height: 99999, scale: 9.0, touch: true })
+    assert s.width == 240 && s.height == 2880 && s.scale == 1.0 && s.touch && sane(core.ViewSize { scale: 3.0 }).scale == 2.0
+    assert user_agent("159").contains("Chrome/159.0.0.0") && !agent_params("159.0.8154.112", "27.2.0").contains("Headless") && std.json.Value.parse(agent_params("159.0.8154.112", "27.2.0"))?.is_object()
+}

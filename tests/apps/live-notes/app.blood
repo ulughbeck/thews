@@ -1,0 +1,98 @@
+/// Notes in a service that is spoken to over a WebSocket. It shows how to talk, how to listen, and what to do when the connection is gone.
+namespace app
+
+/// The service, and where its socket is.
+const SERVICE: str = "https://notes.example.com"
+const SOCKET: str = "wss://notes.example.com/ws/notes"
+const SLOT: str = "notes"
+
+@derive(std.Json, sdk.Schema)
+pub struct SayInput {
+    /// What to say, in this order.
+    texts: Vec<str>
+    /// How long the service may be quiet before that counts as the end of its answer.
+    quiet_ms: u64 = 1000
+}
+@derive(std.Json, sdk.Schema)
+pub struct SayOutput {
+    heard: Vec<str>
+    /// Why the service ended the conversation, or empty.
+    ended: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct NoteInput { text: str }
+@derive(std.Json, sdk.Schema)
+pub struct NextLine {
+    /// The next note. Leave it empty when that was all.
+    text: str
+}
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Live notes", description: "Notes over a connection that stays open."
+            accounts: [sdk.SlotDef { name: SLOT, title: "Notes", provider: "live-notes", hosts: [SERVICE], methods: [sdk.auth.bearer()] }]
+            tools: [
+                sdk.tool<SayInput, SayOutput>("say", "Says texts to the service and returns what it answers.", .Write)
+                sdk.tool<NoteInput, u64>("dictate", "Adds a note, and asks the person for more until they are done. Returns how many it added.", .Write)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "say" => sdk.json(say(input.read()?)?)
+            "dictate" => sdk.json(dictate(input.read<NoteInput>()?.text)?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+
+pub fn say(i: SayInput) -> SayOutput needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let s = sdk.socket.open(SOCKET, slot: SLOT)?
+    let out = SayOutput { heard: [], ended: "" }
+    for t in i.texts {
+        s.send(t)?
+        // The service may answer with several messages, or with none.
+        while s.receive(i.quiet_ms)? is .Some(m) {
+            match m {
+                .Text(x) => out.heard.push(x)
+                .Bytes(b) => out.heard.push("${b.len()} bytes")
+                .Closed { code, reason } => {
+                    out.ended = "$code $reason"
+                    return out
+                }
+            }
+        }
+    }
+    s.close()?
+    out
+}
+
+/// The socket stays open while the person thinks. When Thews restarts meanwhile, it's gone, and the next note needs a new one.
+pub fn dictate(first: str) -> u64 needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let s = sdk.socket.open(SOCKET, slot: SLOT)?
+    let text = first.clone()
+    let added: u64 = 0
+    while text.trim() != "" {
+        s = add(s, text)?
+        added += 1
+        text = sdk.ask<NextLine>("The next note?", "Added \"${sdk.cut(text, 60)}\".")?.text
+    }
+    s.close()?
+    added
+}
+/// Returns the socket that works. Only an error that says that nothing was sent may lead to a second try.
+priv fn add(s: sdk.socket.Socket, text: str) -> sdk.socket.Socket needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let sent = try s.send("note $text")
+    let now = if sent is .Err(e) {
+        if e.code != "not_found" && e.code != "conflict" { fail e.clone() }
+        let again = sdk.socket.open(SOCKET, slot: SLOT)?
+        again.send("note $text")?
+        again
+    } else { s.clone() }
+    match now.receive()? {
+        .Some(.Text(_)) => now
+        .Some(.Closed { code, reason }) => fail sdk.error("upstream", "The service ended the connection: $code $reason")
+        _ => fail sdk.error("upstream", "The service didn't say that it has the note")
+    }
+}

@@ -1,0 +1,43 @@
+#!/bin/sh
+# Packs this checkout's build into a release for this system: scripts/release [FOLDER]. FOLDER is .tmp/release by default.
+# Makes thews-VERSION-SYSTEM.tar.gz, which has everything but Clang, and its .sha256. scripts/install.sh installs it. It uploads nothing.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="${1:-$root/.tmp/release}"
+bin="${THEWS_BIN_DIR:-$root/bin}"
+[ -x "$bin/thews" ] || { echo "Run scripts/build first." >&2; exit 1; }
+case "$(uname -sm)" in
+  "Darwin arm64") system=macos-arm64;; "Linux x86_64") system=linux-x86_64;; "Linux aarch64") system=linux-arm64;;
+  *) echo "There are no releases for $(uname -sm)." >&2; exit 1;;
+esac
+version=$("$bin/thews" --version)
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.pack.XXXXXX")
+trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+d="$tmp/thews"; mkdir -p "$d/bin" "$d/lib" "$d/.tools"
+cp "$bin/thews" "$d/bin/"
+[ "$(uname -s)" = Darwin ] || cp "$bin/thews-confine" "$d/bin/"
+for f in sdk apps; do cp -R "$root/$f" "$d/"; done
+cp "$root/scripts/install.sh" "$d/install.sh"
+for f in blood std-store share libs THIRD-PARTY-NOTICES.md LICENSE; do [ ! -e "$root/.tools/$f" ] || cp -R "$root/.tools/$f" "$d/.tools/"; done
+cp -L "$root/.tools/wasmtime" "$d/.tools/wasmtime"
+cp "$root/.tools/wasm-ld" "$d/.tools/wasm-ld"
+if [ "$system" = macos-arm64 ]; then
+  # A Mac has no OpenSSL of its own, so it comes along. A changed program needs a new signature to run.
+  for lib in $(otool -L "$d/bin/thews" | sed -n 's/^[[:space:]]*\(\/opt\/[^ ]*\|\/usr\/local\/[^ ]*\).*/\1/p;s/^[[:space:]]*\(\/opt\/[^ ]*\).*/\1/p' | sort -u); do
+    cp -L "$lib" "$d/lib/"; chmod u+w "$d/lib/$(basename "$lib")"
+    install_name_tool -id "@rpath/$(basename "$lib")" "$d/lib/$(basename "$lib")" 2>/dev/null
+    install_name_tool -change "$lib" "@executable_path/../lib/$(basename "$lib")" "$d/bin/thews" 2>/dev/null
+    codesign -f -s - "$d/lib/$(basename "$lib")" 2>/dev/null
+  done
+  codesign -f -s - "$d/bin/thews" 2>/dev/null
+  if otool -L "$d/bin/thews" | grep -q "^[[:space:]]*/opt/\|/usr/local/"; then echo "Thews still needs a library from Homebrew:" >&2; otool -L "$d/bin/thews" >&2; exit 1; fi
+fi
+"$d/bin/thews" --version >/dev/null
+echo "$version $system" > "$d/RELEASE"
+name="thews-$version-$system.tar.gz"
+tar -czf "$out/$name.new" -C "$d" .
+mv -f "$out/$name.new" "$out/$name"
+(cd "$out" && { command -v sha256sum >/dev/null && sha256sum "$name" || shasum -a 256 "$name"; } > "$name.sha256")
+echo "Made $out/$name ($(du -h "$out/$name" | cut -f1))"

@@ -1,0 +1,102 @@
+namespace journeys
+
+/// A remote MCP server and an OpenAPI document become apps without anyone writing code.
+priv fn imports(mut w: World) needs { Outside } fails { Bad } {
+    w.env = ["THEWS_PRIVATE_NETWORK=off"]
+    w.serve()?
+    let b = w.sign_in()?
+    let a = b.connect("laptop")?
+
+    b.import("openapi", "notes-api", "${w.a}/openapi.json")?
+    b.add_token("notes-api", "", "Alice", "fixture-bearer-alice")?
+    let found = a.ask("search", "{\"app\":\"notes-api\",\"limit\":50}")?
+    let list = path_of(found, "list", "keyed")?
+    let add = path_of(found, "add", "keyed")?
+    has("an imported read", a.done(list)?.encode(), "Welcome note for alice")?
+    let (run, link) = paused(a.call(add, "{\"body\":{\"text\":\"from openapi\"}}")?)?
+    b.answer(link, "approve")?
+    same("an imported write", text(a.resume(run)?.value, "status"), "done")?
+    has("the API after an imported write", a.done(list)?.encode(), "from openapi")?
+    // The document names an operation with a path parameter.
+    let one = path_of(found, "get", "keyed")?
+    has("an operation with a path parameter", a.done(one, "{\"id\":1}")?.encode(), "alice")?
+
+    // One in YAML and Swagger 2, with every kind of parameter and body.
+    b.import("openapi", "odd", "${w.a}/openapi.yaml")?
+    b.add_token("odd", "", "Key", "fixture-key-alice")?
+    let q = a.done("odd.search", "{\"tag\":[\"a\",\"b\"],\"ids\":[\"1\",\"2\"],\"near\":[3,4]}")?
+    same("list parameters", text(q, "query"), "tag=a&tag=b&ids=1|2&near=3,4")?
+    has("the key", q.encode(), "\"key\":true")?
+    let (sent, yes) = paused(a.call("odd.send_form", "{\"body\":{\"name\":\"A B\",\"tags\":[\"x\",\"y\"]}}")?)?
+    b.answer(yes, "approve")?
+    has("a form body", a.resume(sent)?.text, "name=A%20B&tags=x&tags=y")?
+    let (up, go) = paused(a.call("odd.upload_file", "{\"body\":{\"file\":\"aGVsbG8=\",\"note\":\"hi\"}}")?)?
+    b.answer(go, "approve")?
+    let upload = a.resume(up)?.text
+    want(upload.contains("multipart/form-data; boundary=") && upload.contains("hello") && upload.contains("filename="), "an upload arrived as ${cut(upload, 600)}")?
+
+    // GraphQL describes itself.
+    b.import("graphql", "graph", "${w.a}/graphql", "fixture-bearer-alice")?
+    has("a query", a.done("graph.query_notes", "{\"arguments\":{\"first\":1}}")?.encode(), "Welcome note for alice")?
+    lacks("a query for one field", a.done("graph.query_notes", "{\"select\":\"id\"}")?.encode(), "Welcome")?
+    let (made, ok) = paused(a.call("graph.mutation_add_note", "{\"arguments\":{\"input\":{\"text\":\"by graph\"}}}")?)?
+    b.answer(ok, "approve")?
+    has("a mutation", a.resume(made)?.text, "by graph")?
+
+    for (slug, url) in [("notes-mcp", "${w.a}/mcp"), ("notes-stream", "${w.a}/mcp?stream=1")] {
+        b.import("mcp", slug, url, "fixture-bearer-bob")?
+        has("a remote MCP write", a.done("$slug.add_note", "{\"text\":\"from $slug\"}")?.encode(), "from $slug")?
+        has("a remote MCP read", w.call("$slug.list_notes")?.encode(), "from $slug")?
+        // The remote tool's own failure is a failure here too.
+        let bad = w.api("POST", "/api/call", "{\"path\":\"$slug.add_note\",\"input\":{\"text\":\"\"},\"wait_ms\":30000}")?
+        same("a remote tool that fails", text(bad, "status"), "failed")?
+        has("its reason", text(bad, "error"), "text is empty")?
+    }
+    agent_imports(w, b, a)?
+    // Things that aren't what they claim to be.
+    let wrong_kind = b.submit(b.open("/add/openapi")?, "/add/openapi", [head("title", "x"), head("slug", "x"), head("url", "${w.a}/login")])?
+    want(wrong_kind.status >= 400, "importing a login page as OpenAPI answered ${wrong_kind.status}")?
+    let inside = b.submit(b.open("/add/mcp")?, "/add/mcp", [head("title", "y"), head("slug", "y"), head("url", "http://127.0.0.1:${w.port}/mcp")])?
+    want(inside.status >= 400, "importing from a private address that isn't allowed answered ${inside.status}")?
+    same("apps after refused imports", "${items(w.api("GET", "/api/apps")?, "").len()}", "7")?
+}
+/// An agent imports by itself. The test site is a private address, so the agent sees nothing of it before the person has
+/// connected an account.
+priv fn agent_imports(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    let doc = a.manage("apps_import", "{\"slug\":\"byagent-api\",\"kind\":\"openapi\",\"url\":${quote("${w.a}/openapi.json")}}")?
+    want(doc.failed && doc.text.contains("private address"), "an agent read a private document: ${cut(doc.text, 300)}")?
+    let made = a.manage("apps_import", "{\"slug\":\"byagent\",\"title\":\"By an agent\",\"kind\":\"mcp\",\"url\":${quote("${w.a}/mcp")}}")?
+    want(!made.failed && made.text.contains("wants a sign-in"), "an agent's import: ${cut(made.text, 400)}")?
+    let before = w.count("POST", "/mcp")?
+    let link = connect_path(made.text)?
+    b.finish_import(link, "By an agent", "Alice", "fixture-bearer-alice")?
+    want(w.count("POST", "/mcp")? > before, "the import never asked the server")?
+    has("the tools an agent imported", a.done("byagent.list_notes")?.encode(), "Welcome note for alice")?
+    has("a write through an agent's import", a.done("byagent.add_note", "{\"text\":\"from an agent\"}")?.encode(), "from an agent")?
+}
+/// The path of the first found tool whose name has `part` and not `other`.
+priv fn path_of(t: Told, part: str, other: str) -> str fails { Bad } {
+    for x in items(t.value, "items") { if text(x, "path").contains(part) && !text(x, "path").contains(other) && !text(x, "path").contains("key") { return text(x, "path") } }
+    fail wrong("no imported tool has '$part': ${cut(t.text, 800)}")
+}
+/// Imports as a person does. A server that wants an account gets `token` behind the link that follows.
+pub fn Browser.import(b: Browser, kind: str, slug: str, url: str, token: str = "") needs { Outside } fails { Bad } {
+    let p = b.submit(b.open("/add/$kind")?, "/add/$kind", [head("title", slug), head("slug", slug), head("url", url)])?
+    if token != "" { return b.finish_import(p.url, slug, "Mine", token)? }
+    // An app that needs an account asks for it next.
+    want(p.status == 200 && (p.url.starts_with("/apps/$slug?") || p.url.starts_with("/apps/$slug/accounts")), "importing $url led to ${p.url} (${p.status}): ${cut(p.main(), 500)} ${p.compile_error()}")?
+}
+pub fn Browser.finish_import(b: Browser, link: str, title: str, label: str, token: str) needs { Outside } fails { Bad } {
+    want(link.starts_with("/connect/"), "a server that wants a sign-in led to $link")?
+    let page = b.open("$link?method=bearer")?
+    has("the page of an import", page.text(), "Connect $title")?
+    let done = b.submit(page, link, [head("label", label), head("cred.token", token)])?
+    want(done.status == 200, "signing in for an import answered ${done.status}: ${cut(done.text(), 400)}")?
+    let end = now_ms() + 400_000
+    loop {
+        let now = b.open(link)?
+        if now.url.starts_with("/apps/") || now.text().contains("is ready to use") { return }
+        want(now.text().contains("Adding") && now_ms() < end, "the import didn't finish: ${cut(now.text(), 400)}")?
+        nap(300)
+    }
+}

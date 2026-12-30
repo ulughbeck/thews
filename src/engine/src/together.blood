@@ -1,0 +1,162 @@
+/// A person and runs in one browser. Each has pages of their own, with the same session. The person can also look at a run's page, and as
+/// soon as they do something there, the profile's runs wait until the person lets them go on.
+namespace engine
+
+fn Tab.is_persons(t: Tab) -> bool { t.owner == PERSON }
+/// A run's page that a person may look at. Watched pages aren't among them, because nothing happens there.
+fn Tab.is_runs(t: Tab) -> bool { t.owner != "" && t.owner != PERSON && t.watch.key == "" }
+/// Whether the person is looking at a run's page.
+fn Chrome.looks_on(c: Chrome) -> bool { if c.at(c.front) is .Some(k) { c.tabs[k].is_runs() } else { false } }
+
+// ---- Reach ----
+
+/// Lets the browser reach what its pages may, all taken together, and what `more` names for a page that's about to open.
+fn State.reach(mut s: State, i: u64, more: Vec<str>) {
+    let hosts = more.clone()
+    for h in s.chromes[i].mine { if !hosts.contains(h) { hosts.push(h.clone()) } }
+    for t in s.chromes[i].tabs { if t.owner != "" { for h in t.hosts { if !hosts.contains(h) { hosts.push(h.clone()) } } } }
+    let open = s.chromes[i].person || hosts.contains(core.ANYWHERE)
+    if s.chromes[i].hosts == hosts && s.chromes[i].open == open { return }
+    s.chromes[i].open = open
+    s.chromes[i].hosts = hosts
+    s.chromes[i].changed += 1
+}
+/// While a person is there, the browser reaches every public site. The proxy can't tell whose page asks, so requests of the others are
+/// held back here and checked one by one. WebSockets and shared workers aren't among what a browser can hold back.
+const HOLD: (str, str) = ("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}")
+/// The page, its frames and its workers.
+fn Chrome.sessions_of(c: Chrome, page: str) -> Vec<str> { [x.clone() for x in c.sessions.keys() if c.sessions.lookup(x) == .Some(page.clone())] }
+fn Tab.is_held(t: Tab) -> bool { !t.is_persons() && !t.hosts.is_empty() && !t.hosts.contains(core.ANYWHERE) }
+/// Holds back what these pages ask for, and returns once that's certain.
+priv fn hold(b: Browsers, profile: str, only: str = "") {
+    let sessions = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return Vec<str>.new() }
+        let c: view Chrome = s.chromes[i]
+        if !c.person { return [] }
+        let out: Vec<str> = []
+        for t in c.tabs { if t.is_held() && (only == "" || t.id == only) { for x in c.sessions_of(t.id) { out.push(x.clone()) } } }
+        out
+    }
+    // A frame that is gone meanwhile asks for nothing.
+    for x in sessions { let _ = try call(b, profile, x, HOLD.0, HOLD.1, 5000) }
+}
+/// A request that was held back goes on, or not.
+priv fn let_through(mut s: State, i: u64, k: u64, session: str, p: std.json.Cursor) fails { std.json.Bad } {
+    let url = p.field("request")?.str_or("url", "")?
+    let own = s.chromes[i].tabs[k].hosts.clone()
+    let ok = !url.starts_with("http") || may_ask(Rules { open: own.contains(core.ANYWHERE), hosts: own }, url)
+    let (profile, id) = (s.chromes[i].profile.clone(), core.quote(p.str_or("requestId", "")?))
+    let _ = if ok { s.send(profile, session, "Fetch.continueRequest", "{\"requestId\":$id}") } else { s.send(profile, session, "Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"BlockedByClient\"}") }
+}
+
+// ---- Looking ----
+
+/// The size in which the person sees a page. A run's keeps its own, so that nothing moves under its hands.
+fn Chrome.size_of(c: Chrome, k: u64) -> core.ViewSize { if c.tabs[k].is_persons() { c.size.clone() } else { core.ViewSize { video: c.size.video.clone() } } }
+/// Shows another page to the person.
+fn State.turn_to(mut s: State, i: u64, page: str) {
+    let .Some(k) = s.chromes[i].at(page) else { return }
+    if !s.chromes[i].tabs[k].is_persons() && !s.chromes[i].tabs[k].is_runs() { return }
+    let (profile, old) = (s.chromes[i].profile.clone(), s.chromes[i].front.clone())
+    if old != page && s.chromes[i].at(old) is .Some(o) {
+        let session = s.chromes[i].tabs[o].session.clone()
+        if !s.blood { let _ = s.send(profile, session, "Page.stopScreencast", "") }
+    }
+    s.chromes[i].front = page.clone()
+    s.chromes[i].menu = ""
+    s.chromes[i].looks += 1
+    s.chromes[i].tabs[k].view = View {}
+    let (session, size) = (s.chromes[i].tabs[k].session.clone(), s.chromes[i].size_of(k))
+    let _ = s.send(profile, session, "Page.bringToFront", "")
+    // In front, a page gets the size of the browser's window, which nobody sees. What the page is told stays the same.
+    let _ = s.send(profile, session, "Emulation.setDeviceMetricsOverride", metrics(size, s.chromes[i].zoom_of(k)))
+    for (method, params) in view_commands(size, s.blood, s.chromes[i].tabs[k].is_persons()) { let _ = s.send(profile, session, method, params) }
+    roll(mut s, i)
+}
+/// After pages went away: nobody waits for runs that are over, and the person gets a page that is still there, `first` if they may.
+fn State.settle_view(mut s: State, i: u64, first: str = "") {
+    if !s.chromes[i].person { return }
+    if !s.chromes[i].tabs.any({ t => t.is_runs() }) { s.chromes[i].paused = false }
+    let (next, back) = ("", false)
+    for t in s.chromes[i].tabs {
+        if !t.is_persons() && !t.is_runs() { continue }
+        if t.id == s.chromes[i].front { return }
+        if t.is_persons() { next = t.id.clone() }
+        if t.id == first { back = true }
+    }
+    if back { next = first.clone() }
+    if next == "" { s.chromes[i].front = "" } else { s.turn_to(i, next) }
+}
+/// Brings the person's page back in front, after a run needed that for its own.
+priv fn give_back_front(b: Browsers, page: str) {
+    with(b) { s =>
+        let .Some((i, _)) = s.place(page) else { return }
+        if !s.chromes[i].person || s.chromes[i].front == page { return }
+        let .Some(k) = s.chromes[i].at(s.chromes[i].front) else { return }
+        let (profile, session) = (s.chromes[i].profile.clone(), s.chromes[i].tabs[k].session.clone())
+        let _ = s.send(profile, session, "Page.bringToFront", "")
+    }
+}
+
+// ---- Taking turns ----
+
+fn State.pause(mut s: State, i: u64) {
+    if s.chromes[i].paused || !s.chromes[i].tabs.any({ t => t.is_runs() }) { return }
+    s.chromes[i].paused = true
+    s.chromes[i].pauses += 1
+    for k in 0..s.chromes[i].tabs.len() { s.chromes[i].tabs[k].before = s.chromes[i].tabs[k].log.seq }
+    s.catch_drags(i, true)
+}
+/// The person drags in a run's page as in their own.
+fn State.catch_drags(mut s: State, i: u64, on: bool) {
+    if s.blood { return }
+    let profile = s.chromes[i].profile.clone()
+    for k in 0..s.chromes[i].tabs.len() { if s.chromes[i].tabs[k].is_runs() {
+        s.chromes[i].tabs[k].dragged = ""
+        let session = s.chromes[i].tabs[k].session.clone()
+        let _ = s.send(profile, session, "Input.setInterceptDrags", "{\"enabled\":$on}")
+    } }
+}
+/// Runs go on. What the person did in their pages meanwhile stays the person's: no run hears what was sent then.
+fn State.resume(mut s: State, i: u64) {
+    if !s.chromes[i].paused { return }
+    s.chromes[i].paused = false
+    s.chromes[i].menu = ""
+    s.catch_drags(i, false)
+    let profile = s.chromes[i].profile.clone()
+    for k in 0..s.chromes[i].tabs.len() {
+        if s.chromes[i].tabs[k].is_persons() { continue }
+        let before = s.chromes[i].tabs[k].before
+        s.chromes[i].tabs[k].log.entries.retain({ e => e.seq <= before })
+        s.chromes[i].tabs[k].chooser = .None
+        if s.chromes[i].tabs[k].dialog.is_none() { continue }
+        s.chromes[i].tabs[k].dialog = .None
+        let session = s.chromes[i].tabs[k].session.clone()
+        let _ = s.send(profile, session, "Page.handleJavaScriptDialog", "{\"accept\":false}")
+    }
+}
+/// Waits while a person keeps runs out of this page, and returns how often that happened so far.
+priv fn turn_of(b: Browsers, owner: str, page: str) -> u64 needs { std.sys.Clock } fails { core.Fault } {
+    loop {
+        let (paused, pauses) = with(b) { s =>
+            let (i, k) = s.place(page) ?? fail gone()
+            if s.closing || s.chromes[i].stop || s.chromes[i].tabs[k].owner != owner { fail gone() }
+            (s.chromes[i].paused && s.chromes[i].tabs[k].is_runs(), s.chromes[i].pauses)
+        }?
+        if !paused { return pauses }
+        nap(50)
+    }
+}
+/// One step of a page's owner. A pause holds back its result. What only looked is then looked at again, because the page has changed and
+/// may have shown something that was only for the person.
+priv fn act_in_turn(b: Browsers, owner: str, page: str, op: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if !owns(b, owner, page) { fail gone() }
+    let looks = only_looks(step_of(op, args)?)
+    loop {
+        let before = turn_of(b, owner, page)?
+        let out = try act(b, page, op, args)
+        let after = turn_of(b, owner, page) catch { core.Fault { .. } => return out? }
+        if after == before || !looks { return out? }
+    }
+}
+priv fn only_looks(s: Step) -> bool { s is .Mark | .Wait { .. } | .Idle { .. } | .Where | .WaitResponse { .. } | .Network { .. } | .Snapshot { .. } | .Text { .. } | .Screenshot { .. } | .Popups | .ToolList }

@@ -1,0 +1,110 @@
+/// The program around an app: reads the first line, runs one entry and writes the last line.
+namespace sdk
+
+@derive(std.Json) priv struct First { entry: str, name: str = "", input: Json = null() }
+@derive(std.Json) priv struct Line { op: str, args: Json }
+@derive(std.Json) priv struct Reply { error: Option<Error> }
+@derive(std.Json) priv struct AValue { value: Json }
+
+/// They speak the line protocol on standard input and output.
+pub layer Read.Pipe: Read needs { std.sys.Stdio } {
+    fn op(name: str, args: Json) -> Json fails { Error } {
+        only_reads(name)?
+        exchange(name, args)?
+    }
+}
+pub layer Send.Pipe: Send needs { std.sys.Stdio } {
+    fn send(name: str, args: Json) -> Json fails { Error } { exchange(name, args)? }
+}
+pub layer Write.Pipe: Write needs { std.sys.Stdio } {
+    fn change(name: str, args: Json) -> Json fails { Error } { exchange(name, args)? }
+}
+pub bundle Pipe = { Read.Pipe, Send.Pipe, Write.Pipe }
+
+priv fn exchange(name: str, args: Json) -> Json needs { std.sys.Stdio } fails { Error } {
+    write_line(Line { op: name.clone(), args: args.clone() })?
+    let line = read_line()?
+    reply_value(name, line)?
+}
+/// The JSON after `ok`, or the failure after `error`.
+pub fn reply_value(name: str, line: str) -> Json fails { Error } {
+    let at = std.json.Cursor.new(line)
+    // A plain decode would read `{"ok":null}` as no answer at all.
+    if (at.get_field("ok") ?? .None) is .Some(v) { return of_cursor(v) }
+    let r = std.json.decode<Reply>(line) catch { b => fail error("internal", "Bad reply to $name: ${b.format_in(line)}") }
+    let .Some(e) = r.error else { fail error("internal", "Empty reply to $name") }
+    fail e.clone()
+}
+
+priv fn write_line(l: Line) needs { std.sys.Stdio } fails { Error } {
+    let text = std.json.encode(l)
+    // Raw JSON may hold line breaks between its tokens. Inside strings they're always escaped.
+    text = if text.contains("\n") || text.contains("\r") { text.replace("\n", " ").replace("\r", " ") } else { text }
+    text.push("\n")
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => fail error("internal", "The host closed the connection") }
+}
+priv fn read_line() -> str needs { std.sys.Stdio } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while true {
+        let got = std.sys.Stdio.read_in(mut b) ?? 0
+        if got == 0 { fail error("internal", "The host closed the connection") }
+        let at = std.bytes.find_byte(b, from, b.len(), '\n')
+        if at < b.len() { return b.to_str_range(0, at) ?? fail error("internal", "The host sent text that isn't UTF-8") }
+        from = b.len()
+    }
+    ""
+}
+
+priv fn finish(r: Result<Json, Error>) needs { std.sys.Stdio } {
+    let last = match r {
+        .Ok(v) => Line { op: "return", args: json(AValue { value: v.clone() }) },
+        .Err(e) => Line { op: "fail", args: json(e) },
+    }
+    if (try write_line(last)).is_ok() { return }
+    // Wasmtime takes only so much in one go. If the host itself is gone, this fails too, and nobody is left to hear it.
+    let _ = try write_line(Line { op: "fail", args: json(error("limit", "The answer is too large to send. Return less, or save it as a file")) })
+}
+
+/// `main` of an app.
+pub fn serve() -> u8 needs { App, std.sys.Stdio } {
+    finish(try { entry()? })
+    0
+}
+priv fn entry() -> Json needs { App, std.sys.Stdio } fails { Error } {
+    let line = read_line()?
+    let f = raw(line)?.read<First>()?
+    match f.entry {
+        "describe" => json(App.manifest()),
+        "tool" => App.tool(f.name, f.input)?,
+        "approval" => json(App.approval(f.name, f.input)?),
+        "schedule" => App.schedule(f.name, f.input)?,
+        "workflow" => App.workflow(f.name, f.input)?,
+        "webhook" => json(App.webhook(f.name, f.input.read<WebhookRequest>()?)?),
+        "register" => App.register(f.name, f.input.read<Registration>()?)?,
+        "unregister" => {
+            App.unregister(f.name, f.input.read<Registration>()?)?
+            null()
+        },
+        "setting" => {
+            App.setting(f.name)?
+            null()
+        },
+        "watcher" => App.watcher(f.name, f.input.read<Activity>()?)?,
+        "event" => App.event(f.name, f.input.read<Event>()?)?,
+        "check" => json(App.check(f.name, f.input.get("account").as_str()?)?),
+        _ => fail invalid("Unknown entry '${f.entry}'"),
+    }
+}
+
+/// What a program for `execute` does. The build writes this layer around the program's `run`.
+pub service Program { fn run() -> Json fails { Error } }
+/// `main` of a program.
+pub fn serve_program() -> u8 needs { Program, std.sys.Stdio } {
+    finish(try { program()? })
+    0
+}
+priv fn program() -> Json needs { Program, std.sys.Stdio } fails { Error } {
+    let f = raw(read_line()?)?.read<First>()?
+    if f.entry == "describe" { json(Manifest { title: "Program" }) } else { Program.run()? }
+}

@@ -1,0 +1,170 @@
+namespace dash
+
+// Tabs with a list on the left and what was picked from it on the right. Both fill the window and scroll on their own.
+
+/// `index` is the tab's first page, where a phone shows only the list. With `both` it shows one above the other.
+priv fn panes(index: bool, label: str, side: html.Html, main: html.Html, both: bool = false) -> html.Html {
+    html"<div class='panes ${if both { "" } else if index { "idx" } else { "on" }}'><aside aria-label='${label}'>$side</aside><section>$main</section></div>"
+}
+/// The bar above a list or a page. On a phone, `up` leads back to the list.
+priv fn strip(title: html.Html, more: html.Html) -> html.Html { html"<header class='strip'><div class='cell'>$title</div><div class='row'>$more</div></header>" }
+priv fn up(href: str, label: str) -> html.Html { html"<a class='up' href='$href' aria-label='${label}'>${icon(.Left)}</a>" }
+/// A button that copies `text`. It shows only where the script can do that.
+priv fn copy_button(text: str, label: str) -> html.Html { html"<button type='button' class='btn g s cpy' data-text='${html.raw(text)}'>$label</button>" }
+
+// ---- Files ----
+
+/// An app's files as a tree, and the text of one. `at` is the page's address, to which `?file=` is added.
+priv struct Files { tree: html.Html = html.none(), text: html.Html }
+priv fn file_browser(at: str, files: Vec<core.SourceFile>, wanted: str) -> Files {
+    if files.is_empty() { return Files { text: html"<div class='fill pad'><p class='muted'>There are no files.</p></div>" } }
+    let now: u64 = 0
+    for i in 0..files.len() { if files[i].path == "app.blood" { now = i } }
+    for i in 0..files.len() { if files[i].path == wanted { now = i } }
+    let f = files[now].clone()
+    let paths = [x.path.clone() for x in files]
+    let picks = html""
+    for p in paths { picks.add(html"<option value='${html.raw(p)}'${if p == f.path { " selected" } else { "" }}>${p}</option>") }
+    let picker = html"<form class='auto only' action='$at'><select name='file' aria-label='File'>$picks</select>${html"<button class='btn o s nojs'>Open</button>"}</form>"
+    let odd = if has_hidden(f.text) { pill(.Warn, "Hidden characters") } else { html"" }
+    let head = strip(html"$picker<h2 class='mono wide-only'>${f.path}</h2>$odd", html"<span class='muted small'>${plural(lines_of(f.text).len(), "line")}</span><button type='button' class='btn g s cpy' data-copy='file-text'>Copy</button>")
+    Files { tree: html"<nav class='items tree' aria-label='Files'>${file_tree(at, paths, "", f.path)}</nav>", text: html"$head<div class='fill'>${painted(f.path, f.text)}</div>" }
+}
+/// Folders first, then files, both by name.
+priv fn file_tree(at: str, paths: Vec<str>, prefix: str, now: str) -> html.Html {
+    let folders: Vec<str> = []
+    let here: Vec<str> = []
+    for p in paths {
+        if !p.starts_with(prefix) { continue }
+        let rest = p[prefix.len()..].clone()
+        let n = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+        if n < rest.len() {
+            let name = rest[0..n].clone()
+            if !folders.contains(name) { folders.push(name) }
+        } else { here.push(rest) }
+    }
+    folders.sort_by { a, b => a.cmp(b) }
+    here.sort_by { a, b => a.cmp(b) }
+    let out = html""
+    for d in folders { out.add(html"<details class='grp' open><summary>${icon(.Folder)}<span class='wrap'>${d}</span></summary><div class='sub'>${file_tree(at, paths, "$prefix$d/", now)}</div></details>") }
+    for x in here {
+        let path = "$prefix$x"
+        out.add(html"<a href='$at?file=${enc(path)}'${if path == now { html" aria-current='page'" } else { html"" }}>${icon(.File)}<span class='wrap'>${x}</span></a>")
+    }
+    out
+}
+
+// ---- Colors ----
+
+@derive(Copy, Eq)
+priv enum Ink { Plain, Note, Text, Word, Name, Number }
+priv struct Bit { ink: Ink, from: u64, to: u64 }
+priv const BLOOD_WORDS: str = " as break catch const continue defer derive else enum errdefer extern fail false fn for fork if impl in is layer let linear loop match move mut namespace needs fails priv provide pub return scope self service shareable struct test true try type while "
+priv const SQL_WORDS: str = " add alter and as asc begin by check commit constraint create default delete desc drop exists foreign from group if in index insert integer into is join key limit not null on or order primary real references returning select set table text trigger unique update values view where with "
+
+/// A file with line numbers. Blood and SQL get colors, which only ever mark the text and never change it.
+priv fn painted(path: str, text: str) -> html.Html {
+    let blood = path.ends_with(".blood")
+    let bits: Vec<Bit> = if blood || path.ends_with(".sql") { inks(text, blood) } else { [Bit { ink: .Plain, from: 0, to: text.len() }] }
+    let out = html""
+    let line = html""
+    for b in bits {
+        let parts = text[b.from..b.to].clone().split("\n")
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.add(html"<span>$line\n</span>")
+                line = html""
+            }
+            if parts[i].is_empty() { continue }
+            line.add(match b.ink {
+                .Plain => html"${parts[i]}", .Note => html"<i>${parts[i]}</i>", .Text => html"<b class='s'>${parts[i]}</b>", .Word => html"<b class='k'>${parts[i]}</b>"
+                .Name => html"<b class='t'>${parts[i]}</b>", .Number => html"<b class='m'>${parts[i]}</b>"
+            })
+        }
+    }
+    if !line.is_empty() { out.add(html"<span>$line\n</span>") }
+    html"<pre class='lines' id='file-text' tabindex='0'>$out</pre>"
+}
+priv fn inks(s: str, blood: bool) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        let b = s.byte(i)
+        let next = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        let ink = Ink.Plain
+        if (blood && b == '/' && next == '/') || (!blood && b == '-' && next == '-') {
+            while i < n && s.byte(i) != '\n' { i += 1 }
+            ink = .Note
+        } else if blood && b == 'r' && (next == '"' || next == '#') && raw_end(s, i) > i {
+            i = raw_end(s, i)
+            ink = .Text
+        } else if (blood && b == '"') || (!blood && b == '\'') {
+            i = quote_end(s, i, b, blood)
+            ink = .Text
+        } else if blood && b == '\'' && char_end(s, i) > i {
+            i = char_end(s, i)
+            ink = .Text
+        } else if std.text.is_ascii_digit(b) {
+            while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+            ink = .Number
+        } else if std.text.is_ascii_alnum(b) || b == '_' {
+            while i < n && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+            let word = s[from..i].clone()
+            if (if blood { BLOOD_WORDS.contains(" $word ") } else { SQL_WORDS.contains(" ${core.lower(word)} ") }) { ink = .Word } else if blood && b >= 'A' && b <= 'Z' { ink = .Name }
+        } else {
+            i += 1
+            while i < n && !s.is_char_boundary(i) { i += 1 }
+        }
+        if ink == .Plain && !out.is_empty() && out[out.len() - 1].ink == .Plain { out[out.len() - 1].to = i } else { out.push(Bit { ink, from, to: i }) }
+    }
+    out
+}
+/// Where a text in quotes ends. Blood's have escapes, and so do values inside `${}`, whose own quotes count as nested.
+priv fn quote_end(s: str, at: u64, quote: u8, blood: bool) -> u64 {
+    let i = at + 1
+    let deep: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if blood && (b == '\\' || (b == '$' && i + 1 < s.len() && s.byte(i + 1) == '$')) { i += 2; continue }
+        if blood && b == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' { deep += 1; i += 2; continue }
+        if deep > 0 {
+            if b == '"' { i = quote_end(s, i, b, blood); continue }
+            if b == '{' { deep += 1 } else if b == '}' { deep -= 1 }
+        } else if b == quote { return i + 1 } else if blood && b == '\n' { return i }
+        i += 1
+    }
+    s.len()
+}
+/// Where `r#"..."#` ends, or `at` when it isn't one.
+priv fn raw_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    let marks = s[at + 1..i].clone()
+    if i >= s.len() || s.byte(i) != '"' { return at }
+    let end = s.find_from("\"$marks", i + 1) catch { std.NotFound { .. } => return s.len() }
+    end + 1 + marks.len()
+}
+/// Where `'x'` ends, or `at` when it isn't one.
+priv fn char_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && i < at + 9 {
+        if s.byte(i) == '\n' { return at }
+        if s.byte(i) == '\\' { i += 2; continue }
+        if s.byte(i) == '\'' && i > at + 1 { return i + 1 }
+        i += 1
+    }
+    at
+}
+
+/// `create_issue` as `Create issue`.
+priv fn humanized(name: str) -> str {
+    let words: Vec<str> = []
+    for w in name.replace("-", "_").replace(".", "_").split("_") {
+        if w.is_empty() { continue }
+        let low = core.lower(w)
+        words.push(if " id ids url uri api json http html sql mcp ".contains(" $low ") { std.text.ascii_upper_str(w) } else { w.clone() })
+    }
+    capital(std.text.join(words, " "))
+}

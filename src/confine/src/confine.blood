@@ -1,0 +1,137 @@
+namespace confine
+
+pub extern service Kernel {
+    fn call0(n: i64, a: u64, b: u64, c: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn call(n: i64, a: u64, b: u64, c: u64, d: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn malloc(n: u64) -> u64 = "malloc"
+    /// `memcpy(to, from, size)`.
+    fn copy(to: u64, from: [u8]) -> u64 = "memcpy"
+}
+
+/// Landlock's numbers are the same on every processor.
+priv const CREATE_RULESET: i64 = 444
+priv const ADD_RULE: i64 = 445
+priv const RESTRICT_SELF: i64 = 446
+/// Rights to files, and those that also make sense for one file. Newer kernels know more of them.
+priv const RUN: u64 = 1
+priv const READ: u64 = 4 | 8
+priv const FILE_ONLY: u64 = 1 | 2 | 4 | 0x4000 | 0x8000
+priv fn known(abi: i64) -> u64 { if abi >= 5 { 0xffff } else if abi >= 3 { 0x7fff } else if abi == 2 { 0x3fff } else { 0x1fff } }
+
+/// What the program may touch. Reading includes running what is there. `connect` is the one TCP port that it may connect to, on any
+/// address, which is for a browser. Before Linux 6.7 the kernel can't tell ports apart, and then it may use TCP freely.
+pub struct Limits { read: Vec<str> = [], write: Vec<str> = [], connect: Option<u16> = .None }
+
+/// The kernel's Landlock version, or 0 when it has none.
+pub fn landlock() -> i64 needs { Kernel } { Kernel.call0(CREATE_RULESET, 0, 0, 1) ?? 0 }
+
+/// Bytes the kernel can read. The process is about to become another program, so they are never freed.
+priv fn at(b: std.bytes.Bytes) -> u64 needs { Kernel } {
+    let p = Kernel.malloc(b.len())
+    assert p != 0
+    Kernel.copy(p, b.view_of())
+}
+
+/// Applies `l` for good. Fails without having changed anything that matters if the kernel can't enforce all of it.
+pub fn lock(l: Limits, m: Machine) needs { Kernel } fails { std.os.Errno } {
+    let abi = landlock()
+    if abi < 1 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let _ = Kernel.prctl(38, 1, 0, 0, 0)?
+    let rules = std.bytes.Bytes.new()
+    rules.push_u64_le(known(abi))
+    // No rule allows any TCP, except to the port in `connect`. Version 6 also keeps signals and abstract sockets inside.
+    if abi >= 4 { rules.push_u64_le(3) }
+    if abi >= 6 { rules.push_u64_le(3) }
+    let set = Kernel.call0(CREATE_RULESET, at(rules), rules.len(), 0)?
+    for p in l.read { allow(set, p, READ | RUN, abi)? }
+    for p in l.write { allow(set, p, known(abi), abi)? }
+    if l.connect is .Some(port) && abi >= 4 {
+        let rule = std.bytes.Bytes.new()
+        rule.push_u64_le(2)
+        rule.push_u64_le(port.to_u64())
+        let _ = Kernel.call(ADD_RULE, set.to_u64(), 2, at(rule), 0)?
+    }
+    let _ = Kernel.call0(RESTRICT_SELF, set.to_u64(), 0, 0)?
+    // Nothing that was open before stays open, except the standard three, and the two pipes that a browser is spoken to through.
+    let _ = Kernel.call0(436, if l.connect.is_some() { 5 } else { 3 }, 0xffffffff, 4)?
+
+    let code = std.bytes.Bytes.new()
+    let ops = filter(m, l.connect.is_some())
+    for o in ops {
+        code.push_u16_le(o.code)
+        code.push_byte(o.yes)
+        code.push_byte(o.no)
+        code.push_u32_le(o.k)
+    }
+    let program = std.bytes.Bytes.new()
+    program.push_u64_le(ops.len())
+    program.push_u64_le(at(code))
+    let _ = Kernel.prctl(22, 2, at(program), 0, 0)?
+}
+/// A path that isn't there needs no rule, because nothing is allowed by default.
+priv fn allow(set: i64, path: str, rights: u64, abi: i64) needs { Kernel } fails { std.os.Errno } {
+    // O_PATH | O_CLOEXEC, the same on both processors.
+    let opened: Result<i32, std.os.Errno> = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) { .Ok(name) => try Kernel.open(name, 0x280000), .Err(_) => .Err(std.os.Errno { code: std.os.EINVAL }) }
+    }
+    let fd = match opened {
+        .Ok(n) => n
+        .Err(e) => if e.code == std.os.ENOENT { return } else { fail e }
+    }
+    for mask in [std.u64.MAX, FILE_ONLY] {
+        let rule = std.bytes.Bytes.new()
+        rule.push_u64_le(rights & known(abi) & mask)
+        rule.push_u32_le(fd.to_u32())
+        match try Kernel.call(ADD_RULE, set.to_u64(), 1, at(rule), 0) {
+            .Ok(_) => return
+            // Rights for folders don't fit a file.
+            .Err(e) => if e.code != std.os.EINVAL || mask == FILE_ONLY { fail e }
+        }
+    }
+}
+
+/// `thews-confine [--read PATH]... [--write PATH]... [--connect PORT] -- PROGRAM ARGS...`, or `thews-confine --check`, which prints the
+/// Landlock version and fails when this kernel can't confine a program.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, Kernel } {
+        let args = std.os.args()
+        let m = match std.os.host_cpu() { .Aarch64 => Machine.Arm64, .X86_64 => Machine.X64 }
+        let l = Limits {}
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--check" => {
+                    lock(Limits {}, m) catch { std.os.Errno { code } => return refuse("this kernel can't confine a program (error $code)") }
+                    return 0
+                }
+                "--read" | "--write" => {
+                    if i + 1 >= args.len() { return refuse("${args[i]} needs a path") }
+                    if args[i] == "--read" { l.read.push(args[i + 1].clone()) } else { l.write.push(args[i + 1].clone()) }
+                    i += 2
+                }
+                "--connect" => {
+                    let port = if i + 1 < args.len() { std.num.parse_u64(args[i + 1]) ?? 0 } else { 0 }
+                    if port == 0 || port > 65535 { return refuse("--connect needs a port") }
+                    l.connect = .Some(port.to_u16())
+                    i += 2
+                }
+                "--" => {
+                    i += 1
+                    break
+                }
+                _ => return refuse("unknown option ${args[i]}")
+            }
+        }
+        if i >= args.len() { return refuse("no program to run") }
+        let argv: Vec<str> = [args[j].clone() for j in i..args.len()]
+        lock(l, m) catch { std.os.Errno { code } => return refuse("can't confine ${argv[0]} (error $code)") }
+        std.sys.exec_replace(argv[0], argv, std.sys.Env.snapshot()) catch { std.os.Errno { code } => return refuse("can't run ${argv[0]} (error $code)") }
+        0
+    }
+}
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("thews-confine: $why")
+    126
+}

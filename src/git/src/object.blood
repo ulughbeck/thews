@@ -1,0 +1,166 @@
+/// What Git stores: file contents, folders and commits, each named by the hash of what's in it.
+namespace git
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Commit, Tree, Blob, Tag }
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Commit => "commit"
+        .Tree => "tree"
+        .Blob => "blob"
+        .Tag => "tag"
+    }
+}
+/// The number that packs use.
+pub fn kind_code(k: Kind) -> u64 {
+    match k {
+        .Commit => 1
+        .Tree => 2
+        .Blob => 3
+        .Tag => 4
+    }
+}
+pub fn kind_from(code: u64) -> Option<Kind> {
+    for k in [Kind.Commit, Kind.Tree, Kind.Blob, Kind.Tag] { if kind_code(k) == code { return .Some(k) } }
+    .None
+}
+
+/// `id` always is the hash of the rest, because only `object` makes one.
+pub struct Object { priv kind: Kind, priv id: str, priv data: Vec<u8> }
+pub fn object(kind: Kind, move data: Vec<u8>) -> Object {
+    let h = std.crypto.Sha1.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("${kind_name(kind)} ${data.len()}")
+    head.push_byte(0)
+    h.update(head)
+    h.update(data)
+    Object { kind, id: std.enc.hex_str(h.finish()), data }
+}
+pub fn Object.kind(o: Object) -> Kind { o.kind }
+pub fn Object.id(o: Object) -> str { o.id.clone() }
+pub fn Object.size(o: Object) -> u64 { o.data.len() }
+pub fn Object.view(o: Object) -> [u8] { o.data.view_of() }
+
+pub const NO_ID: str = "0000000000000000000000000000000000000000"
+/// A full object name: 40 lowercase hex digits.
+pub fn id_ok(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0..40 {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+// ---- Folders ----
+
+/// `folder` is false for a file. Links and nested repositories have no entry, because reading one fails.
+pub struct Entry { name: str, folder: bool, id: str }
+
+/// Git sorts a folder as if its name ended with a slash.
+priv fn sort_name(e: Entry) -> str { if e.folder { "${e.name}/" } else { e.name.clone() } }
+priv fn folder(move list: Vec<Entry>) -> Object {
+    list.sort_by { a, b => std.text.cmp(sort_name(a), sort_name(b)) }
+    let out = std.bytes.Bytes.new()
+    for e in list {
+        out.push_str(if e.folder { "40000 " } else { "100644 " })
+        out.push_str(e.name)
+        out.push_byte(0)
+        out.push_bytes(std.enc.hex_decode_vec(e.id) ?? [])
+    }
+    object(.Tree, out.into_vec())
+}
+
+/// The entries of a folder. Fails for anything an app's source can't hold: links, nested repositories and odd names.
+pub fn entries(data: [u8]) -> Vec<Entry> fails { core.Fault } {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    let before = ""
+    while at < data.len() {
+        let space = std.bytes.find_byte(data, at, data.len(), ' ')
+        let end = std.bytes.find_byte(data, space, data.len(), 0)
+        if end + 21 > data.len() { fail damaged("a folder is cut off") }
+        let mode = std.text.from_utf8_lossy(data[at..space])
+        let name = std.text.from_utf8_slice(data[space + 1..end]) catch { std.Malformed { .. } => fail damaged("a file name isn't UTF-8") }
+        let shown = core.cut(name, 100)
+        if name == "" || name == "." || name == ".." || name.contains("/") { fail damaged("a folder has a bad name in it") }
+        let is_folder = mode == "40000"
+        if mode == "120000" { fail core.fault("invalid", "$shown is a link. An app's source can only have files") }
+        if mode == "160000" { fail core.fault("invalid", "$shown is another repository. An app's source can only have files") }
+        if !is_folder && mode != "100644" && mode != "100755" { fail damaged("$shown has an unknown mode") }
+        let e = Entry { name, folder: is_folder, id: std.enc.hex_str(data[end + 1..end + 21]) }
+        let key = sort_name(e)
+        if before != "" && std.text.cmp(before, key) != .Less { fail damaged("a folder isn't sorted") }
+        before = key
+        out.push(e)
+        at = end + 21
+    }
+    out
+}
+
+/// Stores files as folders and contents. Returns the name of the outermost folder.
+pub fn tree(files: Vec<core.SourceFile>, mut out: Vec<Object>) -> str {
+    let here: Vec<Entry> = []
+    let done: Vec<str> = []
+    for f in files {
+        let at = f.path.find("/") catch { std.NotFound { .. } => {
+            let o = object(.Blob, std.bytes.of_str(f.text))
+            here.push(Entry { name: f.path.clone(), folder: false, id: o.id() })
+            out.push(o)
+            continue
+        } }
+        let name = f.path[0..at].clone()
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        let start = "$name/"
+        let inner = [core.SourceFile { path: g.path[start.len()..].clone(), text: g.text.clone() } for g in files if g.path.starts_with(start)]
+        here.push(Entry { name, folder: true, id: tree(inner, mut out) })
+    }
+    let o = folder(move here)
+    let id = o.id()
+    out.push(o)
+    id
+}
+
+// ---- Commits ----
+
+pub struct Commit { tree: str, parents: Vec<str> = [], message: str = "" }
+
+/// `name` and `email` are of who made it. `at` is in seconds.
+pub fn commit(c: Commit, name: str, email: str, at: i64) -> Object {
+    let who = "${plain_name(name, "thews")} <${plain_name(email, "thews")}> $at +0000"
+    let out = std.bytes.Bytes.new()
+    out.push_str("tree ${c.tree}\n")
+    for p in c.parents { out.push_str("parent $p\n") }
+    out.push_str("author $who\ncommitter $who\n\n${c.message}\n")
+    object(.Commit, out.into_vec())
+}
+/// A name can't end its line or its field.
+priv fn plain_name(s: str, or: str) -> str {
+    let out = ""
+    for ch in s.chars() { if ch >= 32 && ch != 127 && ch != '<' && ch != '>' { std.text.push_scalar(mut out, ch) } }
+    out = out.trim()
+    if out.is_empty() { or.clone() } else { out }
+}
+pub fn read_commit(data: [u8]) -> Commit fails { core.Fault } {
+    let c = Commit { tree: "" }
+    let at: u64 = 0
+    let ended = false
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = std.text.from_utf8_lossy(data[start..end])
+        if line.is_empty() {
+            ended = true
+            break
+        }
+        if line.starts_with("tree ") && c.tree == "" { c.tree = line[5..].clone() }
+        if line.starts_with("parent ") { c.parents.push(line[7..].clone()) }
+    }
+    if !ended || !id_ok(c.tree) { fail damaged("a commit is incomplete") }
+    for p in c.parents { if !id_ok(p) { fail damaged("a commit has a bad parent") } }
+    c.message = std.text.from_utf8_lossy(data[at..]).trim()
+    c
+}
+
+priv fn damaged(why: str) -> core.Fault { core.fault("invalid", "the push is damaged: $why") }

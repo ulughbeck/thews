@@ -1,0 +1,240 @@
+namespace dash
+
+priv const DAY: i64 = 86_400_000_000_000
+
+// What agents may use and where they ask, for a new token, for a program that signs in, and later.
+
+/// Where a connection's calls get their yes, in the order of the choices.
+@derive(Copy, Eq)
+priv enum Mode { Automatic, Model, Browser, Native, Deny }
+/// Its name in `core`, its label, and what it means.
+priv const MODES: [(Mode, str, str, str); 5] = [
+    (.Automatic, "automatic", "Automatic", "Thews doesn't ask. Your agent's own permission prompts decide. Thews still asks for what you marked yourself")
+    (.Model, "model", "Through your agent", "Your agent shows you the request and passes your answer on")
+    (.Browser, "browser", "In your browser", "You review the call on the Approvals page")
+    (.Native, "native", "In your client", "Your client prompts you, if it supports MCP prompts. Otherwise you get a link")
+    (.Deny, "deny", "Refuse", "Calls that need a yes fail. For agents that run while you're away")
+]
+priv fn mode_label(x: core.Connection) -> str {
+    for m in MODES { if m.1 == x.approvals { return m.2.clone() } }
+    "In your browser"
+}
+/// Its name in `core`, its label, and what it means.
+priv const LAYOUTS: [(str, str, str); 3] = [
+    ("per-app", "One tool per app", "And the general ones: search, call and execute")
+    ("all-tools", "All tools", "Every app tool directly. Best for few apps")
+    ("general", "Only the general tools", "The agent finds app tools by searching")
+]
+/// Days until a token ends, by the choice's value.
+priv const EXPIRIES: [(str, i64, str); 5] = [("never", 0, "Never"), ("7", 7, "In 7 days"), ("30", 30, "In 30 days"), ("90", 90, "In 90 days"), ("365", 365, "In a year")]
+
+/// What a connection has less than all of, or nothing.
+priv fn limit_of(x: core.Connection, slug: str) -> core.Limit {
+    for l in x.limits { if l.app == slug { return l.clone() } }
+    core.Limit { app: slug.clone() }
+}
+priv fn reach_text(x: core.Connection, apps: Vec<core.App>) -> str {
+    if x.apps.is_empty() { return "All apps" }
+    std.text.join(["${app_name(apps, s)}${if limit_of(x, s) == (core.Limit { app: s.clone() }) { "" } else { " (part)" }}" for s in x.apps], ", ")
+}
+
+priv fn connections_page(c: Ctx) -> core.Res needs { core.Host } {
+    let all = core.Host.connections()
+    let apps = core.Host.apps()
+    let cards = html""
+    for x in all {
+        let used = if x.used.is_empty() { html"Never used" } else { html"Used ${when(c.now, x.used)}" }
+        let marks = html"${if x.manage { pill(.Warn, "Manages apps") } else { html"" }}${pill(.Plain, mode_label(x))}${if over(c, x) { pill(.Bad, "Expired") } else { html"" }}"
+        cards.add(html"<a class='card' href='${href(.Connection(x.id.clone()))}'><div class='cell'><span class='icon'>${icon(.Plug)}</span><div><strong>${x.name}</strong><span class='muted small'>$used</span></div></div><div class='row sp'><span class='muted'>${reach_text(x, apps)}</span><span class='row'>$marks</span></div></a>")
+    }
+    let list = if cards.is_empty() { html"" } else { html"<div class='cards'>$cards</div>" }
+    let guide = html"<section class='box p'><h2>Connect an agent</h2><p class='hint'>Paste this to your agent. You then choose in the browser what it can use.</p><pre class='code copy say gapup' tabindex='0'>${connect_prompt(core.Host.status())}</pre></section>"
+    show(c, Page { title: "Connections", nav: .Connections, body: frame(html"${heading("Connections", "Each agent has its own connection, which reaches only the apps you pick.", button("/connections/new", "Add connection", "o"))}<div class='stack'>$list$guide</div>") })
+}
+priv fn app_name(apps: Vec<core.App>, slug: str) -> str {
+    for a in apps { if a.slug == slug { return a.title.clone() } }
+    slug.clone()
+}
+/// Whether its time is over.
+priv fn over(c: Ctx, x: core.Connection) -> bool {
+    if x.expires.is_empty() { return false }
+    let t = std.time.parse_rfc3339(x.expires) catch { std.Malformed { .. } => return false }
+    t.ns <= c.now
+}
+priv fn connection_of(id: str) -> core.Connection needs { core.Host } fails { core.Fault } {
+    for x in core.Host.connections() { if x.id == id { return x.clone() } }
+    fail core.fault("not_found", "This connection was deleted or never existed.")
+}
+
+priv fn connection_page(c: Ctx, id: str, problem: html.Html, status: u16) -> core.Res needs { core.Host } fails { core.Fault } {
+    let x = connection_of(id)?
+    let here = href(.Connection(id.clone()))
+    let until = if x.expires.is_empty() { html"Never" } else { html"${when(c.now, x.expires)}${if over(c, x) { html" ${pill(.Bad, "Expired")}" } else { html"" }}" }
+    let facts = html"<dl class='kv'><dt>Created</dt><dd>${when(c.now, x.created)}</dd><dt>Last used</dt><dd>${if x.used.is_empty() { html"Never" } else { when(c.now, x.used) }}</dd><dt>Ends</dt><dd>$until</dd></dl>"
+    let edit = form(c, here, "f", html"${access_fields(c, x)}<div class='row'>${submit("Save", "")}</div>")
+    let gone = confirm(c, "$here/delete", "Whatever uses this connection loses access right away.", "Delete connection")
+    let setup = if x.client.is_empty() {
+        html"<p class='hint'>The token was shown once when you made this connection. If you lost it, make a new one. The old one then stops working.</p>${form(c, "$here/token", "", submit("Make a new token", "o s"))}"
+    } else { html"<p class='hint'>This program signed in by itself and has no token to copy. If it loses its sign-in, sign in from it again and choose this connection.</p>" }
+    let feeds = html""
+    for f in core.Host.feeds(id) {
+        let what = if f.app.is_empty() { "Every event of its apps" } else if f.event.is_empty() { "Every event of ${f.app}" } else { "${f.app}: ${f.event}" }
+        feeds.add(html"<li><div><strong>$what</strong><p class='small muted wrap'>To <code>${f.url}</code>, until ${when(c.now, f.until)}</p></div>${if f.failed.is_empty() { html"" } else { pill(.Warn, "Last delivery failed") }}</li>")
+    }
+    let news = if feeds.is_empty() { html"" } else { html"<section class='box p'><h2>Events it hears about</h2><p class='hint'>The program asked for these and showed that the address is its own.</p><ul class='box list tight gapup'>$feeds</ul></section>" }
+    show(c, Page { title: x.name.clone(), nav: .Connections, status, body: frame(html"<div class='narrow'>${back("/connections", "Connections")}${heading(x.name, "", html"")}$problem<div class='stack'><section class='box p'>$facts</section><section class='box p'><h2>Access</h2><p class='hint'>Changes count right away, also for what is running.</p><div class='gapup'>$edit</div></section><section class='box p'><h2>Setup</h2>$setup</section>$news<p><a class='u small' href='/activity?via=${enc(id)}'>See what this connection ran</a></p><section class='box p danger'><h2>Delete connection</h2>$gone</section></div></div>") })
+}
+
+priv fn connection_form(c: Ctx, problem: html.Html, status: u16) -> core.Res needs { core.Host } {
+    let edit = form(c, "/connections/new", "f", html"${access_fields(c, new_access(""))}<div class='row'>${submit("Add connection", "")}${button("/connections", "Cancel", "g")}</div>")
+    show(c, Page { title: "Add connection", nav: .Connections, status, body: frame(html"<div class='narrow'>${back("/connections", "Connections")}${heading("Add connection", "You get a token for it, for Git, scripts and agents that can't sign in by themselves.", html"")}$problem<section class='box p'>$edit</section></div>") })
+}
+/// What the form shows for a connection that doesn't exist yet.
+priv fn new_access(name: str) -> core.Connection { core.Connection { name: name.clone(), approvals: "automatic", manage: true } }
+
+/// What a connection may do. After a mistake, the form shows what was entered.
+priv fn access_fields(c: Ctx, now: core.Connection) -> html.Html needs { core.Host } {
+    let entered = c.posted && has(c.form, "name")
+    let x = if entered { access_draft(c) } else { now.clone() }
+    let all = if entered { val(c.form, "scope") != "some" } else { x.apps.is_empty() }
+    let accounts = core.Host.accounts()
+    let rows = html""
+    let faces = html""
+    let more = 0u64
+    let known: Vec<str> = [core.BUILT_IN.clone()]
+    // Whether it may use the built-in app is the choice below, about managing.
+    for a in core.Host.apps() {
+        if a.slug == core.BUILT_IN { continue }
+        known.push(a.slug.clone())
+        if known.len() <= 7 { faces.add(app_picture(a, false)) } else { more += 1 }
+        let links = core.Host.links(a.slug) ?? []
+        let linked = [y.clone() for y in accounts if links.any({ l => l.account == y.id })]
+        rows.add(app_access(a, x.apps.contains(a.slug), limit_of(x, a.slug), linked))
+    }
+    let list = if rows.is_empty() { html"<p class='hint none'>There are no apps yet.</p>" } else { html"<ul class='reach'>$rows</ul>" }
+    // An app that isn't there now stays chosen, with its limits.
+    for s in x.apps { if !known.contains(s) { list.add(html"${hidden("app", s)}${kept_limit(limit_of(x, s))}") } }
+    let name = input(Input { name: "name", label: "Name", value: x.name.clone(), hint: "Such as Claude Code on my laptop.", extra: html" maxlength='100'" })
+    let rest = if more == 0 { html"" } else { html"<span class='icon'>+$more</span>" }
+    let every = html"<div class='every'><span class='faces' aria-hidden='true'>$faces$rest</span><span>Every app with all its accounts and tools, also what you add later.</span></div>"
+    let scope = html"<div class='box choose apps'><div class='pickbar'><h3>Apps</h3>${all_or_some("Apps", "scope", all)}</div>$every<div class='picked'>$list</div></div>"
+    let manage = html"<fieldset class='group'><legend>Managing</legend>${pick("checkbox", "manage", "yes", "Build and manage these apps", "Change their code, make new ones, link accounts, and set up schedules and webhooks. Not for an app that it has only a part of", x.manage)}</fieldset>"
+    let asks = html""
+    for (_, value, label, about) in MODES { asks.add(pick("radio", "approvals", value, label, about, value == x.approvals)) }
+    let shapes = html""
+    for (value, label, about) in LAYOUTS { shapes.add(pick("radio", "tools", value, label, about, value == x.tools)) }
+    let ends: Vec<Choice> = if now.expires.is_empty() { [] } else { [Choice { value: "keep", label: "As it is now" }] }
+    for (v, _, l) in EXPIRIES { ends.push(Choice { value: v.clone(), label: l.clone() }) }
+    let end = if entered { val(c.form, "expires") } else if now.expires.is_empty() { "never" } else { "keep" }
+    html"$name$scope$manage<fieldset class='group'><legend>When a call needs your approval</legend>$asks</fieldset><details><summary>Tool list and expiry</summary><div class='f gapup'><fieldset class='group'><legend>Tools that the agent sees</legend>$shapes</fieldset>${select("expires", "Ends", "", ends, end)}</div></details>"
+}
+priv fn val_or(form: Vec<core.Field>, name: str, or: str) -> str { if has(form, name) { val(form, name) } else { or.clone() } }
+/// One app with its switch. It opens to choose from its accounts and tools. With one account there's nothing to choose.
+/// The words under its name follow the choices by style alone, since pages have no scripts.
+priv fn app_access(a: core.App, on: bool, limit: core.Limit, accounts: Vec<core.Account>) -> html.Html {
+    let names = [Tile { id: y.id.clone(), name: label_or(y), about: if y.site.is_empty() { y.provider.clone() } else { y.site.clone() }, face: logo(y.logo(), y.provider, y.provider, false) } for y in accounts]
+    let tools: Vec<Tile> = if a.manifest is .Some(m) { [Tile { id: t.name.clone(), name: t.name.clone(), about: t.description.clone(), face: html"" } for t in m.tools] } else { [] }
+    let more = html""
+    let says = html""
+    // After a mistake, the part to correct is in sight.
+    let open = false
+    for (what, title, list, chosen) in [("account", "Accounts", names.clone(), limit.accounts.clone()), ("tool", "Tools", tools.clone(), limit.tools.clone())] {
+        if list.len() < 2 && chosen.is_none() { continue }
+        more.add(some_of(what, a.slug, title, list, chosen))
+        says.add(html"<i class='$what'><span>All ${what}s</span><span>Some ${what}s</span></i>")
+        if chosen is .Some(ids) && ids.is_empty() { open = true }
+    }
+    let head = html"${app_picture(a, false)}<span class='named'><strong>${a.title}</strong><small><span class='off'>No access</span><span class='on'>${if says.is_empty() { html"Allowed" } else { says }}</span></small></span>"
+    let body = if more.is_empty() { html"<div class='head'>$head</div>" } else { html"<details${if open { " open" } else { "" }}><summary class='head'>$head</summary><div class='parts'>$more</div></details>" }
+    html"<li>$body<label class='sw'><input type='checkbox' role='switch' name='app' value='${html.raw(a.slug)}' aria-label='${html.raw(a.title)}'${if on { " checked" } else { "" }}></label></li>"
+}
+/// One account or tool to pick: its value in the form, and what the person sees.
+priv struct Tile { id: str, name: str, about: str = "", face: html.Html }
+priv fn tile(field: str, x: Tile, on: bool) -> html.Html {
+    let about = if x.about.is_empty() { html"" } else { html"<small title='${html.raw(x.about)}'>${x.about}</small>" }
+    html"<li><label class='tile'>${x.face}<span class='named'><strong>${x.name}</strong>$about</span><input type='checkbox' role='switch' name='${html.raw(field)}' value='${html.raw(x.id)}'${if on { " checked" } else { "" }} aria-label='${html.raw(x.name)}'></label></li>"
+}
+/// All of an app's accounts or tools, or only the picked ones.
+priv fn some_of(what: str, slug: str, title: str, list: Vec<Tile>, chosen: Option<Vec<str>>) -> html.Html {
+    let ids = chosen ?? []
+    let picks = html""
+    for x in list { picks.add(tile("$what:$slug", x, ids.contains(x.id))) }
+    // What the app doesn't have now stays chosen.
+    let gone = html""
+    for id in ids { if !list.any({ x => x.id == id }) { gone.add(hidden("$what:$slug", id)) } }
+    html"$gone<div class='choose of-$what'><div class='pickbar'><h4>$title</h4>${all_or_some(title, "${what}s:$slug", chosen.is_none())}</div><ul class='picked tiles'>$picks</ul></div>"
+}
+/// The choice between everything, also what comes later, and picking.
+priv fn all_or_some(title: str, name: str, all: bool) -> html.Html {
+    let out = html""
+    for (value, label, on) in [("all", "All", all), ("some", "Choose", !all)] {
+        out.add(html"<label><input type='radio' name='${html.raw(name)}' value='$value'${if on { " checked" } else { "" }}>$label</label>")
+    }
+    html"<div class='seg' role='radiogroup' aria-label='$title'>$out</div>"
+}
+priv fn kept_limit(l: core.Limit) -> html.Html {
+    let out = html""
+    for (what, list) in [("account", l.accounts.clone()), ("tool", l.tools.clone())] {
+        if list is .Some(ids) {
+            out.add(hidden("${what}s:${l.app}", "some"))
+            for id in ids { out.add(hidden("$what:${l.app}", id)) }
+        }
+    }
+    out
+}
+
+/// The form's fields as they were entered.
+priv fn access_draft(c: Ctx) -> core.Connection {
+    let x = core.Connection { name: val(c.form, "name").trim(), manage: val(c.form, "manage") == "yes", approvals: val(c.form, "approvals"), tools: val_or(c.form, "tools", "per-app") }
+    if val(c.form, "scope") == "some" {
+        for slug in vals(c.form, "app") {
+            if x.apps.contains(slug) { continue }
+            x.apps.push(slug.clone())
+            let l = core.Limit { app: slug.clone() }
+            if val(c.form, "accounts:$slug") == "some" { l.accounts = .Some(vals(c.form, "account:$slug")) }
+            if val(c.form, "tools:$slug") == "some" { l.tools = .Some(vals(c.form, "tool:$slug")) }
+            if l.accounts.is_some() || l.tools.is_some() { x.limits.push(l) }
+        }
+    }
+    x
+}
+/// An empty app list means every app, so choosing none is refused.
+priv fn access_of(c: Ctx, now: core.Connection) -> core.Connection fails { core.Fault } {
+    let x = access_draft(c)
+    x.id = now.id.clone()
+    if x.name.is_empty() { fail core.fault("invalid", "Enter a name for the connection.") }
+    let scope = val(c.form, "scope")
+    if scope != "all" && scope != "some" { fail core.fault("invalid", "Choose which apps this connection can use.") }
+    if scope == "some" && x.apps.is_empty() { fail core.fault("invalid", "Choose at least one app, or give it all of them.") }
+    for l in x.limits {
+        for (list, what) in [(l.accounts.clone(), "account"), (l.tools.clone(), "tool")] {
+            if list is .Some(ids) && ids.is_empty() { fail core.fault("invalid", "Choose at least one $what of ${l.app}, or all of them. To keep the agent out of it, untick the app.") }
+        }
+    }
+    let known = false
+    for m in MODES { if m.1 == x.approvals { known = true } }
+    if !known { fail core.fault("invalid", "Choose what happens when a call needs your approval.") }
+    let end = val_or(c.form, "expires", "never")
+    if end == "keep" { x.expires = now.expires.clone() }
+    for (value, days, _) in EXPIRIES { if value == end && days > 0 { x.expires = std.time.format_rfc3339(std.time.Timestamp { ns: c.now + days * DAY }) } }
+    x
+}
+
+priv fn connection_add(c: Ctx) -> core.Res needs { core.Host } {
+    try { token_page(c, core.Host.add_connection(access_of(c, new_access(""))?)?, "Connection added") } catch { core.Fault { code, message } => connection_form(c, fault_notice(core.fault(code, message)), problem(code).status) }
+}
+priv fn connection_save(c: Ctx, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let now = connection_of(id)?
+    try {
+        let _ = core.Host.update_connection(access_of(c, now)?)?
+        go("${href(.Connection(id.clone()))}?done=saved")
+    } catch { core.Fault { code, message } => connection_page(c, id, fault_notice(core.fault(code, message)), problem(code).status)? }
+}
+priv fn token_page(c: Ctx, n: core.NewConnection, title: str) -> core.Res needs { core.Host } {
+    let setup = "${core.Host.status().address}/mcp\nAuthorization: Bearer ${n.token}"
+    show(c, Page { title: title.clone(), nav: .Connections, body: frame(html"<div class='narrow'>${heading(title, "Copy the token now. It isn't shown again.", html"")}<div class='stack'><section class='box p'><h2>Token for ${n.connection.name}</h2><pre class='code copy' tabindex='0'>${n.token}</pre><p class='hint gapup'>Anyone with this token can use the apps you chose. Click it to select all of it.</p></section><section class='box p'><h2>For an agent</h2><p class='hint'>Put this address and header in its settings for MCP servers (Streamable HTTP). Don't paste the token into a chat.</p><pre class='code copy gapup' tabindex='0'>$setup</pre></section><div class='row'>${button("/connections", "Done", "")}</div></div></div>") })
+}
+/// What the owner pastes to any agent. The docs say how to connect, and can be read before that.
+priv fn connect_prompt(s: core.Status) -> str {
+    "Help me connect to Thews over MCP at ${s.address}/mcp\nRead the docs to understand the product at ${s.address}/docs then help me get my first app set up."
+}

@@ -1,0 +1,135 @@
+namespace host
+
+priv struct Found { app: AppRow, manifest: core.Manifest, tool: core.ToolDef }
+
+/// Which apps a call may go to: the ones the original caller sees and, from inside an app, only those that the app's own
+/// version lists in `calls`. An app may always use its own tools.
+priv struct Reach { who: core.Caller, from: str = "", calls: Vec<str> = [] }
+priv fn reach_of(c: Core, ctx: Ctx) -> Reach needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } { Reach { who: as_now(c, ctx.run.caller)?, from: ctx.run.slug.clone(), calls: ctx.manifest.calls.clone() } }
+/// No app reaches the built-in one, not even by naming it: only people and their agents look after apps.
+priv fn listed_in(r: Reach, slug: str) -> bool { if slug == core.BUILT_IN { return r.from.is_empty() || r.from == slug }
+    r.from.is_empty() || r.from == slug || r.calls.contains(slug) }
+
+/// Which single tools the caller may use. An app's own tools are part of what it does, once one of them may be called.
+priv fn may_use(r: Reach, slug: str, t: core.ToolDef) -> bool { r.from == slug || r.who.permits(slug, t) }
+
+/// A tool the caller can't see looks the same as one that doesn't exist.
+priv fn find_tool(c: Core, reach: Reach, path: str) -> Found needs { std.sys.Fs } fails { core.Fault } {
+    let missing = core.fault("not_found", "there is no tool called ${core.cut(path, 100)}. Search for one")
+    let p: str = if path.starts_with("tools.") { path[6..path.len()].clone() } else { path.clone() }
+    let dot = p.find(".") ?? fail missing
+    let slug = p[0..dot].clone()
+    let name = p[dot + 1..p.len()].clone()
+    // Said before looking, so the answer doesn't tell whether that app exists.
+    if slug == core.BUILT_IN && !listed_in(reach, slug) { fail core.fault("denied", "no app can use Thews' own tools, whatever its `calls` says. Only people and their agents look after apps") }
+    if !listed_in(reach, slug) { fail core.fault("denied", "the app ${reach.from} can't use '${core.cut(slug, 60)}', because its manifest doesn't list it in `calls`") }
+    if !reach.who.sees(slug) { fail missing }
+    let app = app_row(c, slug) catch { core.Fault { code, message } => fail if code == "not_found" { missing } else { core.Fault { code, message } } }
+    let m = active_manifest(c, app) catch { core.Fault { code, message } => fail if code == "conflict" { missing } else { core.Fault { code, message } } }
+    for t in m.tools { if t.name == name && may_use(reach, slug, t) { return Found { app: app.clone(), manifest: m.clone(), tool: t.clone() } } }
+    // The server behind it may have it by now.
+    look_soon(c, app.uid)
+    fail missing
+}
+priv fn describe(c: Core, reach: Reach, path: str) -> core.ToolInfo needs { std.sys.Fs } fails { core.Fault } {
+    let f = find_tool(c, reach, path)?
+    core.ToolInfo { path: "${f.app.slug}.${f.tool.name}", app: f.app.slug.clone(), tool: f.tool.clone() }
+}
+priv fn visible_apps(c: Core, reach: Reach) -> Vec<Found> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<Found> = []
+    for a in app_rows(c)? {
+        if a.active.is_empty() || !reach.who.sees(a.slug) || !listed_in(reach, a.slug) { continue }
+        out.push(Found { manifest: active_manifest(c, a)?, app: a.clone(), tool: core.ToolDef { name: "" } })
+    }
+    out
+}
+/// Validates a call, applies the policy and prepares its run.
+/// `direct` is a call the owner makes themselves.
+priv fn draft_call(c: Core, reach: Reach, path: str, input: str, via: str, direct: bool, leash: Leash) -> Draft needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let who = reach.who.clone()
+    let f = find_tool(c, reach, path)?
+    let why = forbidden(leash, .Callee, .Some(effect_of(f.tool)))
+    if !why.is_empty() { fail core.fault("denied", why) }
+    if input.len() > MAX_INPUT { fail core.fault("limit", "the input is over 256 KB") }
+    let v = parse_json(if input.trim().is_empty() { "{}" } else { input }, "the input")?
+    check_schema(parse_json(f.tool.input, "the tool's schema")?, v, "input")?
+    let rule = rule_from(f.tool.approval)
+    let yes = yes_for(Weighed { policy: f.app.policy, marked: asks_of(c, f.app.uid)?.contains(f.tool.name), effect: effect_of(f.tool), rule, direct })
+    let shown = v.encode()
+    let title = if f.tool.title.is_empty() { f.tool.name.clone() } else { f.tool.title.clone() }
+    let x = Draft {
+        kind: .Tool, app: f.app.uid.clone(), slug: f.app.slug.clone(), version: f.app.active.clone(), module: module_of(c, f.app.active)?
+        name: f.tool.name.clone(), detail: shown.clone(), input: shown, via: via.clone(), caller: who
+        title: "${f.app.title}: $title${if f.tool.unchecked { " (may change things)" } else { "" }}", leash: leash_for(leash, f.tool)
+        undecided: rule == .Input
+    }
+    if f.app.uid == OWN_UID {
+        // These have words of their own for what they do.
+        let (question, least) = chore_question(c, reach.who, f.tool.name, v)?
+        if !question.is_empty() { x.title = question.clone() }
+        if least == .Someone && !direct { yes = .Someone }
+    }
+    settle_asking(mut x, yes, path)?
+    x
+}
+priv fn module_of(c: Core, version: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT module FROM versions WHERE id=?", [txt(version)])? else { fail core.fault("not_found", "that version is gone") }
+    r.s(0)
+}
+priv fn start_run(c: Core, id: str, x: Draft) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let at = now_ms()
+    atomically(c) { d => try { insert_run(mut d, id, x, at)? } }?
+    if !x.ask && !x.running { nudge(c) }
+}
+
+priv fn call(c: Core, who: core.Caller, path: str, input: str, wait_ms: u64) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let id = core.uid("run")
+    start_run(c, id, draft_call(c, Reach { who: who.clone() }, path, input, who.id, who.kind == "owner", .Free)?)?
+    wait_run(c, id, wait_ms, .None)?
+}
+priv fn execute(c: Core, who: core.Caller, source: str, wait_ms: u64) -> core.Run needs { core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if source.len() > MAX_INPUT { fail core.fault("limit", "the program is over 256 KB") }
+    let built = core.Runner.build("program", [core.SourceFile { path: "program.blood", text: source.clone() }])
+    if !built.ok { fail core.fault("invalid", "the program doesn't compile:\n${core.cut(built.log, 20_000)}") }
+    let id = core.uid("run")
+    // The guest gets an empty input. The source is kept for the run's page.
+    start_run(c, id, Draft { kind: .Execute, module: built.module.clone(), name: "program", input: "{\"source\":${core.quote(source)}}", via: who.id.clone(), caller: who.clone() })?
+    wait_run(c, id, wait_ms, .None)?
+}
+
+priv fn child_draft(c: Core, ctx: Ctx, args: std.json.Value) -> Draft needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let input = getj(args, "input")
+    if input == "null" || input == "\"\"" { input = "{}" }
+    let x = draft_call(c, reach_of(c, ctx)?, gets(args, "path"), input, ctx.run.id, false, ctx.run.leash)?
+    x.parent = ctx.run.id.clone()
+    x.depth = ctx.run.depth + 1
+    x.hops = ctx.run.hops
+    x
+}
+/// What a nested run that has ended means to its caller.
+priv fn reply_of(r: RunRow) -> str {
+    if r.status == .Done { ok_reply(r.result) } else { error_reply(if r.code.is_empty() { "failed" } else { r.code }, r.error) }
+}
+/// Starts a nested call and runs it on this worker, so nesting never needs a second one.
+priv fn start_child(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if ctx.run.depth >= MAX_DEPTH { fail core.fault("limit", "tool calls are nested too deeply") }
+    let id = core.uid("run")
+    let x = child_draft(c, ctx, args)?
+    x.running = !x.ask
+    let t = moment(s)
+    atomically(c) { d => try {
+        still_running(mut d, ctx.run.id)?
+        insert_run(mut d, id, x, t.at)?
+        put_step(mut d, ctx.run.id, s, Note { status: .Child, child: id.clone() }, t)?
+    } }?
+    if !x.ask { drive(c, id) }
+    follow_child(c, ctx.run.id, s, id)?
+}
+priv fn follow_child(c: Core, parent: str, s: Step, id: str) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if claim_one(c, id)? { drive(c, id) }
+    let r = run_row(c, id)?
+    if !is_final(r.status) { return .Child(id.clone()) }
+    let reply = reply_of(r)
+    journal_end(c, parent, s, Note { status: if r.status == .Done { .Done } else { .Failed }, reply: reply.clone(), unsure: r.status == .Unknown })?
+    .Reply(reply)
+}

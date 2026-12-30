@@ -1,0 +1,96 @@
+namespace runner
+
+/// A page's module may only import `ui_put`. Browsers would refuse to start it with anything else, because the loader offers no more.
+fn vet_page(wasm: Vec<u8>) -> str {
+    try {
+        for x in imported(wasm)? { if x.0 != "env" || x.1 != "ui_put" { fail Bad { what: "The page imports '${core.cut(x.0, 60)}' '${core.cut(x.1, 60)}', which pages can't use" } } }
+        ""
+    } catch { Bad { what } => what }
+}
+/// The only host functions a module may import.
+priv fn allowed(name: str) -> bool { name == "fd_read" || name == "fd_write" || name == "proc_exit" }
+
+priv struct Bad { what: str }
+
+/// Checks what a module asks its host for, and renames `proc_exit` so that Wasmtime can't resolve it.
+/// Blood ends a failed check with `proc_exit`, which says nothing. A call to a missing function traps instead, and the
+/// trap's backtrace names the function that failed.
+fn vet(mut wasm: Vec<u8>) -> str {
+    try {
+        scan(mut wasm)?
+        ""
+    } catch { Bad { what } => what }
+}
+/// The functions that a module imports, as (module, name). Importing anything else is damage.
+priv fn imported(wasm: Vec<u8>) -> Vec<(str, str)> fails { Bad } {
+    let out: Vec<(str, str)> = []
+    if wasm.len() < 8 || std.enc.hex_str(wasm.view_of()[0..8]) != "0061736d01000000" { fail Bad { what: "The compiler didn't write a WebAssembly module" } }
+    let at: u64 = 8
+    while at < wasm.len() {
+        let id = wasm[at]
+        at += 1
+        let size = leb(wasm, mut at)?
+        if size > wasm.len() - at { fail cut_off() }
+        if id != 2 {
+            at += size
+            continue
+        }
+        for _ in 0..leb(wasm, mut at)? {
+            out.push((name(wasm, mut at)?, name(wasm, mut at)?))
+            if at >= wasm.len() || wasm[at] != 0 { fail Bad { what: "The module imports something that isn't a function" } }
+            at += 1
+            let _ = leb(wasm, mut at)?
+        }
+        break
+    }
+    out
+}
+priv fn scan(mut wasm: Vec<u8>) fails { Bad } {
+    if wasm.len() < 8 || std.enc.hex_str(wasm.view_of()[0..8]) != "0061736d01000000" { fail Bad { what: "The compiler didn't write a WebAssembly module" } }
+    let at: u64 = 8
+    while at < wasm.len() {
+        let id = wasm[at]
+        at += 1
+        let size = leb(wasm, mut at)?
+        if size > wasm.len() - at { fail cut_off() }
+        if id == 2 {
+            let n = leb(wasm, mut at)?
+            for _ in 0..n { import(mut wasm, mut at)? }
+            return
+        }
+        at += size
+    }
+}
+priv fn import(mut wasm: Vec<u8>, mut at: u64) fails { Bad } {
+    let from = name(wasm, mut at)?
+    let start = at
+    let what = name(wasm, mut at)?
+    if from != "wasi_snapshot_preview1" || !allowed(what) || at >= wasm.len() || wasm[at] != 0 {
+        fail Bad { what: "The module imports '${core.cut(from, 60)}' '${core.cut(what, 60)}', which apps can't use" }
+    }
+    if what == "proc_exit" {
+        let new = std.bytes.of_str("app_abort")
+        for i in 0..9 { wasm[start + 1 + i] = new[i] }
+    }
+    at += 1
+    let _ = leb(wasm, mut at)?
+}
+priv fn cut_off() -> Bad { Bad { what: "The WebAssembly module is damaged" } }
+priv fn name(wasm: Vec<u8>, mut at: u64) -> str fails { Bad } {
+    let n = leb(wasm, mut at)?
+    if n > 200 || n > wasm.len() - at { fail cut_off() }
+    let s = std.text.from_utf8_slice(wasm.view_of()[at..at + n]) ?? fail cut_off()
+    at += n
+    s
+}
+priv fn leb(wasm: Vec<u8>, mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0u64..5 {
+        if at >= wasm.len() { fail cut_off() }
+        let b = wasm[at].to_u64()
+        at += 1
+        v += (b & 127) << (i * 7)
+        if b < 128 { return v }
+    }
+    fail cut_off()
+}

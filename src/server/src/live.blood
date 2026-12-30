@@ -1,0 +1,183 @@
+/// The live view of a sign-in page: one WebSocket that carries video, sound and pictures to the person and their input back. A new
+/// picture waits until the last ones have arrived, so a slow connection shows fewer pictures instead of older ones. The engine does the
+/// same for video.
+namespace server
+
+/// Pictures on their way at once. A second one keeps the view smooth while the answer to the first travels back.
+priv const ON_THE_WAY: u64 = 2
+/// Chosen files arrive in parts of 1 MB.
+priv const MAX_MESSAGE: u64 = 1_200_000
+priv const QUIET_MS: u64 = 60_000
+
+/// What the task that reads tells the one that writes, because only one of them may write.
+priv struct Said { acks: u64 = 0, sized: bool = false, problem: str = "", pong: Option<Vec<u8>> = .None, heard: u64 = 0, over: bool = false }
+
+priv fn is_live(req: core.Req) -> bool { core.lower(core.header(req.headers, "upgrade") ?? "") == "websocket" && req.method == "GET" }
+
+/// The answer that starts a WebSocket, or the refusal. Browsers let any site open one and send cookies along, so it must come from a
+/// page of this server.
+priv fn accept_live(req: core.Req, site: Site) -> Result<str, core.Res> {
+    if !host_ok(req, site) { return .Err(plain(421, "This server doesn't answer to that Host.")) }
+    let from = core.lower(core.header(req.headers, "origin") ?? "")
+    if !site.origins.contains(from) { return .Err(plain(403, "This request came from another site.")) }
+    let proof = http.websocket_accept_key(core.header(req.headers, "sec-websocket-key") ?? "")
+    if core.header(req.headers, "sec-websocket-version") != .Some("13") || proof == "" { return .Err(plain(400, "This isn't a proper WebSocket request.")) }
+    .Ok("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $proof\r\n\r\n")
+}
+
+/// Takes over a connection that asks for the live view.
+priv fn go_live(fd: std.os.Fd, mut poll: std.sys.Poller, move rx: std.bytes.Bytes, req: core.Req, site: Site, lim: Limits, stop: std.sync.Atomic<bool>, streams: std.sync.Atomic<u64>) needs {
+    core.Host, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let hello = match accept_live(req, site) {
+        .Ok(x) => x
+        .Err(res) => {
+            let _ = write_all(fd, mut poll, render(res, false, false), lim)
+            return
+        }
+    }
+    let .Some(account) = dash.live_account(req) else {
+        let _ = write_all(fd, mut poll, render(plain(404, "There is no live view here for you."), false, false), lim)
+        return
+    }
+    let room = streams.fetch_add(1, .SeqCst) < lim.max_streams
+    if room {
+        if write_all(fd, mut poll, std.bytes.Bytes.from_vec(std.bytes.of_str(hello)), lim) { live(fd, move rx, req, account, lim, stop) }
+    } else { let _ = write_all(fd, mut poll, render(plain(503, "Too many live connections."), false, false), lim) }
+    let _ = streams.fetch_sub(1, .SeqCst)
+}
+
+/// Runs until the person leaves, signs out or finishes. `rx` has what came right behind the request.
+priv fn live(fd: std.os.Fd, move rx: std.bytes.Bytes, req: core.Req, account: str, lim: Limits, stop: std.sync.Atomic<bool>) needs {
+    core.Host, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let said = std.sync.Shared.new_mutex(Said { heard: now_ms() })
+    let early = std.sync.Shared.new_mutex(rx)
+    // Opening the window is all it takes to start, and closing it to finish. It starts before anything that the person does is read.
+    let start = try core.Host.signin_start(account)
+    scope {
+        let hands = fork { take_input(fd, early, account, said, stop) }
+        let why = match start { .Ok(_) => show_pictures(fd, req, account, said, lim, stop), .Err(f) => f.message.clone() }
+        core.Host.signin_leave(account)
+        std.sync.Shared.with_mutex(said) { mut s => s.over = true }
+        // 4000 tells the page not to connect again.
+        if why != "" {
+            let end: Vec<u8> = [15, 160]
+            end.push_bytes(std.bytes.of_str(core.cut(why, 110)))
+            let _ = send_frame(fd, 8, end, lim)
+        }
+        std.tasks.Task.join_ok(move hands)
+    }
+    std.sync.Shared.release_mutex(move early)
+    std.sync.Shared.release_mutex(move said)
+}
+
+/// Returns why the view is over, or nothing when the connection is just gone.
+priv fn show_pictures(fd: std.os.Fd, req: core.Req, account: str, said: std.sync.Shared<std.sync.Mutex<Said>>, lim: Limits, stop: std.sync.Atomic<bool>) -> str needs {
+    core.Host, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let (sent, mark, checked, pinged) = (0u64, 0u64, now_ms(), now_ms())
+    let began = now_ms()
+    loop {
+        if stop.load(.SeqCst) { return "" }
+        let now = now_ms()
+        if now - checked > 5000 {
+            if dash.live_account(req).is_none() { return "You're signed out." }
+            checked = now
+        }
+        let (acks, sized, problem, pong, heard, over) = std.sync.Shared.with_mutex(said) { mut s =>
+            (s.acks, s.sized, std.mem.take(mut s.problem), std.mem.replace(mut s.pong, .None), s.heard, s.over)
+        }
+        if over || now - heard > QUIET_MS { return "" }
+        if pong is .Some(data) && !send_frame(fd, 10, data, lim) { return "" }
+        if problem != "" && !send_frame(fd, 1, std.bytes.of_str("{\"problem\":${core.quote(problem)}}"), lim) { return "" }
+        if now - pinged > QUIET_MS / 3 {
+            pinged = now
+            if !send_frame(fd, 9, [], lim) { return "" }
+        }
+        // The page opens in the size of the person's window, which is the first thing they send.
+        if sent >= acks + ON_THE_WAY || (!sized && now - began < 3000) {
+            std.sys.Clock.sleep(std.time.millis(3))
+            continue
+        }
+        let sight = core.Host.signin_look(account, mark, 500) catch { core.Fault { message, .. } => return message }
+        mark = sight.mark
+        if sight.ended != "" { return sight.ended }
+        if sight.about != "" && !send_frame(fd, 1, std.bytes.of_str(sight.about), lim) { return "" }
+        for part in sight.film { if !send_frame(fd, 2, part, lim) { return "" } }
+        if !sight.picture.is_empty() {
+            if !send_frame(fd, 2, sight.picture, lim) { return "" }
+            sent += 1
+        }
+    }
+}
+priv fn send_frame(fd: std.os.Fd, kind: u8, data: Vec<u8>, lim: Limits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    let ready = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))? } is .Ok(_)
+    let ok = ready && write_all(fd, mut poll, http.ws_encode_frame(true, kind, data, .None), lim)
+    std.sys.Poll.close(mut poll) ?? ()
+    ok
+}
+
+/// Reads messages and does what they say, in the order in which they came.
+priv fn take_input(fd: std.os.Fd, early: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>, account: str, said: std.sync.Shared<std.sync.Mutex<Said>>, stop: std.sync.Atomic<bool>) needs {
+    core.Host, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let rx = std.sync.Shared.with_mutex(early) { mut b => std.mem.take(mut b) }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    let ready = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } is .Ok(_)
+    // The message so far, when it comes in pieces, and the name of the file that the next bytes belong to.
+    let whole: Vec<u8> = []
+    let (kind, file) = (0u8, Option<Upload>.None)
+    while ready && !stop.load(.SeqCst) && !std.sync.Shared.with_mutex(said, { s => s.over }) {
+        match http.ws_decode_frame(rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => match read_more(fd, mut poll, mut rx, now_ms() + 250) {
+                .Closed => break
+                .Late => {}
+                .Bytes => std.sync.Shared.with_mutex(said) { mut s => s.heard = now_ms() }
+            }
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                // A client masks what it sends, and pieces of a message follow one another.
+                if !frame.masked || frame.opcode == 8 || (frame.opcode == 0) != (kind != 0) && frame.opcode < 8 { break }
+                if frame.opcode == 9 { std.sync.Shared.with_mutex(said) { mut s => s.pong = .Some(frame.payload.clone()) } }
+                if frame.opcode >= 8 { continue }
+                if frame.opcode != 0 { kind = frame.opcode }
+                whole.push_bytes(frame.payload)
+                if whole.len() > MAX_MESSAGE { break }
+                if !frame.fin { continue }
+                let done = if kind == 1 { take_words(account, whole, said, mut file) } else { take_file(account, std.mem.take(mut whole), std.mem.replace(mut file, .None)) }
+                if done != "" { std.sync.Shared.with_mutex(said) { mut s => s.problem = done.clone() } }
+                std.crypto.Wipe.wipe_in_place(mut whole)
+                whole = []
+                kind = 0
+            }
+            .TooLarge { .. } | .Malformed => break
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sync.Shared.with_mutex(said) { mut s => s.over = true }
+}
+priv struct Upload { name: str, last: bool }
+/// One message is `[what, {...}]`. Returns what the person should know when it didn't work.
+priv fn take_words(account: str, data: Vec<u8>, said: std.sync.Shared<std.sync.Mutex<Said>>, mut file: Option<Upload>) -> str needs { core.Host } {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(data)) catch { std.json.Bad { .. } => return "" }
+    let what = if v.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+    if what == "ack" {
+        std.sync.Shared.with_mutex(said) { mut s => s.acks += 1 }
+        return ""
+    }
+    let args = if v.at_view(1) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    if what == "file" {
+        let name = if args.get_view("name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        file = .Some(Upload { name, last: args.get_view("last") is .Some(x) && x.as_bool() == .Some(true) })
+        return ""
+    }
+    let failed = if (try core.Host.signin_hand(account, what, args.encode())) is .Err(f) { f.message.clone() } else { "" }
+    if what == "size" { std.sync.Shared.with_mutex(said) { mut s => s.sized = true } }
+    failed
+}
+priv fn take_file(account: str, data: Vec<u8>, file: Option<Upload>) -> str needs { core.Host } {
+    let .Some(f) = file else { return "" }
+    if (try core.Host.signin_file(account, f.name, data, f.last)) is .Err(x) { x.message.clone() } else { "" }
+}

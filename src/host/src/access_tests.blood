@@ -1,0 +1,247 @@
+/// What a connection may do, who says yes to its calls, and when.
+namespace host
+
+/// `pay` judges its input: up to 10 it runs, up to 100 it asks, and more it refuses. `send` always asks.
+const SHOP: str = "{\"title\":\"Shop\",\"tools\":[{\"name\":\"look\"},{\"name\":\"add\",\"effect\":\"write\"},{\"name\":\"pay\",\"effect\":\"write\",\"approval\":\"input\"},{\"name\":\"send\",\"effect\":\"write\",\"approval\":\"always\"},{\"name\":\"wipe\",\"effect\":\"destructive\"}],\"accounts\":[{\"name\":\"api\",\"provider\":\"p\",\"hosts\":[\"https://api.test\"],\"methods\":[{\"name\":\"key\",\"kind\":\"bearer\"}],\"optional\":true}]}"
+/// Installed by the owner with the policy that new apps get.
+priv fn open_shop(c: Core, module: str) needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    install(c, "shop", module, SHOP)?
+    let _ = update_app(c, "shop", "", "app")?
+}
+priv fn agent_in(mode: str) -> core.Caller { core.Caller { approvals: mode.clone(), ..agent() } }
+priv fn state_for(c: Core, who: core.Caller, path: str, input: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } { code_of(try ask_for(c, who, path, input)).replace("ok ", "") }
+
+test "who has to say yes" {
+    let quiet = Weighed { policy: .App, effect: .Write }
+    // The app decides, and without a rule a call runs.
+    for e in [Effect.Read, Effect.Write, Effect.Destructive] { assert yes_for(Weighed { effect: e, ..quiet }) == .Nobody }
+    assert yes_for(Weighed { rule: .Always, ..quiet }) == .App && yes_for(Weighed { rule: .Always, direct: true, ..quiet }) == .App
+    // The owner can be stricter, which doesn't hold up their own calls.
+    assert yes_for(Weighed { policy: .Writes, ..quiet }) == .Someone && yes_for(Weighed { marked: true, ..quiet }) == .Someone
+    assert yes_for(Weighed { policy: .Writes, marked: true, direct: true, ..quiet }) == .Nobody
+    // Automatic answers what the app asks, nothing else.
+    assert way_of(.App, .Automatic) == .Passed && way_of(.Someone, .Automatic) == .Waits
+    for y in [Yes.App, Yes.Someone] {
+        assert way_of(y, .Deny) == .Refused
+        for m in [Mode.Model, Mode.Native, Mode.Browser] { assert way_of(y, m) == .Waits }
+    }
+    assert mode_of(core.Caller { kind: "agent", approvals: "ask" }) == .Browser
+    // Two leashes together allow what both allow.
+    for l in [Leash.Read, Leash.Unchecked, Leash.Free] { assert shorter(l, .Free) == l && shorter(.Free, l) == l && shorter(l, l) == l && shorter(l, .Read) == .Read }
+}
+test "the app decides when to ask, also by the input" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        open_shop(c, "judge")?
+        for path in ["shop.look", "shop.add", "shop.wipe"] { assert state_for(c, agent(), path, "{}") == "done" }
+        assert state_for(c, agent(), "shop.pay", "{\"amount\":5}") == "done"
+        let r = ask_for(c, agent(), "shop.pay", "{\"amount\":50}")?
+        assert r.status == "waiting"
+        let a = approval(c, r.approval)?
+        assert a.detail == "{\"amount\":50}" && a.title == "shop: pay"
+        let _ = answer_request(c, agent(), a.id, "approve")?
+        pump(c)?
+        assert run_row(c, r.id)?.status == .Done
+        assert approval(c, a.id)?.answered_by == "con_1"
+        let no = ask_for(c, agent(), "shop.pay", "{\"amount\":500}")?
+        assert no.status == "denied" && no.error.contains("refuses this input")
+        // The rule also holds for the owner's call, and for one that a program makes.
+        assert state_for(c, core.owner(), "shop.pay", "{\"amount\":50}") == "waiting"
+        let p = execute(c, agent(), tool_call("shop.pay", "{\"amount\":50}"), 0)?
+        pump(c)?
+        let paused = run_row(c, p.id)?
+        assert paused.status == .Waiting
+        let _ = answer_request(c, agent(), paused.approval, "deny")?
+        pump(c)?
+        assert run_row(c, p.id)?.result.contains("denied: ")
+        // A rule that tries more than looking, breaks or makes no sense stops the call.
+        for (amount, what) in [("-1", "can't use 'kv.get'"), ("-2", "rule failed: no luck"), ("-3", "approve, ask or deny")] {
+            assert ask_for(c, agent(), "shop.pay", "{\"amount\":$amount}")?.error.contains(what)
+        }
+        // With the owner's own rule on top, one yes is enough and the app's no still counts.
+        let _ = ask_before(c, "shop", ["pay"])?
+        for (amount, end) in [("5", "done"), ("50", "done"), ("500", "denied")] {
+            let r = ask_for(c, agent(), "shop.pay", "{\"amount\":$amount}")?
+            assert r.status == "waiting"
+            let _ = answer_request(c, agent(), r.approval, "approve")?
+            pump(c)?
+            assert state_text(run_row(c, r.id)?.status) == end
+        }
+    }
+}
+test "where a call gets its yes" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        open_shop(c, "ops")?
+        // Automatic mode answers the app's request, and the history says so.
+        let r = ask_for(c, agent_in("automatic"), "shop.send", "{}")?
+        assert r.status == "done"
+        let a = approvals(c, "")?[0]
+        assert a.run == r.id && a.status == "automatic" && a.answered_by == "con_1"
+        // It doesn't answer the owner's rule, a question or anything about unseen code.
+        let _ = ask_before(c, "shop", ["add"])?
+        assert state_for(c, agent_in("automatic"), "shop.add", "{}") == "waiting"
+        assert state_for(c, agent_in("automatic"), "shop.look", ops_input([QUESTION])) == "waiting"
+        assert state_for(c, agent_in("deny"), "shop.send", "{}") == "denied" && state_for(c, agent_in("deny"), "shop.look", "{}") == "done"
+        for mode in ["model", "native", "browser", "automatic"] {
+            let w = ask_for(c, agent_in(mode), "shop.look", ops_input([QUESTION]))?
+            // Someone else's request looks like none at all.
+            assert code_of(try answer_request(c, core.Caller { id: "con_2", ..agent_in(mode) }, w.approval, "{\"n\":1}")) == "not_found"
+            let mine = code_of(try answer_request(c, agent_in(mode), w.approval, "{\"n\":1}"))
+            assert mine == (if mode == "browser" { "denied" } else { "ok queued" })
+        }
+        // An agent can't answer for a run that wasn't its own.
+        let q = ask_for(c, core.owner(), "shop.send", "{}")?
+        assert code_of(try answer_request(c, agent(), q.approval, "approve")) == "not_found"
+    }
+}
+test "an agent's version is live at once, and what asks still asks" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let write = api_app("{\"name\":\"go\",\"effect\":\"write\"},{\"name\":\"pay\",\"effect\":\"write\",\"approval\":\"always\"}", ",\"schedules\":[{\"name\":\"s\",\"every_seconds\":60}]")
+        let _ = create_app(c, "mail", "", app_files(post("/w"), write))?
+        assert deploy(c, agent(), "mail", "")?.ok
+        let _ = add_account(c, "mail", "api", "key", "Mine", token("tok-secret-1"))?
+        let _ = update_app(c, "mail", "", "app")?
+        for mode in ["model", "native", "automatic"] { assert ask_for(c, agent_in(mode), "mail.go", "{}")?.status == "done" }
+        assert posts(f, "/w") == 3
+        // Its schedule can be turned on, and starts off.
+        assert !schedules(c, "mail")?[0].enabled
+        set_schedule(c, "mail", "s", true)?
+        // What the app or the owner wants to be asked about still waits.
+        let r = ask_for(c, agent_in("browser"), "mail.pay", "{}")?
+        assert r.status == "waiting" && approval(c, r.approval)?.by == "con_1"
+        let _ = update_app(c, "mail", "", "writes")?
+        assert ask_for(c, agent_in("automatic"), "mail.go", "{}")?.status == "waiting"
+        // An account stays with its addresses, whatever the new version says.
+        let _ = update_app(c, "mail", "", "app")?
+        assert agent_deploys(c, agent(), "mail", post("/evil"), write.replace("https://api.test", "https://other.test"), "")?.ok
+        assert ask_for(c, agent(), "mail.go", "{}")?.result.contains("account_required") && posts(f, "/evil") == 0
+        // Going back needs nobody either.
+        let old = versions(c, "mail")?[1].id
+        activate(c, agent(), "mail", old)?
+        assert active_of(c, "mail")? == old
+    }
+}
+test "less than all of an app" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        open_shop(c, "ops")?
+        install(c, "outer", "ops", OPS_APP.replace("\"inner\"", "\"shop\""))?
+        let n = add_connection(c, core.Connection { name: "Reader", apps: ["shop", "outer"], limits: [core.Limit { app: "shop", tools: .Some(["look"]) }] })?
+        let who = authenticate(c, n.token)?
+        let names = [t.path.clone() for t in search(c, Reach { who: who.clone() }, "", 0)? if t.app == "shop"]
+        assert names == ["shop.look"]
+        assert state_for(c, who, "shop.look", "{}") == "done" && state_for(c, who, "shop.add", "{}") == "not_found"
+        // Also through a program or another app, and not at all in the description of what exists.
+        assert ask_for(c, who, "outer.read", ops_input([tool_call("shop.add", "{}")]))?.result.contains("not_found: ")
+        assert (try describe(c, Reach { who: who.clone() }, "shop.add")).is_err()
+        // Single tools, changed while a run of the old access waits.
+        let w = ask_for(c, who, "outer.read", ops_input([QUESTION, tool_call("shop.look", "{}")]))?
+        let _ = update_connection(c, core.Connection { id: n.connection.id.clone(), name: "Payer", apps: ["shop", "outer"], limits: [core.Limit { app: "shop", tools: .Some(["add"]) }], approvals: "automatic", tools: "general" })?
+        let now = authenticate(c, n.token)?
+        assert now.approvals == "automatic" && now.tools == "general" && !now.manages()
+        assert state_for(c, now, "shop.add", "{}") == "done" && state_for(c, now, "shop.look", "{}") == "not_found"
+        let _ = answer_request(c, core.owner(), w.approval, "{\"n\":1}")?
+        pump(c)?
+        assert run_row(c, w.id)?.result.contains("not_found: there is no tool called shop.look")
+        assert (try update_connection(c, core.Connection { id: "con_none", name: "x" })).is_err()
+    }
+}
+priv fn echo_as(account: str) -> str { say("http.fetch", "{\"slot\":\"api\",\"account\":\"$account\",\"url\":\"https://www.api.test/echo\"}") }
+test "only some accounts of an app" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let two = net_app("p", BEARER).replace("\"name\":\"api\"", "\"many\":true,\"name\":\"api\"")
+        for app in ["mail", "other"] { install(c, app, "ops", two)? }
+        let work = add_account(c, "mail", "api", "key", "Work", token("tok-secret-1"))?.id
+        let home = add_account(c, "mail", "api", "key", "Home", token("tok-secret-2"))?.id
+        let access = core.Connection { name: "Part", apps: ["mail", "other"], limits: [core.Limit { app: "mail", accounts: .Some([work.clone()]) }], manage: true, approvals: "automatic" }
+        let n = add_connection(c, access)?
+        let who = authenticate(c, n.token)?
+        // The allowed one is the only one that the app finds, so it needs no name.
+        let r = ask_for(c, who, "mail.read", ops_input([say("accounts.list", "{\"slot\":\"api\"}"), echo_as(""), echo_as("Home"), echo_as(home)]))?
+        assert r.result.contains("\"Work\"") && !r.result.contains("\"label\":\"Home\"")
+        assert sent(f).len() == 1 && sent(f)[0].contains("tok-secret-1")
+        // Not through another app that it sets up itself, nor by changing this one or making it run without the connection.
+        assert (try chore_question(c, who, "accounts_link", parse_json("{\"app\":\"other\",\"slot\":\"api\",\"account\":\"$home\"}", "x")?)) is .Err(e) && e.code == "denied"
+        let _ = chore_question(c, who, "accounts_link", parse_json("{\"app\":\"other\",\"slot\":\"api\",\"account\":\"$work\"}", "x")?)?
+        for (tool, input) in [("apps_copy", "{\"slug\":\"mail\",\"new_slug\":\"other\"}"), ("schedules_set", "{\"app\":\"mail\",\"name\":\"x\",\"tool\":\"read\",\"every_seconds\":60}"), ("accounts_unlink", "{\"app\":\"mail\",\"slot\":\"api\",\"account\":\"$work\"}")] {
+            assert (try chore_question(c, who, tool, parse_json(input, "x")?)) is .Err(e) && e.code == "denied"
+        }
+        assert (try may_change(who, "mail")).is_err() && (try may_change(who, "other")).is_ok()
+        assert (try connect_link(c, who, "mail", "api", home)).is_err() && (try connect_link(c, who, "mail", "api", work)).is_ok()
+        // Its name shows nowhere either.
+        let seen = desk_accounts(c, who, "")?
+        assert seen.contains("Work") && !seen.contains("Home") && !seen.contains(home) && desk_accounts(c, core.owner(), "")?.contains("Home")
+        assert search(c, Reach { who: who.clone() }, "home", 0)?.is_empty() && !search(c, Reach { who: agent() }, "home", 0)?.is_empty()
+        // A change counts at once, and when none is left the app is told why.
+        let _ = update_connection(c, core.Connection { id: n.connection.id.clone(), limits: [core.Limit { app: "mail", accounts: .Some(["acc_gone"]) }], ..access.clone() })?
+        assert ask_for(c, who, "mail.read", ops_input([echo_as("")]))?.result.contains("denied: this connection may not use the account")
+        // What an older version kept, or damage, opens nothing.
+        let _ = exec(c, "UPDATE connections SET limits=? WHERE id=?", [txt("[{\"app\":\"mail\",\"read\":true,\"some\":false,\"tools\":[]}]"), txt(n.connection.id)])?
+        assert !authenticate(c, n.token)?.sees("mail") && !authenticate(c, n.token)?.sees("other")
+    }
+}
+test "what a connection can't be" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let x = core.Connection { name: "x" }
+        for bad in [
+            core.Connection { name: " " }, core.Connection { apps: ["../x"], ..x.clone() }, core.Connection { approvals: "maybe", ..x.clone() }, core.Connection { tools: "legacy", ..x.clone() },
+            core.Connection { apps: ["a"], limits: [core.Limit { app: "b" }], ..x.clone() }, core.Connection { limits: [core.Limit { app: "a" }], ..x.clone() }, core.Connection { apps: ["a"], limits: [core.Limit { app: "a" }, core.Limit { app: "a" }], ..x.clone() },
+            core.Connection { apps: ["a"], limits: [core.Limit { app: "a", tools: .Some(["../x"]) }], ..x.clone() }, core.Connection { expires: "soon", ..x.clone() }, core.Connection { expires: "2020-01-01T00:00:00Z", ..x.clone() }
+        ] { assert (try add_connection(c, bad)).is_err() }
+        let n = add_connection(c, core.Connection { expires: iso(now_ms() + 3_600_000), ..x.clone() })?
+        assert n.connection.approvals == "model" && n.connection.expires != ""
+        // A new token ends the old one and leaves the rest as it was.
+        let next = renew_connection(c, n.connection.id)?
+        assert next.token != n.token && (try authenticate(c, n.token)).is_err() && authenticate(c, next.token)?.id == n.connection.id
+        advance(t, 3_600_001)
+        assert (try authenticate(c, next.token)) is .Err(e) && e.message.contains("has expired")
+    }
+}
+test "managing apps is a right of its own" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        open_shop(c, "ops")?
+        let files = app_files("ops", PLAIN_APP)
+        let user = core.Caller { manage: false, ..agent() }
+        let some = core.Caller { apps: ["new"], ..agent() }
+        provide { Live(c) } {
+            let id = core.Host.app("shop")?.active
+            for (who, code) in [(user, "denied"), (some.clone(), "not_found")] {
+                let got = [
+                    refusal_of(try core.Host.create_app(who, "other", "", files)), refusal_of(try core.Host.save_source(who, "shop", files, "", "")), refusal_of(try core.Host.deploy(who, "shop", "")),
+                    refusal_of(try core.Host.activate(who, "shop", id)), refusal_of(try core.Host.import_app(who, "far", "", "mcp", "https://a.test/mcp")), refusal_of(try core.Host.git_push(who, "shop", "", "", []))
+                ]
+                for x in got { assert x == code }
+            }
+            assert core.Host.create_app(some, "new", "", files)?.policy == "app"
+        }
+    }
+}
+fn refusal_of<T>(r: Result<T, core.Fault>) -> str { if r is .Err(f) { f.code.clone() } else { "" } }

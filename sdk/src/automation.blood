@@ -1,0 +1,279 @@
+/// What runs by itself: steps that are tried again, workflow runs, webhooks, settings and local MCP servers.
+namespace sdk
+
+/// `sdk.cron("morning", "0 9 * * MON-FRI", "Europe/Berlin")` runs the `schedule` entry by five cron fields (minute, hour, day of the
+/// month, month, day of the week) in a time zone. It follows the clocks there through summer and winter time.
+pub fn cron(name: str, rule: str, zone: str = "UTC", o: ScheduleOptions = ScheduleOptions {}) -> ScheduleDef {
+    ScheduleDef { name: name.clone(), title: o.title.clone(), cron: rule.clone(), zone: zone.clone(), input: o.input.text.clone() }
+}
+
+/// How the time between two tries grows.
+@derive(Copy, Eq)
+pub enum Backoff { Constant, Linear, Exponential }
+/// `times` is how often a step is tried again after the first failure. `timeout_ms` limits each try: an operation that would start
+/// later fails, and a request under way is given up.
+pub struct Retry { times: u64 = 0, delay_ms: u64 = 1000, backoff: Backoff = .Exponential, timeout_ms: u64 = 0 }
+/// Does a part of the work under a name that the run's page shows, and tries it again when it fails:
+/// `sdk.step("upload", sdk.Retry { times: 3 }) { try upload(file) }?`. The operations that succeeded aren't repeated after a restart, but a new try
+/// starts the step from its beginning. An error that another try can't change ends the step at once: `invalid`, `denied`, `not_found`,
+/// `conflict`, `unsupported`, a missing account or setting, and `outcome_unknown`, since the change may have gone through.
+pub fn step<T>(name: str, retry: Retry, body: () -> Result<T, Error>) -> T needs { Read } fails { Error } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let _ = Read.op("step.begin", json(ABegin { name: name.clone(), attempt: tries, timeout_ms: retry.timeout_ms }))?
+        let done = body()
+        let failed = if done is .Err(e) { "${e.code}: ${e.message}" } else { "" }
+        let _ = Read.op("step.end", json(AEnd { name: name.clone(), failed }))?
+        match move done {
+            .Ok(x) => return x,
+            .Err(e) => { if tries > retry.times || !can_change(e.code) { fail e } },
+        }
+        sleep(pause_ms(retry, tries))?
+    }
+}
+/// Whether trying again could end differently.
+pub fn can_change(code: str) -> bool {
+    match code {
+        "invalid" | "denied" | "not_found" | "conflict" | "unsupported" | "outcome_unknown" | "account_required" | "reconnect_required" | "setting_required" => false,
+        _ => true,
+    }
+}
+/// The time before the next try, up to a day.
+pub fn pause_ms(r: Retry, tries: u64) -> u64 {
+    let most: u64 = 86400000
+    let wait = std.num.min(r.delay_ms, most)
+    match r.backoff {
+        .Constant => {},
+        .Linear => wait = std.num.min(wait * std.num.min(tries, most), most),
+        .Exponential => { for _ in 1..std.num.max(tries, 1) { wait = std.num.min(wait * 2, most) } },
+    }
+    wait
+}
+@derive(std.Json) priv struct ABegin { name: str, attempt: u64, timeout_ms: u64 }
+@derive(std.Json) priv struct AEnd { name: str, failed: str }
+@derive(std.Json) priv struct AName { name: str }
+@derive(std.Json) priv struct AUntil { ms: u64, until: str }
+/// Pauses the run until a time such as `2026-12-24T18:00:00Z`. One that has passed doesn't pause.
+pub fn sleep_until(time: str) needs { Read } fails { Error } { let _ = Read.op("sleep", json(AUntil { ms: 0, until: time.clone() }))? }
+
+/// A webhook's request as it came. `body` is its text. A body that isn't text is in `bytes()` only. `signed` is false for a GET that the
+/// webhook lets in without a signature. For one that registers itself, `account` is the account's ID and `state` what `register`
+/// returned, or null while that still runs.
+@derive(std.Json)
+pub struct WebhookRequest {
+    method: str = "POST", query: Map<str, str> = Map.new(), headers: Map<str, str> = Map.new(), body: str = "", base64: str = "", signed: bool = false
+    account: str = "", state: Json = null()
+}
+/// A header with this name in any case, or "".
+pub fn WebhookRequest.header(r: WebhookRequest, name: str) -> str {
+    let want = lower(name)
+    let found = ""
+    r.headers.for_each { k, v => if lower(k) == want { found = v.clone() } }
+    found
+}
+/// A query parameter, or "".
+pub fn WebhookRequest.param(r: WebhookRequest, name: str) -> str { r.query.lookup(name) ?? "" }
+/// The body as JSON.
+pub fn WebhookRequest.json<T: std.Json>(r: WebhookRequest) -> T fails { Error } { raw(r.body)?.read<T>()? }
+/// The exact bytes of the body.
+pub fn WebhookRequest.bytes(r: WebhookRequest) -> Vec<u8> {
+    if r.base64 == "" { std.bytes.of_str(r.body) } else { std.enc.base64_decode_vec(r.base64, .Standard) ?? [] }
+}
+/// What the sender hears. Build one with `sdk.hooks.ok()`, `text`, `json` or `status`. Besides the content type, only these
+/// headers go out: `Retry-After`, `Allow`, `WebHook-Allowed-Origin`, `WebHook-Allowed-Rate` and `X-Hook-Secret`.
+@derive(std.Json)
+pub struct Answer { status: u64 = 200, headers: Map<str, str> = Map.new(), body: str = "", base64: str = "" }
+
+/// What `register` and `unregister` get. `callback` is the address for the service, and `state` what `register` returned.
+@derive(std.Json)
+pub struct Registration { webhook: str = "", account: Account, callback: str = "", state: Json = null() }
+/// The secret for the service to sign with. The app gets a stand-in, which the host replaces in requests to the slot's hosts.
+pub fn Registration.secret(_r: Registration) -> str needs { Read } fails { Error } { Read.op("setting.get", json(AName { name: "" }))?.as_str()? }
+
+/// What a watched page noticed. `source` is selector, notification, response or socket, and `at` a time in UTC.
+@derive(std.Json)
+pub struct Signal { id: str, source: str, at: str }
+/// What the `watcher` entry gets. The signals only say that something happened. `gap` means that some may be missing, as after a start,
+/// so look for everything since the last time. Requests to the slot use this account without naming it.
+@derive(std.Json)
+pub struct Activity { account: str, page: str, events: Vec<Signal>, gap: bool }
+/// The watched page itself, for `text`, `snapshot`, `screenshot` and `tools`. Open a page of your own for anything else.
+pub fn Activity.open_page(a: Activity) -> sdk.browser.Page { sdk.browser.Page { id: a.page.clone(), account: a.account.clone() } }
+
+/// Webhooks for the manifest, by who sends them, and the app's answers. The host checks each signature before the app runs.
+namespace sdk.hooks
+
+/// `guide` tells the person how to set it up at the sender. `secret` names a secret setting to check signatures with, for one that
+/// other parts of the app use too. Without it the person enters the secret with the webhook, or Thews makes one with `made`. `account`
+/// names a slot: the webhook then registers itself for each account linked there, through the `register` entry.
+pub struct Options { title: str = "", guide: str = "", secret: str = "", made: bool = false, account: str = "" }
+
+priv fn named(name: str, o: Options, d: sdk.WebhookDef) -> sdk.WebhookDef {
+    sdk.WebhookDef { name: name.clone(), title: o.title.clone(), guide: o.guide.clone(), secret: o.secret.clone(), made: o.made, account: o.account.clone(), ..d.clone() }
+}
+/// GitHub, and others that send `X-Hub-Signature-256`.
+pub fn github(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef { name: "", verify: "hmac-sha256", header: "X-Hub-Signature-256", prefix: "sha256=", id: "X-GitHub-Delivery" })
+}
+/// Slack. The host also answers its check of the address.
+pub fn slack(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef {
+        name: "", verify: "hmac-sha256", header: "X-Slack-Signature", prefix: "v0=", signed: "v0:{time}:{body}", time: "X-Slack-Request-Timestamp",
+        id_field: "event_id", answers: "slack"
+    })
+}
+pub fn stripe(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef { name: "", verify: "hmac-sha256", header: "Stripe-Signature#v1", signed: "{time}.{body}", time: "Stripe-Signature#t", id_field: "id" })
+}
+pub fn shopify(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef { name: "", verify: "hmac-sha256", header: "X-Shopify-Hmac-Sha256", encoding: "base64", id: "X-Shopify-Webhook-Id" })
+}
+/// X, formerly Twitter. The host also answers its regular checks of the address.
+pub fn x(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef { name: "", verify: "hmac-sha256", header: "X-Twitter-Webhooks-Signature", prefix: "sha256=", encoding: "base64", answers: "x" })
+}
+/// Services that follow Standard Webhooks, whose secrets start with `whsec_`.
+pub fn standard(name: str, o: Options = Options {}) -> sdk.WebhookDef {
+    named(name, o, sdk.WebhookDef {
+        name: "", verify: "hmac-sha256", header: "Webhook-Signature", prefix: "v1,", encoding: "base64", signed: "{id}.{time}.{body}", time: "Webhook-Timestamp",
+        id: "Webhook-Id", key: "base64"
+    })
+}
+/// A header that holds the secret itself, such as GitLab's `X-Gitlab-Token`.
+pub fn token(name: str, header: str, o: Options = Options {}) -> sdk.WebhookDef { named(name, o, sdk.WebhookDef { name: "", verify: "token", header: header.clone() }) }
+/// Any other sender that signs the body with HMAC-SHA256, in hex. For more, write an `sdk.WebhookDef` yourself.
+pub fn hmac(name: str, header: str, o: Options = Options {}) -> sdk.WebhookDef { named(name, o, sdk.WebhookDef { name: "", verify: "hmac-sha256", header: header.clone() }) }
+/// Takes any request to its address, which nobody can guess. Check what matters some other way.
+pub fn unsigned(name: str, o: Options = Options {}) -> sdk.WebhookDef { named(name, o, sdk.WebhookDef { name: "" }) }
+
+pub fn ok() -> sdk.Answer { sdk.Answer {} }
+pub fn status(code: u64) -> sdk.Answer { sdk.Answer { status: code } }
+pub fn text(body: str) -> sdk.Answer { typed(body, "text/plain; charset=utf-8") }
+pub fn json<T: std.Json>(value: T) -> sdk.Answer { typed(std.json.encode(value), "application/json") }
+priv fn typed(body: str, kind: str) -> sdk.Answer {
+    let headers = Map.new()
+    headers.insert("content-type", kind.clone())
+    sdk.Answer { headers: move headers, body: body.clone() }
+}
+
+/// Values that the person sets on the app's page. Declare them in the manifest's `settings`, and read them with `get`.
+namespace sdk.settings
+
+/// `default` is text for every kind: `"5"`, `"true"`. `optional` means the app does without. `env` puts the value into that variable of
+/// every program that the app starts. `check` says that the app's `setting` entry can test it.
+pub struct Options { title: str = "", description: str = "", default: str = "", optional: bool = false, env: str = "", check: bool = false }
+/// `hosts` are the origins that a secret may be sent to.
+pub struct SecretOptions { title: str = "", description: str = "", optional: bool = false, hosts: Vec<str> = [], env: str = "", check: bool = false }
+
+priv fn plain(name: str, kind: str, o: Options) -> sdk.SettingDef {
+    sdk.SettingDef { name: name.clone(), kind: kind.clone(), title: o.title.clone(), description: o.description.clone(), default: o.default.clone(), optional: o.optional, env: o.env.clone(), check: o.check }
+}
+pub fn text(name: str, o: Options = Options {}) -> sdk.SettingDef { plain(name, "text", o) }
+pub fn choice(name: str, choices: Vec<str>, o: Options = Options {}) -> sdk.SettingDef { sdk.SettingDef { choices: choices.clone(), ..plain(name, "choice", o) } }
+pub fn number(name: str, min: f64, max: f64, o: Options = Options {}) -> sdk.SettingDef { sdk.SettingDef { min: .Some(min), max: .Some(max), ..plain(name, "number", o) } }
+/// On or off, and off unless the default says otherwise.
+pub fn toggle(name: str, o: Options = Options {}) -> sdk.SettingDef { sdk.SettingDef { default: if o.default == "" { "false" } else { o.default.clone() }, ..plain(name, "switch", o) } }
+/// A value that nobody sees again, not even the app. `get` gives a stand-in for it.
+pub fn secret(name: str, o: SecretOptions = SecretOptions {}) -> sdk.SettingDef { hidden(name, "secret", o) }
+/// A random secret that Thews makes, for example to sign with. The person can copy it.
+pub fn generated(name: str, o: SecretOptions = SecretOptions {}) -> sdk.SettingDef { hidden(name, "generated", o) }
+priv fn hidden(name: str, kind: str, o: SecretOptions) -> sdk.SettingDef {
+    sdk.SettingDef { name: name.clone(), kind: kind.clone(), title: o.title.clone(), description: o.description.clone(), optional: o.optional, hosts: o.hosts.clone(), env: o.env.clone(), check: o.check }
+}
+
+@derive(std.Json) priv struct AName { name: str }
+@derive(std.Json) priv struct ASign { name: str, text: str, algorithm: str, encoding: str, key: str }
+/// The value, or a failure that tells the caller what the person has to set and where. A secret comes as a stand-in: put it into
+/// a request's header, address or body, and the host replaces it if the request goes to the setting's hosts. It works only in this run.
+pub fn get<T: std.Json>(name: str) -> T needs { sdk.Read } fails { sdk.Error } {
+    let v = sdk.Read.op("setting.get", sdk.json(AName { name: name.clone() }))?
+    if v.is_null() { fail sdk.error("setting_required", "The setting $name has no value") }
+    v.read<T>()?
+}
+/// The value of an optional setting.
+pub fn find<T: std.Json>(name: str) -> Option<T> needs { sdk.Read } fails { sdk.Error } {
+    let v = sdk.Read.op("setting.get", sdk.json(AName { name: name.clone() }))?
+    if v.is_null() { .None } else { .Some(v.read<T>()?) }
+}
+/// Choose hmac-sha1, hmac-sha256, hmac-sha512, RS256 or ES256 and hex, base64 or unpadded base64url.
+/// The secret is text or base64. For RS256 or ES256 use a PEM private key without a password.
+/// For the dashboard, paste the whole PEM file encoded as a single line of Base64.
+pub struct SignOptions { algorithm: str = "hmac-sha256", encoding: str = "hex", key: str = "text" }
+/// Signs a text with a secret setting, for services that want signed requests.
+pub fn sign(name: str, text: str, o: SignOptions = SignOptions {}) -> str needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("setting.sign", sdk.json(ASign { name: name.clone(), text: text.clone(), algorithm: o.algorithm.clone(), encoding: o.encoding.clone(), key: o.key.clone() }))?.as_str()?
+}
+
+/// Signs a JWT with a secret setting. Supply an object with the claims the service needs, including any expiry in Unix seconds.
+/// `sdk.settings.jwt("private_key", claims, "ES256", "key-id")?`
+pub fn jwt(name: str, claims: sdk.Json, algorithm: str = "RS256", kid: str = "") -> str needs { sdk.Read } fails { sdk.Error } {
+    if algorithm != "RS256" && algorithm != "ES256" { fail sdk.invalid("a JWT needs RS256 or ES256") }
+    if !claims.text.trim().starts_with("{") { fail sdk.invalid("JWT claims must be an object") }
+    let header = sdk.obj().set("alg", algorithm).set("typ", "JWT")
+    if !kid.is_empty() { header = header.set("kid", kid) }
+    let text = "${std.enc.base64_str(header.text, .UrlNoPad)}.${std.enc.base64_str(claims.text, .UrlNoPad)}"
+    let signature = sign(name, text, SignOptions { algorithm: algorithm.clone(), encoding: "base64url" })?
+    "$text.$signature"
+}
+
+/// The app's own workflow runs.
+namespace sdk.workflows
+
+/// `status`: queued, running, waiting (for the person), sleeping, done, failed, denied or unknown. `step` is the step that it's in.
+@derive(std.Json)
+pub struct Run { id: str, workflow: str, status: str, created: str = "", finished: str = "", wake: str = "", step: str = "", result: sdk.Json = sdk.null(), code: str = "", error: str = "" }
+pub fn Run.is_over(r: Run) -> bool { r.finished != "" }
+/// `started` is false when the key had started this run before.
+@derive(std.Json)
+pub struct Started { run: str, started: bool = true }
+@derive(std.Json) priv struct AStart { name: str, input: sdk.Json, key: str }
+@derive(std.Json) priv struct ARun { run: str }
+@derive(std.Json) priv struct AList { name: str, limit: u64, after: str }
+
+/// Starts a workflow, which goes on after this run ends. A `key`, such as the ID of an order, makes sure that it starts once: the same
+/// key within 30 days gives the run that it started before, or fails `conflict` when the input is another one.
+pub fn start<T: std.Json>(name: str, input: T, key: str = "") -> Started needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("workflow.start", sdk.json(AStart { name: name.clone(), input: sdk.json(input), key: key.clone() }))?.read<Started>()?
+}
+pub fn get(run: str) -> Run needs { sdk.Read } fails { sdk.Error } { sdk.Read.op("workflow.get", sdk.json(ARun { run: run.clone() }))?.read<Run>()? }
+/// Newest first, up to 100 at once. For more, pass the last one's ID as `after`. An empty `name` means every workflow.
+pub fn list(name: str = "", limit: u64 = 20, after: str = "") -> Vec<Run> needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("workflow.list", sdk.json(AList { name: name.clone(), limit, after: after.clone() }))?.read<Vec<Run>>()?
+}
+/// Ends a run that hasn't ended. A change that it's making may still go through.
+pub fn stop(run: str) needs { sdk.Write } fails { sdk.Error } { let _ = sdk.Write.change("workflow.stop", sdk.json(ARun { run: run.clone() }))? }
+
+namespace sdk.http
+
+@derive(std.Json) priv struct AAll { calls: Vec<sdk.Json> }
+/// Sends up to 50 requests, several at a time, and returns their answers in the same order. One that fails doesn't stop the others.
+pub fn all(requests: Vec<Request>) -> Vec<Result<Response, sdk.Error>> needs { sdk.Send } fails { sdk.Error } {
+    answers(sdk.Send.send("http.all", sdk.json(AAll { calls: [args(r) for r in requests] }))?)
+}
+/// The same for requests that only read.
+pub fn get_all(urls: Vec<str>, o: Options = Options {}) -> Vec<Result<Response, sdk.Error>> needs { sdk.Read } fails { sdk.Error } {
+    answers(sdk.Read.op("http.all", sdk.json(AAll { calls: [args(plain(u, o)) for u in urls] }))?)
+}
+priv fn answers(list: sdk.Json) -> Vec<Result<Response, sdk.Error>> { [try answer(x) for x in list.items()] }
+priv fn answer(x: sdk.Json) -> Response fails { sdk.Error } {
+    let e = x.get("error")
+    if !e.is_null() { fail e.read<sdk.Error>()? }
+    response(x.get("ok"))?
+}
+
+namespace sdk.mcp
+
+/// An MCP server that is a program on this computer and speaks over its input and output, such as `npx -y @scope/server`. Thews starts it
+/// with the first call, keeps it for the next ones, ends it after ten quiet minutes and starts it again when it died. It answers one
+/// call at a time. The manifest needs `programs: true`. Secrets go to it through settings with an `env`.
+pub struct Local { command: str, args: Vec<str> = [], cwd: str = "" }
+pub fn local(command: str, args: Vec<str> = [], cwd: str = "") -> Local { Local { command: command.clone(), args: args.clone(), cwd: cwd.clone() } }
+@derive(std.Json) priv struct ALocal { command: str, args: Vec<str>, cwd: str, tool: str, input: sdk.Json }
+priv fn Local.ask(l: Local, tool: str, input: sdk.Json) -> sdk.Json { sdk.json(ALocal { command: l.command.clone(), args: l.args.clone(), cwd: l.cwd.clone(), tool: tool.clone(), input: input.clone() }) }
+pub fn Local.list(l: Local) -> Vec<Tool> needs { sdk.Send } fails { sdk.Error } { sdk.Send.send("mcp.local.list", l.ask("", sdk.null()))?.read<Vec<Tool>>()? }
+pub fn Local.call<T: std.Json>(l: Local, tool: str, input: T) -> sdk.Json needs { sdk.Send } fails { sdk.Error } { sdk.Send.send("mcp.local.call", l.ask(tool, sdk.json(input)))? }
+/// Calls the tool `name` of a list that Thews made from this server.
+pub fn Local.route(l: Local, table: Vec<str>, name: str, input: sdk.Json) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    result(l.call(sdk.imported.find(table, name)?.call.get("tool").as_str()?, input)?)?
+}

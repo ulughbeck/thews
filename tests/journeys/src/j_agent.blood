@@ -1,0 +1,140 @@
+namespace journeys
+
+/// The lines in the ledger, one after another.
+pub fn World.lines(w: World) -> str needs { Outside } fails { Bad } {
+    std.text.join([text(x, "text") for x in items(w.call("ledger.list")?, "")], ",")
+}
+
+/// An MCP client finds tools, reads, and writes only what the person approves.
+priv fn agent(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    let a = b.connect("laptop")?
+
+    let init = parse("initialize", a.post(hello())?.body)?
+    same("the protocol version", text(init, "result.protocolVersion"), "2025-06-18")?
+    want(text(init, "result.instructions").len() > 200, "initialize gives no instructions")?
+    same("an initialized notification", "${a.post("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?.status}", "202")?
+    let names = [text(t, "name") for t in items(parse("tools/list", a.post(rpc(2, "tools/list", "{}"))?.body)?, "result.tools")]
+    for n in ["skills", "search", "describe", "call", "execute", "resume", "ledger"] { want(names.contains(n), "tools/list has no $n: ${std.text.join(names, ", ")}")? }
+
+    has("skills", a.ask("skills", "{}")?.text, "app-authoring")?
+    for n in ["thews", "code-mode", "app-authoring", "sites"] {
+        let t = a.ask("skills", "{\"app\":\"thews\",\"name\":\"$n\"}")?
+        want(!t.failed && t.text.len() > 500, "the $n skill can't be read: ${cut(t.text, 200)}")?
+    }
+    skill_files(a)?
+    let found = a.ask("search", "{\"query\":\"add a line\"}")?
+    has("search", found.text, "\"path\":\"ledger.add\"")?
+    let d = a.ask("describe", "{\"paths\":[\"ledger.add\",\"ledger.nothing\"]}")?
+    same("the effect of ledger.add", text(d.value, "items.0.effect"), "write")?
+    same("a missing path", text(d.value, "missing.0.path"), "ledger.nothing")?
+    has("the input schema of ledger.add", text(d.value, "items.0.input"), "\"text\"")?
+
+    same("reading an empty ledger", a.done("ledger.list")?.encode(), "[]")?
+    same("the ledger's own tool", at(a.ask("ledger", "{\"operation\":\"list\"}")?.value, "value").encode(), "[]")?
+    let bad = a.call("ledger.add", "{\"txet\":\"x\"}")?
+    want(bad.failed && text(bad.value, "status") == "failed", "a wrong argument name was accepted: ${cut(bad.text, 300)}")?
+
+    // A write waits for the person.
+    let (run, link) = paused(a.call("ledger.add", "{\"text\":\"first\"}")?)?
+    same("the ledger while a write waits", w.lines()?, "")?
+    has("the approval page", b.open(link)?.main(), "first")?
+    agent_cant_answer(w, a, run, link)?
+    same("the ledger after the agent tried to approve", w.lines()?, "")?
+    b.answer(link, "approve")?
+    let done = a.resume(run)?
+    same("the approved run", text(done.value, "status"), "done")?
+    same("the approved run's result", text(done.value, "value.text"), "first")?
+    same("resuming it again", text(a.resume(run)?.value, "value.n"), "1")?
+    same("the ledger after approval", w.lines()?, "first")?
+
+    // A denial changes nothing.
+    let (no, nolink) = paused(a.call("ledger.add", "{\"text\":\"second\"}")?)?
+    b.answer(nolink, "deny")?
+    let denied = a.resume(no)?
+    want(denied.failed && text(denied.value, "status") == "denied", "resuming a denied call gave ${cut(denied.text, 300)}")?
+    same("the ledger after a denial", w.lines()?, "first")?
+
+    // Approve and deny at the same moment.
+    for i in 0..5 {
+        let (r, l) = paused(a.call("ledger.add", "{\"text\":\"race$i\"}")?)?
+        let before = w.lines()?
+        let (yes, nay) = both(b, l)?
+        let end = text(w.settled(r)?, "status")
+        same("winners of two answers at once (${yes}, ${nay})", "${if yes == 200 { 1u64 } else { 0 } + if nay == 200 { 1 } else { 0 }}", "1")?
+        same("the run after two answers at once ($yes, $nay)", end, if yes == 200 { "done" } else { "denied" })?
+        same("the ledger after two answers at once", w.lines()?, if yes == 200 { if before == "" { "race$i" } else { "$before,race$i" } } else { before })?
+    }
+    // Two approvals run it once.
+    let (r, l) = paused(a.call("ledger.add", "{\"text\":\"twice\"}")?)?
+    let form = b.open(l)?.form(l)?.body([], "approve")?
+    b.post(l, form)?
+    let late = b.post(l, form)?
+    same("a second approval", "${late.status}", "409")?
+    same("the run approved twice", text(w.settled(r)?, "status"), "done")?
+    same("lines after a second approval", "${w.lines()?.split("twice").len() - 1}", "1")?
+
+    // A connection that may not ask gets a refusal instead of a pause.
+    let quiet = b.connect("night", [], "deny")?
+    let refused = quiet.call("ledger.add", "{\"text\":\"never\"}")?
+    same("a call from a connection set to refuse", text(refused.value, "error.code"), "denied")?
+    // The owner's own token is still an agent over MCP.
+    let _ = paused(Agent { port: w.port, token: w.token.clone() }.call("ledger.add", "{\"text\":\"owner\"}")?)?
+    over_stdio(w, b, a)?
+}
+priv fn both(b: Browser, link: str) -> (u64, u64) needs { Outside } fails { Bad } {
+    let f = b.open(link)?.form(link)?
+    let bodies = [f.body([], "approve")?, f.body([], "deny")?]
+    let got = std.tasks.for_n_bounded(2, 2) { i => post_status(b, link, bodies[i]) }
+    (got[0], got[1])
+}
+priv fn post_status(b: Browser, link: str, body: str) -> u64 needs { Outside } {
+    let p = b.post(link, body) catch { Bad.Wrong(_) | Bad.Skipped(_) => return 0 }
+    p.status
+}
+
+/// Every way an agent could try to say yes for the person.
+priv fn agent_cant_answer(w: World, a: Agent, run: str, link: str) needs { Outside } fails { Bad } {
+    let id = link["/approvals/".len()..].clone()
+    for body in ["{\"answer\":\"approve\"}", "{\"answer\":\"deny\"}"] {
+        same("an agent answering over the API", "${w.api_as(a.token, "POST", "/api/approvals/$id", body)?.status}", "403")?
+    }
+    same("an agent asking for a pairing code", "${w.api_as(a.token, "POST", "/api/pair")?.status}", "403")?
+    let r = a.ask("resume", "{\"run\":${quote(run)},\"request\":${quote(id)},\"response\":{\"action\":\"accept\"}}")?
+    want(r.failed, "resume took an answer from an agent: ${cut(r.text, 300)}")?
+    let form = send(Ask { port: w.port, method: "POST", path: link.clone(), headers: [head("Authorization", "Bearer ${a.token}"), head("Content-Type", "application/x-www-form-urlencoded")], body: "action=approve" })?
+    same("an agent posting the dashboard's form", "${form.status}", "401")?
+}
+
+/// The same through `thews mcp`.
+priv fn over_stdio(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    let p = w.stdio(a.token)?
+    let r = try stdio_steps(w, b, mut p)
+    let end = p.close()
+    r?
+    same("how Thews mcp ended", end, "${std.sys.Exit.Code { code: 0 }}")?
+}
+priv fn stdio_steps(w: World, b: Browser, mut p: Pipe) needs { Outside } fails { Bad } {
+    has("initialize over stdio", p.ask(hello())?, "\"protocolVersion\":\"2025-06-18\"")?
+    p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    has("tools/list over stdio", p.ask(rpc(2, "tools/list", "{}"))?, "\"resume\"")?
+    let (run, link) = paused(read_told("call over stdio", p.ask(tool_call(3, "call", "{\"calls\":{\"path\":\"ledger.add\",\"input\":{\"text\":\"piped\"}}}"))?)?)?
+    b.answer(link, "approve")?
+    let done = read_told("resume over stdio", p.ask(tool_call(4, "resume", "{\"run\":${quote(run)}}"))?)?
+    same("the run over stdio", text(done.value, "status"), "done")?
+    has("the ledger after stdio", w.lines()?, "piped")?
+}
+
+/// MCP's Skills extension: each file has the checksum that the list gives it.
+priv fn skill_files(a: Agent) needs { Outside } fails { Bad } {
+    let all = items(parse("skills/list", a.post(rpc(3, "skills/list", "{}"))?.body)?, "result.skills")
+    want(all.len() >= 4, "skills/list has ${all.len()} skills")?
+    for s in all {
+        for f in items(s, "resources") {
+            let read = parse("resources/read", a.post(rpc(4, "resources/read", "{\"uri\":${quote(text(f, "uri"))}}"))?.body)?
+            same("the checksum of ${text(f, "uri")}", "sha256:${std.enc.hex_str(std.crypto.sha256(text(read, "result.contents.0.text")))}", text(f, "digest"))?
+        }
+    }
+}

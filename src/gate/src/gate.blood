@@ -1,0 +1,77 @@
+namespace gate
+
+/// The API, MCP and Git, the docs, and what a program needs to sign in to MCP. Only the first three need a token.
+pub fn handle(req: core.Req) -> core.Res needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
+    if req.path == "/mcp" { return mcp(req) }
+    if req.path.starts_with("/api/") { return api(req) }
+    if req.path.starts_with("/git/") { return git_http(req) }
+    if is_docs(req.path) { return docs(req) }
+    if signs_in(req.path) { return sign_in(req) }
+    fail_res(core.fault("not_found", "No such page."))
+}
+
+@derive(std.Json)
+priv struct ErrorBody { error: core.Fault }
+
+priv fn json_res(status: u16, body: str) -> core.Res {
+    core.Res { status: status, content_type: "application/json", body: body.clone() }
+}
+priv fn fail_res(f: core.Fault) -> core.Res {
+    let r = json_res(status_of(f.code), std.json.encode(ErrorBody { error: f.clone() }))
+    if r.status == 500 { r.note = f.message.clone() }
+    r
+}
+
+pub fn status_of(code: str) -> u16 {
+    if code == "not_found" { return 404 }
+    if code == "invalid" { return 400 }
+    if code == "denied" { return 403 }
+    if code == "conflict" { return 409 }
+    if code == "unsupported" { return 422 }
+    if code == "limit" { return 429 }
+    if code == "account_required" || code == "reconnect_required" { return 409 }
+    if code == "upstream" || code == "outcome_unknown" { return 502 }
+    if code == "busy" { return 503 }
+    500
+}
+
+/// The request's one `Authorization: Bearer` token.
+priv fn bearer(req: core.Req) -> str fails { core.Fault } {
+    let token = ""
+    let seen: u64 = 0
+    for h in req.headers {
+        if core.lower(h.name) == "authorization" {
+            seen += 1
+            if h.value.len() > 7 && core.lower(h.value[0..7]) == "bearer " { token = h.value[7..].trim() }
+        }
+    }
+    if seen != 1 || token == "" || token.len() > 512 { fail core.fault("denied", "Send one Authorization: Bearer header.") }
+    token
+}
+priv fn caller(req: core.Req) -> core.Caller needs { core.Host } fails { core.Fault } { core.Host.authenticate(bearer(req)?)? }
+
+priv fn unauthorized() -> core.Res {
+    let r = fail_res(core.fault("denied", "This needs a valid bearer token. Make a connection in the dashboard, under Connections."))
+    r.status = 401
+    r.headers.push(core.Field { name: "WWW-Authenticate", value: "Bearer" })
+    r
+}
+
+priv fn decode<T: std.Json>(body: str) -> T fails { core.Fault } {
+    let text = if body.trim() == "" { "{}" } else { body.clone() }
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { at, field, expected, found } =>
+        fail core.fault("invalid", (std.json.Bad { at: at, field: field, expected: expected, found: found }).format())
+    }
+}
+
+/// A relative path with no empty, `.` or `..` part.
+pub fn path_ok(path: str) -> bool {
+    if path == "" || path.len() > 200 || path.contains("\\") { return false }
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return false } }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { return false } }
+    true
+}
+priv fn check_files(files: Vec<core.SourceFile>) fails { core.Fault } {
+    if files.len() > 200 { fail core.fault("limit", "An app can have at most 200 files.") }
+    for f in files { if !path_ok(f.path) { fail core.fault("invalid", "Bad file path: ${core.cut(f.path, 80)}") } }
+}

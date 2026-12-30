@@ -1,0 +1,165 @@
+/// Services that want a sign-in before they show anything: an MCP server whose tokens must be made for it, with clients that
+/// register themselves, and a GraphQL endpoint. Also an API whose document is YAML and whose bodies aren't JSON.
+namespace fixture
+
+/// A client that registered at `/oauth/register`. `resource` in a grant says what its tokens are for.
+pub struct Registered { redirects: Vec<str> }
+@derive(std.Json)
+priv struct NewClient { redirect_uris: Vec<str> = [], client_name: str = "", token_endpoint_auth_method: str = "" }
+
+pub fn register(mut st: State, req: Req) -> Res {
+    let c = std.json.decode<NewClient>(req.body) catch { std.json.Bad { .. } => return refuse(400, "invalid_client_metadata", "Send a JSON object.") }
+    if c.redirect_uris.is_empty() { return refuse(400, "invalid_redirect_uri", "redirect_uris is missing.") }
+    let id = st.make("fixture-registered-")
+    st.clients.insert(id.clone(), Registered { redirects: c.redirect_uris.clone() })
+    json(201, "{\"client_id\":${quote(id)},\"client_name\":${quote(c.client_name)},\"redirect_uris\":${std.json.encode(c.redirect_uris)},\"token_endpoint_auth_method\":\"none\"}")
+}
+/// Ends a sign-in. The answer never says whether there was one.
+pub fn revoke_token(mut st: State, req: Req) -> Res {
+    let t = field(req.form(), "token")
+    let family = if st.refresh.lookup(t) is .Some(r) { r.family } else if st.access.lookup(t) is .Some(a) { a.family } else { "" }
+    if family != "" { revoke(mut st, family) }
+    json(200, "{}")
+}
+
+priv const GUARDED: str = r#"{"name":"list_notes","title":"List notes","description":"Lists the signed-in user's notes.","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"user":{"type":"string"},"notes":{"type":"array"}}},"annotations":{"readOnlyHint":true}},{"name":"add_note","description":"Adds a note.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"draw_notes","description":"A picture of the notes.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},{"name":"clear_notes","description":"Deletes every note.","inputSchema":{"type":"object","properties":{}},"annotations":{"destructiveHint":true}}"#
+priv const LATER: str = r##",{"name":"count_notes","description":"Counts the notes. \"#","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}"##
+/// One gray pixel.
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mM4AwAA0ADPpJ0RfAAAAABJRU5ErkJggg=="
+
+/// `POST /_more-tools` adds a tool, as a server that was updated would.
+pub fn more_tools(mut st: State) -> Res {
+    st.more = true
+    json(200, "{}")
+}
+/// Takes only access tokens that were made for this address (RFC 8707).
+pub fn guarded_mcp(mut st: State, req: Req, now: u64) -> Res {
+    let token = bearer(req)
+    let who = if st.access.lookup(token) is .Some(a) && now < a.expires && a.resource == "${req.origin()}/guard/mcp" { a.user.clone() } else { "" }
+    if who == "" {
+        let r = json_error(401, "unauthorized", "Sign in first.")
+        r.add("WWW-Authenticate", "Bearer resource_metadata=\"${req.origin()}/.well-known/oauth-protected-resource/guard/mcp\", scope=\"read write\"")
+        return r
+    }
+    if req.method != "POST" { return not_allowed("POST") }
+    let m = std.json.decode<Msg>(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "", "-32700", "That isn't JSON.") }
+    if m.id == "" { return Res { status: 202 } }
+    match m.method {
+        "initialize" => rpc_ok(req, m.id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":true},\"prompts\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"guard\",\"title\":\"Guarded notes\",\"version\":\"1\"},\"instructions\":\"List before you add.\"}")
+        "tools/list" => rpc_ok(req, m.id, "{\"tools\":[$GUARDED${if st.more { LATER } else { "" }}]}")
+        "prompts/list" => rpc_ok(req, m.id, "{\"prompts\":[{\"name\":\"summarize\",\"description\":\"Sums up the notes.\",\"arguments\":[{\"name\":\"tone\",\"required\":true}]}]}")
+        "prompts/get" => rpc_ok(req, m.id, "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Sum up the notes of $who\"}}]}")
+        "completion/complete" => rpc_ok(req, m.id, "{\"completion\":{\"values\":[\"loud\",\"low\"]}}")
+        "resources/list" => rpc_ok(req, m.id, "{\"resources\":[{\"uri\":\"notes://all\",\"name\":\"All notes\",\"mimeType\":\"text/plain\"}]}")
+        "resources/templates/list" => rpc_ok(req, m.id, "{\"resourceTemplates\":[{\"uriTemplate\":\"notes://{id}\",\"name\":\"One note\"}]}")
+        // It repeats the token, which a careless server might.
+        "resources/read" => rpc_ok(req, m.id, "{\"contents\":[{\"uri\":\"notes://all\",\"mimeType\":\"text/plain\",\"text\":\"${st.notes_of(who).len()} notes, read with $token\"}]}")
+        "tools/call" => {
+            let answer = match param(m.params, "name") {
+                "list_notes" => tool_result(std.json.encode(NoteList { credential: "", user: who.clone(), notes: st.notes_of(who) }))
+                "add_note" => {
+                    let args = arguments(m.params) catch { std.json.Bad { .. } => return rpc_ok(req, m.id, tool_error("text must be a string.")) }
+                    let n = st.add_note(who, args.text)
+                    "{\"content\":[{\"type\":\"text\",\"text\":\"Added note ${n.id}\"}]}"
+                }
+                "draw_notes" => "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"notes\\\":1}\"},{\"type\":\"image\",\"data\":\"$PIXEL\",\"mimeType\":\"image/png\"}],\"structuredContent\":{\"notes\":1}}"
+                "clear_notes" => {
+                    st.notes.retain({ n => n.user != who })
+                    "{\"content\":[]}"
+                }
+                "count_notes" => "{\"content\":[{\"type\":\"text\",\"text\":\"${st.notes_of(who).len()}\"}]}"
+                _ => return rpc_error(200, m.id, "-32602", "Unknown tool.")
+            }
+            rpc_ok(req, m.id, answer)
+        }
+        _ => rpc_error(200, m.id, "-32601", "Unknown method.")
+    }
+}
+pub fn guard_metadata(req: Req) -> Res {
+    let o = req.origin()
+    json(200, "{\"resource\":\"$o/guard/mcp\",\"authorization_servers\":[\"$o\"],\"scopes_supported\":[\"read\",\"write\"]}")
+}
+
+// ---- GraphQL ----
+
+priv const SCHEMA: str = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":{"name":"Mutation"},"types":[{"kind":"OBJECT","name":"Query","fields":[{"name":"notes","description":"The signed-in user's notes.","args":[{"name":"first","description":"How many.","defaultValue":null,"type":{"kind":"SCALAR","name":"Int","ofType":null}}],"type":{"kind":"LIST","name":null,"ofType":{"kind":"OBJECT","name":"Note","ofType":null}}}]},{"kind":"OBJECT","name":"Mutation","fields":[{"name":"addNote","description":"Adds a note.","args":[{"name":"input","description":null,"defaultValue":null,"type":{"kind":"NON_NULL","name":null,"ofType":{"kind":"INPUT_OBJECT","name":"NewNote","ofType":null}}}],"type":{"kind":"OBJECT","name":"Note","ofType":null}}]},{"kind":"OBJECT","name":"Note","fields":[{"name":"id","args":[],"type":{"kind":"SCALAR","name":"ID","ofType":null}},{"name":"text","args":[],"type":{"kind":"SCALAR","name":"String","ofType":null}},{"name":"author","args":[],"type":{"kind":"OBJECT","name":"Note","ofType":null}}]},{"kind":"INPUT_OBJECT","name":"NewNote","inputFields":[{"name":"text","description":null,"defaultValue":null,"type":{"kind":"NON_NULL","name":null,"ofType":{"kind":"SCALAR","name":"String","ofType":null}}}]}]}}}"#
+@derive(std.Json) priv struct Asked { query: str = "", variables: Wanted = Wanted {} }
+@derive(std.Json) priv struct Wanted { input: NewNote = NewNote { text: "" }, first: Option<u64> = .None }
+
+/// Knows its one query and one mutation by their text, which is enough to see what a client sends.
+pub fn graphql(mut st: State, req: Req, now: u64) -> Res {
+    if req.method != "POST" { return not_allowed("POST") }
+    let .Some(who) = st.by_bearer(req, now) else { return json(200, "{\"errors\":[{\"message\":\"You are not authenticated\"}]}") }
+    let q = std.json.decode<Asked>(req.body) catch { b => return json(400, "{\"errors\":[{\"message\":\"Bad request\"}]}") }
+    if q.query.contains("__schema") { return json(200, SCHEMA) }
+    if q.query.contains("addNote(input: $$input) { id text }") && q.query.starts_with("mutation($$input: NewNote!)") {
+        let n = st.add_note(who.user, q.variables.input.text)
+        return json(200, "{\"data\":{\"addNote\":{\"id\":\"${n.id}\",\"text\":${quote(n.text)}}}}")
+    }
+    if q.query.contains("notes") {
+        let all = st.notes_of(who.user)
+        let some = all.slice(0, std.num.min(q.variables.first ?? all.len(), all.len()))
+        let one = if q.query.contains("text") { ["{\"id\":\"${n.id}\",\"text\":${quote(n.text)}}" for n in some] } else { ["{\"id\":\"${n.id}\"}" for n in some] }
+        return json(200, "{\"data\":{\"notes\":[${std.text.join(one, ",")}]}}")
+    }
+    json(200, "{\"errors\":[{\"message\":\"Cannot run that\"}]}")
+}
+
+// ---- An API described in YAML ----
+
+pub fn yaml_document(req: Req) -> Res { Res { content_type: "application/yaml", body: YAML.replace("HOST", "127.0.0.1:${req.port}") } }
+priv const YAML: str = """
+    swagger: "2.0"   # an old one
+    info: {title: Odd API, version: 1.0.0}
+    host: HOST
+    schemes: [http]
+    basePath: /odd
+    securityDefinitions:
+      key:
+        type: apiKey
+        in: header
+        name: X-Api-Key
+    security:
+    - key: []
+    paths:
+      /search:
+        get:
+          operationId: search
+          summary: >
+            Searches by tag,
+            in several styles
+          parameters:
+            - {name: tag, in: query, type: array, items: &word {type: string}, collectionFormat: multi}
+            - {name: ids, in: query, type: array, items: *word, collectionFormat: pipes}
+            - name: near
+              in: query
+              type: array
+              items: {type: integer}
+      /form:
+        post:
+          operationId: sendForm
+          consumes: [application/x-www-form-urlencoded]
+          parameters:
+            - name: name
+              in: formData
+              type: string
+              required: true
+            - {name: tags, in: formData, type: array, items: {type: string}}
+      /upload:
+        post:
+          operationId: uploadFile
+          consumes:
+            - multipart/form-data
+          parameters:
+            - {name: file, in: formData, type: file, required: true}
+            - {name: note, in: formData, type: string}
+      /picture:
+        get:
+          operationId: getPicture
+          produces: ["image/png"]
+    """
+/// Answers with what arrived, so that a test can see how it was sent.
+pub fn odd(req: Req) -> Res {
+    if req.path == "/odd/picture" { return Res { content_type: "image/png", body: "\u{1}PNG" } }
+    json(200, "{\"method\":${quote(req.method)},\"query\":${quote(std.text.join(["${p.name}=${p.value}" for p in req.query], "&"))},\"type\":${quote(req.header("content-type"))},\"body\":${quote(req.body)},\"key\":${req.header("x-api-key") != ""}}")
+}

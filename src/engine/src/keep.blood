@@ -1,0 +1,117 @@
+/// What a profile's sites stored, kept encrypted while its browser isn't running. Cookies aren't in here: the host has them, because
+/// requests without a browser use them too.
+namespace engine
+
+/// Where Chromium keeps localStorage, IndexedDB and the files of sites, inside a profile. Its LevelDB and SQLite files are the same on
+/// every system, so a profile can move to another computer. Blood Browser has one file, with localStorage.
+const FOLDERS: [str; 4] = ["Local Storage", "IndexedDB", "File System", "WebStorage"]
+const MAX_STATE: u64 = 268_435_456
+const MAX_FILES: u64 = 8192
+/// What seals each part. A whole profile would be a lot to have in memory several times over.
+const PART: u64 = 8_388_608
+
+/// Each kind of browser has its own, so that trying the other one loses nothing. `Default` is Chromium's name for a profile.
+priv fn state_path(s: Setup, profile: str) -> str { "${s.config.data_dir}/$profile${if s.blood { ".blood" } else { "" }}.state" }
+priv fn inner(s: Setup, data: str) -> str { if s.blood { data.clone() } else { "$data/Default" } }
+
+/// Collects the files below a folder of the profile, as paths relative to it.
+priv fn files_below(root: str, inner: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$root/$inner")? { return }
+    for e in std.sys.Fs.list("$root/$inner")? {
+        let path = "$inner/${e.name}"
+        match e.kind {
+            .Dir => files_below(root, path, mut out)?
+            // Another process writes its own of these.
+            .File => if !(e.name is "LOCK" | "LOG" | "LOG.old") { out.push(path) }
+            _ => {}
+        }
+    }
+}
+/// Saves the storage of a browser that has ended: `name size` lines, an empty line, then the contents one after another. It's
+/// compressed, cut into parts and sealed. The old state stays until the new one is whole.
+priv fn pack_state(b: Browsers, profile: str, data: str) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let bad = core.fault("internal", "What the sites of this profile stored couldn't be saved.")
+    let names: Vec<str> = []
+    let from = inner(b.setup, data)
+    if b.setup.blood { if std.sys.Fs.exists("$from/$BB_STORE") ?? false { names.push(BB_STORE.clone()) } }
+    else { for f in FOLDERS { files_below(from, f, mut names) catch { _ => fail bad } } }
+    if names.len() > MAX_FILES { fail core.fault("limit", "The sites of this profile stored too many files to keep.") }
+    let head: str = ""
+    let body = std.bytes.Bytes.new()
+    for n in names {
+        let file = std.sys.Fs.read("$from/$n") catch { _ => fail bad }
+        if b.setup.blood { file = without_cookies(file) }
+        head.push("${file.len()} $n\n")
+        body.push_bytes(file)
+        if body.len() > MAX_STATE { fail core.fault("limit", "The sites of this profile stored more than ${MAX_STATE / 1_048_576} MB, which is too much to keep.") }
+    }
+    let all = std.bytes.Bytes.new()
+    all.push_str(head)
+    all.push_str("\n")
+    all.push_bytes(body)
+    let small = std.compress.deflate.deflate_level(all, 1)
+    let out = "thews-profile 1 ${all.len()}\n"
+    let at = 0u64
+    let n = 0u64
+    while at < small.len() {
+        let end = std.num.min(at + PART, small.len())
+        out.push(core.Vault.seal(std.enc.base64_str(small[at..end], .Standard), "profile:$profile:$n")?)
+        out.push("\n")
+        at = end
+        n += 1
+    }
+    std.sys.Fs.write(state_path(b.setup, profile), std.bytes.of_str(out)) catch { _ => fail bad }
+}
+/// Makes a new data folder with what was kept. One that can't be read is left out, so a person can still sign in again.
+priv fn unpack_state(b: Browsers, profile: str, data: str) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let bad = core.fault("internal", "The browser's data can't be written. Is the disk full?")
+    let to = inner(b.setup, data)
+    std.sys.Fs.make_dir_all(to) catch { _ => fail bad }
+    let path = state_path(b.setup, profile)
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let all = read_state(path, profile) catch { core.Fault { .. } => return }
+    let split = std.bytes.find(all, 0, all.len(), "\n\n")
+    if split >= all.len() { return }
+    let at = split + 2
+    for line in (std.text.from_utf8_slice(all[0..split]) ?? "").lines() {
+        let gap = line.find(" ") ?? return
+        let size = std.num.parse_u64(line[0..gap]) ?? return
+        let name = line[gap + 1..].clone()
+        if at + size > all.len() || !inside(name) { return }
+        std.sys.Fs.make_dir_all("$to/${std.path.parent(name) ?? ""}") catch { _ => fail bad }
+        write_file("$to/$name", all[at..at + size], 0o600) catch { _ => fail bad }
+        at += size
+    }
+}
+priv fn write_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, mode)?
+    match try f.write_all(data) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f)?
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        }
+    }
+}
+priv fn read_state(path: str, profile: str) -> Vec<u8> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let bad = core.fault("internal", "the saved profile can't be read")
+    let lines = (std.sys.Fs.read_text(path) catch { _ => fail bad }).lines()
+    let head = if lines.is_empty() { [] } else { lines[0].split(" ") }
+    if head.len() != 3 || head[0] != "thews-profile" || head[1] != "1" { fail bad }
+    let size = std.num.parse_u64(head[2]) ?? fail bad
+    if size > MAX_STATE + 1_048_576 { fail bad }
+    let small: Vec<u8> = []
+    for i in 1..lines.len() {
+        let part = std.enc.base64_decode_vec(core.Vault.open(lines[i], "profile:$profile:${i - 1}")?, .Standard) catch { _ => fail bad }
+        Vec.append_copy(mut small, part)
+    }
+    std.compress.deflate.inflate_raw(small, size) catch { _ => fail bad }
+}
+/// The archive is ours and sealed, but nothing is lost by checking where it writes.
+priv fn inside(name: str) -> bool {
+    if name == BB_STORE { return true }
+    let parts = name.split("/")
+    for p in parts { if p == "" || p == "." || p == ".." { return false } }
+    for f in FOLDERS { if parts.len() > 1 && parts[0] == f { return true } }
+    false
+}

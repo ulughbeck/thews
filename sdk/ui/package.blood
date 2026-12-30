@@ -1,0 +1,7 @@
+/// What an app's page is written with. It's compiled into the page's own module, next to the app's types.
+Package {
+    name: "ui"
+    deps: [
+        Dep { name: "guest", source: .Path { path: "../sdk" }, caps: [.Stdio] }
+    ]
+}

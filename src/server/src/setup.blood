@@ -1,0 +1,170 @@
+namespace server
+
+/// The project folder, which holds `apps` and `sdk`: --root, THEWS_ROOT, the folder above the program's, or this one.
+pub fn root_dir(e: Thews) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let set = e.root.clone() ?? (std.sys.Env.var("THEWS_ROOT") ?? "")
+    if set != "" { return set }
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    let up = std.path.parent(std.path.parent(exe) ?? "") ?? ""
+    if up != "" && (std.sys.Fs.exists("$up/apps/thews/app.blood") ?? false) { return up }
+    std.sys.Fs.resolve(".") ?? "."
+}
+pub fn data_dir(e: Thews) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let set = e.data.clone() ?? (std.sys.Env.var("THEWS_DATA") ?? "")
+    if set != "" { return set }
+    let root = root_dir(e)
+    let home = install_home(root)
+    if home == "" { "$root/.local" } else { "$home/data" }
+}
+
+/// Where to listen, and the address to be known by. Listening beyond this computer needs that address, because the
+/// server answers to no other name.
+pub fn reach(o: ServeOptions) -> (std.sys.SocketAddr, Site) needs { std.sys.Env } fails { core.Fault } {
+    let ip = std.sys.IpAddr.parse(o.listen) catch { _ => fail core.fault("usage", "--listen must be an IP address, such as 0.0.0.0.") }
+    let at: std.sys.SocketAddr = match ip { .V4(x) => .V4 { ip: x, port: o.port }, .V6(x) => .V6 { ip: x, port: o.port } }
+    let url = o.url.clone() ?? (std.sys.Env.var("THEWS_URL") ?? "")
+    if url != "" { return (at, public_site(url, o.port)?) }
+    if o.listen != "127.0.0.1" && o.listen != "::1" {
+        fail core.fault("usage", "Say how people reach this server with --url, for example --url https://thews.example.com.")
+    }
+    (at, site(o.port))
+}
+
+/// What `serve` needs before the layers are built. `close_server` spends it.
+pub linear struct Opened { pub site: Site, pub data: str, pub root: str, pub engine: str, pub token: str, listener: std.os.Fd, lock: std.os.Fd, signals: std.sys.SignalWatcher }
+
+/// Makes the data directory private, takes its lock, binds the port and leaves `server.json` for the other commands.
+pub fn open_server(e: Thews, o: ServeOptions) -> Opened needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Signals } fails { core.Fault } {
+    let port = o.port
+    if port == 0 { fail core.fault("usage", "--port must be 1 to 65535.") }
+    let (at, home) = reach(o)?
+    let data = data_dir(e)
+    private_dir(data) catch { std.sys.IoError { .. } => fail core.fault("internal", "Can't create the data directory $data.") }
+    data = std.sys.Fs.resolve(data) ?? data
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$data/server.lock"), .ReadWriteCreateNoFollow, 384) catch {
+        std.sys.IoError { .. } => fail core.fault("internal", "Can't write to the data directory $data.")
+    }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        std.sys.Fs.close_quiet(move lock)
+        fail core.fault("conflict", "Another Thews server is already using $data.")
+    }
+    match try std.sys.Net.listen(at, std.sys.ListenOptions {}) {
+        .Ok(l) => {
+            // On Linux, only threads that start after this leave the signals to us. So it comes before any work begins.
+            let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move l)
+                std.sys.Fs.close_quiet(move lock)
+                fail core.fault("internal", "Can't watch for signals.")
+            } }
+            let bytes = std.sys.Random.bytes(32) ?? []
+            assert bytes.len() == 32
+            let token = "exo_${std.enc.hex_str(bytes)}"
+            let site = home
+            let info = std.json.encode(Running { address: site.address.clone(), port: port, listen: o.listen.clone(), token: token.clone(), pid: std.sys.Process.pid() })
+            if (try save_private("$data/server.json", info)) is .Err(_) {
+                std.sys.Signals.close(move signals) ?? ()
+                std.sys.Net.close_quiet(move l)
+                std.sys.Fs.close_quiet(move lock)
+                fail core.fault("internal", "Can't write to the data directory $data.")
+            }
+            Opened { site: site, data: data, root: root_dir(e), engine: o.engine.clone() ?? "", token: token, listener: move l, lock: move lock, signals: move signals }
+        }
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail core.fault("conflict", "Can't listen on ${o.listen} port $port. The port may be in use: choose another with --port.")
+        }
+    }
+}
+pub fn close_server(move o: Opened) needs { std.sys.Fs, std.sys.Net, std.sys.Signals } {
+    let Opened { data, listener, lock, signals, .. } = move o
+    std.sys.Signals.close(move signals) ?? ()
+    std.sys.Fs.remove("$data/server.json") ?? ()
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Fs.close_quiet(move lock)
+}
+/// Serves `o` until a signal, and sets `stop` right then. The caller provides the product's layers.
+pub fn serve(o: Opened, stop: std.sync.Atomic<bool>) needs {
+    core.Host, gate.Skills, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Stdio
+} fails { core.Fault } {
+    if o.site.address.starts_with("http://") && !site_is_local(o.site) {
+        std.sys.Stdio.eprintln("Warning: ${o.site.address} isn't encrypted. Use it only on a network you trust, such as a VPN.")
+    }
+    std.sys.Stdio.eprintln("Thews is running on ${o.site.address}\nOpen the dashboard with: thews pair")
+    serve_on(o.listener, o.site, Limits {}, o.signals, stop) catch { std.sys.IoError { .. } => fail core.fault("internal", "The server stopped because its socket failed.") }
+}
+
+priv fn site_is_local(s: Site) -> bool { s.address.starts_with("http://127.0.0.1:") || s.address.starts_with("http://localhost:") }
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let up = std.path.parent(path) ?? ""
+    if up != "" { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.create_dir_mode(path, 448)?
+}
+priv fn save_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384)?
+    match try f.write_all(text) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f)?
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        }
+    }
+}
+
+/// Where the browser is or goes, and how it runs. `given` is the choice on the command line. The folder with the tools may have one from
+/// an image or `scripts/browser`, and Thews' own place for it is the data folder.
+pub fn browser_config(root: str, data: str, given: str, out: host.Outbound) -> engine.Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let set = if given != "" { given.clone() } else { std.sys.Env.var("THEWS_BROWSER") ?? "" }
+    engine.Config {
+        engine: if set == "" { "auto" } else { set }, places: ["$root/.tools", "$data/browser"], data_dir: "$data/profiles"
+        // Chromium's own sandbox. Only the owner can give it up.
+        sandbox: std.sys.Env.var("THEWS_BROWSER_SANDBOX") != .Some("off"), lock: runner.confine_path(), any: out.any, listed: out.listed.clone()
+    }
+}
+
+pub const NO_SANDBOX: str = "this computer can't confine a build, so apps can't be built. The doctor command says why."
+
+/// What the server adds to the host: the token of this run, which only the owner's files hold, and whether builds are
+/// isolated (`sandbox` is sandbox-exec, landlock or none).
+pub layer core.Host.Local(token: str, sandbox: str): core.Host needs { core.Host, core.Vault } {
+    fn form_token(session: str, sent: Option<str>) -> str fails { core.Fault } {
+        let mac = std.enc.hex_str(core.Vault.sign(.HmacSha256, session, "dashboard form")?)
+        if sent is .Some(value) && !core.Vault.same(value, mac) { return "" }
+        mac
+    }
+    fn authenticate(given: str) -> core.Caller fails { core.Fault } {
+        if core.Vault.same(given, token) { return core.Caller { kind: "owner", id: "api" } }
+        core.Host.authenticate(given)?
+    }
+    fn status() -> core.Status {
+        let s = core.Host.status()
+        s.capabilities.push(core.Capability {
+            name: "build sandbox", path: "browser-free", state: if sandbox == "none" { "unavailable" } else { "available" },
+            note: if sandbox == "none" { NO_SANDBOX.clone() } else { sandbox.clone() }
+        })
+        s
+    }
+    ..
+}
+
+/// How many apps are built at once, and whether the steps of each run side by side. The compiler takes about 1 GB for each step, so a small
+/// machine does them one after the other.
+priv fn build_limits() -> runner.Limits needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let memory = memory_mb()
+    let builds = if std.sys.Env.var("THEWS_BUILDS") is .Some(n) { std.num.clamp(std.num.parse_u64(n) ?? 1, 1, 8) } else if memory >= 7_500 { 2 } else { 1 }
+    runner.Limits { builds, wide: builds > 1 && memory >= 12_000 }
+}
+/// The memory of this computer, or of the container that this runs in. 0 when nothing says.
+priv fn memory_mb() -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("/usr/sbin/sysctl")
+        cmd.args = ["-n", "hw.memsize"]
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 0 }
+        return (std.num.parse_u64(std.text.from_utf8_lossy(out.stdout).trim()) ?? 0) / 1_048_576
+    }
+    let all: u64 = 0
+    for l in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() { if l.starts_with("MemTotal:") { all = (std.num.parse_u64(l.replace("MemTotal:", "").replace("kB", "").trim()) ?? 0) / 1024 } }
+    let most = std.num.parse_u64((std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? "").trim()) ?? return all
+    std.num.min(all, most / 1_048_576)
+}

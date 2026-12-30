@@ -1,0 +1,57 @@
+/// What a page would find if it broke out of Blood Browser. `THEWS_TEST_LOCK` is the path of thews-confine on Linux, and without it only
+/// macOS checks this.
+namespace engine
+
+/// Runs a program inside the lock as if it were the browser.
+priv fn inside_lock(s: Setup, dir: str, port: u16, program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let all = locked(s, program, dir, port)
+    let cmd = std.sys.command(all[0])
+    cmd.args = [all[i].clone() for i in 1..all.len()]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "didn't start" }
+    if out.status is .Code { code: 0 } { out.stdout.trim() } else { "refused" }
+}
+test "Blood Browser finds its own folder, and no way out but the proxy" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let lock = std.sys.Env.var("THEWS_TEST_LOCK") ?? ""
+    if !(std.os.target() is .MacOs) && lock == "" { return }
+    let dir = std.test.TempDir.with_prefix("lock")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let d = dir.path()
+    std.sys.Fs.make_dir_all("$d/own")?
+    std.sys.Fs.write("$d/secret", std.bytes.of_str("credentials"))?
+    std.sys.Fs.write("$d/own/mine", std.bytes.of_str("mine"))?
+    let s = choose(Config { engine: "blood", data_dir: "$d/profiles", lock })?
+    assert why_no_lock(s) == ""
+    let (open, port) = listen()?
+    let (closed, other) = listen()?
+    let stop_now = std.sync.Atomic.new(false)
+    scope {
+        let a = fork { hand_out(open, std.bytes.of_str("proxy"), stop_now) }
+        let b = fork { hand_out(closed, std.bytes.of_str("other"), stop_now) }
+        let run = "$d/own"
+        let got: Vec<str> = [
+            inside_lock(s, run, port, "/bin/cat", ["$run/mine"]), inside_lock(s, run, port, "/bin/cat", ["$d/secret"])
+            inside_lock(s, run, port, "/bin/cp", ["$run/mine", "$run/copy"]), inside_lock(s, run, port, "/bin/cp", ["$run/mine", "$d/copy"])
+            inside_lock(s, run, port, "/usr/bin/curl", ["-qsm5", "http://127.0.0.1:$port/file"]), inside_lock(s, run, port, "/usr/bin/curl", ["-qsm5", "http://127.0.0.1:$other/file"])
+        ]
+        stop_now.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        assert std.text.join(got, ",") == "mine,refused,,refused,proxy,refused"
+    }
+    assert (std.sys.Fs.exists("$d/own/copy") ?? false) && !(std.sys.Fs.exists("$d/copy") ?? true)
+} }
+test "Blood Browser knows the certificates that a Mac trusts, and not its passwords" { provide { std.sys.Host } {
+    if !(std.os.target() is .MacOs) { return }
+    let dir = std.test.TempDir.with_prefix("trust")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let s = choose(Config { engine: "blood", data_dir: "${dir.path()}/profiles" })?
+    assert inside_lock(s, dir.path(), 1, "/usr/bin/security", ["dump-trust-settings", "-s"]).contains("Cert 20:")
+    assert !inside_lock(s, dir.path(), 1, "/usr/bin/security", ["dump-keychain"]).contains("keychain:")
+} }
+test "what Blood Browser saved is kept without its cookies" {
+    let kept = std.text.from_utf8_lossy(without_cookies(std.bytes.of_str("{\"cookies\":[{\"name\":\"sid\"}],\"storage\":[[\"https://a.example\",{\"k\":\"v\"}]]}")))
+    assert kept == "{\"cookies\":[],\"storage\":[[\"https://a.example\",{\"k\":\"v\"}]]}"
+    assert without_cookies(std.bytes.of_str("{")).is_empty()
+}

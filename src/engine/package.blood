@@ -1,0 +1,10 @@
+/// The browser: getting it, starting it, keeping it to its hosts, and everything done in its pages (`core.Engine`).
+Package {
+    name: "engine"
+    caps: [.Clock, .Fs, .Net, .Process, .Random]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+    ]
+}

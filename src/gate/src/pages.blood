@@ -1,0 +1,65 @@
+/// Apps' pages in an agent's chat, as MCP Apps. A client that can show them gets one more tool for each app with a page. Calling it
+/// changes nothing: the client reads the page's document from `ui://SLUG/page` and shows it beside the answer. What the page does
+/// comes back as calls of the same connection, with its scope and its approvals.
+namespace gate
+
+priv const EXTENSION: str = "io.modelcontextprotocol/ui"
+priv const PAGE_TYPE: str = "text/html;profile=mcp-app"
+priv const PAGE_URI: str = "ui://"
+
+/// Whether a client's capabilities say that it shows such documents.
+priv fn shows_pages(capabilities: str) -> bool { raw_field(raw_field(raw_field(capabilities, "extensions"), EXTENSION), "mimeTypes").contains(PAGE_TYPE) }
+
+/// Apps with a page, by the name of the tool that opens it.
+priv fn paged(who: core.Caller) -> Vec<(str, core.App)> needs { core.Host } {
+    let out: Vec<(str, core.App)> = []
+    let apps = usable_apps(who)
+    for a in apps {
+        if !(a.manifest is .Some(m) && m.ui) { continue }
+        let name = "${a.slug}_page"
+        while tool_of(name) is .Some(_) || has_slug(apps, name) { name.push("_") }
+        out.push((name, a.clone()))
+    }
+    out
+}
+priv fn page_of(t: Turn, name: str) -> Option<core.App> needs { core.Host } {
+    if !t.pages { return .None }
+    for (n, a) in paged(t.who) { if n == name { return .Some(a.clone()) } }
+    .None
+}
+/// Adds the tools that open pages to the last part of the list of tools.
+priv fn with_pages(t: Turn, list: (str, str)) -> (str, str) needs { core.Host } {
+    if !t.pages || list.1 != "" { return list.clone() }
+    let more = [std.json.encode(page_def(name, a)) for (name, a) in paged(t.who)]
+    if more.is_empty() { return list.clone() }
+    let first = list.0[0..list.0.len() - 1].clone()
+    ("$first${if first == "[" { "" } else { "," }}${std.text.join(more, ",")}]", "")
+}
+priv fn page_def(name: str, a: core.App) -> ToolOut {
+    ToolOut {
+        name: name.clone(), title: core.cut("${a.title} page", 80)
+        description: "Shows the page of ${core.cut(flat(a.title), 80)} to the user, here in the chat. Use it when they want to look at or change things themselves, rather than for reading data: you don't see what the page shows."
+        input: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"A part of the page, such as /notes/12. Leave it out for the start.\"}},\"additionalProperties\":false}"
+        annotations: Hints { read: true }, meta: "{\"ui\":{\"resourceUri\":\"$PAGE_URI${a.slug}/page\"}}", icons: icons_of(a)
+    }
+}
+priv fn open_page(a: core.App, args: str) -> Reply {
+    let path = text_field(args, "path")
+    if path != "" && !path.starts_with("/") { return refusal("invalid", "path has to start with /") }
+    reply("The page of ${a.title} is open in the chat. The user can use it now.")
+}
+@derive(std.Json)
+priv struct PageMeta { @std.Json(rename: "prefersBorder") border: bool = true }
+@derive(std.Json)
+priv struct PageMetas { ui: PageMeta = PageMeta {} }
+@derive(std.Json)
+priv struct PageContents { uri: str, @std.Json(rename: "mimeType") mime: str, text: str, @std.Json(rename: "_meta") meta: PageMetas = PageMetas {} }
+@derive(std.Json)
+priv struct PageRead { contents: Vec<PageContents>, @std.Json(flatten) extra: Extra }
+priv fn page_resource(who: core.Caller, id: str, uri: str, list: Extra) -> Answer needs { core.Host } {
+    let missing: i64 = if list.kind == "" { -32002 } else { -32602 }
+    let slug = uri[PAGE_URI.len()..].clone().replace("/page", "")
+    if uri != "$PAGE_URI$slug/page" { return rpc_error(200, id, missing, "Resource not found.") }
+    let p = core.Host.app_page(who, slug) catch { core.Fault { message, .. } => return rpc_error(200, id, missing, message) }
+    rpc_ok(id, std.json.encode(PageRead { contents: [PageContents { uri: uri.clone(), mime: PAGE_TYPE, text: core.page_for_chat(p, slug) }], extra: list.clone() }))
+}

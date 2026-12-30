@@ -1,0 +1,29 @@
+/// An app's page, as the runner builds it, the host serves it and an agent's chat can show it.
+namespace core
+
+/// A picture from the app's `assets/` folder.
+@derive(std.Json)
+pub struct PageAsset { name: str, kind: str, base64: str }
+/// `module` is the name under which the page asks for its WebAssembly module, made of its hash. `wasm` is the module, compressed
+/// with zlib, as Base64. `script` is the loader, the same for every page of one version of Thews, and `chat` goes before
+/// it when an agent's chat shows the page.
+@derive(std.Json)
+pub struct PageFiles { title: str, style: str, script: str, module: str, wasm: str, assets: Vec<PageAsset> = [], chat: str = "" }
+
+/// The page's document. `boot` tells the loader where it is, as JSON.
+pub fn page_document(p: PageFiles, boot: str) -> str { document(p, boot, p.script) }
+/// The same with everything in it, for a chat that shows it as an MCP App.
+pub fn page_for_chat(p: PageFiles, app: str) -> str {
+    let assets: Map<str, str> = Map.new()
+    for a in p.assets { assets.insert("assets/${a.name}", "data:${a.kind};base64,${a.base64}") }
+    document(p, "{\"app\":${quote(app)},\"wasm\":${quote(p.wasm)},\"assets\":${std.json.encode(assets)}}", "${p.chat}\n${p.script}")
+}
+priv fn document(p: PageFiles, boot: str, script: str) -> str {
+    """
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${html(p.title)}</title><style>${p.style}</style></head>
+    <body><div id="app"></div><script type="application/json" id="boot">${boot.replace("<", "\\u003c")}</script>${script_tag(script)}</body>
+    </html>
+    """
+}

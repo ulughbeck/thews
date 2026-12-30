@@ -1,0 +1,92 @@
+namespace runner
+
+const PAGE: str = """
+    namespace app
+    pub const COUNT: sdk.Tool<sdk.Empty, u64> = sdk.Tool { name: "count" }
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest { sdk.Manifest { title: "Counter <b>", tools: [COUNT.def("Counts.", .Read)] } }
+    }
+    """
+const VIEW: str = """
+    namespace app
+    @derive(std.Json) pub struct Page { n: u64 = 0 }
+    @derive(std.Json) pub enum Msg { More }
+    impl ui.Page<Msg> for Page {
+        fn view(s: Page, mut v: ui.View<Msg>) {
+            v.show(COUNT, sdk.Empty {}) { mut v, move n => v.text("$$n") }
+            v.button("$${s.n}", .More)
+        }
+        fn update(mut s: Page, move msg: Msg, mut _cx: ui.Cx<Msg>) { match move msg { .More => s.n += 1 } }
+    }
+    """
+priv fn file(path: str, text: str) -> core.SourceFile { core.SourceFile { path: path.clone(), text: text.clone() } }
+
+test "an app with page.blood gets a page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.limits.wide = true
+        let r = open(cfg)?
+        defer close(move r)
+        let b = make(r, "app", [file("app.blood", PAGE), file("page.blood", VIEW), file("page.css", "main{max-width:70ch}"), file("assets/dot.svg", "<svg/>"), file("assets/p.png.base64", "aGk=")])?
+        if !b.ok { dbg(b.log.clone()) }
+        assert b.ok && b.manifest is .Some(m) && m.ui
+        let p = page_of(r, b.module)?
+        let wasm = std.compress.deflate.inflate_zlib(std.enc.base64_decode_vec(p.wasm, .Standard)?, std.compress.deflate.Options.default())?
+        assert vet_page(wasm) == "" && p.module.starts_with(std.enc.hex_str(std.hash.blake3(wasm))[0..32])
+        // The target in the design is 200 KB. This is the smallest page there is.
+        assert p.wasm.len() < 150_000
+        assert p.style.ends_with("main{max-width:70ch}")
+        assert p.assets.len() == 2 && p.assets[0].name == "dot.svg" && p.assets[1].name == "p.png"
+        let doc = core.page_document(p, "{\"module\":\"${p.module}\"}")
+        assert doc.contains("<title>Counter &lt;b&gt;</title>") && doc.split("<script").len() == 3
+        // Without a page there's none, and nothing says that there is.
+        let plain = make(r, "app", fake.app(PAGE))?
+        assert plain.manifest is .Some(m) && !m.ui
+        assert (try page_of(r, plain.module)).err() is .Some(e) && e.code == "not_found"
+    }
+}
+test "mistakes in a page name the file and the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.limits.wide = true
+        let r = open(cfg)?
+        defer close(move r)
+        let cases: Vec<(str, str)> = [
+            (VIEW.replace("s.n += 1", "s.n += \"x\""), "page.blood:9"),
+            // Everything that a page does goes through the kit.
+            (VIEW.replace("s.n += 1", "sdk.kv.set(\"a\", 1u64) ?? ()"), "page.blood:9"),
+            (VIEW.replace("pub struct Page", "pub struct Pag"), "page.blood"),
+            ("namespace app\n", "page.blood needs")
+        ]
+        for c in cases {
+            let b = make(r, "app", [file("app.blood", PAGE), file("page.blood", c.0)])?
+            if b.ok || !b.log.contains(c.1) { dbg(b.log.clone()) }
+            assert !b.ok && b.log.contains(c.1) && !b.log.contains("/builds/")
+        }
+    }
+}
+test "what can lie beside a page" {
+    let l = Limits {}
+    let app = file("app.blood", "")
+    for f in [file("page.css", "a{}"), file("assets/a-1.svg", "<svg/>"), file("assets/a.jpg.base64", "aGk=\n")] { assert file_problem("app", [app.clone(), f.clone()], l) == "" }
+    for f in [
+        file("page.css", "</STYLE><script>"), file("assets/a.js", "x"), file("assets/a.png", "x"), file("assets/a.png.base64", "!"), file("assets/A.svg", "x"),
+        file("assets/a/b.svg", "x"), file("assets/.svg", "x"), file("page.js", "x"), file("other.css", "x")
+    ] {
+        if file_problem("app", [app.clone(), f.clone()], l) == "" { dbg(f.path.clone()) }
+        assert file_problem("app", [app.clone(), f.clone()], l) != ""
+    }
+}
+test "a page's module can't import anything else" {
+    assert vet_page([]) != "" && vet_page(std.bytes.of_str("<html>  ")) != ""
+    // (import "env" "ui_put" (func (type 0))), and the same from another module.
+    let head: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 2, 14, 1, 3]
+    let tail: Vec<u8> = [6, 117, 105, 95, 112, 117, 116, 0, 0]
+    let good = head.clone()
+    for b in std.bytes.of_str("env") { good.push(b) }
+    for b in tail { good.push(b) }
+    let bad = head.clone()
+    for b in std.bytes.of_str("web") { bad.push(b) }
+    for b in tail { bad.push(b) }
+    assert vet_page(good) == "" && vet_page(bad).contains("web")
+}

@@ -1,0 +1,108 @@
+/// Workflows: runs that go on by themselves, through sleeps, questions and restarts. An app starts them, and can look at its own and
+/// stop them.
+namespace host
+
+priv fn check_workflow(m: core.Manifest, name: str) -> core.WorkflowDef fails { core.Fault } {
+    for w in m.workflows { if w.name == name { return w.clone() } }
+    fail core.fault("not_found", "the app has no workflow called ${core.cut(name, 60)}")
+}
+/// How long a key keeps a second start from making a second run.
+const KEY_MS: i64 = 2_592_000_000
+priv fn spawn_workflow(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let name = gets(args, "name")
+    let w = check_workflow(ctx.manifest, name)?
+    let input = getj(args, "input")
+    if input.len() > MAX_INPUT { fail core.fault("limit", "the input is over 256 KB") }
+    let key = gets(args, "key")
+    if key.len() > 128 { fail core.fault("limit", "a key has up to 128 characters") }
+    let print = core.Vault.sha256(input)
+    let id = core.uid("run")
+    let x = Draft {
+        kind: .Workflow, app: ctx.run.app.clone(), slug: ctx.run.slug.clone(), version: ctx.run.version.clone(), module: ctx.run.module.clone(), name: name.clone()
+        input, via: ctx.run.id.clone(), caller: ctx.run.caller.clone(), hops: ctx.run.hops, leash: workflow_leash(ctx.run.leash, w)
+    }
+    let t = moment(s)
+    let at = t.at
+    let reply = ""
+    atomically(c) { d => try {
+        still_running(mut d, ctx.run.id)?
+        let ran = id.clone()
+        if !key.is_empty() {
+            if one(mut d, "SELECT run,input FROM starts WHERE app=? AND name=? AND key=? AND at>?", [txt(ctx.run.app), txt(name), txt(key), int(at - KEY_MS)])? is .Some(old) {
+                if old.s(1) != print { fail core.fault("conflict", "this key already started ${old.s(0)} with another input") }
+                ran = old.s(0)
+            } else { let _ = run(mut d, "INSERT OR REPLACE INTO starts(app,name,key,run,input,at) VALUES(?,?,?,?,?,?)", [txt(ctx.run.app), txt(name), txt(key), txt(id), txt(print), int(at)])? }
+        }
+        if ran == id { insert_run(mut d, id, x, at)? }
+        reply = ok_reply("{\"run\":${core.quote(ran)},\"started\":${ran == id}}")
+        put_step(mut d, ctx.run.id, s, Note { status: .Done, reply: reply.clone() }, t)?
+    } }?
+    nudge(c)
+    .Reply(reply)
+}
+/// Starting a workflow from outside follows the app's policy, by the effect it declares.
+priv fn start_workflow(c: Core, who: core.Caller, app: str, name: str, input: str) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if !who.sees(app) { fail core.fault("not_found", "there is no app called ${core.cut(app, 60)}") }
+    let a = app_row(c, app)?
+    let m = active_manifest(c, a)?
+    let w = check_workflow(m, name)?
+    if input.len() > MAX_INPUT { fail core.fault("limit", "the input is over 256 KB") }
+    let v = parse_json(if input.trim().is_empty() { "{}" } else { input }, "the input")?
+    let yes = yes_for(Weighed { policy: a.policy, effect: workflow_effect(w), rule: rule_from(w.approval), direct: who.kind == "owner" })
+    let id = core.uid("run")
+    let x = entry_draft(c, a, .Workflow, name, v.encode(), who.id, who)?
+    x.leash = workflow_leash(.Free, w)
+    x.title = "${a.title}: start ${if w.title.is_empty() { name } else { w.title }}"
+    x.detail = x.input.clone()
+    settle_asking(mut x, yes, "starting this workflow")?
+    start_run(c, id, x)?
+    show_run(run_row(c, id)?)
+}
+
+/// What an app sees of one of its workflow runs. `step` is the one that it's in, or that it failed in.
+@derive(std.Json)
+priv struct FlowView { id: str, workflow: str, status: str, created: str, finished: str, wake: str, step: str, result: std.json.Value, code: str, error: str }
+priv fn flow_view(c: Core, r: RunRow) -> FlowView needs { std.sys.Fs } fails { core.Fault } {
+    let step = if row(c, "SELECT op,detail FROM steps WHERE run=? AND op IN ('step.begin','step.end') ORDER BY seq DESC LIMIT 1", [txt(r.id)])? is .Some(s) && s.s(0) == "step.begin" { s.s(1) } else { "" }
+    FlowView {
+        id: r.id.clone(), workflow: r.name.clone(), status: state_text(r.status), created: iso(r.created), finished: iso(r.finished), wake: iso(r.wake), step
+        result: std.json.Value.parse(r.result) ?? .Null, code: r.code.clone(), error: r.error.clone()
+    }
+}
+/// An app sees only its own runs, whoever started them.
+priv fn own_flow(c: Core, ctx: Ctx, id: str) -> RunRow needs { std.sys.Fs } fails { core.Fault } {
+    let missing = core.fault("not_found", "this app has no workflow run ${core.cut(id, 60)}")
+    let r = run_row(c, id) catch { core.Fault { .. } => fail missing }
+    if r.kind != .Workflow || r.app != ctx.run.app { fail missing }
+    r
+}
+priv fn flow_list(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let n = std.num.clamp(getn(args, "limit", 20), 1, 100)
+    let after = gets(args, "after")
+    let out: Vec<FlowView> = []
+    let found = rows(c, "SELECT $RUN_COLS FROM runs WHERE app=?1 AND kind='workflow' AND (?2='' OR name=?2) AND (?3='' OR n<(SELECT n FROM runs WHERE id=?3)) ORDER BY n DESC LIMIT ?4", [txt(ctx.run.app), txt(gets(args, "name")), txt(after), int(n.to_i64())])?
+    for r in found { out.push(flow_view(c, run_of(r)?)?) }
+    enc(out)
+}
+priv fn flow_stop(c: Core, ctx: Ctx, id: str) needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let r = own_flow(c, ctx, id)?
+    if r.id == ctx.run.id { fail core.fault("invalid", "a workflow ends itself by returning or failing") }
+    if !is_final(r.status) { stop_run(c, id, "stopped", "the app stopped it")? }
+}
+
+// ---- Steps ----
+
+/// When the step that a run is in has to be done, or 0. A step's time counts from when it began, also through a restart.
+priv fn step_deadline(c: Core, ctx: Ctx, seq: u64, args: std.json.Value) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    let limit = getn(args, "timeout_ms", 0)
+    if limit == 0 { return 0 }
+    let .Some(r) = row(c, "SELECT at FROM steps WHERE run=? AND seq=?", [txt(ctx.run.id), int(seq.to_i64())])? else { return 0 }
+    r.i(0) + std.num.min(limit, 31_536_000_000).to_i64()
+}
+/// The time of a `sleep` in milliseconds: how long, or until when.
+priv fn sleep_ms(args: std.json.Value) -> i64 needs { std.sys.Clock } fails { core.Fault } {
+    let until = gets(args, "until")
+    if until.is_empty() { return std.num.min(getn(args, "ms", 0), 31_536_000_000).to_i64() }
+    let at = std.time.parse_rfc3339(until) catch { e => fail core.fault("invalid", "until must be a time such as 2026-12-24T18:00:00Z") }
+    std.num.clamp(at.ns / 1_000_000 - now_ms(), 0, 31_536_000_000)
+}

@@ -1,0 +1,217 @@
+namespace dash
+
+/// Answers one dashboard request: pairing, pages, forms, assets, the OAuth return and `/ui/` app pages.
+/// `req.path` is the raw path, still percent-encoded. Never fails; problems become pages.
+pub fn handle(req: core.Req) -> core.Res needs { core.Host, std.sys.Clock } {
+    handle_at(req, std.sys.Clock.wall().ns)
+}
+
+/// `handle` with the time given, so sample pages and tests don't change from day to day.
+pub fn handle_at(req: core.Req, now: i64) -> core.Res needs { core.Host } {
+    route(req, now) catch { core.Fault { code, message } => trouble(code, message) }
+}
+
+priv fn route(req: core.Req, now: i64) -> core.Res needs { core.Host } fails { core.Fault } {
+    let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
+    if method != "GET" && method != "POST" {
+        let r = trouble("method", "This address only takes GET and POST.")
+        r.headers.push(core.Field { name: "Allow", value: "GET, HEAD, POST" })
+        return r
+    }
+    if req.path == "/assets/dash.css" { return asset("text/css; charset=utf-8", CSS) }
+    if req.path == "/assets/icon.svg" { return asset("image/svg+xml", ICON) }
+    if req.path == "/ui" || req.path.starts_with("/ui/") { return app_page(req, method) }
+    let path = segments(req.path)?
+    let query = parse_form(req.query)?
+    if path == ["oauth", "callback"] { return oauth_return(method, query) }
+
+    let post = method == "POST"
+    if post { posted_here(req)? }
+    if path == ["pair"] { return pair(method, query, if post { parse_form(req.body)? } else { [] }) }
+    let session = ""
+    for token in session_cookies(req.headers) { if session.is_empty() && core.Host.session(token) { session = token.clone() } }
+    if session.is_empty() {
+        if path == ["oauth", "authorize"] && core.header(req.headers, "sec-fetch-site") == .Some("cross-site") { return from_afar(req) }
+        let next = if post { "/" } else if req.query.is_empty() { req.path.clone() } else { "${req.path}?${req.query}" }
+        return pair_page(401, "", next, "")
+    }
+    let form: Vec<core.Field> = if post { parse_form(req.body)? } else { [] }
+    let csrf = core.Host.form_token(session, if post { .Some(val(form, "csrf")) } else { .None })?
+    if csrf.is_empty() {
+        return plain("Form expired", 403, html"<h1>This form has expired</h1><p>Nothing was changed. Go back, reload the page and try again.</p>${button("/", "Go home", "")}")
+    }
+    let c = Ctx { posted: post, target: req.path.clone(), query, form, csrf, session, now }
+    let back: Route = .Apps
+    try {
+        if post {
+            let .Some(a) = action_of(path) else { fail missing() }
+            back = from_page(a)
+            perform(c, a)?
+        } else {
+            let .Some(r) = route_of(path) else { fail missing() }
+            show_route(c, r)?
+        }
+    } catch { core.Fault { code, message } => failure_page(c, back, core.fault(code, message)) }
+}
+
+/// A browser says where a request came from. App pages and other sites can't post to the dashboard.
+priv fn posted_here(req: core.Req) fails { core.Fault } {
+    if core.header(req.headers, "sec-fetch-site") is .Some(site) {
+        if site != "same-origin" && site != "none" { fail core.fault("denied", "This form was sent from another site.") }
+    }
+    let kind = core.header(req.headers, "content-type") ?? ""
+    if !core.lower(kind).starts_with("application/x-www-form-urlencoded") {
+        fail core.fault("invalid", "Forms must be sent as application/x-www-form-urlencoded.")
+    }
+}
+
+priv fn show_route(c: Ctx, r: Route) -> core.Res needs { core.Host } fails { core.Fault } {
+    match r {
+        .Apps => apps_page(c)
+        .Add => add_page(c)
+        .AddFrom(from) => add_form(c, from, html"", 200)
+        .Entry(id) => entry_page(c, id, html"", 200)?
+        .App { slug, view } => show_view(c, load_app(slug)?, view)?
+        .Accounts => accounts_page(c)
+        .Account(id) => account_page(c, id)?
+        .Browser(id) => browser_page(c, id)?
+        .BrowserFile { account, file } => browser_file(account, file)?
+        .Approval(id) => {
+            let a = core.Host.approval(id)?
+            approval_page(c, a, new_draft(a.schema), html"", 200)?
+        }
+        .Activity => log_page(c, .None, "")?
+        .Run(id) => log_page(c, .None, id)?
+        .Connections => connections_page(c)
+        .NewConnection => connection_form(c, html"", 200)
+        .Connection(id) => connection_page(c, id, html"", 200)?
+        .Authorize => authorize_page(c)
+        .Link(id) => link_page(c, id, Attempt { method: val(c.query, "method") })?
+        .Settings => server_page(c)
+    }
+}
+
+priv fn perform(c: Ctx, a: Action) -> core.Res needs { core.Host } fails { core.Fault } {
+    match a {
+        .SignOut => {
+            core.Host.end_session(c.session)
+            let r = go("/pair")
+            set_session(mut r, "gone", 0)
+            r
+        }
+        .AddFrom(from) => add_post(c, from)
+        .AddEntry(id) => entry_post(c, id)?
+        .App { slug, act } => act_on_app(c, load_app(slug)?, act)?
+        .Account { id, act } => act_on_account(c, id, act)?
+        .Answer(id) => answer_post(c, id)?
+        .Cancel(id) => {
+            core.Host.cancel(core.owner(), id)?
+            go("${href(.Run(id.clone()))}?done=cancelled")
+        }
+        .NewConnection => connection_add(c)
+        .EditConnection(id) => connection_save(c, id)?
+        .NewToken(id) => token_page(c, core.Host.renew_connection(id)?, "New token")
+        .Authorize => authorize_post(c)
+        .Link(id) => link_post(c, id)?
+        .CancelLink(id) => {
+            core.Host.connect_cancel(id)?
+            go(href(.Link(id.clone())))
+        }
+        .DropClient(id) => {
+            core.Host.delete_oauth_client(id)?
+            go("/accounts?done=deleted")
+        }
+        .DropConnection(id) => {
+            core.Host.delete_connection(id)?
+            go("/connections?done=deleted")
+        }
+    }
+}
+
+priv fn missing() -> core.Fault { core.fault("not_found", "There's nothing at this address.") }
+priv fn asset(kind: str, body: str) -> core.Res { core.Res { content_type: kind.clone(), headers: guarded("default-src 'none'"), body: body.clone() } }
+
+// ---- Errors ----
+
+priv struct Problem { status: u16, title: str }
+priv fn problem(code: str) -> Problem {
+    match code {
+        "not_found" => Problem { status: 404, title: "Not found" }
+        "invalid" => Problem { status: 400, title: "Check what you entered" }
+        "denied" => Problem { status: 403, title: "Not allowed" }
+        "conflict" => Problem { status: 409, title: "Something changed first" }
+        "busy" => Problem { status: 503, title: "Busy right now" }
+        "unsupported" => Problem { status: 501, title: "Not available here" }
+        "upstream" => Problem { status: 502, title: "The other service had a problem" }
+        "limit" => Problem { status: 413, title: "Over a limit" }
+        "account_required" => Problem { status: 409, title: "This needs an account" }
+        "reconnect_required" => Problem { status: 409, title: "An account needs a new sign-in" }
+        "outcome_unknown" => Problem { status: 500, title: "It may have gone through" }
+        "method" => Problem { status: 405, title: "Not allowed" }
+        _ => Problem { status: 500, title: "Something went wrong" }
+    }
+}
+/// What to do next, by code.
+priv fn advice(code: str) -> str {
+    match code {
+        "busy" => "Wait a moment and try again."
+        "upstream" => "Try again, and check the account if it keeps happening."
+        "outcome_unknown" => "Check the other service before you try again, so nothing happens twice."
+        "internal" => "Try again. If it keeps happening, look at what the server printed where it runs."
+        _ => ""
+    }
+}
+/// Hosts write short lowercase messages for agents. A page shows them as sentences.
+priv fn sentence(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return t }
+    let end = if t.ends_with(".") || t.ends_with("!") || t.ends_with("?") { "" } else { "." }
+    if std.text.is_ascii_lower(t.byte(0)) { "${std.text.ascii_upper_str(t[0..1].clone())}${t[1..]}$end" } else { "$t$end" }
+}
+priv fn explain(f: core.Fault) -> html.Html {
+    let more = advice(f.code)
+    html"${sentence(f.message)}${if more.is_empty() { "" } else { " $more" }}"
+}
+priv fn fault_notice(f: core.Fault) -> html.Html { notice(.Bad, problem(f.code).title, explain(f)) }
+/// For a signed-in person.
+priv fn failure_page(c: Ctx, back: Route, f: core.Fault) -> core.Res needs { core.Host } {
+    let p = problem(f.code)
+    let ways = html"${if c.posted { button(href(back), "Go back", "") } else { html"" }}${button("/", "Go home", "o")}"
+    let r = show(c, Page { title: p.title.clone(), nav: .Apps, status: p.status, body: frame(html"<div class='empty'><h1>${p.title}</h1><p>${explain(f)}</p><div class='row'>$ways</div></div>") })
+    r.note = note_of(p, f.message)
+    r
+}
+/// What goes to the server's log: only what is this server's own fault.
+priv fn note_of(p: Problem, message: str) -> str { if p.status == 500 { message.clone() } else { "" } }
+/// Before there's a session.
+priv fn trouble(code: str, message: str) -> core.Res {
+    let p = problem(code)
+    let r = plain(p.title, p.status, html"<h1>${p.title}</h1><p>${sentence(message)}</p>${button("/", "Go home", "o")}")
+    r.note = note_of(p, message)
+    r
+}
+
+// ---- Pairing ----
+
+priv fn pair(method: str, query: Vec<core.Field>, form: Vec<core.Field>) -> core.Res needs { core.Host } {
+    if method == "GET" { return pair_page(200, val(query, "code"), "/", "") }
+    let next = local_path(val(form, "next"))
+    let token = core.Host.pair(val(form, "code").trim()) catch {
+        core.Fault { code, .. } => {
+            let text = if code == "limit" || code == "busy" { "Too many tries. Wait a minute and try again." } else { "This code has expired or was already used. Get a new one and try again." }
+            return pair_page(403, "", next, text)
+        }
+    }
+    if !token_ok(token) { return trouble("internal", "The session couldn't be started.") }
+    let r = go(next)
+    set_session(mut r, token, 604800)
+    r
+}
+/// A link with a code fills in the form. Opening the link uses nothing up, only the button does.
+priv fn pair_page(status: u16, code: str, next: str, error: str) -> core.Res needs { core.Host } {
+    let field = if code.is_empty() || !error.is_empty() {
+        input(Input { name: "code", label: "Pairing code", error: error.clone(), mono: true, extra: html" autocomplete='one-time-code' autocapitalize='none' spellcheck='false' autofocus" })
+    } else { hidden("code", code) }
+    let text = if code.is_empty() { html"<p>Run <code>thews pair</code> in a terminal.<br>Open the link or enter the code here.</p>" } else { html"" }
+    plain("Thews", status, html"<h1>Thews</h1>$text<form class='f' method='post' action='/pair'>${hidden("next", local_path(next))}$field<div class='row'>${submit("Open dashboard", "full")}</div></form>")
+}

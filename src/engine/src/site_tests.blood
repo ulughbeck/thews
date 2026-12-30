@@ -1,0 +1,280 @@
+/// A loopback site for the browser tests. One thread, never keeps a connection alive.
+namespace engine
+
+priv const HOME: str = r#"<!doctype html><title>Home</title><meta charset=utf-8>
+<main><h1>Hello &amp; welcome</h1>
+<button id=go onclick="this.textContent='Clicked'">Go</button>
+<button id=off disabled>Off</button><button class=two>A</button><button class=two>B</button>
+<form id=f action=/submitted><label for=name>Your name</label><input id=name name=name><input type=password id=pw>
+<select id=pick name=pick><option value=a>Apple</option><option value=b>Banana</option></select>
+<button id=send>Send</button></form>
+<textarea id=area></textarea><div id=rich contenteditable></div>
+<div class=quote><span>A quote <small>by Ann</small></span></div><div id=hover onmouseover="this.textContent='Hovered'">Hover me</div>
+<a id=next href=/next>Next</a> <a id=file href=/file download=report.txt>File</a> <a id=out href=/away>Away</a>
+<input type=file id=up><p id=status>idle</p><p hidden>secret text</p>
+<script>
+document.getElementById('name').addEventListener('input', (e) => { document.getElementById('status').textContent = 'typed ' + e.target.value; });
+document.getElementById('name').addEventListener('keydown', (e) => { document.body.dataset.key = e.key; });
+document.getElementById('up').addEventListener('change', async (e) => { document.getElementById('status').textContent = e.target.files[0].name + ':' + await e.target.files[0].text(); });
+setTimeout(() => { const n = document.createElement('p'); n.id = 'late'; n.textContent = 'late'; document.querySelector('main').append(n); }, 300);
+</script><div style="height:4000px"></div></main>"#
+
+/// Names that are nearly right, something in the way, and buttons that slide, float and never rest.
+priv const NEAR_PAGE: str = r#"<!doctype html><title>Near</title><style>button, .veil { position: absolute; width: 80px; height: 30px } @keyframes run { to { left: 900px } } @keyframes float { to { margin-top: 4px } }</style>
+<main class=save-area><button id=keep style="top:100px" onclick="document.title='kept'">Save</button><button class="btn wide" style="top:140px">Send it</button><button class="btn" style="top:180px">Cancel</button>
+<button style="top:220px;visibility:hidden">Save changes</button><input name=mail style="position:absolute;top:260px" value="typed secret"></main><div id=host style="position:absolute;top:300px"></div>
+<button id=under style="top:340px">Under</button><div class=veil style="top:340px;z-index:2">Cookies?</div>
+<button id=float style="top:380px;animation:float .4s infinite alternate linear" onclick="document.title='floated'">Float</button>
+<button id=run style="top:420px;left:0;animation:run 1s infinite alternate linear" onclick="document.title='ran'">Run</button>
+<script>document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<button class=deep-one style="position:static">Deep</button>';
+window.slide = () => { const b = document.createElement('button'); b.id = 'slide'; b.textContent = 'Slide'; b.style.cssText = 'top:460px;left:0'; b.onclick = () => { document.title = 'slid at ' + b.getBoundingClientRect().left; }; document.body.append(b);
+  b.animate([{ left: '0px' }, { left: '500px' }], { duration: 600, easing: 'ease-out', fill: 'forwards' }); }</script>"#
+
+priv const TOOL_PAGE: str = r#"<!doctype html><title>Tools</title><script>
+document.modelContext.registerTool({ name: 'add', description: 'Adds', inputSchema: { type: 'object' }, execute: async ({ a, b }) => ({ sum: a + b }) });
+document.modelContext.registerTool({ name: 'boom', description: 'Fails', execute() { throw new Error('no luck'); } });
+</script>"#
+
+/// Every way a page might reach another origin. Each one is a hit on the other server if it gets through. PORT is that
+/// server's port, where it also listens for datagrams, and ALIAS its origin by another name.
+priv const LEAKS: str = r#"<!doctype html><title>Leaks</title>
+<link rel=prefetch href="OTHER/prefetch" as=document><link rel=preload href="OTHER/preload" as=image><link rel=modulepreload href="OTHER/module">
+<link rel=preconnect href="OTHER"><link rel=dns-prefetch href="OTHER"><link rel=prerender href="OTHER/prerender"><link rel=manifest href="OTHER/manifest">
+<link rel=icon href="OTHER/icon"><script type=speculationrules>{"prefetch":[{"source":"list","urls":["OTHER/speculate"],"eagerness":"immediate"}],"prerender":[{"source":"list","urls":["OTHER/render"],"eagerness":"immediate"}]}</script>
+<style>@import "OTHER/import"; @font-face { font-family: f; src: url("OTHER/font"); } body { font-family: f; background: url("OTHER/background"); }</style>
+<img src="OTHER/img"><img srcset="OTHER/srcset 1x"><link rel=stylesheet href="OTHER/css"><script src="OTHER/js"></script><iframe src="OTHER/frame"></iframe>
+<iframe srcdoc="<meta http-equiv=refresh content='0;url=OTHER/refresh'>"></iframe><object data="OTHER/object"></object><embed src="OTHER/embed">
+<video src="OTHER/video" autoplay></video><audio src="OTHER/audio" autoplay></audio><svg><image href="OTHER/svg" /></svg><img src="/away?img"><img src="ALIAS/alias"><p style="font-family:f">text</p>
+<iframe name=inner></iframe><script>
+const bg = { mode: 'no-cors' };
+const tries = [fetch('OTHER/fetch', bg), fetch('/away?fetch', bg), fetch('OTHER/keep', { ...bg, keepalive: true }), fetch('ALIAS/fetch', bg)];
+navigator.sendBeacon('OTHER/beacon', 'x');
+for (const f of [() => new WebSocket('OTHER/socket'.replace('http', 'ws')), () => new EventSource('OTHER/events'), () => new WebTransport('https://127.0.0.1:PORT/'),
+  () => { const x = new XMLHttpRequest(); x.open('GET', 'OTHER/xhr'); x.send(); },
+  () => new Worker(URL.createObjectURL(new Blob(["fetch('OTHER/worker', { mode: 'no-cors' })"]))),
+  () => { const f = document.createElement('form'); f.method = 'post'; f.target = 'inner'; f.action = 'OTHER/form'; document.body.append(f); f.submit(); },
+  () => navigator.serviceWorker?.register('/sw.js').then(() => navigator.serviceWorker.ready).then((r) => r.active.postMessage('go')),
+  async () => {
+    const c = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:PORT' }, { urls: ['turn:127.0.0.1:PORT?transport=udp', 'turn:127.0.0.1:PORT?transport=tcp'], username: 'a', credential: 'b' }] });
+    c.createDataChannel('x'); await c.setLocalDescription(await c.createOffer());
+    const d = new RTCPeerConnection(); await d.setRemoteDescription(c.localDescription); await d.addIceCandidate({ candidate: 'candidate:1 1 udp 1 127.0.0.1 PORT typ host', sdpMid: '0' }); await d.setLocalDescription(await d.createAnswer());
+    await c.setRemoteDescription(d.localDescription); await c.addIceCandidate({ candidate: 'candidate:1 1 udp 1 127.0.0.1 PORT typ host', sdpMid: '0' });
+  }]) try { f()?.catch?.(() => {}); } catch {}
+Promise.allSettled(tries).then((r) => setTimeout(() => { document.title = r.map((x) => x.status).join(); }, 700));
+</script>"#
+priv const WORKER: str = "onmessage = () => fetch('OTHER/service', { mode: 'no-cors' }); onfetch = () => {}; oninstall = () => skipWaiting(); onactivate = (e) => e.waitUntil(clients.claim());"
+/// Fills in the other server's address.
+priv fn leaky(text: str, other: str) -> str {
+    let port = other.split(":")[2].clone()
+    text.replace("OTHER", other).replace("ALIAS", "http://localhost:$port").replace("PORT", port)
+}
+
+/// The answer for one request, or empty to leave the connection hanging.
+priv fn site_reply(method: str, target: str, head: str, body: str, other: str) -> str {
+    let path = target[0..(target.find("?") ?? target.len())].clone()
+    let cookie: str = ""
+    for l in head.split("\r\n") { if core.lower(l).starts_with("cookie:") { cookie = l[7..l.len()].trim().clone() } }
+    let json = "application/json"
+    match path {
+        "/" => answer("200 OK", "text/html", "", HOME)
+        "/next" => answer("200 OK", "text/html", "", "<title>Next</title><p>next page</p>")
+        "/submitted" => answer("200 OK", "text/html", "", "<title>Submitted</title><p id=q>${core.html(target)}</p>")
+        "/file" => answer("200 OK", "text/plain", "Content-Disposition: attachment; filename=\"report.txt\"\r\n", "report body")
+        "/login" => answer("200 OK", "text/html", "Set-Cookie: sid=s3cret; Max-Age=86400; HttpOnly; Path=/\r\nSet-Cookie: theme=dark; Max-Age=86400\r\n", "<title>In</title><script>localStorage.who = 'ann'; fetch('/me').then((r) => r.json())</script>")
+        "/me" => answer("200 OK", json, "", "{\"cookie\":${core.quote(cookie)},\"accessToken\":\"tok-123\"}")
+        "/echo" => answer("201 Created", json, "", "{\"method\":${core.quote(method)},\"body\":${core.quote(body)},\"cookie\":${core.quote(cookie)}}")
+        "/live" => answer("200 OK", "text/html", "", "<title>Live</title><p id=n>0</p><script>let n = 0; setInterval(() => { document.getElementById('n').textContent = ++n; fetch('/tick?' + n); }, 400)</script>")
+        "/tick" => answer("200 OK", json, "", "{\"ok\":true}")
+        "/tools" => answer("200 OK", "text/html", "", TOOL_PAGE)
+        "/near" => answer("200 OK", "text/html", "", NEAR_PAGE)
+        "/deep" => answer("200 OK", "text/html", "", DEEP.replace("OTHER", other))
+        "/inner" => answer("200 OK", "text/html", "", INNER)
+        "/busy" => answer("200 OK", "text/html", "", BUSY)
+        "/shop" => answer("200 OK", "text/html", "", POPUP_SITE.replace("OTHER", other))
+        "/provider" => answer("200 OK", "text/html", "", PROVIDER)
+        "/desk" => answer("200 OK", "text/html", "", DESK)
+        "/tricks" => answer("200 OK", "text/html", "", TRICKS)
+        "/leaks" => answer("200 OK", "text/html", "", leaky(LEAKS, other))
+        "/sw.js" => answer("200 OK", "text/javascript", "", leaky(WORKER, other))
+        "/away" => answer("302 Found", "text/plain", "Location: $other/redirected\r\n", "")
+        "/spin" => answer("200 OK", "text/html", "", "<title>Spin</title><script>setTimeout(() => { for (;;); }, 50)</script>")
+        "/drag" => answer("200 OK", "text/html", "", DRAG)
+        "/keeper" => answer("200 OK", "text/html", "", KEEPER)
+        "/ask" => answer("200 OK", "text/html", "", SOCKETS)
+        "/big" => answer("200 OK", json, "", "{\"text\":\"${big_text()}\"}")
+        "/slow" => answer("200 OK", "text/html", "", "<title>Slow</title><p>partly here</p><img src=/hang>")
+        "/hang" => ""
+        "/watched" => answer("200 OK", "text/html", "", WATCHED)
+        "/ws" => {
+            let key: str = ""
+            for l in head.split("\r\n") { if core.lower(l).starts_with("sec-websocket-key:") { key = l[18..l.len()].trim().clone() } }
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)}\r\n\r\n"
+        }
+        _ => answer("404 Not Found", "text/plain", "", "no")
+    }
+}
+/// More than Chromium's log would show, and more than fits in one read.
+priv fn big_text() -> str {
+    let out: str = "start"
+    for i in 0u64..60_000 { out.push("-${i}-0123456789") }
+    "${out}end"
+}
+priv fn answer(status: str, kind: str, extra: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $kind\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n$body"
+}
+
+/// A listener's raw descriptor and port.
+priv fn listen() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let port = std.sys.Net.local_port(fd)?
+    (std.os.into_raw(move fd), port)
+}
+
+/// Serves until `stop`. Counts connections and datagrams in `hits`, because a connection alone already tells something.
+priv fn serve(raw_listener: i32, other: str, hits: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>)
+needs { std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(raw_listener)
+    let conns: Map<i32, std.bytes.Bytes> = Map.new()
+    let _ = try {
+        let poll = std.sys.Poll.open()?
+        let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, std.sys.Net.local_port(listener)?)
+        let udp = std.sys.bind_udp(here)?
+        defer std.sys.Net.close_quiet(move udp)
+        std.sys.Net.set_nonblocking(udp, true)?
+        std.sys.Poll.register_fd(mut poll, udp.borrow(), std.sys.Token { raw: 1000000 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let ready: Vec<std.sys.PollEvent> = []
+        while !stop.load(.SeqCst) {
+            ready.clear()
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50000000))?
+            for e in ready {
+                if e.token.raw == 0 {
+                    let c = std.sys.Net.accept_nonblocking(listener) catch { _ => continue }
+                    let raw = std.os.into_raw(move c)
+                    let _ = hits.fetch_add(1, .SeqCst)
+                    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable)) catch { _ => {} }
+                    conns.insert(raw, std.bytes.Bytes.new())
+                    continue
+                }
+                if e.token.raw == 1000000 {
+                    let packet = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_from(udp, mut packet, 2048)
+                    let _ = hits.fetch_add(1, .SeqCst)
+                    continue
+                }
+                let raw = e.token.raw.to_i32()
+                let .Some(input) = conns.remove(raw) else { continue }
+                let c = std.os.from_raw(raw)
+                let n = std.sys.Net.recv(c, mut input) catch { _ => 0 }
+                let done = n == 0
+                let text = input.to_str() ?? ""
+                if (try text.find("\r\n\r\n")).ok() is .Some(split) {
+                    let head = text[0..split].clone()
+                    let want: u64 = 0
+                    for l in head.split("\r\n") { if core.lower(l).starts_with("content-length:") { want = std.num.parse_u64(l[15..l.len()].trim()) ?? 0 } }
+                    if text.len() >= split + 4 + want {
+                        let first = head.split("\r\n")[0].split(" ")
+                        let out = if first.len() < 2 { "" } else { site_reply(first[0], first[1], head, text[split + 4..text.len()].clone(), other) }
+                        input.clear()
+                        if out != "" {
+                            std.sys.Net.set_nonblocking(c, false) catch { _ => {} }
+                            std.sys.Net.send(c, out) catch { _ => {} }
+                            // One message, and that was it.
+                            if first[1] == "/ws" { let _ = try std.sys.Net.send_from(c, std.bytes.Bytes.from_vec([129, 2, 104, 105]), 0) }
+                            done = true
+                        }
+                    }
+                }
+                if done { std.sys.Net.close_quiet(move c) } else {
+                    let _ = std.os.into_raw(move c)
+                    conns.insert(raw, input)
+                }
+            }
+        }
+        std.sys.Poll.close(mut poll)?
+    }
+    for raw in conns.keys() { std.sys.Net.close_quiet(move (std.os.from_raw(raw))) }
+    std.sys.Net.close_quiet(move listener)
+}
+
+const POPUP_SITE: str = r#"<!doctype html><title>Shop</title><style>body{margin:0}button,input,select{position:absolute;left:100px;width:200px;height:40px}</style>
+<button style="top:100px" onclick="window.w=window.open('/provider','login','width=500,height=500')">Sign in with Provider</button>
+<button style="top:200px" onclick="window.open('OTHER/provider')">Sign in elsewhere</button>
+<input id=code autocomplete=one-time-code style="top:300px"><select id=land style="top:400px"><option>Austria<option disabled>Atlantis<option>Belgium<option>Chile</select>
+<p id=who style="position:absolute;top:500px">nobody</p><div style="height:3000px"></div>
+<script>onmessage = (e) => { if (e.origin === origin && e.source === w) document.getElementById('who').textContent = e.data; }; window.touched = 0; addEventListener('click', (e) => { if (!e.isTrusted) touched = -99; else touched++; });</script>"#
+
+const PROVIDER: str = r#"<!doctype html><title>Provider</title><style>body{margin:0}input,button{position:absolute;left:100px;width:200px;height:40px}</style>
+<form onsubmit="opener.postMessage(document.getElementById('user').value + '/' + document.getElementById('pass').value, origin); window.close(); return false">
+<input id=user style="top:100px"><input id=pass type=password style="top:200px"><button style="top:300px">Continue</button></form>"#
+
+const TRICKS: str = r#"<!doctype html><title>Tricks</title><input id=i value=copied><button id=b>b</button><a id=l href=#x>link</a>
+<button id=w>write</button><button id=x>thews</button><button id=e>event</button><button id=m>menus</button><button id=o>open</button><button id=n>sound</button>
+<select id=s><option>one<option>two</select><input type=color id=c><input type=date id=d><input type=file id=f><button id=v>cover</button>
+<script>
+window.log = []; const $ = (i) => document.getElementById(i);
+for (const t of ['mousemove', 'click', 'keydown', 'input']) addEventListener(t, (e) => log.push(t + ':' + e.isTrusted), true);
+$('w').onclick = () => navigator.clipboard.writeText('from a page').then(() => log.push('written'), () => log.push('refused'));
+$('x').onclick = () => { $('i').value = 'copied'; $('i').select(); log.push('copy:' + document.execCommand('copy')); };
+$('e').onclick = () => { addEventListener('copy', (e) => { e.clipboardData.setData('text/plain', 'from an event'); e.preventDefault(); }, { once: true }); document.execCommand('copy'); };
+$('m').onclick = () => { for (const i of ['s', 'c', 'd', 'f']) try { $(i).showPicker(); } catch {} print(); alert('x'); confirm('x'); prompt('x'); };
+$('o').onclick = () => { window.open('/next', '', 'width=300,height=300'); };
+$('n').onclick = () => { const u = new SpeechSynthesisUtterance('a'); u.volume = 0.01; u.onstart = () => log.push('spoke'); speechSynthesis.speak(u); navigator.mediaDevices?.getUserMedia({ audio: true, video: true }).then(() => log.push('camera'), () => log.push('no camera')); };
+// Puts a select under the pointer after the check and before the click.
+$('v').onmousemove = () => { const s = $('s'), r = $('v').getBoundingClientRect(); s.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px`; };
+</script>"#
+
+const DEEP: str = r#"<!doctype html><title>Deep</title><button>Top</button><x-outer id=host></x-outer>
+<p style="height:900px">space</p><iframe id=frame src=/inner style="margin-left:40px;border:7px solid;padding:11px;width:400px;height:200px"></iframe>
+<iframe id=far src="OTHER/inner"></iframe><script>
+window.log = [];
+const outer = document.getElementById('host').attachShadow({ mode: 'open' });
+outer.innerHTML = '<button id=one>Shadow button</button><label>Pin <input type=password value=hunter2></label><textarea>typed secret</textarea><x-inner></x-inner><div aria-hidden=true><button>Ghost</button></div>';
+const inner = outer.querySelector('x-inner').attachShadow({ mode: 'open' });
+inner.innerHTML = '<button id=two>Nested button</button><input id=text>';
+for (const [root, id] of [[outer, 'one'], [inner, 'two']]) root.getElementById(id).onclick = (e) => log.push(id + e.isTrusted);
+</script>"#
+
+const INNER: str = r#"<!doctype html><title>Inner</title><p style="height:300px">up</p><button id=in onclick="parent.log.push('in' + event.isTrusted)">Frame button</button>
+<input id=word aria-label=Word><input type=password value=letmein><select id=pick><option>a<option>b</select>"#
+
+const BUSY: str = r#"<!doctype html><title>Busy</title><script>
+let n = 0;
+const next = () => { if (n++ < 6) fetch('/tick?' + n).then(() => setTimeout(next, 100)); else document.title = 'Quiet'; };
+next();
+window.poll = () => { fetch('/tick'); setInterval(() => fetch('/tick'), 50); };
+</script>"#
+
+const DRAG: str = r#"<!doctype html><title>Drag</title><div id=from draggable=true style="width:80px;height:80px;background:green">from</div><div id=to style="width:200px;height:100px;background:#ccc">to</div>
+<input id=slide type=range min=0 max=100 value=0 style="width:300px"><script>
+document.getElementById('from').ondragstart = (e) => e.dataTransfer.setData('text/plain', 'moved');
+const to = document.getElementById('to'); to.ondragover = (e) => e.preventDefault(); to.ondrop = (e) => { e.preventDefault(); to.textContent = e.dataTransfer.getData('text/plain'); };
+</script>"#
+/// Data of every kind that a site can keep. `note` says what it found from the last visit.
+const KEEPER: str = r#"<!doctype html><title>Keeper</title><p id=note></p><script>
+(async () => {
+  const open = indexedDB.open('db', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('s');
+  const db = await new Promise((r) => { open.onsuccess = () => r(open.result); });
+  const ask = (q) => new Promise((r) => { q.onsuccess = () => r(q.result); });
+  const key = await ask(db.transaction('s').objectStore('s').get('key'));
+  const text = !key ? 'new' : new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, await ask(db.transaction('s').objectStore('s').get('box'))));
+  if (!key) {
+    const k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, k, new TextEncoder().encode('kept'));
+    const t = db.transaction('s', 'readwrite'); t.objectStore('s').put(k, 'key'); t.objectStore('s').put(box, 'box');
+    await new Promise((r) => { t.oncomplete = r; });
+  }
+  localStorage.visits = Number(localStorage.visits || 0) + 1;
+  document.getElementById('note').textContent = text + localStorage.visits;
+  document.title = 'Ready';
+})();
+</script>"#
+/// Does one thing of each kind when it's told to.
+const WATCHED: str = r#"<!doctype html><title>Watched</title><ul id=list></ul><p id=other></p><script>
+const kinds = { list: () => list.append(document.createElement('li')), other: () => { other.textContent = Math.random(); }, note: () => new Notification('New message'), reply: () => fetch('/tick?x=1'), socket: () => new WebSocket(location.origin.replace('http', 'ws') + '/ws') };
+window.make = (k) => { kinds[k](); };
+</script>"#
+const SOCKETS: str = "<!doctype html><title>Ask</title><script>window.said = []; window.ask = () => { alert('hello'); said.push(confirm('sure?'), prompt('name?', 'x')); }; window.send = (n) => fetch('/echo?n=' + n, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'key-0123456789abcdef' }, body: JSON.stringify({ operationName: 'List', n, cursor: null }) }).then((r) => r.json());</script>"

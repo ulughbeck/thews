@@ -1,0 +1,10 @@
+/// Tables in files: CSV, and Excel's XLSX. For apps.
+Package {
+    name: "sheets", caps: []
+    deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

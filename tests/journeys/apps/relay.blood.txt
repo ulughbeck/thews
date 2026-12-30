@@ -1,0 +1,16 @@
+/// Calls any tool it's told to, and may reach one other app.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct PassInput { path: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest { title: "Relay", calls: ["private"], tools: [sdk.tool<PassInput, sdk.Json>("pass", "Calls the tool at a path.", .Read)] }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        if name != "pass" { fail sdk.no("tool", name) }
+        let path = input.read<PassInput>()?.path
+        sdk.call(path, if path.ends_with(".add") { sdk.obj().set("text", "relayed") } else { sdk.obj() })?
+    }
+}

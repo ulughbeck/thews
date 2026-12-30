@@ -1,0 +1,149 @@
+namespace fixture
+
+/// Every value here is fake and public.
+pub struct User { name: str, password: str, bearer: str, api_key: str }
+pub fn users() -> Vec<User> {
+    [
+        User { name: "alice", password: "alice-pass", bearer: "fixture-bearer-alice", api_key: "fixture-key-alice" },
+        User { name: "bob", password: "bob-pass", bearer: "fixture-bearer-bob", api_key: "fixture-key-bob" },
+    ]
+}
+/// Alice's, but refused for writes.
+pub const READONLY_BEARER: str = "fixture-bearer-readonly"
+pub const CLIENT_ID: str = "fixture-client"
+pub const CLIENT_SECRET: str = "fixture-client-secret"
+/// A client without a secret.
+pub const PUBLIC_CLIENT_ID: str = "fixture-public"
+pub const HOOK_SECRET: str = "fixture-hook-secret"
+pub const SESSION_COOKIE: str = "fixture_session"
+pub const CSRF_COOKIE: str = "fixture_csrf"
+
+/// Lifetimes in seconds, and extra redirect URIs for the OAuth clients.
+pub struct Config { session_ttl: u64 = 3600, token_ttl: u64 = 60, refresh_ttl: u64 = 3600, redirects: Vec<str> = [] }
+
+pub struct Session { user: str, csrf: str, expires: u64 }
+@derive(std.Json)
+pub struct Note { id: u64, user: str, text: str }
+
+/// `credentials` are fingerprints, such as `bearer:0f3a...`. `query` holds names only.
+@derive(std.Json)
+pub struct Entry {
+    seq: u64, at: str, port: u64, method: str, path: str, query: Vec<str>, cookies: Vec<str>, credentials: Vec<str>,
+    user: str, status: u64
+}
+
+pub struct State {
+    config: Config, seed: str, made: u64 = 0,
+    log: Vec<Entry> = [], seq: u64 = 0,
+    sessions: Map<str, Session>, notes: Vec<Note>, next_note: u64 = 1,
+    ticks: Vec<str> = [], polls: u64 = 0,
+    pending: Map<str, Pending>, codes: Map<str, Code>, access: Map<str, Access>, refresh: Map<str, Refresh>,
+    mcp: Map<str, str>, clients: Map<str, Registered>, more: bool = false,
+    hooks: Vec<Subscribed> = []
+}
+
+pub fn State.new(config: Config, seed: str) -> State {
+    let s = State {
+        config: config.clone(), seed: seed.clone(), sessions: Map.new(), notes: [], pending: Map.new(), codes: Map.new(),
+        access: Map.new(), refresh: Map.new(), mcp: Map.new(), clients: Map.new()
+    }
+    for u in users() { let _ = s.add_note(u.name, "Welcome note for ${u.name}") }
+    s
+}
+/// Back to the start, except that tokens and IDs handed out earlier never come back.
+pub fn State.reset(mut s: State) {
+    let made = s.made
+    let fresh = State.new(s.config, s.seed)
+    fresh.made = made
+    s = move fresh
+}
+
+/// A new unguessable value. Deterministic for a seed, so tests can run without randomness.
+pub fn State.make(mut s: State, prefix: str) -> str {
+    s.made += 1
+    let mac = std.enc.hex_32(std.crypto.hmac_sha256(s.seed, "$prefix ${s.made}"))
+    "$prefix${mac[0..32]}"
+}
+
+/// The first 12 hex digits of a SHA-256, enough to tell credentials apart.
+pub fn fingerprint(value: str) -> str {
+    let h = std.enc.hex_32(std.crypto.sha256(value))
+    h[0..12].clone()
+}
+
+pub fn State.add_note(mut s: State, user: str, text: str) -> Note {
+    let n = Note { id: s.next_note, user: user.clone(), text: text.clone() }
+    s.next_note += 1
+    s.notes.push(n.clone())
+    n
+}
+pub fn State.notes_of(s: State, user: str) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for n in s.notes { if n.user == user { out.push(n.clone()) } }
+    out
+}
+
+/// What a session cookie stands for.
+pub enum Login { None, Expired, Valid { user: str, csrf: str } }
+pub fn State.login(s: State, req: Req, now: u64) -> Login {
+    let id = field(cookies(req), SESSION_COOKIE)
+    if id == "" { return .None }
+    let .Some(found) = s.sessions.lookup(id) else { return .None }
+    if now >= found.expires { return .Expired }
+    .Valid { user: found.user, csrf: found.csrf }
+}
+
+/// `kind` is bearer, key or oauth. `write` says whether it may change things.
+pub struct Who { user: str, kind: str, credential: str, write: bool = true }
+
+/// The one bearer token of a request, or empty.
+pub fn bearer(req: Req) -> str {
+    let kv = req.header("authorization").split_once(" ") catch { std.NotFound {} => return "" }
+    if std.text.lower(kv.before) == "bearer" { kv.after.trim() } else { "" }
+}
+/// A fixed bearer token or a live OAuth access token.
+pub fn State.by_bearer(s: State, req: Req, now: u64) -> Option<Who> {
+    let t = bearer(req)
+    if t == "" { return .None }
+    let mark = "bearer:${fingerprint(t)}"
+    if t == READONLY_BEARER { return .Some(Who { user: "alice", kind: "bearer", credential: mark, write: false }) }
+    for u in users() { if u.bearer == t { return .Some(Who { user: u.name.clone(), kind: "bearer", credential: mark }) } }
+    let .Some(a) = s.access.lookup(t) else { return .None }
+    if now >= a.expires { return .None }
+    .Some(Who { user: a.user, kind: "oauth", credential: mark, write: a.scope.split(" ").contains("write") })
+}
+pub fn State.by_key(s: State, req: Req) -> Option<Who> {
+    let in_header = req.header("x-api-key")
+    let k = if in_header != "" { in_header.clone() } else { req.q("api_key") }
+    let place = if in_header != "" { "key-header" } else { "key-query" }
+    for u in users() { if u.api_key == k { return .Some(Who { user: u.name.clone(), kind: "key", credential: "$place:${fingerprint(k)}" }) } }
+    .None
+}
+
+/// Every credential a request carries, valid or not, as fingerprints.
+pub fn credentials(req: Req) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "authorization") {
+            let kv = h.value.split_once(" ") catch { std.NotFound {} => std.text.Pair { before: "other", after: h.value.clone() } }
+            let kind = std.text.lower(kv.before)
+            let known = kind == "bearer" || kind == "basic"
+            out.push("${if known { kind } else { "other" }}:${fingerprint(if known { kv.after.trim() } else { h.value.clone() })}")
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "x-api-key") { out.push("key-header:${fingerprint(h.value)}") }
+    }
+    for p in req.query { if p.name == "api_key" { out.push("key-query:${fingerprint(p.value)}") } }
+    for c in cookies(req) { if c.name == SESSION_COOKIE { out.push("session:${fingerprint(c.value)}") } }
+    out
+}
+
+priv const MAX_LOG: u64 = 500
+pub fn State.record(mut s: State, req: Req, status: u16, user: str, at: str) {
+    s.seq += 1
+    if s.log.len() >= MAX_LOG { s.log = s.log.slice(s.log.len() - MAX_LOG + 1, s.log.len()) }
+    s.log.push(Entry {
+        seq: s.seq, at: at.clone(), port: req.port.to_u64(), method: req.method.clone(), path: req.path.clone(),
+        query: [p.name.clone() for p in req.query], cookies: [c.name.clone() for c in cookies(req)],
+        credentials: credentials(req), user: user.clone(), status: status.to_u64()
+    })
+}

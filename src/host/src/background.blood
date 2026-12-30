@@ -1,0 +1,153 @@
+namespace host
+
+/// How long a worker sleeps without a signal. Everything that queues a run signals, `tick` does it for whatever becomes
+/// due, and a signal waits in the channel until someone takes it. So this is only a safety net.
+const IDLE_MS: i64 = 60_000
+/// The longest `tick` goes without looking at storage, and how often it cleans up.
+const SWEEP_MS: i64 = 30_000
+const EVENT_HOPS: i64 = 8
+
+/// Work the host starts on its own, or for an app rather than a caller.
+priv fn system() -> core.Caller { core.Caller { kind: "system" } }
+
+priv fn entry_draft(c: Core, a: AppRow, kind: Kind, name: str, input: str, via: str, who: core.Caller) -> Draft needs { std.sys.Fs } fails { core.Fault } {
+    Draft { kind, app: a.uid.clone(), slug: a.slug.clone(), version: a.active.clone(), module: module_of(c, a.active)?, name: name.clone(), input: input.clone(), via: via.clone(), caller: who.clone() }
+}
+
+// ---- Events ----
+
+/// Starts the subscribers' event entries. The runs keep the original caller, so an agent can't reach an app it can't see
+/// by publishing. Chains of events stop after a few hops.
+priv fn publish(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let name = gets(args, "name")
+    if !ctx.manifest.events.contains(name) { fail core.fault("invalid", "the app's manifest doesn't list the event ${core.cut(name, 60)}") }
+    let payload = getj(args, "payload")
+    if payload.len() > 65_536 { fail core.fault("limit", "an event can carry up to 64 KB") }
+    if ctx.run.hops >= EVENT_HOPS { fail core.fault("limit", "events are triggering each other in a loop") }
+    let input = "{\"source\":${core.quote(ctx.run.slug)},\"payload\":$payload}"
+    let ids: Vec<str> = []
+    let drafts: Vec<Draft> = []
+    for f in visible_apps(c, Reach { who: as_now(c, ctx.run.caller)? })? {
+        for x in f.manifest.subscriptions {
+            if x.source != ctx.run.slug || x.name != name { continue }
+            let id = core.uid("run")
+            let draft = entry_draft(c, f.app, .Event, name, input, ctx.run.id, ctx.run.caller)?
+            draft.hops = ctx.run.hops + 1
+            ids.push(id)
+            drafts.push(draft)
+            break
+        }
+    }
+    let reply = ok_reply("null")
+    let heard = false
+    let t = moment(s)
+    atomically(c) { d => try {
+        still_running(mut d, ctx.run.id)?
+        for i in 0..drafts.len() { insert_run(mut d, ids[i], drafts[i], t.at)? }
+        heard = queue_news(mut d, ctx.run.slug, name, payload, t.at)?
+        put_step(mut d, ctx.run.id, s, Note { status: .Done, reply: reply.clone() }, t)?
+    } }?
+    for i in 0..drafts.len() { nudge(c) }
+    if heard { due_by(c, 0) }
+    .Reply(reply)
+}
+
+// ---- The clock ----
+
+/// Call this about once a second. It wakes sleeping runs, fires schedules, ends what has expired and trims history. It
+/// remembers when something is due next, so most calls return at once.
+pub fn tick(c: Core) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let now = now_ms()
+    // Set before reading storage and only lowered afterwards. So whatever is saved during this call isn't missed.
+    let early = with_live(c) { l =>
+        if now < l.due && l.due <= now + SWEEP_MS { true } else {
+            l.due = now + SWEEP_MS
+            false
+        }
+    }
+    end_programs(c)?
+    end_sockets(c)?
+    if early { return }
+    try { catch_up(c, now)? } catch { core.Fault { code, message } => {
+        due_by(c, now)
+        fail core.Fault { code, message }
+    } }
+    let next = rows(c, "SELECT min(wake) FROM runs WHERE status='sleeping' AND parked='' UNION ALL SELECT min(next) FROM schedules WHERE enabled=1", [])?
+    for r in next { if r.i(0) > 0 { due_by(c, r.i(0)) } }
+}
+priv fn catch_up(c: Core, now: i64) needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    for r in rows(c, "SELECT id FROM runs WHERE status='sleeping' AND parked='' AND wake<=?", [int(now)])? {
+        let wall = now_us()
+        atomically(c) { d => try {
+            end_paused(mut d, r.s(0), ok_reply("null"), wall)?
+            let _ = run(mut d, "UPDATE runs SET status='queued', wake=0 WHERE id=? AND status='sleeping'", [txt(r.s(0))])?
+            mirror_up(mut d, r.s(0))?
+        } }?
+        nudge(c)
+    }
+    fire_schedules(c)?
+    sync_hooks(c)?
+    expire_requests(c, now)?
+    wake_news(c, now)?
+    let due = with_live(c) { l =>
+        if now - l.swept < SWEEP_MS && l.swept <= now { false } else {
+            l.swept = now
+            forget_pages(mut l, now)
+            true
+        }
+    }
+    if due {
+        sweep(c, now)?
+        sweep_replies(c)?
+    }
+}
+priv fn sweep(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    atomically(c) { d => try {
+        for t in ["oauth", "sessions", "pairs"] { let _ = run(mut d, "DELETE FROM $t WHERE expires<=?", [int(now)])? }
+        let _ = run(mut d, "DELETE FROM connects WHERE expires<=?", [int(now - 7 * 86_400_000)])?
+        sweep_signins(mut d, now)?
+        sweep_news(mut d, now)?
+        let _ = run(mut d, "DELETE FROM deliveries WHERE at<?", [int(now - 7 * 86_400_000)])?
+        let _ = run(mut d, "DELETE FROM starts WHERE at<?", [int(now - KEY_MS)])?
+        // Results of nested runs stay while the run above still needs them for replay.
+        let old = all(mut d, "SELECT id FROM runs WHERE status NOT IN ($LIVE_STATES) AND (parent='' OR parent NOT IN (SELECT id FROM runs WHERE status IN ($LIVE_STATES))) ORDER BY n DESC LIMIT 500 OFFSET ?", [int(c.opt.keep_runs.to_i64())])?
+        for r in old {
+            for sql in ["DELETE FROM steps WHERE run=?", "DELETE FROM approvals WHERE run=?", "DELETE FROM runs WHERE id=?"] { let _ = run(mut d, sql, [txt(r.s(0))])? }
+        }
+    } }?
+}
+/// The modules that versions and unfinished runs still need. The server can remove the rest.
+pub fn modules(c: Core) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } {
+    [r.s(0) for r in rows(c, "SELECT DISTINCT module FROM versions UNION SELECT DISTINCT module FROM runs WHERE module<>'' AND status IN ($LIVE_STATES)", [])?]
+}
+/// Sorts out what the last process left. Paused runs stay as they are.
+priv fn recover(c: Core) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let at = now_ms()
+    atomically(c) { d => try {
+        let _ = run(mut d, "UPDATE connects SET state='working' WHERE state='building'", [])?
+        let _ = run(mut d, "UPDATE connects SET state='pending' WHERE state='saving'", [])?
+        for r in all(mut d, "SELECT id FROM runs WHERE status='running' AND parked=''", [])? {
+            let id = r.s(0)
+            if one(mut d, "SELECT 1 FROM steps WHERE run=? AND status='started'", [txt(id)])?.is_some() {
+                let _ = settle_in(mut d, id, .Unknown(LOST), at)?
+            } else { let _ = run(mut d, "UPDATE runs SET status='queued' WHERE id=?", [txt(id)])? }
+        }
+    } }?
+}
+
+/// Runs queued work until the host closes. Start a few of these as tasks. A paused run or a nested call never holds one
+/// up: pauses stop the process, and nested calls run on their caller's worker.
+pub fn work(c: Core) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // A cancelled task no longer waits for signals, so it has to leave.
+    while !is_closing(c) && !std.tasks.scope_cancelled() {
+        if help(c) { continue }
+        let next = claim(c) catch { core.Fault { .. } => {
+            // The storage may recover, and the work is still queued.
+            std.sys.Clock.sleep(std.time.millis(200))
+            continue
+        } }
+        if next is .Some(id) { drive(c, id) } else if !work_import(c) && !send_news(c) && !work_upstream(c) { let _ = await_work(c, IDLE_MS) }
+    }
+    // Pass the signal on, so that any number of workers wakes up to stop.
+    nudge(c)
+}

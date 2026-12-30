@@ -1,0 +1,188 @@
+namespace server
+
+/// MCP over stdio. Each line goes to the running server's /mcp, and what comes back is written as lines, events as soon as they
+/// arrive. THEWS_TOKEN picks a connection. Without it the server treats the caller as an agent that can use every app.
+/// `name` tells this process's requests from those of others with the same token.
+priv struct Relay { version: str = "", session: str = "", name: str = "", closing: bool = false, dropped: Vec<str> = [], finished: Vec<u64> = [] }
+
+@derive(std.Json)
+priv struct Line { @std.Json(raw) id: str = "", method: str = "", @std.Json(raw) params: str = "" }
+
+priv fn proxy(data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let token = std.sys.Env.var("THEWS_TOKEN") ?? ""
+    let state = std.sync.Mutex.new(Relay { name: core.uid("client") })
+    let out = std.sync.Mutex.new(true)
+    let room = std.sync.Semaphore.new(32)
+    let lines = std.sync.Channel.unbounded<str>()
+    scope {
+        let open = Vec.new_linear<Open>()
+        let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 8388608, buffer_bytes: 0 })
+        let next: u64 = 0
+        while next_line(mut input) is .Some(line) {
+            if line.trim() == "" { continue }
+            room.acquire(1)
+            next += 1
+            let id = next
+            let _ = lines.send(line)
+            let t = fork { relay(lines, data, token, state, out, room, id) }
+            open.push_linear(Open { id: id, task: move t })
+            join_done(mut open, state)
+        }
+        // The client is gone, or piped its messages in. Give what's running a moment, then leave.
+        state.with { mut s => s.closing = true }
+        let began = now_ms()
+        while open.len() > 0 && now_ms() - began < 3000 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            join_done(mut open, state)
+        }
+        if open.len() > 0 { std.sys.Process.exit(0) }
+        open.drain_with { move o => join(move o) }
+    }
+    std.sync.Channel.release(move lines)
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move out)
+}
+priv fn next_line(mut input: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } { input.next_line() ?? .None }
+priv fn join_done(mut open: Vec<Open>, state: std.sync.Mutex<Relay>) needs { std.tasks.Tasks } {
+    join_ids(mut open, state.with { mut s => std.mem.take(mut s.finished) })
+}
+
+priv fn relay(lines: std.sync.Channel<str>, data: str, token: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>, room: std.sync.Semaphore, id: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let line = lines.recv() ?? ""
+    let m = std.json.decode<Line>(line) ?? Line {}
+    if m.method == "notifications/cancelled" { cancel(state, field(m.params, "requestId")) }
+    let answer = forward(line, m, data, token, state, out)
+    if answer != "" && !cancelled(state, m.id) { write_line(out, answer) }
+    // From here on the client may hear about changes, for as long as it stays.
+    if m.method == "notifications/initialized" { listen(data, token, state, out) }
+    finish(state, id)
+    room.release(1)
+}
+priv fn cancel(state: std.sync.Mutex<Relay>, id: str) {
+    state.with { mut s =>
+        if s.dropped.len() > 200 { s.dropped.clear() }
+        if id != "" { s.dropped.push(id.clone()) }
+    }
+}
+priv fn cancelled(state: std.sync.Mutex<Relay>, id: str) -> bool { state.with { mut s => id != "" && s.dropped.contains(id) } }
+priv fn closing(state: std.sync.Mutex<Relay>) -> bool { state.with { mut s => s.closing } }
+priv fn finish(state: std.sync.Mutex<Relay>, id: u64) { state.with { mut s => s.finished.push(id) } }
+priv fn write_line(out: std.sync.Mutex<bool>, text: str) needs { std.sys.Stdio } {
+    // In valid JSON a line break is only ever spacing between values.
+    let one = "${text.replace("\r", " ").replace("\n", " ")}\n"
+    out.with { mut open => if open && (try std.sys.Stdio.write_out(one)) is .Err(_) { open = false } }
+}
+
+@derive(std.Json)
+priv struct RelayError { code: i64, message: str }
+@derive(std.Json)
+priv struct RelayFailure { jsonrpc: str = "2.0", @std.Json(raw) id: str, error: RelayError }
+
+/// The reply to one message, or empty when it has none or went out as events.
+priv fn forward(line: str, m: Line, data: str, token: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let wants = m.id != "" || line.trim().starts_with("[")
+    try {
+        let h = ask_mcp(data, token, "POST", headers_for(m, state), line, m.id, state, out)?
+        if h.status == 401 { fail core.fault("denied", "The server didn't accept the token. Make a connection in the dashboard, under Connections") }
+        if h.body != "" && !h.body.contains("\"jsonrpc\"") { fail core.fault("internal", "The server answered with status ${h.status}.") }
+        if m.method == "initialize" { keep_session(state, h) }
+        if wants || h.status >= 400 { h.body } else { "" }
+    } catch { core.Fault { message, .. } =>
+        if wants { std.json.encode(RelayFailure { id: if m.id == "" { "null" } else { m.id.clone() }, error: RelayError { code: -32603, message: message } }) } else { "" }
+    }
+}
+/// Hands on what the server says by itself, until this process ends. A server that restarts is asked again.
+priv fn listen(data: str, token: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    while !closing(state) {
+        let r = try ask_mcp(data, token, "GET", headers_for(Line {}, state), "", "", state, out)
+        if r is .Ok(h) && h.status >= 400 { return }
+        for _ in 0u64..50 { if !closing(state) { std.sys.Clock.sleep(std.time.millis(100)) } }
+    }
+}
+
+priv struct Heard { status: u16, body: str = "", session: str = "" }
+/// One request to /mcp. Events are written as they come. Another reply is returned whole.
+priv fn ask_mcp(data: str, token: str, method: str, headers: str, body: str, id: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>) -> Heard needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { core.Fault } {
+    let r = running(data)?
+    let accept = if method == "GET" { "text/event-stream" } else { "application/json, text/event-stream" }
+    let head = "$method /mcp HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\nAuthorization: Bearer ${if token == "" { r.token } else { token }}\r\nContent-Type: application/json\r\nAccept: $accept\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n"
+    let fd = std.sys.Net.connect(near(r), .None) catch { std.sys.IoError { .. } => fail offline() }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$head$body") catch { std.sys.IoError { .. } => fail offline() }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => fail offline() }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => fail offline() }
+    let rx = std.bytes.Bytes.new()
+    let events = false
+    loop {
+        // A request goes on until it's answered, while a stream for news ends with this process.
+        if method == "GET" && closing(state) { return Heard { status: 200 } }
+        let got = read_more(fd, mut poll, mut rx, now_ms() + 250)
+        if rx.len() > http.MAX_REPLY_BODY { fail core.fault("limit", "The reply is too large.") }
+        if !events && head_of(rx) is .Some(top) && core.lower(top).contains("content-type: text/event-stream") {
+            events = true
+            rx.consume(top.len() + 4)
+        }
+        if events { while next_event(mut rx) is .Some(e) { if e != "" && !cancelled(state, id) { write_line(out, e) } } }
+        if got is .Closed { break }
+    }
+    if events { return Heard { status: 200 } }
+    let reply = http.parse_reply(rx.view_of(), false) catch { _ => fail core.fault("internal", "The server closed the connection without a full reply.") }
+    Heard { status: reply.status, body: std.text.from_utf8_lossy(reply.body), session: http.reply_header(reply, "mcp-session-id") ?? "" }
+}
+/// The status line and headers, once they are all there.
+priv fn head_of(rx: std.bytes.Bytes) -> Option<str> {
+    let text = std.text.from_utf8_lossy(rx.view_of()[0..std.num.min(rx.len(), 16384)])
+    let end = text.find("\r\n\r\n") ?? return .None
+    .Some(text[0..end].clone())
+}
+/// Takes one whole event out and returns its data, which is empty for a comment.
+priv fn next_event(mut rx: std.bytes.Bytes) -> Option<str> {
+    let end = 0u64
+    while end + 1 < rx.len() && !(rx.view_of()[end] == '\n' && rx.view_of()[end + 1] == '\n') { end += 1 }
+    if end + 1 >= rx.len() { return .None }
+    let text = std.text.from_utf8_lossy(rx.view_of()[0..end])
+    rx.consume(end + 2)
+    .Some(std.text.join([l[5..].trim() for l in text.split("\n") if l.starts_with("data:")], ""))
+}
+
+/// HTTP repeats in headers what a stdio message says only in its body.
+priv fn headers_for(m: Line, state: std.sync.Mutex<Relay>) -> str {
+    let version = text_of_json(field(field(m.params, "_meta"), "io.modelcontextprotocol/protocolVersion"))
+    let (v, session, name) = state.with { mut s => (s.version.clone(), s.session.clone(), s.name.clone()) }
+    let me = "Thews-Client: $name\r\n"
+    if version == "" {
+        if m.method == "initialize" { return me }
+        return "$me${if v == "" { "" } else { "MCP-Protocol-Version: $v\r\n" }}${if session == "" { "" } else { "Mcp-Session-Id: ${header_text(session)}\r\n" }}"
+    }
+    let out = "${me}MCP-Protocol-Version: ${header_text(version)}\r\nMcp-Method: ${header_text(m.method)}\r\n"
+    let what = if m.method == "tools/call" { text_of_json(field(m.params, "name")) } else if m.method == "resources/read" { text_of_json(field(m.params, "uri")) } else { "" }
+    if what != "" { out.push("Mcp-Name: ${header_text(what)}\r\n") }
+    out
+}
+priv fn header_text(s: str) -> str {
+    let plain = !s.starts_with("=?base64?") && s.trim() == s
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) > 126 { plain = false } }
+    if plain { s.clone() } else { "=?base64?${std.enc.base64_str(s, .Standard)}?=" }
+}
+priv fn keep_session(state: std.sync.Mutex<Relay>, h: Heard) {
+    let v = text_of_json(field(field(h.body, "result"), "protocolVersion"))
+    if v == "" { return }
+    state.with { mut s =>
+        s.version = v.clone()
+        s.session = h.session.clone()
+    }
+}
+/// The raw JSON of one field, or empty.
+priv fn field(json: str, key: str) -> str {
+    if !json.trim().starts_with("{") { return "" }
+    try {
+        let v = std.json.Cursor.new(json).opt_field(key)? ?? return ""
+        std.text.from_utf8_slice(v.raw()?)?
+    } catch {
+        std.json.Bad { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+priv fn text_of_json(raw: str) -> str { if raw == "" { "" } else { std.json.decode<str>(raw) ?? "" } }

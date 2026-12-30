@@ -1,0 +1,127 @@
+/// An agent: an MCP client over HTTP or over the stdio of `thews mcp`.
+namespace journeys
+
+pub struct Agent { port: u64, token: str }
+
+/// Makes a connection in the dashboard and reads its token off the page, which shows it once.
+pub fn Browser.connect(b: Browser, name: str, apps: Vec<str> = [], approvals: str = "browser", manages: bool = true) -> Agent needs { Outside } fails { Bad } {
+    let fill: Vec<Head> = [head("name", name), head("approvals", approvals), head("scope", if apps.is_empty() { "all" } else { "some" })]
+    for a in apps { fill.push(head("app", a)) }
+    fill.push(head("manage", if manages { "yes" } else { "" }))
+    let p = b.submit(b.open("/connections/new")?, "/connections/new", fill)?
+    let mark = "thews_"
+    let i: u64 = 0
+    while i < p.body.len() {
+        i = p.body.find_from(mark, i) ?? break
+        let end = i + mark.len()
+        while end < p.body.len() && std.text.is_ascii_alnum(p.body.byte(end)) { end += 1 }
+        if end - i > 40 { return Agent { port: b.port, token: p.body[i..end].clone() } }
+        i = end
+    }
+    fail wrong("the new connection's page (${p.status}) shows no token: ${cut(p.main(), 400)}")
+}
+
+pub fn rpc(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${quote(method)},\"params\":$params}" }
+pub fn hello() -> str { rpc(1, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"journeys\",\"version\":\"1\"}}") }
+pub fn tool_call(id: u64, name: str, args: str) -> str { rpc(id, "tools/call", "{\"name\":${quote(name)},\"arguments\":$args}") }
+
+pub fn Agent.post(a: Agent, body: str) -> Reply needs { Outside } fails { Bad } {
+    let headers: Vec<Head> = [head("Authorization", "Bearer ${a.token}"), head("Content-Type", "application/json"), head("Accept", "application/json, text/event-stream"), head("MCP-Protocol-Version", "2025-06-18")]
+    send(Ask { port: a.port, method: "POST", path: "/mcp", headers, body: body.clone(), wait_ms: 400_000 })?
+}
+/// A request in the way of the 2026-07-28 revision, which has no session. Returns the body.
+pub fn Agent.modern(a: Agent, method: str, params: str) -> str needs { Outside } fails { Bad } {
+    let headers: Vec<Head> = [head("Authorization", "Bearer ${a.token}"), head("Content-Type", "application/json"), head("Accept", "application/json, text/event-stream"), head("MCP-Protocol-Version", "2026-07-28"), head("Mcp-Method", method)]
+    send(Ask { port: a.port, method: "POST", path: "/mcp", headers, body: rpc(9, method, params), wait_ms: 60_000 })?.body
+}
+/// What a tool answered. `failed` is MCP's isError.
+pub struct Told { value: std.json.Value, text: str, failed: bool }
+pub fn read_told(what: str, body: str) -> Told fails { Bad } {
+    let v = parse(what, body)?
+    let e = at(v, "error")
+    want(e.is_null(), "$what was refused: ${e.encode()}")?
+    let t = text(v, "result.content.0.text")
+    Told { value: std.json.Value.parse(t) ?? .Null, text: t, failed: at(v, "result.isError").as_bool() ?? false }
+}
+/// Calls one of the server's MCP tools: skills, search, describe, call, execute, resume or apps.
+pub fn Agent.ask(a: Agent, tool: str, args: str) -> Told needs { Outside } fails { Bad } {
+    let r = a.post(tool_call(7, tool, args))?
+    want(r.status == 200, "MCP $tool answered ${r.status}: ${cut(r.body, 400)}")?
+    read_told("MCP $tool", r.body)?
+}
+/// Calls an app's tool.
+pub fn Agent.call(a: Agent, path: str, input: str = "{}") -> Told needs { Outside } fails { Bad } { a.ask("call", "{\"calls\":{\"path\":${quote(path)},\"input\":$input}}")? }
+/// Calls an app's tool that has to finish without a pause.
+pub fn Agent.done(a: Agent, path: str, input: str = "{}") -> std.json.Value needs { Outside } fails { Bad } {
+    let t = a.call(path, input)?
+    want(text(t.value, "status") == "done", "$path over MCP: ${cut(t.text, 600)}")?
+    at(t.value, "value")
+}
+/// Uses a tool of the built-in app, and returns what the tool said once it's done.
+pub fn Agent.manage(a: Agent, tool: str, input: str = "{}") -> Told needs { Outside } fails { Bad } {
+    let t = a.call("thews.$tool", input)?
+    // On a new server it's still being built.
+    let end = now_ms() + 400_000
+    while t.text.contains("there is no tool called Thews.") && now_ms() < end {
+        nap(500)
+        t = a.call("thews.$tool", input)?
+    }
+    // A build on a busy computer takes longer than one answer.
+    while text(t.value, "status") == "running" && now_ms() < end { t = a.ask("resume", "{\"run\":${quote(text(t.value, "run"))}}")? }
+    if text(t.value, "status") == "done" { Told { value: at(t.value, "value"), ..t } } else { t }
+}
+/// Calls or executes something that has to stop for the person. Returns the run and the request's dashboard path.
+pub fn paused(t: Told, status: str = "approval-required") -> (str, str) fails { Bad } {
+    want(text(t.value, "status") == status, "expected $status, got: ${cut(t.text, 600)}")?
+    let link = text(t.value, "request.link")
+    let from = link.find("/approvals/") ?? fail wrong("the request has no link: ${cut(t.text, 400)}")
+    (text(t.value, "run"), link[from..].clone())
+}
+pub fn Agent.resume(a: Agent, run: str) -> Told needs { Outside } fails { Bad } { a.ask("resume", "{\"run\":${quote(run)}}")? }
+
+// ---- stdio ----
+
+pub linear struct Pipe { child: std.sys.IoChild, buf: std.bytes.Bytes }
+pub fn World.stdio(w: World, token: str) -> Pipe needs { Outside } fails { Bad } {
+    let cmd = std.sys.command(w.setup.thews)
+    cmd.args = ["mcp", "--data", w.data.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "THEWS_TOKEN=$token", "THEWS_ROOT=${w.setup.root}"])
+    cmd.cwd = w.dir.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail wrong("can't start Thews mcp: $e") }
+    Pipe { child, buf: std.bytes.Bytes.new() }
+}
+/// Sends one line and reads one line.
+pub fn Pipe.ask(mut p: Pipe, line: str) -> str needs { Outside } fails { Bad } {
+    p.tell(line)?
+    p.next(line)?
+}
+/// The next line. `what` says what it should be about.
+pub fn Pipe.next(mut p: Pipe, line: str) -> str needs { Outside } fails { Bad } {
+    let end = now_ms() + 60_000
+    loop {
+        let n = p.buf.len()
+        let stop = std.bytes.find_byte(p.buf, 0, n, '\n')
+        if stop < n {
+            let out = p.buf.to_str_range(0, stop) ?? fail wrong("Thews mcp wrote text that isn't UTF-8")
+            p.buf.consume(stop + 1)
+            return out
+        }
+        if now_ms() > end { fail wrong("Thews mcp didn't answer ${cut(line, 200)}") }
+        let got = p.child.read_stdout_within(mut p.buf, 200_000_000) catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => continue
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 { fail wrong("Thews mcp ended instead of answering ${cut(line, 200)}") }
+    }
+}
+pub fn Pipe.tell(mut p: Pipe, line: str) needs { Outside } fails { Bad } {
+    p.child.write_all("$line\n") catch { e => fail wrong("Thews mcp stopped reading: $e") }
+}
+/// Closes standard input, the way a client leaves, and returns how the process ended.
+pub fn Pipe.close(move p: Pipe) -> str needs { std.sys.Process } {
+    let Pipe { child, .. } = move p
+    child.close_stdin()
+    let end = child.wait_within(10_000_000_000) ?? .None
+    std.sys.IoChild.abort(move child)
+    if end is .Some(e) { "$e" } else { "still running" }
+}

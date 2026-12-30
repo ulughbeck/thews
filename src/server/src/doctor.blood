@@ -1,0 +1,93 @@
+namespace server
+
+/// Checks what `thews serve` needs, without starting anything. Returns 1 if something must be fixed.
+priv fn doctor(root: str, data: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let bad: u64 = 0
+    let tools = "$root/.tools"
+    print("Project  $root\nData     $data\n\n")
+    version(mut bad, "Blood", "$tools/blood", "0.0.25")
+    version(mut bad, "Wasmtime", "$tools/wasmtime", "52.0.1")
+    let ld = output("$tools/wasm-ld", ["--version"])
+    line(mut bad, ld != "", "WebAssembly linker", ld, "Run scripts/build.")
+    let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
+    let clang = output(cc, ["--version"])
+    line(mut bad, clang_major(clang) >= 16, "Clang 16 or newer", clang, clang_help())
+    line(mut bad, there("$root/sdk/package.blood"), "App SDK", "$root/sdk", "Run Thews from the project, or pass --root DIR.")
+    line(mut bad, there("$root/apps/thews/skills/thews/SKILL.md"), "Agent skills", "$root/apps/thews/skills", "Run Thews from the project, or pass --root DIR.")
+
+    let sandbox = runner.find_sandbox()
+    line(mut bad, sandbox != "", "Build sandbox", sandbox, if std.os.target() is .MacOs { "This Mac has no /usr/bin/sandbox-exec." } else { "Apps can't be built. Run scripts/build, and use Linux 5.13 or later with Landlock turned on." })
+
+    let browser = browser_config(root, data, "", host.Outbound {})
+    // Pages are optional, so a missing browser isn't a problem, and one that can't run is.
+    let found = try engine.look_over(browser)
+    match found {
+        .Ok(b) => match b.state {
+            "ready" => line(mut bad, true, "Browser", "${b.name} ${b.version} at ${b.path}", "")
+            "missing" => print("-     ${cell("Browser", 22)}Not here yet. Thews gets ${b.name} ${b.version} (${b.size / 1_000_000} MB) by itself while it runs.\n")
+            "none" => print("-     ${cell("Browser", 22)}None. ${b.problem}\n")
+            _ => line(mut bad, false, "Browser", "It doesn't run", b.problem)
+        }
+        .Err(f) => line(mut bad, false, "Browser", "", f.message)
+    }
+    folder(mut bad, data)
+    server_state(root, data)
+    if bad == 0 {
+        print("\nEverything Thews needs is here.\n")
+        0
+    } else {
+        print("\n$bad ${if bad == 1 { "thing needs" } else { "things need" }} fixing.\n")
+        1
+    }
+}
+
+priv fn line(mut bad: u64, ok: bool, what: str, found: str, fix: str) needs { std.sys.Stdio } {
+    let shown = found.split("\n").get_cloned(0) ?? ""
+    if ok { print("ok    ${cell(what, 22)}${safe(core.cut(shown, 100))}\n") } else {
+        bad += 1
+        print("FIX   ${cell(what, 22)}${if shown == "" { "Not found." } else { safe(core.cut(shown, 100)) }}\n      $fix\n")
+    }
+}
+priv fn version(mut bad: u64, what: str, program: str, want: str) needs { std.sys.Process, std.sys.Stdio } {
+    let got = output(program, ["--version"])
+    let ok = false
+    for w in got.replace("\n", " ").split(" ") { if w == want || w == "v$want" { ok = true } }
+    line(mut bad, ok, "$what $want", got, "Run scripts/setup.${if got == "" { "" } else { " Move the other version out of .tools first." }}")
+}
+/// What a program prints for its version, or empty if it doesn't run.
+priv fn output(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 20000000000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if !(out.status is .Code(0)) { return "" }
+    out.stdout.trim()
+}
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn clang_major(text: str) -> u64 {
+    let at = text.find("version ") ?? return 0
+    std.num.parse_u64(text[at + 8..].clone().split(".").get_cloned(0) ?? "") ?? 0
+}
+priv fn clang_help() -> str {
+    if std.os.target() is .MacOs { "Install Apple's command line tools: xcode-select --install" } else { "Install clang 16 or newer, or set BLOOD_CC to it." }
+}
+/// The data folder holds credentials, so nobody else may open it.
+priv fn folder(mut bad: u64, data: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !there(data) {
+        print("ok    ${cell("Data folder", 22)}The server will create it.\n")
+        return
+    }
+    let st = std.sys.Fs.stat(data) catch { std.sys.IoError { .. } => {
+        line(mut bad, false, "Data folder", "Can't read $data", "Check who owns it.")
+        return
+    } }
+    let private = st.kind is .Dir && st.mode & 63 == 0
+    line(mut bad, private, "Data folder", if private { "Only you can open it." } else { "Other users can open $data" }, "Run: chmod 700 $data")
+}
+priv fn server_state(root: str, data: str) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let r = try running(data)
+    let text = if r is .Ok(s) {
+        if (try send(s, s.token, "GET", "/health", "", "")) is .Ok(_) { "Running on ${s.address}" } else { "Not running. It didn't stop cleanly last time, which is fine." }
+    } else { "Not running. Start it with: thews start" }
+    print("-     ${cell("Server", 22)}$text\n")
+}

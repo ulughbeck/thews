@@ -1,0 +1,20 @@
+namespace app
+
+const PARIS: str = r#"{"status":200,"body":"{\"results\":[{\"id\":1,\"name\":\"Paris\",\"country\":\"France\",\"latitude\":48.85,\"longitude\":2.35}]}"}"#
+
+test "a forecast finds the place first" {
+    let days = r#"{"status":200,"body":"{\"daily\":{\"time\":[\"2026-07-01\",\"2026-07-02\"],\"weather_code\":[0,61],\"temperature_2m_min\":[14,15.5],\"temperature_2m_max\":[25,22],\"precipitation_probability_max\":[null,70]}}"}"#
+    provide { sdk.testing.Fake([("http.fetch", PARIS), ("setting.get", "\"celsius\""), ("http.fetch", days)]) } {
+        let f = forecast(ForecastInput { place: "Paris, France", days: 2 })?
+        assert f.place == "Paris, France" && f.days.len() == 2 && f.days[1].weather == "rain" && f.days[1].rain_percent == 70.0
+        assert sdk.testing.Sent.args(0).get("url").as_str()?.ends_with("name=Paris%2C%20France")
+        assert sdk.testing.Sent.args(2).get("url").as_str()?.contains("latitude=48.85&longitude=2.35")
+    }
+}
+test "without a place it's the home town, or a question back" {
+    provide { sdk.testing.Fake([("setting.get", "null"), ("setting.get", "\"Atlantis\""), ("http.fetch", r#"{"status":200,"body":"{}"}"#)]) } {
+        assert (try now(PlaceInput {})).err() is .Some(e) && e.code == "invalid" && e.message.contains("home town")
+        assert (try now(PlaceInput {})).err() is .Some(e) && e.code == "not_found" && e.message.contains("Atlantis")
+        assert (try forecast(ForecastInput { days: 17 })).is_err()
+    }
+}

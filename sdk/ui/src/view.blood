@@ -1,0 +1,153 @@
+/// Pages for apps. The page's state is a value, `view` shows it, and `update` changes it when something happens:
+///
+///     @derive(std.Json) pub struct Page { count: u64 = 0 }
+///     @derive(std.Json) pub enum Msg { More }
+///     impl ui.Page<Msg> for Page {
+///         fn view(s: Page, mut v: ui.View<Msg>) { v.button("Clicked ${s.count} times", .More) }
+///         fn update(mut s: Page, move msg: Msg, mut cx: ui.Cx<Msg>) { match move msg { .More => s.count += 1 } }
+///     }
+namespace ui
+
+/// Something that happened in the page. `value` is the field's text, and `form` has a sent form's fields by name.
+pub struct Event {
+    kind: str = "", value: str = "", checked: bool = false, key: str = "", x: f64 = 0.0, y: f64 = 0.0
+    form: sdk.Json = sdk.null(), files: Vec<File> = []
+    /// Where the element is: the number of the child to go into, at every level.
+    path: Vec<u64> = []
+}
+/// A file that someone chose.
+@derive(std.Json)
+pub struct File { name: str, kind: str = "", size: u64 = 0, base64: str = "" }
+
+/// What a live query has. The last value stays while a newer one loads.
+pub enum Loaded<T> { Loading, Failed(sdk.Error), Ready(T) }
+
+/// `nth` is an element's place among its siblings.
+priv struct Place { at: u64, nth: u64 = 0, kids: u64 = 0 }
+priv struct Wrong { path: Vec<u64>, why: str }
+
+/// Writes a page. Text and attributes can hold anything: they're never read as HTML.
+pub struct View<Msg> {
+    priv out: std.bytes.Bytes, priv open: Vec<Place> = [], priv key: str = ""
+    priv data: Data, priv path: str, priv now: i64, priv watched: Vec<Watch> = []
+    /// A form that was sent before and didn't fit its type, and the one that was sent now. Only the first may be shown: this
+    /// drawing has to come out as it did before the event.
+    priv wrong: Option<Wrong> = .None, priv misfit: Option<Wrong> = .None
+    /// Tools whose failure the view shows itself.
+    priv told: Vec<str> = []
+    /// The event whose message is wanted, and how many levels of its path lead to where we are.
+    priv want: Option<Event> = .None, priv near: u64 = 0, priv hit: Option<Msg> = .None
+}
+priv fn new_view<Msg>(data: Data, path: str, now: i64, want: Option<Event>) -> View<Msg> {
+    let v: View<Msg> = View { out: std.bytes.Bytes.new(), data: data.clone(), path: path.clone(), now, want: want.clone() }
+    v.open.push(Place { at: ui.tree.open(mut v.out, "div", "") })
+    v
+}
+priv fn finish_view<Msg>(mut v: View<Msg>) { ui.tree.close(mut v.out, v.open[0].at) }
+
+/// Whether the wanted event happened at the element that is open now.
+priv fn is_here<Msg>(v: View<Msg>, event: str) -> bool {
+    let .Some(e) = v.want else { return false }
+    e.kind == event && v.near == e.path.len() && v.open.len() == e.path.len() + 1
+}
+priv fn enter<Msg>(mut v: View<Msg>, tag: str) {
+    let depth = v.open.len() - 1
+    let nth = v.open[depth].kids
+    v.open[depth].kids += 1
+    if v.want is .Some(e) && v.near == depth && depth < e.path.len() && e.path[depth] == nth { v.near += 1 }
+    v.open.push(Place { at: ui.tree.open(mut v.out, tag, std.mem.take(mut v.key)), nth })
+}
+priv fn leave<Msg>(mut v: View<Msg>) {
+    let depth = v.open.len() - 1
+    ui.tree.close(mut v.out, v.open[depth].at)
+    v.open.truncate(depth)
+    v.near = std.num.min(v.near, depth - 1)
+}
+
+/// The path of the element that is open.
+priv fn trail<Msg>(v: View<Msg>) -> Vec<u64> { [p.nth for p in v.open[1..]] }
+
+/// An element around what `body` adds: `v.block("section", [("class", "card")]) { mut v => .. }`.
+pub fn View.block<Msg>(mut v: View<Msg>, tag: str, attrs: Vec<(str, str)>, body: (mut View<Msg>) -> ()) {
+    enter(mut v, tag)
+    for a in attrs { v.attr(a.0, a.1) }
+    body(mut v)
+    leave(mut v)
+}
+/// An element with text, or an empty one.
+pub fn View.el<Msg>(mut v: View<Msg>, tag: str, text: str, attrs: Vec<(str, str)> = []) {
+    enter(mut v, tag)
+    for a in attrs { v.attr(a.0, a.1) }
+    if text != "" { v.put(text) }
+    leave(mut v)
+}
+/// Text without an element of its own.
+pub fn View.put<Msg>(mut v: View<Msg>, text: str) {
+    v.open[v.open.len() - 1].kids += 1
+    ui.tree.put_text(mut v.out, text)
+}
+/// An attribute of the element that is open. Scripts and addresses that run code are dropped by the loader.
+pub fn View.attr<Msg>(mut v: View<Msg>, name: str, value: str) { ui.tree.put_attr(mut v.out, name, value) }
+/// Names the next element in a list, so that it stays the same one when the list changes.
+pub fn View.key<Msg>(mut v: View<Msg>, key: str) { v.key = key.clone() }
+
+/// Sends `msg` when the browser's event happens at the open element or inside it: `v.on("click", .Open)`.
+pub fn View.on<Msg>(mut v: View<Msg>, event: str, move msg: Msg) {
+    ui.tree.put_listener(mut v.out, event)
+    if is_here(v, event) { v.hit = .Some(move msg) }
+}
+/// The same, with a message made from the event: `v.on_event("input") { e => .Title(e.value.clone()) }`.
+pub fn View.on_event<Msg>(mut v: View<Msg>, event: str, make: (Event) -> Msg from {}) {
+    ui.tree.put_listener(mut v.out, event)
+    if is_here(v, event) && v.want is .Some(e) { v.hit = .Some(make(e)) }
+}
+/// Sends `msg` for a key such as `Enter`, `Escape` or `Control+k`, which then does nothing else.
+pub fn View.on_key<Msg>(mut v: View<Msg>, key: str, move msg: Msg) { v.on("key:$key", move msg) }
+
+/// The page's own address, such as `/notes/12`. `v.link` and `cx.go` change it.
+pub fn View.path<Msg>(v: View<Msg>) -> str { v.path.clone() }
+/// Milliseconds since 1970, when the page last changed.
+pub fn View.now<Msg>(v: View<Msg>) -> i64 { v.now }
+
+/// `every` also asks again after that many seconds, for what comes from outside the app. With `keep`, the answer to the last
+/// input is shown until the new one is there, which suits a search but not a page about one thing.
+pub struct LiveOptions { every: u64 = 0, keep: bool = false }
+/// What a `.Read` tool of this app answers. It's asked again by itself whenever the app's data that it read changes, for as
+/// long as the page shows it. Ask as often as you like: the same input is only asked once.
+pub fn View.live<Msg, I: std.Json, O: std.Json>(mut v: View<Msg>, tool: sdk.Tool<I, O>, input: I, o: LiveOptions = LiveOptions {}) -> Loaded<O> {
+    let text = std.json.encode(input)
+    v.watched.push(Watch { tool: tool.name.clone(), input: text.clone(), every: o.every })
+    let found = find_answer(v.data, tool.name, text)
+    if found is .Some(x) && (x.has || x.error.is_some()) { return loaded<O>(x) }
+    if o.keep && latest_answer(v.data, tool.name) is .Some(x) { return loaded<O>(x) }
+    .Loading
+}
+priv fn loaded<O: std.Json>(x: Answer) -> Loaded<O> {
+    if x.has {
+        return match try x.value.read<O>() {
+            .Ok(o) => .Ready(move o)
+            .Err(e) => .Failed(e)
+        }
+    }
+    if x.error is .Some(e) { return .Failed(e.clone()) }
+    .Loading
+}
+/// The same, with a placeholder while it loads and a message when it failed: `v.show(LIST, input) { mut v, move rows => .. }`.
+pub fn View.show<Msg, I: std.Json, O: std.Json>(mut v: View<Msg>, tool: sdk.Tool<I, O>, input: I, body: (mut View<Msg>, move O) -> ()) {
+    let answer = v.live(tool, input)
+    match move answer {
+        .Loading => v.loading()
+        .Failed(e) => v.error(e.message)
+        .Ready(x) => body(mut v, move x)
+    }
+}
+
+/// Whether a call of this tool is on its way.
+pub fn View.busy<Msg, I, O>(v: View<Msg>, tool: sdk.Tool<I, O>) -> bool { is_busy(v.data, tool.name) }
+/// Why the last call of this tool failed, unless another one is on its way or went through.
+pub fn View.failed<Msg, I, O>(mut v: View<Msg>, tool: sdk.Tool<I, O>) -> Option<sdk.Error> {
+    v.told.push(tool.name.clone())
+    failure_of(v.data, tool.name)
+}
+/// What the last call of this tool answered.
+pub fn View.answer<Msg, I, O: std.Json>(v: View<Msg>, tool: sdk.Tool<I, O>) -> Option<O> { answer_of(v.data, tool) }

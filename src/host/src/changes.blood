@@ -1,0 +1,177 @@
+/// Which of an app's data a run read, and which data changed since, so that a page can ask again exactly when an answer may be out
+/// of date.
+///
+/// The rule is that a query is never missed: what an op touches is noted before a read and after a write, and anything the host can't
+/// tell apart counts as more, never as less. A statement touches the tables whose names it says. When a database has views, triggers or
+/// foreign keys that change other tables, or its tables themselves change, it counts as a whole. What comes from outside the app, such
+/// as a website, touches nothing here: a page asks for it again after a time.
+namespace host
+
+/// A part of what an app keeps. `Keys` stands for all keys that start like that, and `Files` for all such files.
+@derive(Eq)
+priv enum Area { All, Database, Table(str), Key(str), Keys(str), File(str), Files(str) }
+@derive(Eq)
+priv struct Touch { app: str, area: Area }
+
+/// `n` counts changes of all apps since the start.
+priv struct Change { n: u64, touch: Touch }
+/// `first` is the number of the oldest change that is still listed.
+priv struct Changes { list: Vec<Change> = [], n: u64 = 0, first: u64 = 1, tables: Map<str, Tables> = Map.new(), watched: Map<str, Watched> = Map.new() }
+const LISTED: u64 = 2000
+
+/// The tables of an app's database. `tangled` says that changing one can change another, or that a name can stand for another.
+priv struct Tables { names: Vec<str> = [], tangled: bool = false }
+/// A run whose reads are noted. A run that it called notes them for `root`.
+priv struct Watched { root: str, reads: Vec<Touch> = [] }
+
+/// Whether a change of `w` can change what was read from `r`.
+fn meets(r: Touch, w: Touch) -> bool {
+    if r.app != w.app { return false }
+    match (r.area, w.area) {
+        (.All, _) | (_, .All) => true
+        (.Database, .Database | .Table(_)) | (.Table(_), .Database) => true
+        (.Table(a), .Table(b)) | (.Key(a), .Key(b)) | (.File(a), .File(b)) => a == b
+        (.Keys(p), .Key(k)) | (.Files(p), .File(k)) => k.starts_with(p)
+        (.Key(k), .Keys(p)) | (.File(k), .Files(p)) => k.starts_with(p)
+        (.Keys(a), .Keys(b)) | (.Files(a), .Files(b)) => a.starts_with(b) || b.starts_with(a)
+        (.Database | .Table(_) | .Key(_) | .Keys(_) | .File(_) | .Files(_), _) => false
+    }
+}
+
+/// What an op touches of the app's data. A new op doesn't compile until someone has said it here.
+priv fn areas(op: Op, args: std.json.Value, t: Tables) -> Vec<Area> {
+    match op {
+        .KvGet | .KvSet | .KvDelete => [.Key(gets(args, "key"))]
+        .KvList => [.Keys(gets(args, "prefix"))]
+        .SqlQuery | .SqlExec => named(gets(args, "sql"), t)
+        .SqlBatch => {
+            let sql = ""
+            if args.get_view("statements") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(s) { sql.push("${gets(s, "sql")}\n") } } }
+            named(sql, t)
+        }
+        .FilePut | .FileGet | .FileInfo | .FileDelete => [.File(gets(args, "name"))]
+        .FileCopy => [.File(gets(args, "from")), .File(gets(args, "to"))]
+        .FileList => [.Files(gets(args, "prefix"))]
+        // Tools note what they touch themselves.
+        .ToolsCall | .ToolsAll => []
+        // An answer from the cache may be old, which is what the app asked for.
+        .CacheGet | .CacheSet | .CacheDelete => []
+        // A download that becomes a file is noted separately in save_download.
+        .HttpFetch | .HttpAll | .SiteGet | .SiteSubmit | .SiteFetch | .SiteStorage | .BrowserOpen | .BrowserAct | .BrowserClose | .McpList | .McpCall => []
+        .SocketOpen | .SocketSend | .SocketReceive | .SocketClose => []
+        .ProgramRun | .ProgramStart | .ProgramWrite | .ProgramRead | .ProgramKill | .LocalList | .LocalCall | .SettingSign => []
+        .ToolsSearch | .ToolsDescribe | .Ask | .EventPublish | .Sleep | .Now | .Random | .Log | .Capabilities | .StepBegin | .StepEnd | .ZoneGet => []
+        // They change elsewhere, in ways that aren't followed one by one.
+        .Desk | .AccountsList | .SettingGet | .WorkflowStart | .WorkflowGet | .WorkflowList | .WorkflowStop => [.All]
+    }
+}
+/// The tables that SQL says by name, wherever it says it.
+priv fn named(sql: str, t: Tables) -> Vec<Area> {
+    let words = names_in(sql)
+    // Statements that change the tables themselves, and questions about them.
+    for w in ["create", "drop", "alter", "sqlite_master", "sqlite_schema"] { if words.contains(w) { return [.Database] } }
+    if t.tangled { return [.Database] }
+    [.Table(n.clone()) for n in t.names if words.contains(n)]
+}
+/// Every word, also inside quotes and comments. A name with other characters in it is only found by `Tables.tangled`.
+priv fn names_in(sql: str) -> Set<str> {
+    let out = Set.new<str>()
+    let from: u64 = 0
+    for i in 0..=sql.len() {
+        if i < sql.len() && is_word(sql.byte(i)) { continue }
+        if i > from { out.insert(core.lower(sql[from..i])) }
+        from = i + 1
+    }
+    out
+}
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn read_tables(mut d: bsqlite.Database) -> Tables needs { std.sys.Fs } fails { core.Fault } {
+    let t = Tables {}
+    for r in all(mut d, "SELECT type,name,sql FROM sqlite_master", [])? {
+        if r.s(0) == "view" || r.s(0) == "trigger" { t.tangled = true }
+        if r.s(0) != "table" { continue }
+        let words = names_in(r.s(2))
+        if words.contains("cascade") || (words.contains("references") && words.contains("set")) { t.tangled = true }
+        for i in 0..r.s(1).len() { if !is_word(r.s(1).byte(i)) { t.tangled = true } }
+        t.names.push(core.lower(r.s(1)))
+    }
+    t
+}
+/// Remembered until a statement changes the tables. Not being able to look counts as tangled.
+priv fn tables_of(c: Core, uid: str) -> Tables needs { std.sys.Fs, std.sys.Clock } {
+    let known = with_live(c) { l => l.changes.tables.lookup(uid) }
+    if known is .Some(t) { return t }
+    let seen = with_live(c) { l => l.changes.n }
+    let t = with_store(c, uid, .Data, false) { d => read_tables(mut d)? } catch { core.Fault { .. } => return Tables { tangled: true } }
+    // Someone may have changed them meanwhile.
+    with_live(c) { l => if l.changes.n == seen { l.changes.tables.insert(uid.clone(), t.clone()) } }
+    t
+}
+
+// ---- What runs do ----
+
+/// Notes what an op is about to read, if a page waits for this run's answer, directly or through other tools.
+priv fn note_read(c: Core, ctx: Ctx, op: Op, args: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let run = ctx.run.id.clone()
+    let root = with_live(c) { l => {
+        let root = root_of(l.changes, run)
+        if root == "" {
+            root = root_of(l.changes, ctx.run.parent)
+            if root != "" { l.changes.watched.insert(run.clone(), Watched { root: root.clone() }) }
+        }
+        root
+    } }
+    if root == "" { return }
+    let list = areas(op, args, if touches_tables(op) { tables_of(c, ctx.run.app) } else { Tables {} })
+    with_live(c) { l =>
+        let _ = l.changes.watched.modify(root) { mut w => for a in list { w.reads.push(Touch { app: ctx.run.app.clone(), area: a.clone() }) } }
+    }
+}
+priv fn root_of(x: Changes, run: str) -> str { if x.watched.get_view(run) is .Some(w) { w.root.clone() } else { "" } }
+priv fn touches_tables(op: Op) -> bool { op is .SqlQuery | .SqlExec | .SqlBatch }
+/// Notes what an op changed, or may have changed when it failed.
+priv fn note_write(c: Core, ctx: Ctx, op: Op, args: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let list = areas(op, args, if touches_tables(op) { tables_of(c, ctx.run.app) } else { Tables {} })
+    if list.is_empty() { return }
+    changed(c, ctx.run.app, list)
+}
+priv fn changed(c: Core, uid: str, list: Vec<Area>) {
+    with_live(c) { l =>
+        for a in list {
+            if a is .Database | .All { let _ = l.changes.tables.remove(uid) }
+            l.changes.n += 1
+            l.changes.list.push(Change { n: l.changes.n, touch: Touch { app: uid.clone(), area: a.clone() } })
+        }
+        if l.changes.list.len() > LISTED {
+            l.changes.list = l.changes.list.slice(l.changes.list.len() - LISTED / 2, l.changes.list.len())
+            l.changes.first = l.changes.list[0].n
+        }
+    }
+}
+/// The owner changed something that the app can see, such as its accounts or settings.
+priv fn changed_outside(c: Core, slug: str) needs { std.sys.Fs } fails { core.Fault } { changed(c, app_row(c, slug)?.uid, [.All]) }
+/// Starts noting what a run reads. `end_watch` gives the result.
+priv fn begin_watch(c: Core, run: str) -> u64 {
+    with_live(c) { l => {
+        l.changes.watched.insert(run.clone(), Watched { root: run.clone() })
+        l.changes.n
+    } }
+}
+priv fn end_watch(c: Core, run: str) -> Vec<Touch> {
+    with_live(c) { l => {
+        let w = l.changes.watched.remove(run)
+        drop_root(mut l.changes, run)
+        if w is .Some(x) { x.reads.clone() } else { [] }
+    } }
+}
+priv fn drop_root(mut x: Changes, run: str) { x.watched.retain { _k, w => w.root != run } }
+/// Whether something that was read has changed after the change number `since`.
+priv fn is_stale(x: Changes, reads: Vec<Touch>, since: u64) -> bool {
+    if since + 1 < x.first { return !reads.is_empty() }
+    let i = x.list.len()
+    while i > 0 && x.list[i - 1].n > since {
+        i -= 1
+        for r in reads { if meets(r, x.list[i].touch) { return true } }
+    }
+    false
+}

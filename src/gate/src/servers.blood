@@ -1,0 +1,73 @@
+/// Prompts and resources of the servers behind apps. An agent sees `SLUG.NAME` and `app://SLUG/ADDRESS`, and the rest is the server's own.
+namespace gate
+
+priv const SERVER_URI: str = "app://"
+
+@derive(std.Json)
+priv struct PromptList { @std.Json(raw) prompts: str, @std.Json(flatten) extra: Extra }
+
+/// One kind of what servers offer, as JSON under the names that agents use.
+priv fn offered(who: core.Caller, kind: str) -> Vec<str> needs { core.Host } {
+    let key = match kind { "prompt" => "name", "resource" => "uri", _ => "uriTemplate" }
+    let out: Vec<str> = []
+    for x in core.Host.offers(who, kind) {
+        let v = std.json.Value.parse(x.item) ?? continue
+        out.push(with_field(v, key, if kind == "prompt" { "${x.app}.${x.name}" } else { "$SERVER_URI${x.app}/${x.name}" }).encode())
+    }
+    out
+}
+/// The same object with another text at `key`.
+priv fn with_field(v: std.json.Value, key: str, text: str) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != key { o.push(keys.get(i), values.get(i).clone()) } } }
+    o.push(key, .Str(text.clone()))
+    std.json.ObjectBuilder.finish(move o)
+}
+/// `app://SLUG/ADDRESS` or `SLUG.NAME`, taken apart.
+priv fn halves(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) ?? return ("", "")
+    (text[0..at].clone(), text[at + mark.len()..].clone())
+}
+/// What a server answered, with only this server's own words about the answer itself.
+priv fn passed_on(id: str, v: std.json.Value, more: Extra) -> Answer {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if !(keys.get(i) is "resultType" | "ttlMs" | "cacheScope") && !(more.kind != "" && keys.get(i) == "_meta") { o.push(keys.get(i), values.get(i).clone()) } }
+    }
+    let own = std.json.Value.parse(std.json.encode(more)) ?? std.json.Value.Null
+    if own is .Object { keys, values } { for i in 0..keys.len() { o.push(keys.get(i), values.get(i).clone()) } }
+    rpc_ok(id, std.json.ObjectBuilder.finish(move o).encode())
+}
+priv fn ask_behind(who: core.Caller, app: str, method: str, params: str) -> std.json.Value needs { core.Host } fails { core.Fault } {
+    let said = core.Host.ask_server(who, app, method, params)?
+    std.json.Value.parse(said) catch { e => fail core.fault("upstream", "the app's server sent an answer that can't be read") }
+}
+priv fn server_fault(id: str, e: core.Fault, missing: i64) -> Answer { rpc_error(200, id, if e.code == "not_found" { missing } else { -32603 }, e.message) }
+
+priv fn server_resource(who: core.Caller, id: str, uri: str, list: Extra) -> Answer needs { core.Host } {
+    let (app, own) = halves(uri[SERVER_URI.len()..].clone(), "/")
+    let v = ask_behind(who, app, "resources/read", "{\"uri\":${core.quote(own)}}") catch { core.Fault { code, message } => return server_fault(id, core.Fault { code, message }, if list.kind == "" { -32002 } else { -32602 }) }
+    // Each part goes by the address that the agent asked for.
+    let parts: Vec<str> = []
+    if v.get_view("contents") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(x) { parts.push(with_field(x.to_owned(), "uri", uri).encode()) } } }
+    let o = std.json.object()
+    o.push("contents", std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? std.json.Value.Null)
+    passed_on(id, std.json.ObjectBuilder.finish(move o), list)
+}
+priv fn server_prompt(who: core.Caller, m: Msg, modern: bool) -> Answer needs { core.Host } {
+    let (app, name) = halves(text_field(m.params, "name"), ".")
+    let args = raw_field(m.params, "arguments")
+    let v = ask_behind(who, app, "prompts/get", "{\"name\":${core.quote(name)},\"arguments\":${if args == "" { "{}" } else { args }}}") catch { core.Fault { code, message } => return server_fault(m.id, core.Fault { code, message }, -32602) }
+    passed_on(m.id, v, extra(modern, .None, ""))
+}
+/// How an argument of a prompt or of a resource's address goes on.
+priv fn server_completion(who: core.Caller, m: Msg, modern: bool) -> Answer needs { core.Host } {
+    let ref = raw_field(m.params, "ref")
+    let uri = text_field(ref, "uri")
+    let (app, own) = if uri != "" { if uri.starts_with(SERVER_URI) { halves(uri[SERVER_URI.len()..].clone(), "/") } else { ("", "") } } else { halves(text_field(ref, "name"), ".") }
+    let about = if uri != "" { "{\"type\":\"ref/resource\",\"uri\":${core.quote(own)}}" } else { "{\"type\":\"ref/prompt\",\"name\":${core.quote(own)}}" }
+    let given = raw_field(m.params, "context")
+    let params = "{\"ref\":$about,\"argument\":${if raw_field(m.params, "argument") == "" { "{}" } else { raw_field(m.params, "argument") }}${if given == "" { "" } else { ",\"context\":$given" }}}"
+    let v = ask_behind(who, app, "completion/complete", params) catch { core.Fault { code, message } => return server_fault(m.id, core.Fault { code, message }, -32602) }
+    passed_on(m.id, v, extra(modern, .None, ""))
+}

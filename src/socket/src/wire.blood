@@ -1,0 +1,334 @@
+/// The connections behind the sockets. Whoever opens one does it alone. After that only `work` touches it.
+namespace socket
+
+/// `loaded` says that the app's message is on its way out, and `mute` that nothing can be sent any more. `look` says that there
+/// may be something to read. `until` is set once the app has said goodbye.
+priv linear struct Wire {
+    id: u64, stream: net.Stream, client: http.WsClient, loaded: bool = false, mute: bool = false, look: bool = true, until: u64 = 0, watch: Watch = Watch {}
+}
+/// What the poller is asked to tell.
+@derive(Copy, Eq)
+priv struct Watch { read: bool = false, write: bool = false }
+const MAX_HEAD: u64 = 65536
+const PROTOCOL: str = "sec-websocket-protocol"
+
+priv fn drop_wire(move w: Wire) needs { net.Curl } {
+    let Wire { stream, .. } = move w
+    net.close_stream(move stream)
+}
+/// Every frame has a new key that nobody can guess.
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { core.Fault } {
+    let b = std.sys.Random.bytes(4) catch { _ => fail core.fault("internal", "no randomness") }
+    [b[0], b[1], b[2], b[3]]
+}
+/// Sends what is waiting, as far as the other side takes it.
+priv fn pour(mut w: Wire) -> net.Moved needs { net.Curl } {
+    loop {
+        let moved = w.stream.flush()
+        if moved != .Some || !w.client.has_tx() { return moved }
+        let taken = w.stream.write(w.client.tx_view())
+        w.client.consume_tx(taken)
+    }
+}
+
+// ---- Opening ----
+
+priv fn open(s: Sockets, run: str, req: core.HttpReq, policy: core.NetPolicy) -> core.SocketOpened needs { net.Curl, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let offered: Vec<str> = []
+    for h in req.headers { if core.lower(h.name) == PROTOCOL { for p in h.value.split(",") { offered.push(p.trim()) } } }
+    for p in offered { if !is_token(p) { fail core.fault("invalid", "a protocol of a WebSocket is one word") } }
+    let id = with(s) { t =>
+        if t.stopping { fail core.fault("unsupported", "Thews is stopping") }
+        if t.lines.len() >= MAX_OPEN { fail core.fault("limit", "$MAX_OPEN sockets are open, which is all that Thews keeps") }
+        let mine = 0u64
+        for l in t.lines { if l.run == run { mine += 1 } }
+        if mine >= MAX_PER_RUN { fail core.fault("limit", "a run can have up to $MAX_PER_RUN sockets. Close one first") }
+        t.next += 1
+        t.lines.push(Line { id: t.next, run: run.clone() })
+        t.next
+    }?
+    let done = try greet(s, id, req, offered, policy)
+    if !(done is .Ok(x) && x.status == 101) { with(s) { t => t.drop(id) } }
+    done?
+}
+priv fn is_token(p: str) -> bool {
+    for i in 0..p.len() { if !(std.text.is_ascii_alnum(p.byte(i)) || "!#$%&'*+-.^_`|~".contains(p[i..i + 1])) { return false } }
+    !p.is_empty()
+}
+priv fn greet(s: Sockets, id: u64, req: core.HttpReq, offered: Vec<str>, policy: core.NetPolicy) -> core.SocketOpened needs { net.Curl, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let until = std.sys.Clock.now() + policy.timeout_ms * 1_000_000
+    let first = core.HttpReq { method: "GET", url: req.url.clone(), headers: [h.clone() for h in req.headers if core.lower(h.name) != PROTOCOL] }
+    let w = Wire { id, stream: net.open_stream(first, policy)?, client: http.WsClient.closed() }
+    errdefer drop_wire(move w)
+    w.client = ask(w.stream.url, w.stream.headers, offered)?
+    let heard = std.bytes.Bytes.new()
+    let nap: i64 = 1
+    // From here on the service may have acted on it, so a failure must not look safe to repeat.
+    loop {
+        if pour(mut w) == .Over { fail lost("the connection ended") }
+        if with(s, { t => t.find(id).is_none() }) { fail gone(id) }
+        let moved = w.stream.read(mut heard)
+        if moved == .Over { fail lost("the connection ended") }
+        if std.bytes.find(heard, 0, heard.len(), b"\r\n\r\n") < heard.len() { break }
+        if heard.len() > MAX_HEAD { fail core.fault("limit", "the response headers are too large") }
+        if std.sys.Clock.now() >= until { fail lost("the request timed out") }
+        if moved == .Some { continue }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 20)
+    }
+    let protocol = take_protocol(mut heard, offered)?
+    let events: Vec<http.WsEvent> = []
+    let broken: Option<http.WsError> = .None
+    w.client.receive(heard.view_of(), mut events) catch { e => broken = .Some(e) }
+    if events.is_empty() {
+        let (status, why) = match broken {
+            .Some(.BadUpgrade { status, why }) => (status, why.clone())
+            .Some(.BadAcceptKey) => (101u16, "its proof is wrong")
+            _ => (0u16, "it isn't one of a WebSocket")
+        }
+        if status == 101 || status == 0 { fail core.fault("upstream", "the service's answer doesn't open a WebSocket: $why") }
+        drop_wire(move w)
+        return core.SocketOpened { status }
+    }
+    let there = publish(s, mut w, events, broken)
+    if !there { fail gone(id) }
+    match move s.fresh.try_send(move w) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_wire(move item)
+        .Err(.Closed { item }) => drop_wire(move item)
+    }
+    with(s) { t => t.wake() }
+    core.SocketOpened { status: 101, id, protocol }
+}
+priv fn lost(why: str) -> core.Fault { core.fault("outcome_unknown", "$why after it may have been sent") }
+
+/// The client with its request waiting to go out.
+priv fn ask(url: net.Url, headers: Vec<core.Field>, offered: Vec<str>) -> http.WsClient needs { std.sys.Random } fails { core.Fault } {
+    let random = std.sys.Random.bytes(16) catch { _ => fail core.fault("internal", "no randomness") }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { nonce[i] = random[i] }
+    let target = if url.query == "" { url.path.clone() } else { "${url.path}?${url.query}" }
+    let host = std.text.strip_prefix(url.origin(), "${url.scheme}://") ?? url.host.clone()
+    let config = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE, max_header_bytes: MAX_HEAD + net.CHUNK }
+    let text = std.bytes.Bytes.new()
+    let c = http.WsClient.connect_into(host, target, nonce, [(h.name.clone(), h.value.clone()) for h in headers], .None, config, mut text) catch {
+        // It doesn't say which header, because a bad one can hold a pasted secret.
+        http.WsError.BadHeader { why } => fail core.fault("invalid", "the request can't open a WebSocket: $why")
+        _ => fail core.fault("invalid", "the address can't be one of a WebSocket")
+    }
+    if !offered.is_empty() {
+        // The client can offer only one, so this end offers them and checks the answer.
+        text.truncate(text.len() - 2)
+        text.push_str("Sec-WebSocket-Protocol: ${std.text.join(offered, ", ")}\r\n\r\n")
+    }
+    c.push_unsent_tx(text.view_of())
+    c
+}
+/// Takes the line with the chosen protocol out of the answer. It has to be one of those that were offered, and without one the client
+/// refuses the line itself.
+priv fn take_protocol(mut heard: std.bytes.Bytes, offered: Vec<str>) -> str fails { core.Fault } {
+    if offered.is_empty() { return "" }
+    let end = std.bytes.find(heard, 0, heard.len(), b"\r\n\r\n")
+    let head = std.text.from_utf8_lossy(heard.view_range(0, end))
+    let at = 0u64
+    for line in head.split("\r\n") {
+        if core.lower(line).starts_with("$PROTOCOL:") {
+            let chosen = line[PROTOCOL.len() + 1..].trim()
+            if !offered.contains(chosen) { fail core.fault("upstream", "the service chose a protocol that wasn't offered") }
+            if head.len() != end { fail core.fault("upstream", "the service's answer has headers that aren't text") }
+            let rest = heard.view_range(at + line.len() + 2, heard.len()).to_vec()
+            heard.truncate(at)
+            heard.push_bytes(rest)
+            return chosen
+        }
+        at += line.len() + 2
+    }
+    ""
+}
+
+// ---- Moving bytes ----
+
+/// Gives what came to the app's end. `broken` is what was wrong with it. False when nobody has the socket any more.
+priv fn publish(s: Sockets, mut w: Wire, events: Vec<http.WsEvent>, broken: Option<http.WsError>) -> bool {
+    let list: Vec<core.SocketMessage> = []
+    for e in events {
+        match e {
+            .Message(.Text(x)) => list.push(.Text(x.clone()))
+            .Message(.Binary(x)) => list.push(.Bytes(x.clone()))
+            .Closed(.Clean(.Status { code, reason })) => list.push(core.SocketMessage.Closed { code, reason: reason.clone() })
+            .Closed(.Clean(.NoStatus)) => list.push(core.SocketMessage.Closed { code: 1005, reason: "" })
+            .Closed(.Abnormal) => list.push(core.SocketMessage.Closed { code: 1006, reason: "the connection was lost" })
+            .Opened { .. } | .Ping(_) | .Pong(_) => {}
+        }
+    }
+    if broken is .Some(e) {
+        list.push(match e {
+            .TooLarge { .. } => core.SocketMessage.Closed { code: 1009, reason: "a message is larger than ${MAX_MESSAGE / 1_048_576} MB" }
+            .InvalidUtf8 => core.SocketMessage.Closed { code: 1007, reason: "a text isn't UTF-8" }
+            _ => core.SocketMessage.Closed { code: 1002, reason: "the service broke the WebSocket protocol" }
+        })
+    }
+    let id = w.id
+    with(s) { t =>
+        let .Some(i) = t.find(id) else { return false }
+        for m in list {
+            if m is .Closed { .. } { t.lines[i].over = true }
+            if t.lines[i].deaf { continue }
+            t.lines[i].unread += weight(m)
+            t.lines[i].inbox.push(m.clone())
+        }
+        if !list.is_empty() { t.ring(id) }
+        true
+    }
+}
+
+@derive(Copy, Eq)
+priv enum After { Stays, Ends }
+/// Does everything for one connection that can be done without waiting.
+priv fn turn(s: Sockets, mut w: Wire, now: u64) -> After needs { net.Curl, std.sys.Random } fails { core.Fault } {
+    let id = w.id
+    let ready = !w.loaded && !w.mute && w.client.phase() == .Open
+    let mine: Option<(bool, Option<core.SocketMessage>)> = with(s) { t =>
+        let .Some(i) = t.find(id) else { return .None }
+        let full = t.lines[i].unread >= MAX_UNREAD
+        if !ready || !(t.lines[i].errand is .Ready(_)) { return .Some((full, .None)) }
+        match std.mem.replace(mut t.lines[i].errand, .UnderWay) { .Ready(m) => .Some((full, .Some(m))), _ => .Some((full, .None)) }
+    }
+    let .Some((full, message)) = mine else {
+        // The run is over. The other side should know, but nobody waits for its answer.
+        if !w.mute && w.client.phase() == .Open { w.client.close(http.WsClose.Status { code: 1001, reason: "" }, mask()?) ?? () }
+        let _ = pour(mut w)
+        return .Ends
+    }
+    if message is .Some(m) {
+        w.loaded = true
+        let key = mask()?
+        match m {
+            .Text(x) => w.client.send_text(x, key) ?? ()
+            .Bytes(x) => w.client.send_binary(x, key) ?? ()
+            .Closed { code, reason } => {
+                w.client.close(http.WsClose.Status { code, reason: reason.clone() }, key) ?? ()
+                w.until = now + GOODBYE_MS * 1_000_000
+            }
+        }
+    }
+    ship(s, mut w)
+    if w.client.phase() == .Closed || (w.until > 0 && now >= w.until) { return .Ends }
+    if full || !w.look { return .Stays }
+
+    let events: Vec<http.WsEvent> = []
+    let broken: Option<http.WsError> = .None
+    let rx = std.bytes.Bytes.new()
+    // A fast one lets the others have their turn too.
+    for _ in 0u64..16 {
+        rx.clear()
+        let moved = w.stream.read(mut rx)
+        if moved == .Wait {
+            w.look = false
+            break
+        }
+        if moved == .Over { w.client.on_eof(mut events) } else { w.client.receive(rx.view_of(), mut events) catch { e => broken = .Some(e) } }
+        if w.client.phase() == .Closed { break }
+    }
+    while w.client.has_pending_reply() { let _ = w.client.encode_next_reply(mask()?) }
+    ship(s, mut w)
+    if !publish(s, mut w, events, broken) { return .Stays }
+    if w.client.phase() == .Closed { .Ends } else { .Stays }
+}
+/// Sends what is waiting, and tells the app when its message is gone.
+priv fn ship(s: Sockets, mut w: Wire) needs { net.Curl } {
+    if w.mute { return }
+    let moved = pour(mut w)
+    if moved == .Over { w.mute = true }
+    if moved != .Some || !w.loaded { return }
+    w.loaded = false
+    let id = w.id
+    with(s) { t =>
+        let .Some(i) = t.find(id) else { return }
+        t.lines[i].errand = .Done
+        t.ring(id)
+    }
+}
+/// Asks the poller for exactly what this connection waits for. With nothing to wait for it isn't asked at all, or a connection that
+/// is full would wake it over and over.
+priv fn tell(mut poll: std.sys.Poller, mut w: Wire, want: Watch) needs { net.Curl, std.sys.Poll } {
+    if want == w.watch { return }
+    let fd = w.stream.descriptor()
+    if w.watch != (Watch {}) { let _ = try std.sys.Poll.deregister(mut poll, fd) }
+    w.watch = want
+    if want == (Watch {}) { return }
+    let what = std.sys.Interest.of(if want.read { std.sys.InterestFlag.Readable } else { std.sys.InterestFlag.Writable })
+    if want.read && want.write { what = what.with(.Writable) }
+    // Without it the connection is still looked at every second.
+    let _ = try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: w.id }, what)
+}
+
+const WAKE: u64 = 0
+/// Moves the bytes of every socket, until `stop`.
+pub fn work(s: Sockets) needs { net.Curl, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return stop(s) }
+    let waker = poll.waker(std.sys.Token { raw: WAKE }) catch { std.sys.IoError { .. } => {
+        let _ = try std.sys.Poll.close(mut poll)
+        return stop(s)
+    } }
+    std.sync.Shared.with_mutex(s.table) { mut t => t.waker.push_linear(move waker) }
+    let wires = Vec.new_linear<Wire>()
+    let events: Vec<std.sys.PollEvent> = []
+    let checked = std.sys.Clock.now()
+    loop {
+        while s.fresh.try_recv() is .Ok(w) { wires.push_linear(move w) }
+        let now = std.sys.Clock.now()
+        let all = now - checked >= 1_000_000_000
+        if all { checked = now }
+        let more = false
+        let i = 0u64
+        while i < wires.len() {
+            let ended = one(s, mut poll, mut wires[i], events, all, now, mut more)
+            if !ended {
+                i += 1
+                continue
+            }
+            match try wires.swap_remove(i) {
+                .Ok(w) => drop_wire(move w)
+                .Err(_) => break
+            }
+        }
+        if wires.is_empty() && with(s, { t => t.stopping }) { break }
+        let wait: u64 = if more { 0 } else if wires.is_empty() { 60_000_000_000 } else { 1_000_000_000 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait)) catch { std.sys.IoError { .. } => {
+            std.sys.Clock.sleep(std.time.millis(20))
+            0u64
+        } }
+    }
+    Vec.drain_with(move wires) { move w => drop_wire(move w) }
+    let mine = with(s) { t => std.mem.replace(mut t.waker, Vec.new_linear<std.sys.Waker>()) }
+    Vec.drain_with(move mine) { move w => std.sys.Waker.release(move w) }
+    let _ = try std.sys.Poll.close(mut poll)
+}
+/// One connection's part of a round. True when it's over.
+priv fn one(s: Sockets, mut poll: std.sys.Poller, mut w: Wire, events: Vec<std.sys.PollEvent>, all: bool, now: u64, mut more: bool) -> bool needs { net.Curl, std.sys.Poll, std.sys.Random } {
+    if all { w.look = true }
+    for e in events { if e.token.raw == w.id { w.look = true } }
+    let id = w.id
+    let after = turn(s, mut w, now) catch { core.Fault { message, .. } => {
+        with(s) { t => if t.find(id) is .Some(i) {
+            t.lines[i].over = true
+            t.lines[i].inbox.push(core.SocketMessage.Closed { code: 1006, reason: message.clone() })
+            t.ring(id)
+        } }
+        After.Ends
+    } }
+    if after == .Ends {
+        tell(mut poll, mut w, Watch {})
+        // Whoever waits for the end hears it, also when the other side never said goodbye.
+        with(s) { t => if t.find(id) is .Some(i) && !t.lines[i].over {
+            t.lines[i].over = true
+            t.ring(id)
+        } }
+        return true
+    }
+    let full = with(s) { t => if t.find(id) is .Some(i) { t.lines[i].unread >= MAX_UNREAD } else { false } }
+    if w.look && !full { more = true }
+    tell(mut poll, mut w, Watch { read: !full, write: !w.mute && (w.stream.holds() || w.client.has_tx()) })
+    false
+}

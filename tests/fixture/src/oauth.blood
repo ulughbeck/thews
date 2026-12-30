@@ -1,0 +1,206 @@
+namespace fixture
+
+/// An authorize request waiting for the person's answer.
+pub struct Pending { client: str, redirect: str, scope: str, state: str, challenge: str, resource: str = "" }
+/// `family` ties a code to every token that came from it, so a replay can revoke them all.
+pub struct Code { client: str, redirect: str, scope: str, challenge: str, user: str, family: str, expires: u64, used: bool = false, resource: str = "" }
+/// `resource` is what the token was asked for, by RFC 8707.
+pub struct Access { user: str, scope: str, family: str, expires: u64, resource: str = "" }
+pub struct Refresh { client: str, user: str, scope: str, family: str, expires: u64, used: bool = false, resource: str = "" }
+
+priv const CODE_TTL: u64 = 60
+
+@derive(std.Json)
+priv struct TokenReply { access_token: str, token_type: str = "Bearer", expires_in: u64, refresh_token: str, scope: str }
+@derive(std.Json)
+priv struct OauthError { error: str, error_description: str }
+
+priv fn plain_error(message: str) -> Res {
+    Res { status: 400, body: "<!doctype html>\n<title>Request refused</title>\n<h1>Request refused</h1>\n<p id=\"error\">${html(message)}</p>\n" }
+}
+priv fn back(redirect_uri: str, params: Vec<(str, str)>) -> Res {
+    let to = redirect_uri.clone()
+    let sep = if to.contains("?") { "&" } else { "?" }
+    for p in params {
+        if p.1 == "" { continue }
+        to.push("$sep${p.0}=${encode(p.1)}")
+        sep = "&"
+    }
+    redirect(302, to)
+}
+/// The space-separated scope, `read write` when none was asked for, or none when one is unknown.
+pub fn scope_of(asked: str) -> Option<str> {
+    let out: Vec<str> = []
+    for s in asked.split(" ") {
+        if s == "" || out.contains(s) { continue }
+        if s != "read" && s != "write" { return .None }
+        out.push(s.clone())
+    }
+    .Some(if out.is_empty() { "read write" } else { std.text.join(out, " ") })
+}
+/// Base64url of a SHA-256: 43 characters without padding.
+pub fn challenge_ok(c: str) -> bool { unreserved(c) && c.len() == 43 }
+priv fn unreserved(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '-' && b != '_' && b != '.' && b != '~' { return false }
+    }
+    true
+}
+pub fn pkce_ok(verifier: str, challenge: str) -> bool {
+    verifier.len() >= 43 && verifier.len() <= 128 && unreserved(verifier)
+        && std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) == challenge
+}
+
+/// Errors about the client or redirect URI are shown here. All others go back to the client.
+pub fn authorize(mut st: State, req: Req, now: u64) -> Res {
+    let client = req.q("client_id")
+    let to = req.q("redirect_uri")
+    let own = if st.clients.lookup(client) is .Some(r) { r.redirects } else { [] }
+    if own.is_empty() && client != CLIENT_ID && client != PUBLIC_CLIENT_ID { return plain_error("Unknown client_id.") }
+    if !(if own.is_empty() { st.config.redirects.clone() } else { own }).contains(to) { return plain_error("redirect_uri isn't registered. It has to match exactly.") }
+    let state = req.q("state")
+    if req.q("response_type") != "code" { return back(to, [("error", "unsupported_response_type"), ("state", state)]) }
+    if req.q("code_challenge_method") != "S256" || !challenge_ok(req.q("code_challenge")) {
+        return back(to, [("error", "invalid_request"), ("error_description", "PKCE with S256 is required"), ("state", state)])
+    }
+    let .Some(scope) = scope_of(req.q("scope")) else { return back(to, [("error", "invalid_scope"), ("state", state)]) }
+    let id = st.make("")
+    let signed_in = match st.login(req, now) { .Valid { user, .. } => user.clone(), _ => "alice" }
+    let options = ""
+    for u in users() { options.push("<option value=\"${u.name}\"${if u.name == signed_in { " selected" } else { "" }}>${u.name}</option>") }
+    let r = Res { body: """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><title>Approve access</title><link rel="icon" href="data:,"></head>
+        <body>
+        <h1>Approve access</h1>
+        <p><strong id="client">${html(client)}</strong> asks for <span id="scope">${html(scope)}</span>.</p>
+        <form id="approve" method="post" action="/oauth/approve">
+        <input type="hidden" name="request" value="$id">
+        <p><label>User <select name="user">$options</select></label></p>
+        <button type="submit" name="decision" value="approve" id="approve-button">Approve</button>
+        <button type="submit" name="decision" value="deny" id="deny-button">Deny</button>
+        </form>
+        </body></html>
+        """ }
+    st.pending.insert(id, Pending { client: client, redirect: to, scope: scope, state: state, challenge: req.q("code_challenge"), resource: req.q("resource") })
+    r
+}
+
+pub fn approve(mut st: State, req: Req, now: u64) -> Res {
+    let f = req.form()
+    let .Some(p) = st.pending.remove(field(f, "request")) else { return plain_error("This request was already answered, or never existed.") }
+    if field(f, "decision") != "approve" { return back(p.redirect, [("error", "access_denied"), ("state", p.state)]) }
+    let user = field(f, "user")
+    let known = false
+    for u in users() { if u.name == user { known = true } }
+    if !known { return plain_error("Unknown user.") }
+    let code = st.make("fixture-code-")
+    let family = st.make("")
+    st.codes.insert(code.clone(), Code {
+        client: p.client, redirect: p.redirect.clone(), scope: p.scope, challenge: p.challenge, user: user, family: family, expires: now + CODE_TTL, resource: p.resource
+    })
+    back(p.redirect, [("code", code), ("state", p.state), ("iss", req.origin())])
+}
+
+priv fn refuse(status: u16, code: str, message: str) -> Res {
+    json(status, std.json.encode(OauthError { error: code.clone(), error_description: message.clone() }))
+}
+
+/// The authenticated client, from Basic credentials or the form.
+priv fn client_of(st: State, req: Req, f: Vec<Pair>) -> Option<str> {
+    let id = field(f, "client_id")
+    let secret = field(f, "client_secret")
+    let kv = req.header("authorization").split_once(" ") catch { std.NotFound {} => std.text.Pair { before: "", after: "" } }
+    if std.text.lower(kv.before) == "basic" {
+        let raw = std.enc.base64_decode_vec(kv.after.trim(), .Standard) ?? []
+        let pair = std.text.from_utf8_lossy(raw).split_once(":") catch { std.NotFound {} => return .None }
+        let named = decode(pair.before, true)
+        if id != "" && id != named { return .None }
+        id = named
+        secret = decode(pair.after, true)
+    }
+    if (id == CLIENT_ID && secret == CLIENT_SECRET) || ((id == PUBLIC_CLIENT_ID || st.clients.lookup(id).is_some()) && secret == "") { .Some(id) } else { .None }
+}
+
+/// New tokens for a grant. `scope` is the access token's, and the refresh token keeps the full one.
+priv fn issue(mut st: State, grant: Refresh, scope: str, now: u64) -> Res {
+    let access = st.make("fixture-access-")
+    let refresh = st.make("fixture-refresh-")
+    st.access.insert(access.clone(), Access { user: grant.user.clone(), scope: scope.clone(), family: grant.family.clone(), expires: now + st.config.token_ttl, resource: grant.resource.clone() })
+    st.refresh.insert(refresh.clone(), Refresh { expires: now + st.config.refresh_ttl, used: false, ..grant.clone() })
+    json(200, std.json.encode(TokenReply { access_token: access, expires_in: st.config.token_ttl, refresh_token: refresh, scope: scope.clone() }))
+}
+priv fn revoke(mut st: State, family: str) {
+    st.access.retain { _, a => a.family != family }
+    st.refresh.retain { _, r => r.family != family }
+}
+
+pub fn token(mut st: State, req: Req, now: u64) -> Res {
+    let f = req.form()
+    let .Some(client) = client_of(st, req, f) else {
+        let r = refuse(401, "invalid_client", "Unknown client or wrong secret.")
+        r.add("WWW-Authenticate", "Basic realm=\"fixture\"")
+        return r
+    }
+    let kind = field(f, "grant_type")
+    if kind == "authorization_code" { return by_code(mut st, f, client, now) }
+    if kind == "refresh_token" { return by_refresh(mut st, f, client, now) }
+    refuse(400, "unsupported_grant_type", "Use authorization_code or refresh_token.")
+}
+
+priv fn by_code(mut st: State, f: Vec<Pair>, client: str, now: u64) -> Res {
+    let key = field(f, "code")
+    let .Some(c) = st.codes.lookup(key) else { return refuse(400, "invalid_grant", "Unknown code.") }
+    if c.client != client { return refuse(400, "invalid_grant", "The code belongs to another client.") }
+    if c.used {
+        revoke(mut st, c.family)
+        return refuse(400, "invalid_grant", "The code was already used. Its tokens are revoked.")
+    }
+    // Any attempt spends the code.
+    let _ = st.codes.modify(key) { mut x => x.used = true }
+    if now >= c.expires { return refuse(400, "invalid_grant", "The code has expired.") }
+    if field(f, "redirect_uri") != c.redirect { return refuse(400, "invalid_grant", "redirect_uri differs from the authorize request.") }
+    if !pkce_ok(field(f, "code_verifier"), c.challenge) { return refuse(400, "invalid_grant", "code_verifier doesn't match the challenge.") }
+    issue(mut st, Refresh { client: client.clone(), user: c.user, scope: c.scope.clone(), family: c.family, expires: 0, resource: c.resource }, c.scope, now)
+}
+
+priv fn by_refresh(mut st: State, f: Vec<Pair>, client: str, now: u64) -> Res {
+    let key = field(f, "refresh_token")
+    let .Some(t) = st.refresh.lookup(key) else { return refuse(400, "invalid_grant", "Unknown refresh token.") }
+    if t.client != client { return refuse(400, "invalid_grant", "The refresh token belongs to another client.") }
+    if t.used {
+        revoke(mut st, t.family)
+        return refuse(400, "invalid_grant", "The refresh token was already used. Its tokens are revoked.")
+    }
+    if now >= t.expires { return refuse(400, "invalid_grant", "The refresh token has expired.") }
+    let scope = t.scope.clone()
+    if field(f, "scope") != "" {
+        let .Some(asked) = scope_of(field(f, "scope")) else { return refuse(400, "invalid_scope", "Unknown scope.") }
+        for s in asked.split(" ") { if !t.scope.split(" ").contains(s) { return refuse(400, "invalid_scope", "That scope wasn't granted.") } }
+        scope = asked
+    }
+    let _ = st.refresh.modify(key) { mut x => x.used = true }
+    issue(mut st, t, scope, now)
+}
+
+/// Stands in for a client's redirect page.
+pub fn callback(req: Req) -> Res {
+    let rows = ""
+    for p in req.query { rows.push("<dt>${html(p.name)}</dt><dd data-name=\"${html(p.name)}\">${html(p.value)}</dd>\n") }
+    Res { body: "<!doctype html>\n<title>OAuth callback</title>\n<h1>OAuth callback</h1>\n<dl>\n$rows</dl>\n" }
+}
+
+pub fn oauth_metadata(req: Req) -> Res {
+    let o = req.origin()
+    json(200, """
+        {"issuer":"$o","authorization_endpoint":"$o/oauth/authorize","token_endpoint":"$o/oauth/token","registration_endpoint":"$o/oauth/register","revocation_endpoint":"$o/oauth/revoke","authorization_response_iss_parameter_supported":true,"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],"scopes_supported":["read","write"]}
+        """)
+}
+pub fn resource_metadata(req: Req) -> Res {
+    let o = req.origin()
+    json(200, """
+        {"resource":"$o/mcp","authorization_servers":["$o"],"scopes_supported":["read","write"],"bearer_methods_supported":["header"]}
+        """)
+}

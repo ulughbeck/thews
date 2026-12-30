@@ -1,0 +1,5 @@
+/// Drives the real `thews` and `fixture` programs from outside, the way a person, an agent and a website would.
+Package {
+    name: "journeys"
+    entry: "journeys.main"
+}

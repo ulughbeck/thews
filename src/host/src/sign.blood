@@ -1,0 +1,185 @@
+/// Puts an account's credential on a request, or signs the request with it. Only the host does this, after it has checked where the
+/// request goes, so an app that uses a key never sees it.
+namespace host
+
+/// Puts the account's credential on one request. What the app itself set in that place is replaced.
+priv fn sign(a: AccountRow, x: host.vault.Creds, at: i64, mut req: core.HttpReq) needs { core.Vault } fails { core.Fault } {
+    let m = a.method
+    match a.kind {
+        .Bearer | .OAuth => set_header(mut req, "Authorization", "Bearer ${(if a.kind == .OAuth { x.access.clone() } else { x.field("token") }).reveal()}")
+        .Basic => set_header(mut req, "Authorization", "Basic ${std.enc.base64_str(basic_pair(x).reveal(), .Standard)}")
+        .Header => set_header(mut req, m.param, "${m.prefix}${x.field("token").reveal()}")
+        .Query => add_query(mut req.url, m.param, "${m.prefix}${x.field("token").reveal()}")
+        .Custom => {
+            // Everything is filled in from the request as the app wrote it, so the order of the places doesn't matter.
+            let first = req.clone()
+            for p in m.places { place(p, fill(p.value, x, first, at)?, mut req) }
+        }
+        .Aws => sign_aws(m.param, m.prefix, x, at, mut req)?
+        .Browser => {}
+    }
+}
+priv fn set_header(mut req: core.HttpReq, name: str, value: str) {
+    req.headers = without(req.headers, [core.lower(name)])
+    req.headers.push(core.Field { name: name.clone(), value: value.clone() })
+}
+priv fn place(p: core.Placement, value: str, mut req: core.HttpReq) {
+    match p.place {
+        "header" => set_header(mut req, p.name, value)
+        "query" => add_query(mut req.url, p.name, value)
+        "path" => {
+            let end = req.url.find("?") ?? req.url.len()
+            let from = req.url.find_from("/", 8) ?? end
+            let part = ""
+            std.enc.push_percent(mut part, value, .Component)
+            // A colon is fine in a path, and some services insist on it.
+            let path = req.url[from..end].clone()
+            req.url = "${req.url[0..from]}${path.replace(p.name, part.replace("%3A", ":"))}${req.url[end..]}"
+        }
+        _ => {
+            let kind = core.lower(core.header(req.headers, "content-type") ?? "")
+            let text = value.clone()
+            if kind.contains("json") {
+                let quoted = std.json.encode(value)
+                text = quoted[1..quoted.len() - 1].clone()
+            }
+            if kind.contains("form-urlencoded") {
+                let part = ""
+                std.enc.push_percent(mut part, value, .Form)
+                text = part
+            }
+            req.body = req.body.replace(p.name, text)
+        }
+    }
+}
+
+// ---- Templates ----
+
+/// The parts of the request that a signature can cover.
+const PARTS: [str; 8] = ["@method", "@url", "@path", "@query", "@body", "@body_sha256", "@time", "@time_ms"]
+/// Functions, with what goes in parentheses: `base64(text)`, `hmac_sha256(key, text)` as hex, `hmac_sha256_base64(key, text)`.
+const FUNCTIONS: [str; 4] = ["base64", "sha256", "hmac_sha256", "hmac_sha256_base64"]
+
+/// Fills in `{field}`, `{@part}` and `{function(text)}`, whose text can have the first two in it.
+priv fn fill(template: str, x: host.vault.Creds, req: core.HttpReq, at: i64) -> str needs { core.Vault } fails { core.Fault } {
+    let out = ""
+    let i = 0u64
+    while i < template.len() {
+        let open = template.find_from("{", i) ?? template.len()
+        out.push(template[i..open])
+        if open == template.len() { break }
+        let end = closing(template, open)?
+        out.push(fill_one(template[open + 1..end].clone(), x, req, at)?)
+        i = end + 1
+    }
+    out
+}
+/// The `}` that belongs to the `{` at `open`.
+priv fn closing(s: str, open: u64) -> u64 fails { core.Fault } {
+    let depth = 0u64
+    for i in open..s.len() {
+        if s.byte(i) == '{' { depth += 1 }
+        if s.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    fail core.fault("invalid", "a credential template has a { without its }")
+}
+priv fn fill_one(what: str, x: host.vault.Creds, req: core.HttpReq, at: i64) -> str needs { core.Vault } fails { core.Fault } {
+    if what.starts_with("@") { return part_of(what, req, at)? }
+    let .Ok(open) = try what.find("(") else { return x.field(what).reveal() }
+    let inner = what[open + 1..what.len() - 1].clone()
+    let name = what[0..open].clone()
+    match name {
+        "base64" => std.enc.base64_str(fill(inner, x, req, at)?, .Standard)
+        "sha256" => core.Vault.sha256(fill(inner, x, req, at)?)
+        "hmac_sha256" | "hmac_sha256_base64" => {
+            let comma = inner.find(",") ?? fail core.fault("invalid", "hmac_sha256 takes a key and a text")
+            let key = fill(inner[0..comma].trim(), x, req, at)?
+            let text = fill(inner[comma + 1..].trim(), x, req, at)?
+            let mac = core.Vault.sign(.HmacSha256, key, text)?
+            if name == "hmac_sha256_base64" { std.enc.base64_str(mac, .Standard) } else { std.enc.hex_str(mac) }
+        }
+        _ => fail core.fault("invalid", "a credential template has no function called ${core.cut(name, 40)}")
+    }
+}
+priv fn part_of(name: str, req: core.HttpReq, at: i64) -> str needs { core.Vault } fails { core.Fault } {
+    let u = net.parse(req.url)?
+    match name {
+        "@method" => req.method.clone()
+        "@url" => req.url.clone()
+        "@path" => u.path.clone()
+        "@query" => u.query.clone()
+        "@body" => req.body.clone()
+        "@body_sha256" => core.Vault.sha256(req.body)
+        "@time" => "${at / 1000}"
+        "@time_ms" => "$at"
+        _ => fail core.fault("invalid", "a credential template has no part called ${core.cut(name, 40)}")
+    }
+}
+/// Everything wrong with a template, for the app's author. `fields` are the method's.
+priv fn template_problem(template: str, fields: Vec<core.FieldDef>) -> str {
+    let i = 0u64
+    while i < template.len() {
+        let open = template.find_from("{", i) ?? return ""
+        let end = closing(template, open) catch { core.Fault { message, .. } => return message }
+        let what = template[open + 1..end].clone()
+        i = end + 1
+        if what.starts_with("@") {
+            if !PARTS.to_vec().contains(what) { return "there's no part of a request called $what" }
+            continue
+        }
+        if (try what.find("(")) is .Ok(at) {
+            if !FUNCTIONS.to_vec().contains(what[0..at].clone()) || !what.ends_with(")") { return "there's no function called ${core.cut(what, 40)}" }
+            let inner = template_problem(what[at + 1..what.len() - 1].clone(), fields)
+            if !inner.is_empty() { return inner }
+            continue
+        }
+        if fields.find_index({ f => f.name == what }).is_none() { return "there's no field called '${core.cut(what, 40)}'" }
+    }
+    ""
+}
+/// What the places of a method send, for hiding it in answers. Signatures aren't secret, and a time isn't known yet.
+priv fn placed_secrets(m: core.AuthMethod, x: host.vault.Creds) -> Vec<host.vault.Plain> needs { core.Vault } {
+    let out: Vec<host.vault.Plain> = []
+    for p in m.places {
+        if p.value.contains("@") || p.value.contains("sha256") { continue }
+        if (try fill(p.value, x, core.HttpReq { url: "" }, 0)) is .Ok(text) { out.push(host.vault.plain(text)) }
+    }
+    out
+}
+
+// ---- AWS ----
+
+/// Signature Version 4. `service` and `zone`, its region, are the method's. A `region` field that the person filled in wins.
+priv fn sign_aws(service: str, zone: str, x: host.vault.Creds, at: i64, mut req: core.HttpReq) needs { core.Vault } fails { core.Fault } {
+    let u = net.parse(req.url)?
+    let place = if x.field("region").is_empty() { zone.clone() } else { x.field("region").reveal() }
+    let civil = std.time.utc(std.time.Timestamp { ns: at * 1_000_000 })
+    let stamp = std.time.format_civil(civil, "%Y%m%dT%H%M%SZ")
+    let day = stamp[0..8].clone()
+    let body = core.Vault.sha256(req.body)
+    let host = std.text.strip_prefix(u.origin(), "${u.scheme}://") ?? u.host.clone()
+    req.headers = without(req.headers, ["authorization", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"])
+    req.headers.push(core.Field { name: "X-Amz-Date", value: stamp.clone() })
+    req.headers.push(core.Field { name: "X-Amz-Content-Sha256", value: body.clone() })
+    if !x.field("session_token").is_empty() { req.headers.push(core.Field { name: "X-Amz-Security-Token", value: x.field("session_token").reveal() }) }
+    let signed: Vec<core.Field> = [core.Field { name: "host", value: host }]
+    for h in req.headers { if core.lower(h.name).starts_with("x-amz-") || core.lower(h.name) == "content-type" { signed.push(core.Field { name: core.lower(h.name), value: h.value.trim() }) } }
+    signed.sort_by { a, b => a.name.cmp(b.name) }
+    let names = std.text.join([h.name.clone() for h in signed], ";")
+    let pairs = [p.clone() for p in u.query.split("&") if !p.is_empty()]
+    pairs = [if p.contains("=") { p.clone() } else { "$p=" } for p in pairs]
+    pairs.sort_by { a, b => a.cmp(b) }
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    // S3 signs the path as it is sent. The other services encode it once more.
+    if service != "s3" { path = path.replace("%", "%25") }
+    let lines = std.text.join(["${h.name}:${h.value}\n" for h in signed], "")
+    let canonical = "${req.method}\n$path\n${std.text.join(pairs, "&")}\n$lines\n$names\n$body"
+    let scope = "$day/$place/$service/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${core.Vault.sha256(canonical)}"
+    let key = core.Vault.sign(.HmacSha256, "AWS4${x.field("secret").reveal()}", day)?
+    for part in [place.clone(), service.clone(), "aws4_request", to_sign] { key = core.Vault.sign(.HmacSha256, key, part)? }
+    req.headers.push(core.Field { name: "Authorization", value: "AWS4-HMAC-SHA256 Credential=${x.field("key").reveal()}/$scope, SignedHeaders=$names, Signature=${std.enc.hex_str(key)}" })
+}

@@ -1,0 +1,156 @@
+namespace dash
+
+/// A skill as the source has it: a folder with a `SKILL.md`, and other files beside it.
+priv struct SkillSource { name: str, front: Vec<str>, about: str, text: str, files: Vec<core.SourceFile> }
+
+priv fn main_file(name: str) -> str { "skills/$name/${core.SKILL_FILE}" }
+/// The skills in an app's working source, by name.
+priv fn skill_sources(files: Vec<core.SourceFile>) -> Vec<SkillSource> {
+    let out: Vec<SkillSource> = []
+    for f in files {
+        let p = f.path.split("/")
+        if p[0] != "skills" { continue }
+        if p.len() == 3 && p[2] == core.SKILL_FILE {
+            let t = core.read_skill(f.text)
+            let s = SkillSource { name: p[1].clone(), front: t.more, about: t.description, text: t.text, files: [] }
+            let dir = "skills/${p[1]}/"
+            for x in files { if x.path.starts_with(dir) && x.path != f.path { s.files.push(core.SourceFile { path: x.path[dir.len()..].clone(), text: x.text.clone() }) } }
+            out.push(s)
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// The skills and their files on the left, and the text of one on the right. An empty `name` is the tab's first page. `?file=` picks a
+/// file, and `?edit=1` opens the editor.
+priv fn skills_page(c: Ctx, v: AppView, name: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = skill_sources(core.Host.source(v.app.slug, "")?)
+    let own = v.app.slug == core.BUILT_IN
+    if all.is_empty() && name.is_empty() {
+        return show_app(c, v, .Skills, "", empty("Give your app its first skill", "Write instructions for agents, then add examples and references beside them.", if own { html"" } else { button("${v.base}/new-skill", "New skill", "") }))
+    }
+    let at = if name.is_empty() { 0 } else { all.find_index({ s => s.name == name }) ?? fail core.fault("not_found", "This app has no skill with that name.") }
+    let s = all[at].clone()
+    let here = "${v.base}/skills/${enc(s.name)}"
+    if !own && val(c.query, "edit") == "1" { return skill_form(c, v, s, SkillView { base: v.app.revision.clone() }) }
+    let file = val(c.query, "file")
+    let text = s.text.clone()
+    if !file.is_empty() {
+        let i = s.files.find_index({ f => f.path == file }) ?? fail core.fault("not_found", "This skill has no such file.")
+        text = s.files[i].text.clone()
+    }
+    let live = v.m.skills.any({ x => x.name == s.name })
+    let title = html"${up("${v.base}/skills", "All skills")}<h2><span class='muted'>${s.name} /</span> ${if file.is_empty() { core.SKILL_FILE } else { file.clone() }}</h2>${if live { html"" } else { pill(.Warn, "Not deployed") }}"
+    let head = strip(title, html"<span class='muted small'>${text_size(text)}</span>${if own { html"" } else { button("$here?edit=1", "Edit", "o s") }}")
+    let about = if file.is_empty() && !s.about.is_empty() { html"<p class='muted'>${s.about}</p>" } else { html"" }
+    let body = if file.is_empty() || file.ends_with(".md") { html"<div class='fill pad'><div class='read'>$about${markdown(text)}</div></div>" } else { html"<div class='fill'>${painted(file, text)}</div>" }
+    show_app(c, v, .Skills, "", panes(name.is_empty(), "Skills", skill_list(v, all, s.name, file), html"$head$body"))
+}
+priv fn skill_list(v: AppView, all: Vec<SkillSource>, now: str, file: str) -> html.Html {
+    let own = v.app.slug == core.BUILT_IN
+    let list = html""
+    for s in all {
+        let here = "${v.base}/skills/${enc(s.name)}"
+        let on = s.name == now
+        let files = html"<a href='$here'${if on && file.is_empty() { html" aria-current='page'" } else { html"" }}>${icon(.File)}<span>${core.SKILL_FILE}</span></a>"
+        for f in s.files { files.add(html"<a href='$here?file=${enc(f.path)}'${if on && f.path == file { html" aria-current='page'" } else { html"" }}>${icon(.File)}<span class='wrap'>${f.path}</span></a>") }
+        if !own { files.add(html"<a class='muted' href='$here?edit=1#add'>${icon(.Plus)}<span>Add file</span></a>") }
+        list.add(html"<details class='grp' open><summary>${icon(.Folder)}<span class='wrap'>${s.name}</span></summary><div class='sub'>$files</div></details>")
+    }
+    let new = if own { html"<span class='muted small'>${all.len()}</span>" } else { html"<a class='btn g s' href='${v.base}/new-skill'>${icon(.Plus)}New skill</a>" }
+    html"${strip(html"<h2>Skills</h2>", new)}<nav class='fill items tree' aria-label='Skill files'>$list</nav>"
+}
+/// Such as `40 lines · about 600 tokens`, at four characters for a token.
+priv fn text_size(text: str) -> str {
+    let tokens = (text.len() + 3) / 4
+    "${plural(lines_of(text).len(), "line")} · ~${if tokens < 1000 { "$tokens" } else { "${tokens / 1000}.${tokens % 1000 / 100}K" }} tokens"
+}
+
+priv struct SkillView { problem: html.Html = html.none(), status: u16 = 200, fresh: bool = false, base: str }
+priv fn new_skill(c: Ctx, v: AppView) -> core.Res needs { core.Host } {
+    let start = "# When to use this app\n\nSay what it's for, in the words that people use when they ask for it.\n\n# How to use it\n\n1. Which tool comes first, and what to look at in its answer.\n2. What to ask the person before changing something.\n"
+    skill_form(c, v, SkillSource { name: "", front: [], about: "", text: start, files: [] }, SkillView { fresh: true, base: v.app.revision.clone() })
+}
+priv fn skill_form(c: Ctx, v: AppView, s: SkillSource, w: SkillView) -> core.Res needs { core.Host } {
+    let to = if w.fresh { "${v.base}/new-skill" } else { "${v.base}/skills/${enc(s.name)}" }
+    let name = if w.fresh { input(Input { name: "name", label: "Name", value: s.name.clone(), mono: true, hint: "Lowercase letters, digits and hyphens.", extra: html" maxlength='64' autocapitalize='none' spellcheck='false'" }) } else { html"" }
+    let files = html""
+    for i in 0..s.files.len() {
+        let f = s.files[i].clone()
+        files.add(html"<details class='file box'><summary>${f.path}</summary>${hidden("path.$i", f.path)}<label class='sr' for='x-$i'>${f.path}</label><textarea class='mono' id='x-$i' name='text.$i' rows='12' spellcheck='false'>\n${html.raw(f.text)}</textarea><div class='tools'><label class='row'><input type='checkbox' name='drop.$i' value='yes'>Delete this file when I save</label></div></details>")
+    }
+    let extra = html"<details class='file box'><summary>Add a file</summary><div class='f p'>${input(Input { name: "path.new", label: "File name", optional: true, mono: true, hint: "Such as examples.md. An agent reads it only when the skill tells it to, so long details don't get in the way.", extra: html" autocapitalize='none' spellcheck='false'" })}${input(Input { name: "text.new", label: "Text", kind: "area", optional: true, extra: html" rows='8'" })}</div></details>"
+    let more = html"<fieldset class='stack' id='add'><legend class='lab'>Files beside it</legend>$files$extra</fieldset>"
+    let edit = form(c, to, "f", html"${hidden("base", w.base)}$name${input(Input { name: "about", label: "What it's for", value: s.about.clone(), hint: "Agents decide from this whether to read the skill.", extra: html" maxlength='1024'" })}${input(Input { name: "text", label: "Instructions", value: s.text.clone(), kind: "area", hint: "Markdown.", extra: html" rows='18'" })}$more<div class='row'><button class='btn' name='action' value='deploy'>Save and deploy</button><button class='btn o' name='action' value='save'>Only save</button></div>")
+    let gone = if w.fresh { html"" } else { html"<section class='box p danger'><h2>Delete skill</h2>${confirm(c, to, html"${hidden("base", w.base)}${hidden("action", "delete")}This deletes the skill${if s.files.is_empty() { "" } else { " and its files" }} and deploys the app without it. Its history stays in Versions.", "Delete skill")}</section>" }
+    let head = if w.fresh { "New skill" } else { s.name.clone() }
+    let all = skill_sources(core.Host.source(v.app.slug, "") ?? [])
+    let bar = strip(html"${up("${v.base}/skills", "All skills")}<h2>${if w.fresh { "New skill" } else { "Edit $head" }}</h2>", button(if w.fresh { "${v.base}/skills" } else { to.clone() }, "Cancel", "o s"))
+    show_app(c, v, .Skills, head, panes(false, "Skills", skill_list(v, all, s.name, "-"), html"$bar<div class='fill pad'><div class='read'>${w.problem}${other_changes(v)}$edit$gone</div></div>"), w.status)
+}
+/// Deploying takes the whole source along, also changes that are only saved.
+priv fn other_changes(v: AppView) -> html.Html needs { core.Host } {
+    let now = [x.revision.clone() for x in core.Host.versions(v.app.slug) ?? [] if x.active]
+    if now.is_empty() || now[0] == v.app.revision { return html"" }
+    notice(.Warn, "The source has changes that aren't deployed", html"Deploying from here takes them along. <a class='u' href='${v.base}/history'>See what changed</a>")
+}
+priv fn skill_post(c: Ctx, v: AppView, name: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let files = core.Host.source(v.app.slug, "")?
+    let base = val(c.form, "base")
+    let fresh = name.is_empty()
+    let old: Option<SkillSource> = .None
+    for s in skill_sources(files) { if s.name == name { old = .Some(s.clone()) } }
+    if !fresh && old.is_none() { fail core.fault("not_found", "This app has no skill with that name.") }
+    let gone = val(c.form, "action") == "delete"
+    let s = skill_from(c.form, name, old)
+    let w = SkillView { fresh, base: base.clone() }
+    try {
+        if fresh {
+            if !core.skill_name_ok(s.name) { fail core.fault("invalid", "Enter a name with only lowercase letters, digits and single hyphens.") }
+            for x in skill_sources(files) { if x.name == s.name { fail core.fault("conflict", "There is already a skill called ${s.name}.") } }
+        }
+        if !gone && s.about.trim().is_empty() { fail core.fault("invalid", "Say what the skill is for. Agents see only that until they read it.") }
+        let next = [f.clone() for f in files if !f.path.starts_with("skills/$name/")]
+        if fresh { next = files.clone() }
+        if !gone { for f in skill_files(s)? { next.push(f.clone()) } }
+        let saved = core.Host.save_source(core.owner(), v.app.slug, next, if gone { "deleted the skill $name" } else { "changed the skill ${s.name}" }, base)?
+        if val(c.form, "action") == "save" { return go("${v.base}/skills${if gone { "" } else { "/${enc(s.name)}" }}?done=saved") }
+        let built = core.Host.deploy(core.owner(), v.app.slug, saved.id)?
+        if built.ok { return go("${v.base}/skills${if gone { "" } else { "/${enc(s.name)}" }}?done=deployed") }
+        w.base = saved.id.clone()
+        w.fresh = false
+        w.problem = html"${notice(.Bad, "Saved, but the app doesn't build", "The version that was active stays active.")}${code(built.log)}"
+        w.status = 422
+    } catch { core.Fault { code, message } => {
+        w.problem = fault_notice(core.fault(code, message))
+        w.status = problem(code).status
+    } }
+    skill_form(c, v, s, w)
+}
+/// What the form holds. An empty name for the new file means that there is none.
+priv fn skill_from(form: Vec<core.Field>, name: str, old: Option<SkillSource>) -> SkillSource {
+    let s = old.clone() ?? SkillSource { name: if name.is_empty() { val(form, "name").trim() } else { name.clone() }, front: [], about: "", text: "", files: [] }
+    s.about = val(form, "about").trim()
+    s.text = unix(val(form, "text"))
+    let files: Vec<core.SourceFile> = []
+    for i in 0u64..100 {
+        if !has(form, "path.$i") { break }
+        if val(form, "drop.$i") != "yes" { files.push(core.SourceFile { path: val(form, "path.$i"), text: unix(val(form, "text.$i")) }) }
+    }
+    let more = val(form, "path.new").trim()
+    if !more.is_empty() { files.push(core.SourceFile { path: more, text: unix(val(form, "text.new")) }) }
+    s.files = files
+    s
+}
+priv fn skill_files(s: SkillSource) -> Vec<core.SourceFile> fails { core.Fault } {
+    let main = core.SkillText { name: s.name.clone(), description: s.about.clone(), more: s.front.clone(), text: s.text.clone() }
+    let out = [core.SourceFile { path: main_file(s.name), text: core.write_skill(main) }].to_vec()
+    let seen = [core.SKILL_FILE.clone()].to_vec()
+    for f in s.files {
+        if seen.contains(f.path) { fail core.fault("invalid", "There are two files called ${f.path}.") }
+        seen.push(f.path.clone())
+        out.push(core.SourceFile { path: "skills/${s.name}/${f.path}", text: f.text.clone() })
+    }
+    out
+}

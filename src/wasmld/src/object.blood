@@ -1,0 +1,304 @@
+/// Reads the objects that Clang writes for WebAssembly. An object is a module with two additions: a table of symbols, and a list of the
+/// places in its code and data that have to change once it's known where everything is (relocations).
+/// The format: https://github.com/WebAssembly/tool-conventions/blob/main/Linking.md
+/// Only what Blood's compiler makes is here. Anything else is refused by name.
+namespace wasmld
+
+pub struct Bad { why: str }
+fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+const FUNCTION: u8 = 0
+const DATA: u8 = 1
+const GLOBAL: u8 = 2
+const TABLE: u8 = 5
+
+const WEAK: u64 = 1
+const LOCAL: u64 = 2
+const UNDEFINED: u64 = 16
+const EXPORTED: u64 = 32
+const EXPLICIT_NAME: u64 = 64
+const NO_STRIP: u64 = 128
+
+const STRINGS: u64 = 1
+const RETAIN: u64 = 4
+
+/// A place to change: `at` is where in the file, and `index` the symbol, or the type for a TYPE_INDEX.
+struct Reloc { kind: u8, at: u64, index: u64, add: i64 }
+/// A function's body or a data segment: the bytes `from..to` of the file, with the relocations `first..last` of its section.
+/// `offered` is the name that a function is exported by.
+/// `group` is the COMDAT that it belongs to: of the groups with one name, only the first is used.
+struct Piece { name: str = "", kind: u64 = 0, from: u64, to: u64, first: u64 = 0, last: u64 = 0, group: str = "", offered: str = "", align: u64 = 0, flags: u64 = 0 }
+struct Import { module: str, name: str, kind: u8, sig: u64 }
+/// `index` is the function among those with a body, the segment, or the import of a global or table. `offset` is where in the segment.
+struct Symbol { kind: u8, flags: u64, name: str, index: u64, offset: u64 }
+pub struct Object {
+    path: str, bytes: Vec<u8>, types: Vec<str> = [], imports: Vec<Import> = [], functions: Vec<Piece> = [], segments: Vec<Piece> = []
+    code: Vec<Reloc> = [], data: Vec<Reloc> = [], symbols: Vec<Symbol> = []
+}
+
+fn byte(b: Vec<u8>, mut at: u64) -> u8 fails { Bad } {
+    if at >= b.len() { fail bad("the file ends too early") }
+    at += 1
+    b[at - 1]
+}
+fn leb(b: Vec<u8>, mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0u64..5 {
+        let x = byte(b, mut at)?.to_u64()
+        v |= (x & 127) << (i * 7)
+        if x < 128 { return v }
+    }
+    fail bad("a number is too long")
+}
+fn signed(b: Vec<u8>, mut at: u64) -> i64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0u64..5 {
+        let x = byte(b, mut at)?.to_u64()
+        v |= (x & 127) << (i * 7)
+        if x < 128 {
+            let most: u64 = 1 << (i * 7 + 7)
+            return if x & 64 != 0 { v.to_i64() - most.to_i64() } else { v.to_i64() }
+        }
+    }
+    fail bad("a number is too long")
+}
+fn text(b: Vec<u8>, mut at: u64) -> str fails { Bad } {
+    let n = leb(b, mut at)?
+    if n > b.len() - at { fail bad("the file ends too early") }
+    at += n
+    std.text.from_utf8_slice(b[at - n..at]) ?? fail bad("a name isn't text")
+}
+
+fn is_bitcode(b: Vec<u8>) -> bool { b.len() > 4 && ((b[0] == 'B' && b[1] == 'C' && b[2] == 0xC0 && b[3] == 0xDE) || (b[0] == 0xDE && b[1] == 0xC0 && b[2] == 0x17 && b[3] == 0x0B)) }
+
+pub fn read_object(path: str, move bytes: Vec<u8>) -> Object fails { Bad } {
+    if bytes.len() < 8 || std.enc.hex_str(bytes[0..8]) != "0061736d01000000" { fail bad("it isn't a WebAssembly object") }
+    let o = Object { path: path.clone(), bytes: move bytes }
+    let at: u64 = 8
+    // Where the parts of the code and data sections start, by the number of the section.
+    let sections: Vec<(u8, u64)> = []
+    let linked = false
+    while at < o.bytes.len() {
+        let id = byte(o.bytes, mut at)?
+        let size = leb(o.bytes, mut at)?
+        if size > o.bytes.len() - at { fail bad("the file ends too early") }
+        let end = at + size
+        sections.push((id, at))
+        match id {
+            0 => match text(o.bytes, mut at)? {
+                "linking" => {
+                    linking(mut o, at, end)?
+                    linked = true
+                }
+                "reloc.CODE" => o.code = relocations(o.bytes, mut at, sections)?
+                "reloc.DATA" => o.data = relocations(o.bytes, mut at, sections)?
+                _ => {}
+            }
+            1 => for _ in 0..leb(o.bytes, mut at)? {
+                let from = at
+                if byte(o.bytes, mut at)? != 0x60 { fail bad("it has a type that isn't a function's") }
+                for _ in 0..2 {
+                    let n = leb(o.bytes, mut at)?
+                    at += n
+                }
+                if at > end { fail bad("the types are damaged") }
+                o.types.push(std.enc.hex_str(o.bytes[from..at]))
+            }
+            2 => for _ in 0..leb(o.bytes, mut at)? { o.imports.push(import(o.bytes, mut at)?) }
+            3 => for _ in 0..leb(o.bytes, mut at)? { o.functions.push(Piece { kind: leb(o.bytes, mut at)?, from: 0, to: 0 }) }
+            7 => for _ in 0..leb(o.bytes, mut at)? {
+                let name = text(o.bytes, mut at)?
+                let kind = byte(o.bytes, mut at)?
+                let i = leb(o.bytes, mut at)?
+                let first = count(o.imports, FUNCTION)
+                if kind != 0 || i < first || i - first >= o.functions.len() { fail bad("it exports $name, which isn't a function") }
+                o.functions[i - first].offered = name
+            }
+            // Which functions have a place in the table, and how many segments there are. The relocations and the segments say the same.
+            9 | 12 => {}
+            10 => {
+                if leb(o.bytes, mut at)? != o.functions.len() { fail bad("its functions don't match their types") }
+                for i in 0..o.functions.len() {
+                    let n = leb(o.bytes, mut at)?
+                    o.functions[i].from = at
+                    at += n
+                    o.functions[i].to = at
+                }
+                if at != end { fail bad("the code is damaged") }
+            }
+            11 => {
+                for _ in 0..leb(o.bytes, mut at)? {
+                    if leb(o.bytes, mut at)? != 0 || byte(o.bytes, mut at)? != 0x41 { fail bad("it has data without a fixed address") }
+                    let _ = signed(o.bytes, mut at)?
+                    if byte(o.bytes, mut at)? != 0x0b { fail bad("it has data without a fixed address") }
+                    let n = leb(o.bytes, mut at)?
+                    o.segments.push(Piece { from: at, to: at + n })
+                    at += n
+                }
+                if at != end { fail bad("the data is damaged") }
+            }
+            _ => fail bad("it has a section $id, which this linker doesn't know")
+        }
+        at = end
+    }
+    if !linked { fail bad("it's a finished module, not an object") }
+    share(mut o.functions, o.code)?
+    share(mut o.segments, o.data)?
+    o
+}
+
+priv fn import(b: Vec<u8>, mut at: u64) -> Import fails { Bad } {
+    let i = Import { module: text(b, mut at)?, name: text(b, mut at)?, kind: byte(b, mut at)?, sig: 0 }
+    match i.kind {
+        0 => i.sig = leb(b, mut at)?
+        1 | 2 => {
+            if i.kind == 1 { at += 1 }
+            let most = leb(b, mut at)? & 1 != 0
+            let _ = leb(b, mut at)?
+            if most { let _ = leb(b, mut at)? }
+        }
+        3 => at += 2
+        _ => fail bad("it imports ${i.name}, which is of a kind that this linker doesn't know")
+    }
+    i
+}
+
+priv fn relocations(b: Vec<u8>, mut at: u64, sections: Vec<(u8, u64)>) -> Vec<Reloc> fails { Bad } {
+    let n = leb(b, mut at)?
+    if n >= sections.len() { fail bad("its relocations are for a section that isn't there") }
+    let start = sections[n].1
+    let out: Vec<Reloc> = []
+    for _ in 0..leb(b, mut at)? {
+        let r = Reloc { kind: byte(b, mut at)?, at: start + leb(b, mut at)?, index: leb(b, mut at)?, add: 0 }
+        if kind_of(r.kind) is .None { fail bad("it has a relocation ${r.kind}, which this linker doesn't know") }
+        if has_addend(r.kind) { r.add = signed(b, mut at)? }
+        out.push(r)
+    }
+    out
+}
+/// What a relocation asks for, and how the answer is written: as a number, a signed number, or four bytes.
+@derive(Copy, Eq)
+enum Ask { Function, Slot, Address, Distance, Type, Global, Table }
+@derive(Copy, Eq)
+enum Form { Unsigned, Signed, Four }
+fn kind_of(kind: u8) -> Option<(Ask, Form)> {
+    .Some(match kind {
+        0 => (.Function, .Unsigned)
+        1 => (.Slot, .Signed)
+        2 => (.Slot, .Four)
+        3 => (.Address, .Unsigned)
+        4 => (.Address, .Signed)
+        5 => (.Address, .Four)
+        6 => (.Type, .Unsigned)
+        7 => (.Global, .Unsigned)
+        20 => (.Table, .Unsigned)
+        23 => (.Distance, .Four)
+        _ => return .None
+    })
+}
+priv fn has_addend(kind: u8) -> bool { (kind >= 3 && kind <= 5) || kind == 23 }
+
+/// Gives each piece its own relocations, which are in the same order.
+priv fn share(mut pieces: Vec<Piece>, relocs: Vec<Reloc>) fails { Bad } {
+    let r: u64 = 0
+    for p in mut pieces {
+        p.first = r
+        while r < relocs.len() && relocs[r].at < p.to {
+            // Five bytes for a number, and four otherwise.
+            if relocs[r].at < p.from || relocs[r].at + 4 > p.to { fail bad("a relocation is outside its function or data") }
+            r += 1
+        }
+        p.last = r
+    }
+    if r != relocs.len() { fail bad("a relocation is outside its section") }
+}
+
+priv fn linking(mut o: Object, start: u64, end: u64) fails { Bad } {
+    let at = start
+    if leb(o.bytes, mut at)? != 2 { fail bad("it's in another version of the object format") }
+    while at < end {
+        let part = byte(o.bytes, mut at)?
+        let next = leb(o.bytes, mut at)? + at
+        if next > end { fail bad("its symbols are damaged") }
+        match part {
+            5 => {
+                if leb(o.bytes, mut at)? != o.segments.len() { fail bad("its data doesn't match the names of the data") }
+                for i in 0..o.segments.len() {
+                    o.segments[i].name = text(o.bytes, mut at)?
+                    o.segments[i].align = leb(o.bytes, mut at)?
+                    o.segments[i].flags = leb(o.bytes, mut at)?
+                    if o.segments[i].flags & ~(STRINGS | RETAIN) != 0 || o.segments[i].align > 16 { fail bad("its data ${o.segments[i].name} is of a kind that this linker doesn't know") }
+                }
+            }
+            7 => for _ in 0..leb(o.bytes, mut at)? { group(mut o, mut at)? }
+            8 => for _ in 0..leb(o.bytes, mut at)? {
+                let s = symbol(o, mut at)?
+                if s.kind == FUNCTION && s.flags & UNDEFINED == 0 && o.functions[s.index].name == "" { o.functions[s.index].name = s.name.clone() }
+                o.symbols.push(s)
+            }
+            // Blood's modules have nothing that runs before `main`.
+            6 => fail bad("it has functions that run before main, which this linker doesn't know")
+            _ => fail bad("it has linking information $part, which this linker doesn't know")
+        }
+        if at != next { fail bad("its symbols are damaged") }
+    }
+}
+priv fn group(mut o: Object, mut at: u64) fails { Bad } {
+    let name = text(o.bytes, mut at)?
+    let _ = leb(o.bytes, mut at)?
+    for _ in 0..leb(o.bytes, mut at)? {
+        let kind = byte(o.bytes, mut at)?
+        let i = leb(o.bytes, mut at)?
+        let imported = count(o.imports, FUNCTION)
+        match kind {
+            0 if i < o.segments.len() => o.segments[i].group = name.clone()
+            1 if i >= imported && i - imported < o.functions.len() => o.functions[i - imported].group = name.clone()
+            _ => fail bad("the group $name has something in it that this linker doesn't know")
+        }
+    }
+}
+fn count(imports: Vec<Import>, kind: u8) -> u64 {
+    let n: u64 = 0
+    for i in imports { if import_kind(i) == kind { n += 1 } }
+    n
+}
+/// The kind of the symbol for an import.
+priv fn import_kind(i: Import) -> u8 { match i.kind { 0 => FUNCTION, 1 => TABLE, 3 => GLOBAL, _ => 255 } }
+/// The import that has the index `i` among those of its kind.
+fn nth(imports: Vec<Import>, kind: u8, i: u64) -> Import fails { Bad } {
+    let n: u64 = 0
+    for x in imports { if import_kind(x) == kind {
+        if n == i { return x.clone() }
+        n += 1
+    } }
+    fail bad("a symbol is for an import that isn't there")
+}
+priv fn symbol(o: Object, mut at: u64) -> Symbol fails { Bad } {
+    let s = Symbol { kind: byte(o.bytes, mut at)?, flags: leb(o.bytes, mut at)?, name: "", index: 0, offset: 0 }
+    let missing = s.flags & UNDEFINED != 0
+    match s.kind {
+        FUNCTION | GLOBAL | TABLE => {
+            s.index = leb(o.bytes, mut at)?
+            s.name = if !missing || s.flags & EXPLICIT_NAME != 0 { text(o.bytes, mut at)? } else { nth(o.imports, s.kind, s.index)?.name }
+            if !missing {
+                let first = count(o.imports, FUNCTION)
+                if s.kind != FUNCTION { fail bad("it defines ${s.name}, a global or a table of its own, which this linker doesn't know") }
+                if s.index < first || s.index - first >= o.functions.len() { fail bad("${s.name} is for a function that isn't there") }
+                s.index -= first
+            }
+        }
+        DATA => {
+            s.name = text(o.bytes, mut at)?
+            if !missing {
+                s.index = leb(o.bytes, mut at)?
+                s.offset = leb(o.bytes, mut at)?
+                let _ = leb(o.bytes, mut at)?
+                if s.index >= o.segments.len() || s.offset > o.segments[s.index].to - o.segments[s.index].from { fail bad("${s.name} is for data that isn't there") }
+            }
+        }
+        _ => fail bad("it has a symbol of a kind ${s.kind}, which this linker doesn't know")
+    }
+    // Weak and local, hidden, missing, exported, with a name of its own, and kept. The rest is for threads and fixed addresses.
+    if s.flags & ~0xF7 != 0 { fail bad("${s.name} is of a kind that this linker doesn't know") }
+    s
+}

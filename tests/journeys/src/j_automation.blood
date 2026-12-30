@@ -1,0 +1,123 @@
+namespace journeys
+
+/// What an app does by itself and what the person sets for it, by hand in the dashboard: settings, a schedule of their own, a webhook that
+/// registers itself, skills and an icon.
+priv fn automation(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("auto", w.source("auto")?)?
+    let a = b.connect("laptop")?
+    settings(w, b, a)?
+    own_schedule(w, b)?
+    retries(w, b)?
+    own_webhook(w, b)?
+    skill_folder(w, b, a)?
+    lacks("the server's log", w.log(), "panic")?
+}
+
+priv fn settings(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    // An agent hears what's missing and where the person sets it.
+    let none = a.call("auto.greet")?
+    want(none.failed && none.text.contains("'Greeting' has no value yet") && none.text.contains("/apps/auto/settings"), "a call without its setting: ${cut(none.text, 300)}")?
+    let page = "/apps/auto/settings"
+    let save = "/apps/auto/setup"
+    has("the settings", b.open(page)?.main(), "This app needs settings")?
+    let wrong_one = b.submit(b.open(page)?, save, [head("set.greeting", "Hey"), head("set.most", "12")], "save")?
+    want(wrong_one.status == 400 && wrong_one.main().contains("at most 9"), "a number over its limit answered ${wrong_one.status}: ${cut(wrong_one.main(), 300)}")?
+    b.submit(b.open(page)?, save, [head("set.greeting", "Hey"), head("set.most", "5"), head("set.key", "fixture-key-nobody")], "save")?
+    same("a tool with settings", a.done("auto.greet")?.encode(), "\"Hey x5\"")?
+    // The app's own check tells a wrong key from a right one.
+    has("checking a wrong key", b.submit(b.open(page)?, save, [], "check:key")?.main(), "doesn't take this key")?
+    has("checking the right key", b.submit(b.open(page)?, save, [head("set.key", "fixture-key-alice")], "check:key")?.main(), "It works")?
+    has("notes read with the key", a.done("auto.keyed")?.encode(), "Welcome note for alice")?
+    w.forget_seen()?
+    let leak = a.call("auto.leak")?
+    want(leak.failed && leak.text.contains("may not go to"), "a secret for another host: ${cut(leak.text, 300)}")?
+    same("requests at the other host", "${w.requests_at_b()?}", "0")?
+    lacks("the settings page", b.open(page)?.body, "fixture-key-alice")?
+    w.not_on_disk("fixture-key-alice")?
+}
+
+priv fn own_schedule(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let new = "/apps/auto/new-schedule?tool=note"
+    let form = b.open(new)?
+    let bad = b.submit(form, new, [head("way", "cron"), head("cron", "0 9 30 2 *"), head("zone", "Asia/Tashkent"), head("in/text", "x")], "send")?
+    want(bad.status == 400 && bad.main().contains("never comes"), "a day that never comes answered ${bad.status}: ${cut(bad.main(), 300)}")?
+    let nowhere = b.submit(b.open(new)?, new, [head("way", "days"), head("zone", "Mars/Base"), head("in/text", "x")], "send")?
+    has("a zone that doesn't exist", nowhere.main(), "no time zone called Mars/Base")?
+    let done = b.submit(b.open(new)?, new, [head("title", "Mornings"), head("way", "days"), head("at", "07:15"), head("day", "1"), head("zone", "Asia/Tashkent"), head("in/text", "from the clock")], "send")?
+    want(done.status == 200, "making a schedule answered ${done.status}: ${cut(done.main(), 400)}")?
+    for part in ["Mornings", "15 7 * * 1, Asia/Tashkent", "Next", "Enabled"] { has("the schedule", done.main(), part)? }
+    // The tool always asks, and saving the schedule was the yes to exactly this input.
+    let (tab, list) = ("/apps/auto/schedules", "/apps/auto/automation")
+    let ran = b.settled(b.submit(b.open(list)?, tab, [], "run")?.url)?
+    has("the schedule's run", ran.main(), "Succeeded")?
+    same("what it kept", w.call("auto.notes")?.encode(), "[\"from the clock\"]")?
+    // Another way to answer: each run waits.
+    let edit = "$tab/note.1"
+    b.submit(b.open(edit)?, edit, [head("way", "every"), head("n", "2"), head("unit", "3600"), head("approvals", "ask")], "send")?
+    has("the changed schedule", b.open(list)?.main(), "every 2 h")?
+    b.submit(b.open(list)?, tab, [], "run")?
+    b.answer(b.waiting()?, "approve")?
+    b.submit(b.open(edit)?, tab)?
+    lacks("the schedules after removing it", b.open(list)?.main(), "Mornings")?
+}
+
+priv fn retries(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let began = now_ms()
+    let run = b.tool("auto", "flaky")?
+    has("a step that works at the third try", run.main(), "third time, attempt 3")?
+    want(now_ms() - began >= 3000, "it didn't wait between tries")?
+}
+
+priv fn own_webhook(w: World, b: Browser) needs { Outside } fails { Bad } {
+    same("webhooks at the service before", "${w.hooks_there()?.len()}", "0")?
+    b.add_token("auto", "", "Alice", "fixture-bearer-alice")?
+    let end = now_ms() + 60_000
+    while w.hooks_there()?.is_empty() {
+        want(now_ms() < end, "linking an account registered no webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
+        nap(300)
+    }
+    let hook = w.hooks_there()?[0]
+    while !b.open("/apps/auto/automation")?.main().contains("Registered") {
+        want(now_ms() < end, "the registration never ended")?
+        nap(300)
+    }
+    let (url, secret) = (text(hook, "url"), text(hook, "secret"))
+    want(url.contains("/hooks/") && secret.len() == 64, "it registered ${hook.encode()}")?
+    let sent = parse("/send-hook", w.fixture_get("/send-hook?url=${enc(url)}&event=ping&delivery=o1&secret=$secret")?.body)?
+    same("the answer to a delivery", text(sent, "status"), "200")?
+    // The service hears what the app says, and the app what it had returned when it registered.
+    same("the app's own answer", text(sent, "body"), "{\"got\":\"o1\",\"signed\":true,\"hook\":${quote(text(hook, "id"))}}")?
+    want(w.deliver(url, "o2", "")? == 403, "a delivery signed with another secret got in")?
+    has("the Automation tab", b.open("/apps/auto/automation")?.main(), "Registered")?
+    // The app never saw the secret, and it isn't readable on disk.
+    w.not_on_disk(secret)?
+    b.submit(b.open("/apps/auto/accounts")?, "/apps/auto/unlink")?
+    while !w.hooks_there()?.is_empty() {
+        want(now_ms() < end + 60_000, "unlinking the account left the webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
+        nap(300)
+    }
+    same("a delivery after that", "${w.deliver(url, "o3", "")?}", "404")?
+}
+/// The webhooks that the fixture's service knows.
+pub fn World.hooks_there(w: World) -> Vec<std.json.Value> needs { Outside } fails { Bad } { items(parse("/api/hooks", w.fixture_get("/api/hooks")?.body)?, "hooks") }
+
+priv fn skill_folder(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    // Made in the editor, saved and deployed in one step.
+    let new = "/apps/auto/new-skill"
+    let made = b.submit(b.open(new)?, new, [head("name", "orders"), head("about", "How orders come in"), head("text", "Look at **examples.md** first."), head("path.new", "examples.md"), head("text.new", "An order has an ID.")], "deploy")?
+    want(made.status == 200 && made.main().contains("Deployed"), "making a skill answered ${made.status}: ${cut(made.main(), 500)}")?
+    has("the skill", a.ask("skills", "{\"app\":\"auto\",\"name\":\"orders\"}")?.text, "Read one with `file`: examples.md")?
+    same("its other file", a.ask("skills", "{\"app\":\"auto\",\"name\":\"orders\",\"file\":\"examples.md\"}")?.text, "An order has an ID.")?
+    let edit = "/apps/auto/skills/orders"
+    b.submit(b.open("$edit?edit=1")?, edit, [head("text", "Changed."), head("drop.0", "yes")], "deploy")?
+    let after = a.ask("skills", "{\"app\":\"auto\",\"name\":\"orders\"}")?.text
+    want(after.contains("Changed.") && !after.contains("examples.md"), "the changed skill reads: ${cut(after, 300)}")?
+    b.post(edit, "${b.open("$edit?edit=1")?.form(edit, "deploy")?.body([], "")?}&action=delete")?
+    lacks("the skills after deleting it", a.ask("skills", "{\"app\":\"auto\"}")?.text, "orders")?
+    // An app's own picture can't run anything. One with a private address has none, and its name isn't sent anywhere.
+    let icon = b.open("/apps/thews/icon")?
+    want(icon.status == 200 && icon.body.starts_with("<svg") && icon.reply.header("content-security-policy").contains("sandbox"), "the icon answered ${icon.status}")?
+    lacks("the app's page", b.open("/apps/auto")?.body, "url=https://")?
+}

@@ -1,0 +1,487 @@
+namespace web
+
+/// What a page looks like without a browser. `truncated` names the parts that were cut: html, text, nodes, links,
+/// forms or fields. `js_reason` says why `needs_js` is set.
+@derive(std.Json)
+pub struct Page {
+    url: str, status: u16, title: str = "", text: str = "", nodes: Vec<PageNode> = [], links: Vec<PageLink> = [],
+    forms: Vec<PageForm> = [], needs_js: bool = false, js_reason: str = "", truncated: Vec<str> = []
+}
+/// `selector` is a CSS selector for the same element in an engine, or empty when it would be too long.
+@derive(std.Json)
+pub struct PageNode { role: str, name: str, selector: str }
+@derive(std.Json)
+pub struct PageLink { text: str, url: str }
+/// `method` is GET, POST or DIALOG.
+@derive(std.Json)
+pub struct PageForm {
+    index: u64, name: str = "", id: str = "", method: str = "GET", action: str = "", enctype: str = "",
+    fields: Vec<PageField> = [], buttons: Vec<PageButton> = []
+}
+/// Radio buttons and checkboxes with one name are one field, with a choice for each. When `secret` is true the
+/// value is withheld and `present` says whether there is one. It is still sent when the form is submitted.
+@derive(std.Json)
+pub struct PageField {
+    name: str, r#type: str, value: str = "", options: Vec<PageOption> = [], label: str = "", required: bool = false,
+    multiple: bool = false, disabled: bool = false, readonly: bool = false, present: bool = false, secret: bool = false
+}
+@derive(std.Json)
+pub struct PageOption { value: str, label: str = "", selected: bool = false, disabled: bool = false }
+@derive(std.Json)
+pub struct PageButton { name: str = "", value: str = "", label: str = "", disabled: bool = false }
+
+/// A parsed page, with every form value. It has no JSON form on purpose: `page` is what may leave the host.
+pub struct State {
+    url: str, status: u16, doc: dom.Doc, base: str, forms: Vec<Form> = []
+    /// More controls than `MAX_CONTROLS`, so forms may be incomplete.
+    cut: bool = false
+}
+
+const MAX_TEXT: u64 = 65536
+const MAX_NODES_OUT: u64 = 1000
+const MAX_LINKS: u64 = 1000
+const MAX_FORMS: u64 = 50
+const MAX_FIELDS: u64 = 200
+const MAX_OPTIONS: u64 = 200
+const MAX_NAME_OUT: u64 = 200
+const MAX_VALUE_OUT: u64 = 4096
+const MAX_URL: u64 = 8192
+const MAX_SELECTOR: u64 = 400
+/// Elements read for one accessible name.
+const NAME_STEPS: u64 = 500
+
+pub fn load(url: str, status: u16, html: str) -> State {
+    let doc = dom.parse(html)
+    let base = url.clone()
+    for n in doc.nodes {
+        if n.tag == "base" && n.has("href") {
+            base = absolute(url, n.attr("href"), true) ?? base
+            break
+        }
+    }
+    let (forms, cut) = collect_forms(doc, url, base)
+    State { url: url.clone(), status, doc, base, forms, cut }
+}
+pub fn page(url: str, status: u16, html: str) -> Page { load(url, status, html).page() }
+/// The page as the JSON `site.get` returns.
+pub fn page_json(url: str, status: u16, html: str) -> str { std.json.encode(page(url, status, html)) }
+
+pub fn State.page(s: State) -> Page {
+    let d: view dom.Doc = s.doc
+    let cut: Vec<str> = []
+    if d.truncated { cut.push("html") }
+    let (text, long) = readable(d)
+    if long { cut.push("text") }
+    let (nodes, links) = outline_nodes(s, mut cut)
+    let forms: Vec<PageForm> = []
+    let fields_cut = s.cut
+    for i in 0..std.num.min(s.forms.len(), MAX_FORMS) { forms.push(form_out(s, i, mut fields_cut)) }
+    if s.forms.len() > MAX_FORMS { cut.push("forms") }
+    if fields_cut { cut.push("fields") }
+    let reason = js_reason(d, text, links.len(), forms)
+    Page {
+        url: s.url.clone(), status: s.status, title: title(d), text, nodes, links, forms,
+        needs_js: !reason.is_empty(), js_reason: reason, truncated: cut
+    }
+}
+
+/// Resolves a reference against the page. Only web, mail and phone links count, or just web ones with `web_only`.
+priv fn absolute(base: str, href: str, web_only: bool) -> Option<str> {
+    let u = try { std.url.resolve(base, href)? } catch { std.Malformed { .. } => return .None }
+    let web = u.scheme == "http" || u.scheme == "https"
+    if !web && (web_only || (u.scheme != "mailto" && u.scheme != "tel")) { return .None }
+    if u.text.len() > MAX_URL { return .None }
+    if u.userinfo.is_empty() { return .Some(u.href()) }
+    .Some(u.href().replace("//${u.userinfo}@", "//"))
+}
+
+/// Replaces the values of credential-like parameters in a query, fragment or `;` path parameter with `[redacted]`.
+priv fn hushed(url: str) -> str {
+    let out = std.text.Builder.with_capacity(url.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < url.len() {
+        let c = url.byte(i)
+        i += 1
+        if c != '?' && c != '#' && c != '&' && c != ';' { continue }
+        let start = i
+        while i < url.len() && !parameter_end(url.byte(i)) && url.byte(i) != '=' { i += 1 }
+        if i >= url.len() || url.byte(i) != '=' { continue }
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, url[start..i].clone())
+        i += 1
+        let value = i
+        // A `?` ends a path parameter but is ordinary text inside a query.
+        while i < url.len() && !parameter_end(url.byte(i)) && !(c == ';' && url.byte(i) == '?') { i += 1 }
+        if i > value && credential_parameter(std.text.ascii_lower_str(name)) {
+            out.push_str_range(url, from, value - from)
+            out.push_str("[redacted]")
+            from = i
+        }
+    }
+    out.push_str_range(url, from, url.len() - from)
+    out.finish()
+}
+priv fn parameter_end(c: u8) -> bool { c == '&' || c == '#' || c == ';' }
+/// Paging tokens stay, because a guest needs them to follow the link.
+priv fn credential_parameter(name: str) -> bool {
+    for w in ["page", "cursor", "continu", "sync"] { if name.contains(w) { return false } }
+    for w in ["token", "csrf", "xsrf", "secret", "password", "passwd", "signature", "sessionid", "session_id", "sessid", "apikey", "api_key", "api-key", "credential", "samlresponse", "authorization"] {
+        if name.contains(w) { return true }
+    }
+    name == "sid" || name == "sig" || name == "session" || name == "auth" || name == "jwt" || name == "nonce" || name == "ticket"
+}
+
+// ---- Text ----
+
+/// Collapses white space and control characters to single spaces and trims.
+priv fn squash(s: str) -> str {
+    let w = Words {}
+    w.add(s)
+    w.out.finish()
+}
+/// `gap`: what to write before the next word. 1 space, 2 new line, 3 dom.blank line, 4 table cell.
+priv struct Words { out: std.text.Builder = std.text.Builder.new(), gap: u8 = 0, max: u64 = MAX_TEXT, full: bool = false }
+priv fn Words.pause(mut w: Words, gap: u8) { if !w.out.is_empty() && w.gap < gap { w.gap = gap } }
+priv fn is_gap(c: u32) -> bool { c <= 32 || (c >= 127 && c <= 160) || c == 0x200B || c == 0xFEFF || c == 0x2028 || c == 0x2029 }
+priv fn Words.add(mut w: Words, s: str) { w.add_upto(s, dom.NONE) }
+/// Many elements can take their name from one node, so names read only its first characters.
+priv fn Words.add_upto(mut w: Words, s: str, max: u64) {
+    let left = max
+    for c in s.chars() {
+        if w.full || left == 0 { return }
+        left -= 1
+        if is_gap(c) { w.pause(1) } else {
+            w.flush()
+            w.put(c)
+        }
+    }
+}
+/// Keeps line breaks and indentation, for `pre`.
+priv fn Words.add_raw(mut w: Words, s: str) {
+    w.flush()
+    for c in s.chars() {
+        if w.full { return }
+        w.put(if c < 32 && c != '\n' && c != '\t' { 32 } else { c })
+    }
+}
+priv fn Words.flush(mut w: Words) {
+    match w.gap {
+        1 => w.out.push_str(" "),
+        2 => w.out.push_str("\n"),
+        3 => w.out.push_str("\n\n"),
+        4 => w.out.push_str(" | "),
+        _ => {}
+    }
+    w.gap = 0
+}
+priv fn Words.put(mut w: Words, c: u32) {
+    if w.out.len() + 4 > w.max {
+        w.full = true
+        return
+    }
+    let _ = w.out.push_scalar(c)
+}
+
+/// Elements a reader never sees. Style sheets and classes aren't evaluated.
+priv fn unseen(n: dom.Node) -> bool {
+    match n.tag {
+        "" => return false,
+        "script" | "style" | "template" | "head" | "title" | "datalist" | "iframe" | "object" | "noembed" | "noframes" | "svg" | "audio" | "video" | "canvas" => return true,
+        "input" => return std.text.eq_ignore_ascii_case(n.attr("type").trim(), "hidden"),
+        "dialog" => return !n.has("open"),
+        _ => {}
+    }
+    if n.has("hidden") { return true }
+    if !n.has("style") { return false }
+    declares(n.attr("style"), "display:none") || declares(n.attr("style"), "visibility:hidden")
+}
+/// Whether an inline style has a declaration, ignoring case and spaces.
+priv fn declares(css: str, want: str) -> bool {
+    let seen: u64 = 0
+    for i in 0..std.num.min(css.len(), 1024) {
+        let c = std.text.ascii_lower(css.byte(i))
+        if dom.blank(c) { continue }
+        seen = if c == want.byte(seen) { seen + 1 } else if c == want.byte(0) { 1 } else { 0 }
+        if seen == want.len() { return true }
+    }
+    false
+}
+
+priv fn readable(d: dom.Doc) -> (str, bool) {
+    let w = Words {}
+    let ends: Vec<(u64, u8)> = []
+    let pre: u64 = 0
+    let i: u64 = 0
+    while i < d.nodes.len() && !w.full {
+        while ends.len() > 0 && ends[ends.len() - 1].0 <= i {
+            w.pause(ends[ends.len() - 1].1)
+            ends.truncate(ends.len() - 1)
+        }
+        let n: view dom.Node = d.nodes[i]
+        if unseen(n) || n.tag == "select" || n.tag == "textarea" {
+            i = n.end
+            continue
+        }
+        if n.tag.is_empty() {
+            if i < pre { w.add_raw(n.text) } else { w.add(n.text) }
+        } else if n.tag == "br" {
+            w.pause(2)
+        } else if n.tag == "td" || n.tag == "th" {
+            w.pause(if n.nth > 1 { 4 } else { 2 })
+        } else if dom.is_block(n.tag) || dom.is_table(n.tag) {
+            let gap: u8 = if n.tag == "p" || n.tag == "table" || n.tag == "pre" || dom.is_heading(n.tag) { 3 } else { 2 }
+            w.pause(gap)
+            ends.push((n.end, gap))
+            if n.tag == "pre" { pre = n.end }
+            if n.tag == "li" && n.end > i + 1 {
+                w.flush()
+                w.out.push_str("-")
+                w.gap = 1
+            }
+        }
+        i += 1
+    }
+    (w.out.finish(), w.full)
+}
+
+/// The text inside node `i`, without controls, for names and labels. Images give their `alt`.
+priv fn words_in(d: dom.Doc, i: u64) -> str {
+    let w = Words { max: MAX_NAME_OUT }
+    let at = i
+    let steps: u64 = 0
+    while at < d.nodes[i].end && steps < NAME_STEPS && !w.full {
+        steps += 1
+        let n: view dom.Node = d.nodes[at]
+        if at > i && (unseen(n) || n.tag == "select" || n.tag == "textarea" || n.attr("aria-hidden") == "true") {
+            at = n.end
+            continue
+        }
+        if n.tag.is_empty() { w.add_upto(n.text, 4096) } else if n.tag == "img" {
+            w.pause(1)
+            w.add_upto(n.attr("alt"), 4096)
+            w.pause(1)
+        } else if dom.is_block(n.tag) || dom.is_table(n.tag) || n.tag == "td" || n.tag == "br" { w.pause(1) }
+        at += 1
+    }
+    w.out.finish()
+}
+priv fn title(d: dom.Doc) -> str {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].tag == "title" && d.around(i, "svg") == dom.NONE {
+            return if i + 1 < d.nodes[i].end { brief(squash(d.nodes[i + 1].text)) } else { "" }
+        }
+    }
+    ""
+}
+priv fn brief(s: str) -> str { core.cut(s, MAX_NAME_OUT) }
+
+// ---- Names and selectors ----
+
+/// The first node for each key, sorted by key. Hash maps here are unseeded, so page-chosen keys stay out of them.
+priv struct Index { rows: Vec<Row> = [] }
+priv struct Row { key: str, node: u64 }
+priv fn Index.sorted(mut x: Index) {
+    x.rows.sort_by { a, b =>
+        let o = std.text.cmp(a.key, b.key)
+        if o is .Equal { a.node.cmp(b.node) } else { o }
+    }
+}
+priv fn first_in(x: Index, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = x.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(x.rows[mid].key, key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < x.rows.len() && x.rows[lo].key == key { x.rows[lo].node } else { dom.NONE }
+}
+/// `ids` by `id`, `labels` by `for`, `named` by tag and `name`.
+priv struct Lookup { ids: Index, labels: Index, named: Index }
+priv fn lookup(d: dom.Doc) -> Lookup {
+    let l = Lookup { ids: Index {}, labels: Index {}, named: Index {} }
+    for i in 0..d.nodes.len() {
+        let n: view dom.Node = d.nodes[i]
+        if n.attrs.is_empty() { continue }
+        if !n.attr("id").is_empty() { l.ids.rows.push(Row { key: n.attr("id").to_owned(), node: i }) }
+        if n.tag == "label" && n.has("for") { l.labels.rows.push(Row { key: n.attr("for").to_owned(), node: i }) }
+        if is_control(n.tag) && n.has("name") { l.named.rows.push(Row { key: "${n.tag} ${n.attr("name")}", node: i }) }
+    }
+    l.ids.sorted()
+    l.labels.sorted()
+    l.named.sorted()
+    l
+}
+priv fn is_control(t: str) -> bool { t == "input" || t == "select" || t == "textarea" || t == "button" }
+
+/// What a person would call this element.
+priv fn name_of(d: dom.Doc, l: Lookup, i: u64) -> str {
+    let n: view dom.Node = d.nodes[i]
+    if n.has("aria-labelledby") {
+        let w = Words { max: MAX_NAME_OUT }
+        let ids = std.text.splitn(squash(n.attr("aria-labelledby")), " ", 5)
+        for id in ids {
+            let at = first_in(l.ids, id)
+            if at != dom.NONE {
+                w.pause(1)
+                w.add(words_in(d, at))
+            }
+        }
+        if !w.out.is_empty() { return w.out.finish() }
+    }
+    let own = squash(n.attr("aria-label"))
+    if !own.is_empty() { return brief(own) }
+    if n.tag == "input" || n.tag == "select" || n.tag == "textarea" {
+        let t = input_type(n)
+        if t == "submit" || t == "reset" || t == "button" || t == "image" {
+            for a in ["value", "alt"] {
+                let v = squash(n.attr(a))
+                if !v.is_empty() && !(t == "image" && a == "value") { return brief(v) }
+            }
+            return if t == "submit" { "Submit" } else if t == "reset" { "Reset" } else { brief(squash(n.attr("title"))) }
+        }
+        let at = if n.has("id") { first_in(l.labels, n.attr("id")) } else { dom.NONE }
+        if at == dom.NONE { at = d.around(i, "label") }
+        if at != dom.NONE {
+            let text = words_in(d, at)
+            if !text.is_empty() { return text }
+        }
+        for a in ["title", "placeholder"] {
+            let v = squash(n.attr(a))
+            if !v.is_empty() { return brief(v) }
+        }
+        return ""
+    }
+    if n.tag == "img" { return brief(squash(n.attr("alt"))) }
+    let text = words_in(d, i)
+    if text.is_empty() { brief(squash(n.attr("title"))) } else { text }
+}
+
+priv fn role_of(n: dom.Node) -> str {
+    let role = std.text.ascii_lower_str(n.attr("role").trim())
+    match role {
+        "button" | "link" | "checkbox" | "radio" | "textbox" | "searchbox" | "combobox" | "listbox" | "option" | "switch" | "slider" | "spinbutton" | "tab" | "menuitem" | "heading" | "img" | "alert" | "status" | "dialog" => return role,
+        "none" | "presentation" => return "",
+        _ => {}
+    }
+    match n.tag {
+        "a" | "area" => if n.has("href") { "link" } else { "" },
+        "button" | "summary" => "button",
+        "select" => if n.has("multiple") { "listbox" } else { "combobox" },
+        "textarea" => "textbox",
+        "img" => if squash(n.attr("alt")).is_empty() { "" } else { "img" },
+        "input" => match input_type(n) {
+            "submit" | "reset" | "button" | "image" => "button",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "range" => "slider",
+            "number" => "spinbutton",
+            "search" => "searchbox",
+            "file" => "file",
+            "hidden" => "",
+            _ => "textbox"
+        },
+        _ => if dom.is_heading(n.tag) { "heading" } else { "" }
+    }
+}
+
+/// Plain enough to go in a quoted CSS attribute value.
+priv fn quotable(s: str) -> bool {
+    if s.is_empty() || s.len() > 80 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == '"' || c == '\\' || c == 127 { return false }
+    }
+    true
+}
+priv fn identifier(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c == '_' || (i > 0 && (c == '-' || std.text.is_ascii_digit(c)))) { return false }
+    }
+    !s.is_empty()
+}
+priv fn selector(d: dom.Doc, l: Lookup, i: u64) -> str {
+    let own: view dom.Node = d.nodes[i]
+    let tail = ""
+    let at = i
+    while at > 0 {
+        let n: view dom.Node = d.nodes[at]
+        let id: view str = n.attr("id")
+        if quotable(id) && first_in(l.ids, id) == at {
+            return if identifier(id) { "#$id$tail" } else { "[id=\"$id\"]$tail" }
+        }
+        if at == i && is_control(own.tag) && quotable(own.attr("name")) && first_in(l.named, "${own.tag} ${own.attr("name")}") == i {
+            return "${own.tag}[name=\"${own.attr("name")}\"]"
+        }
+        if n.tag == "body" || n.tag == "head" { return "${n.tag}$tail" }
+        if !identifier(n.tag) || tail.len() > MAX_SELECTOR { return "" }
+        tail = " > ${n.tag}:nth-child(${n.nth})$tail"
+        at = n.parent
+    }
+    ""
+}
+
+priv fn outline_nodes(s: State, mut cut: Vec<str>) -> (Vec<PageNode>, Vec<PageLink>) {
+    let d: view dom.Doc = s.doc
+    let l = lookup(d)
+    let nodes: Vec<PageNode> = []
+    let links: Vec<PageLink> = []
+    let nodes_cut = false
+    let links_cut = false
+    let i: u64 = 0
+    while i < d.nodes.len() && !(nodes_cut && links_cut) {
+        let n: view dom.Node = d.nodes[i]
+        if unseen(n) || n.attr("aria-hidden") == "true" {
+            i = n.end
+            continue
+        }
+        let role = if n.tag.is_empty() { "" } else { role_of(n) }
+        let link = (n.tag == "a" || n.tag == "area") && n.has("href")
+        if !role.is_empty() && nodes.len() >= MAX_NODES_OUT { nodes_cut = true }
+        if (!role.is_empty() && !nodes_cut) || (link && !links_cut) {
+            let name = name_of(d, l, i)
+            if link {
+                if links.len() >= MAX_LINKS { links_cut = true } else if absolute(s.base, n.attr("href"), false) is .Some(url) {
+                    links.push(PageLink { text: name.clone(), url: hushed(url) })
+                }
+            }
+            if !role.is_empty() && !nodes_cut {
+                nodes.push(PageNode { role, name, selector: selector(d, l, i) })
+            }
+        }
+        i += 1
+    }
+    if nodes_cut { cut.push("nodes") }
+    if links_cut { cut.push("links") }
+    (nodes, links)
+}
+
+// ---- Pages that need a browser ----
+
+priv fn runs_js(n: dom.Node) -> bool {
+    if n.tag != "script" { return false }
+    let t = std.text.ascii_lower_str(n.attr("type").trim())
+    t.is_empty() || t == "module" || t.contains("javascript") || t.contains("ecmascript")
+}
+/// Empty when the page can be read as it is.
+priv fn js_reason(d: dom.Doc, text: str, links: u64, forms: Vec<PageForm>) -> str {
+    let scripts: u64 = 0
+    let warning = false
+    let noscript: u64 = 0
+    for i in 0..d.nodes.len() {
+        if runs_js(d.nodes[i]) { scripts += 1 }
+        if d.nodes[i].tag == "noscript" {
+            let said = std.text.ascii_lower_str(words_in(d, i))
+            noscript += said.len()
+            if said.contains("javascript") || said.contains("scripts") || said.contains(" js ") { warning = true }
+        }
+    }
+    let usable = false
+    for f in forms { if f.fields.any({ x => x.r#type != "hidden" && !x.disabled }) || !f.buttons.is_empty() { usable = true } }
+    let rest = text.len() - std.num.min(noscript, text.len())
+    if usable || links >= 3 { return "" }
+    if warning && rest < 500 { return "The page says it needs JavaScript and has little other content." }
+    if scripts > 0 && rest < 200 { return "The page has scripts and little other content." }
+    ""
+}

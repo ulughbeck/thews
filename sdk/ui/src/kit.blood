@@ -1,0 +1,333 @@
+/// Ready-made parts that look like the dashboard. `page.css` has their looks, for light, dark and phones.
+namespace ui
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Good, Warn, Bad }
+priv fn tone_class(t: Tone) -> str { match t { .Plain => "", .Good => " ok", .Warn => " hm", .Bad => " no" } }
+
+// ---- Layout ----
+
+/// The page's title, with what belongs to the whole page beside it.
+pub fn View.header<Msg>(mut v: View<Msg>, title: str, about: str, body: (mut View<Msg>) -> ()) {
+    enter(mut v, "header")
+    enter(mut v, "div")
+    v.el("h1", title)
+    if about != "" { v.el("p", about) }
+    leave(mut v)
+    v.row(body)
+    leave(mut v)
+}
+pub fn View.title<Msg>(mut v: View<Msg>, title: str, about: str = "") { v.header(title, about) { mut _v => {} } }
+pub fn View.heading<Msg>(mut v: View<Msg>, text: str) { v.el("h2", text) }
+pub fn View.text<Msg>(mut v: View<Msg>, text: str) { v.el("p", text) }
+/// Smaller, quieter text.
+pub fn View.note<Msg>(mut v: View<Msg>, text: str) { v.el("p", text, [("class", "note")]) }
+/// Text that keeps its line breaks.
+pub fn View.pre<Msg>(mut v: View<Msg>, text: str) { v.el("pre", text) }
+/// Things below each other.
+pub fn View.col<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("div", [("class", "col")], body) }
+/// Things next to each other, wrapping when there's no room.
+pub fn View.row<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("div", [("class", "row")], body) }
+/// Columns of the same width, as many as fit.
+pub fn View.grid<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("div", [("class", "grid")], body) }
+pub fn View.card<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("section", [("class", "card")], body) }
+/// A list of rows. Name each with `v.key(id)` before `v.item { .. }`.
+pub fn View.list<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("ul", [("class", "list")], body) }
+/// A row of a list. The first thing in it takes the room that the others leave.
+pub fn View.item<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("li", [], body) }
+/// A table with `heads`. Its rows are `v.tr { .. }`, with `v.td(text)` and `v.cell { .. }` inside.
+pub fn View.table<Msg>(mut v: View<Msg>, heads: Vec<str>, body: (mut View<Msg>) -> ()) {
+    enter(mut v, "div")
+    v.attr("class", "scroll")
+    enter(mut v, "table")
+    enter(mut v, "thead")
+    enter(mut v, "tr")
+    for h in heads { v.el("th", h) }
+    leave(mut v)
+    leave(mut v)
+    v.block("tbody", [], body)
+    leave(mut v)
+    leave(mut v)
+}
+pub fn View.tr<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("tr", [], body) }
+pub fn View.td<Msg>(mut v: View<Msg>, text: str) { v.el("td", text) }
+pub fn View.cell<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.block("td", [], body) }
+/// A number with what it means.
+pub fn View.stat<Msg>(mut v: View<Msg>, label: str, value: str, about: str = "") {
+    enter(mut v, "div")
+    v.attr("class", "stat")
+    v.el("span", label)
+    v.el("strong", value)
+    if about != "" { v.el("small", about) }
+    leave(mut v)
+}
+
+// ---- Signs ----
+
+pub fn View.badge<Msg>(mut v: View<Msg>, text: str, tone: Tone = .Plain) { v.el("span", text, [("class", "badge${tone_class(tone)}")]) }
+/// A box that says something about the whole page or a part of it.
+pub fn View.notice<Msg>(mut v: View<Msg>, title: str, text: str, tone: Tone = .Plain) {
+    enter(mut v, "div")
+    v.attr("class", "notice${tone_class(tone)}")
+    if tone == .Bad { v.attr("role", "alert") }
+    v.el("strong", title)
+    if text != "" { v.el("p", text) }
+    leave(mut v)
+}
+pub fn View.error<Msg>(mut v: View<Msg>, message: str) { v.notice(message, "", .Bad) }
+/// What to say when there's nothing, and what to do about it.
+pub fn View.empty<Msg>(mut v: View<Msg>, title: str, text: str) {
+    enter(mut v, "div")
+    v.attr("class", "empty")
+    v.el("strong", title)
+    if text != "" { v.el("p", text) }
+    leave(mut v)
+}
+/// Gray lines where text will be.
+pub fn View.loading<Msg>(mut v: View<Msg>) {
+    enter(mut v, "div")
+    v.attr("class", "loading")
+    v.attr("role", "status")
+    v.attr("aria-label", "Loading")
+    for _ in 0..3 { v.el("i", "") }
+    leave(mut v)
+}
+/// How much of something is done, from 0 to 1.
+pub fn View.progress<Msg>(mut v: View<Msg>, label: str, part: f64) {
+    v.el("progress", "", [("max", "1"), ("value", "$part"), ("aria-label", label.clone())])
+}
+/// A picture: `assets/logo.svg` from the app's source, `files/NAME` that the app keeps with `sdk.files`, or a `data:` address.
+pub fn View.image<Msg>(mut v: View<Msg>, src: str, alt: str) { v.el("img", "", [("src", src.clone()), ("alt", alt.clone()), ("loading", "lazy")]) }
+
+// ---- Things to press ----
+
+@derive(Copy, Eq)
+pub enum Look { Plain, Primary, Quiet, Danger }
+/// While `busy`, the button can't be pressed again. `label` says what it does when its text is only a sign.
+pub struct ButtonOptions { look: Look = .Plain, busy: bool = false, off: bool = false, label: str = "" }
+pub fn View.button<Msg>(mut v: View<Msg>, text: str, move msg: Msg, o: ButtonOptions = ButtonOptions {}) {
+    enter(mut v, "button")
+    v.attr("type", "button")
+    pressable(mut v, text, o)
+    v.on("click", move msg)
+    leave(mut v)
+}
+priv fn pressable<Msg>(mut v: View<Msg>, text: str, o: ButtonOptions) {
+    v.attr("class", match o.look { .Plain => "btn", .Primary => "btn p", .Quiet => "btn q", .Danger => "btn d" })
+    if o.label != "" { v.attr("aria-label", o.label) }
+    if o.busy { v.attr("aria-busy", "true") }
+    if o.busy || o.off { v.attr("disabled", "") }
+    v.put(text)
+}
+/// A link to `/path` in this page, or to a website, which opens in a new tab.
+pub fn View.link<Msg>(mut v: View<Msg>, text: str, to: str) {
+    if to.starts_with("/") { v.el("a", text, [("href", "#$to")]) } else { v.el("a", text, [("href", to.clone()), ("target", "_blank")]) }
+}
+/// Parts of a page to choose from, as (ID, label) pairs.
+pub fn View.tabs<Msg>(mut v: View<Msg>, current: str, all: Vec<(str, str)>, pick: (str) -> Msg from {}) {
+    enter(mut v, "div")
+    v.attr("class", "tabs")
+    v.attr("role", "tablist")
+    for t in all {
+        enter(mut v, "button")
+        v.attr("type", "button")
+        v.attr("role", "tab")
+        v.attr("aria-selected", if t.0 == current { "true" } else { "false" })
+        v.put(t.1)
+        v.on("click", pick(t.0))
+        leave(mut v)
+    }
+    leave(mut v)
+}
+/// A window over the page. Show it only while it's open: `close` is sent by Escape and by its × button.
+pub fn View.dialog<Msg>(mut v: View<Msg>, title: str, close: () -> Msg from {}, body: (mut View<Msg>) -> ()) {
+    enter(mut v, "dialog")
+    v.attr("aria-label", title)
+    v.on("cancel", close())
+    enter(mut v, "header")
+    v.el("h2", title)
+    v.button("×", close(), look: .Quiet, label: "Close")
+    leave(mut v)
+    body(mut v)
+    leave(mut v)
+}
+
+// ---- Fields that tell the page about every change ----
+
+/// `kind` is an input type such as `text`, `number`, `date` or `url`.
+pub struct FieldOptions {
+    value: str = "", kind: str = "text", hint: str = "", placeholder: str = "", error: str = "", required: bool = false, off: bool = false
+    focus: bool = false, rows: u64 = 4
+}
+/// A label around a control, which goes between these two.
+priv fn enter_field<Msg>(mut v: View<Msg>, label: str) {
+    enter(mut v, "label")
+    v.attr("class", "field")
+    v.el("span", label)
+}
+priv fn leave_field<Msg>(mut v: View<Msg>, o: FieldOptions) {
+    if o.error != "" { v.el("small", o.error, [("class", "bad"), ("role", "alert")]) }
+    if o.hint != "" { v.el("small", o.hint) }
+    leave(mut v)
+}
+priv fn field_attrs<Msg>(mut v: View<Msg>, o: FieldOptions) {
+    if o.placeholder != "" { v.attr("placeholder", o.placeholder) }
+    if o.required { v.attr("required", "") }
+    if o.off { v.attr("disabled", "") }
+    if o.focus { v.attr("autofocus", "") }
+    if o.error != "" { v.attr("aria-invalid", "true") }
+}
+/// A line of text that the page keeps: `v.input("Title", s.title) { t => .Title(t) }`.
+pub fn View.input<Msg>(mut v: View<Msg>, label: str, value: str, o: FieldOptions = FieldOptions {}, change: (str) -> Msg from {}) {
+    enter_field(mut v, label)
+    enter(mut v, "input")
+    v.attr("type", o.kind)
+    // Otherwise the browser refuses 12.50 without a word that a picture shows. The form's type still says what fits.
+    if o.kind == "number" { v.attr("step", "any") }
+    v.attr("value", value)
+    field_attrs(mut v, o)
+    v.on_event("input") { e => change(e.value) }
+    leave(mut v)
+    leave_field(mut v, o)
+}
+/// The same with several lines.
+pub fn View.area<Msg>(mut v: View<Msg>, label: str, value: str, o: FieldOptions = FieldOptions {}, change: (str) -> Msg from {}) {
+    enter_field(mut v, label)
+    enter(mut v, "textarea")
+    v.attr("rows", "${o.rows}")
+    v.attr("value", value)
+    field_attrs(mut v, o)
+    v.on_event("input") { e => change(e.value) }
+    leave(mut v)
+    leave_field(mut v, o)
+}
+/// A box to search with. Use it with `cx.after` or with `v.live(.., keep: true)`.
+pub fn View.search<Msg>(mut v: View<Msg>, value: str, placeholder: str, change: (str) -> Msg from {}) {
+    enter(mut v, "input")
+    v.attr("type", "search")
+    v.attr("class", "search")
+    v.attr("value", value)
+    v.attr("placeholder", placeholder)
+    v.attr("aria-label", placeholder)
+    v.on_event("input") { e => change(e.value) }
+    leave(mut v)
+}
+/// One of `options`, which are (value, label) pairs.
+pub fn View.select<Msg>(mut v: View<Msg>, label: str, value: str, options: Vec<(str, str)>, o: FieldOptions = FieldOptions {}, change: (str) -> Msg from {}) {
+    enter_field(mut v, label)
+    enter(mut v, "select")
+    field_attrs(mut v, o)
+    v.on_event("change") { e => change(e.value) }
+    choices(mut v, options, value)
+    leave(mut v)
+    leave_field(mut v, o)
+}
+priv fn choices<Msg>(mut v: View<Msg>, options: Vec<(str, str)>, value: str) {
+    for x in options {
+        enter(mut v, "option")
+        v.attr("value", x.0)
+        // The loader keeps a field on what the page says, also after someone chose something else.
+        if x.0 == value { v.attr("selected", "") }
+        v.put(x.1)
+        leave(mut v)
+    }
+}
+pub fn View.checkbox<Msg>(mut v: View<Msg>, label: str, checked: bool, change: (bool) -> Msg from {}) {
+    enter(mut v, "label")
+    v.attr("class", "check")
+    enter(mut v, "input")
+    v.attr("type", "checkbox")
+    if checked { v.attr("checked", "") }
+    v.on_event("change") { e => change(e.checked) }
+    leave(mut v)
+    v.el("span", label)
+    leave(mut v)
+}
+
+// ---- Forms, which tell the page only when they're sent ----
+
+/// A form around `body`, with its fields and `v.submit(..)`. What was typed arrives as a value of a type of yours, field by field:
+///
+///     v.form({ i: AddInput => Msg.Add(i) }) { mut v =>
+///         v.field("title", "Title", required: true)
+///         v.submit("Add")
+///     }
+///
+/// Give the form another `v.key(..)` to empty it.
+pub fn View.form<Msg, T: std.Json>(mut v: View<Msg>, send: (T) -> Msg from {}, body: (mut View<Msg>) -> ()) {
+    enter(mut v, "form")
+    v.attr("class", "form")
+    ui.tree.put_listener(mut v.out, "submit")
+    if is_here(v, "submit") && v.want is .Some(e) {
+        match try e.form.read<T>() {
+            .Ok(i) => v.hit = .Some(send(i))
+            .Err(x) => v.misfit = .Some(Wrong { path: trail(v), why: x.message.clone() })
+        }
+    }
+    if v.wrong is .Some(w) && w.path == trail(v) { v.error(w.why) }
+    body(mut v)
+    leave(mut v)
+}
+pub struct SubmitOptions { look: Look = .Primary, busy: bool = false, off: bool = false }
+/// The button that sends the form around it.
+pub fn View.submit<Msg>(mut v: View<Msg>, text: str, o: SubmitOptions = SubmitOptions {}) {
+    enter(mut v, "button")
+    v.attr("type", "submit")
+    pressable(mut v, text, ButtonOptions { look: o.look, busy: o.busy, off: o.off })
+    leave(mut v)
+}
+/// A field of a form. `name` is the name in the form's type. `kind: "number"` arrives as a number.
+pub fn View.field<Msg>(mut v: View<Msg>, name: str, label: str, o: FieldOptions = FieldOptions {}) {
+    enter_field(mut v, label)
+    enter(mut v, "input")
+    v.attr("name", name)
+    v.attr("type", o.kind)
+    // Otherwise the browser refuses 12.50 without a word that a picture shows. The form's type still says what fits.
+    if o.kind == "number" { v.attr("step", "any") }
+    if o.value != "" { v.attr("value", o.value) }
+    field_attrs(mut v, o)
+    leave(mut v)
+    leave_field(mut v, o)
+}
+/// The same with several lines.
+pub fn View.field_area<Msg>(mut v: View<Msg>, name: str, label: str, o: FieldOptions = FieldOptions {}) {
+    enter_field(mut v, label)
+    enter(mut v, "textarea")
+    v.attr("name", name)
+    v.attr("rows", "${o.rows}")
+    if o.value != "" { v.attr("value", o.value) }
+    field_attrs(mut v, o)
+    leave(mut v)
+    leave_field(mut v, o)
+}
+/// One of `options`, which are (value, label) pairs. `value:` is the one that's chosen at first.
+pub fn View.field_select<Msg>(mut v: View<Msg>, name: str, label: str, options: Vec<(str, str)>, o: FieldOptions = FieldOptions {}) {
+    enter_field(mut v, label)
+    enter(mut v, "select")
+    v.attr("name", name)
+    field_attrs(mut v, o)
+    choices(mut v, options, o.value)
+    leave(mut v)
+    leave_field(mut v, o)
+}
+/// Arrives as true or false.
+pub fn View.field_check<Msg>(mut v: View<Msg>, name: str, label: str, checked: bool = false) {
+    enter(mut v, "label")
+    v.attr("class", "check")
+    v.el("input", "", if checked { [("name", name.clone()), ("type", "checkbox"), ("checked", "")] } else { [("name", name.clone()), ("type", "checkbox")] })
+    v.el("span", label)
+    leave(mut v)
+}
+/// `accept` limits what can be chosen, such as `image/*` or `.csv`.
+pub struct FilesOptions { accept: str = "", many: bool = false }
+/// A button to choose files, which `change` gets with their content.
+pub fn View.files<Msg>(mut v: View<Msg>, label: str, o: FilesOptions = FilesOptions {}, change: (Vec<File>) -> Msg from {}) {
+    enter_field(mut v, label)
+    enter(mut v, "input")
+    v.attr("type", "file")
+    if o.accept != "" { v.attr("accept", o.accept) }
+    if o.many { v.attr("multiple", "") }
+    v.on_event("change") { e => change(e.files) }
+    leave(mut v)
+    leave_field(mut v, FieldOptions {})
+}

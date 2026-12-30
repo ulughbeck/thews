@@ -1,0 +1,212 @@
+/// One journey's own server, fixture site and data folder.
+namespace journeys
+
+/// Where the programs are and where this run may write.
+/// `warm` is a data folder in which the server has already prepared itself, or empty.
+pub struct Setup { root: str, thews: str, fixture: str, dir: str, engine: str, warm: str }
+
+/// Linear, so a journey can't end without `finish`, which stops the processes and deletes the data.
+pub linear struct World {
+    pub setup: Setup, pub dir: str, pub data: str, pub port: u64, pub engine: str
+    /// Settings for the next `serve`, beside the usual ones.
+    pub env: Vec<str>
+    /// The owner's token, as `thews pair` finds it.
+    pub token: str
+    /// The fixture site's two origins, `a` and `b`, and their ports.
+    pub a: str, pub b: str, pub a_port: u64, pub b_port: u64
+    fixture: Vec<std.sys.IoChild>, server: Vec<std.sys.IoChild>
+}
+
+pub fn free_port() -> u64 needs { std.sys.Net } fails { Bad } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.local_port(fd)?.to_u64()
+    } catch { std.sys.IoError { .. } => fail wrong("no loopback port is free") }
+}
+
+/// Starts the fixture. The server waits for `serve`, so a journey can choose its engine.
+pub fn new_world(s: Setup, name: str, fixture_args: Vec<str>) -> World needs { Outside } fails { Bad } {
+    let dir = "${s.dir}/$name"
+    let port = free_port()?
+    std.sys.Fs.make_dir_all(dir) catch { e => fail wrong("can't create $dir: $e") }
+    let w = World {
+        setup: s.clone(), dir: dir.clone(), data: "$dir/data", port, engine: "none", env: [], token: "", a: "", b: "", a_port: 0, b_port: 0
+        fixture: Vec.new_linear<std.sys.IoChild>(), server: Vec.new_linear<std.sys.IoChild>()
+    }
+    let up = try {
+        // The first start is what `start` is about. The others save the minutes that it takes.
+        if s.warm != "" && name != "start" { warm_up(w)? }
+        start_fixture(mut w, fixture_args)?
+    }
+    if up is .Err(e) {
+        let why = e.clone()
+        finish(move w) ?? ()
+        fail why
+    }
+    w
+}
+/// A clone costs nothing on APFS, Btrfs and XFS.
+priv fn warm_up(w: World) needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command("/bin/cp")
+    cmd.args = if std.os.target() is .MacOs { ["-cRp", w.setup.warm.clone(), w.data.clone()] } else { ["-a", "--reflink=auto", w.setup.warm.clone(), w.data.clone()] }
+    let o = std.sys.Process.run_status(cmd) catch { e => fail wrong("can't copy ${w.setup.warm}: $e") }
+    want(o.status is .Code { code: 0 }, "can't copy ${w.setup.warm}")?
+}
+priv fn spawn_logged(w: World, program: str, args: Vec<str>, env: Vec<str>, log: str) -> std.sys.IoChild needs { Outside } fails { Bad } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.cwd = w.dir.clone()
+    let to = std.sys.Stream.File { path: "${w.dir}/$log", append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: to.clone(), stderr: to, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options) catch { e => fail wrong("can't start $program: $e") }
+}
+pub fn read_file(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+pub fn World.log(w: World) -> str needs { std.sys.Fs } { read_file("${w.dir}/thews.log") }
+
+priv fn start_fixture(mut w: World, more: Vec<str>) needs { Outside } fails { Bad } {
+    let args: Vec<str> = ["0", "0", "--redirect", "http://127.0.0.1:${w.port}/oauth/callback"]
+    for m in more { args.push(m.clone()) }
+    w.fixture.push_linear(spawn_logged(w, w.setup.fixture, args, [], "fixture.log")?)
+    let end = now_ms() + 15_000
+    loop {
+        for line in read_file("${w.dir}/fixture.log").lines() {
+            if line.starts_with("ready ") {
+                let parts = line.split(" ")
+                w.a = parts[1].clone()
+                w.b = parts[2].clone()
+                w.a_port = std.num.parse_u64(w.a["http://127.0.0.1:".len()..].clone()) ?? 0
+                w.b_port = std.num.parse_u64(w.b["http://127.0.0.1:".len()..].clone()) ?? 0
+                return
+            }
+        }
+        if now_ms() > end { fail wrong("the fixture didn't start: ${read_file("${w.dir}/fixture.log")}") }
+        nap(20)
+    }
+}
+
+/// Starts `thews serve` on this journey's port and data, and waits until it answers.
+pub fn World.serve(mut w: World) needs { Outside } fails { Bad } {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "THEWS_PRIVATE_ORIGINS=${w.a},${w.b}", "HOME=${w.dir}/home", "TMPDIR=${w.dir}/tmp"]
+    for e in w.env { env.push(e.clone()) }
+    for d in ["home", "tmp"] { std.sys.Fs.make_dir_all("${w.dir}/$d") ?? () }
+    let args: Vec<str> = ["--root", w.setup.root.clone(), "--data", w.data.clone(), "serve", "--port", "${w.port}", "--engine", w.engine.clone()]
+    w.server.push_linear(spawn_logged(w, w.setup.thews, args, env, "thews.log")?)
+    let end = now_ms() + 30_000
+    loop {
+        let r = try send(Ask { port: w.port, path: "/health", wait_ms: 2000 })
+        if r is .Ok(x) && x.status == 200 { break }
+        let gone = w.server.view_linear().len() == 0
+        if gone || now_ms() > end { fail wrong("Thews serve didn't start: ${w.log()}") }
+        nap(30)
+    }
+    w.token = text(parse("server.json", read_file("${w.data}/server.json"))?, "token")
+    want(w.token != "", "server.json has no token")?
+}
+/// Sends a signal and waits for the server to end. Returns how it ended.
+pub fn World.halt(mut w: World, signal: i32) -> std.sys.Exit needs { Outside } fails { Bad } {
+    let theirs = w.descendants()?
+    let c = w.server.pop_linear() catch { NotFound {} => fail wrong("the server isn't running") }
+    let end = stop(move c, signal)
+    for p in theirs { gone(p)? }
+    end
+}
+/// Kills the server without a chance to clean up, and doesn't wait for what it started.
+pub fn World.kill_server(mut w: World) -> std.sys.Exit needs { Outside } fails { Bad } {
+    let c = w.server.pop_linear() catch { NotFound {} => fail wrong("the server isn't running") }
+    stop(move c, 9)
+}
+/// A program the server started may outlive it by a few seconds, not more.
+priv fn gone(p: Proc) needs { std.sys.Process, std.sys.Clock } fails { Bad } {
+    let end = now_ms() + 8000
+    loop {
+        let here = false
+        for x in processes()? { if x.pid == p.pid && x.args == p.args { here = true } }
+        if !here { return }
+        if now_ms() > end { fail wrong("the server left a process behind: ${cut(p.args, 200)}") }
+        nap(100)
+    }
+}
+/// Signals a child, gives it 20 seconds and then kills it.
+priv fn stop(move c: std.sys.IoChild, signal: i32) -> std.sys.Exit needs { std.sys.Process } {
+    std.sys.Process.kill(c.pid().to_u64(), signal) ?? ()
+    let end = c.wait_within(20_000_000_000) ?? .None
+    std.sys.IoChild.abort(move c)
+    end ?? .Unknown
+}
+pub fn World.pid(w: World) -> u64 { if w.server.len() == 0 { 0 } else { w.server.view_linear()[0].pid().to_u64() } }
+
+/// Stops everything and deletes the folder. Fails if a process of this journey is still there afterwards.
+pub fn finish(move w: World) needs { Outside } fails { Bad } {
+    let World { dir, server, fixture, .. } = move w
+    server.drain_with { move c => let _ = stop(move c, 15) }
+    fixture.drain_with { move c => let _ = stop(move c, 15) }
+    let left = ""
+    for i in 0..40 {
+        left = ""
+        for p in processes()? { if p.args.contains("$dir/") { left.push("${p.pid} ${cut(p.args, 200)}; ") } }
+        if left == "" { break }
+        nap(100)
+    }
+    if left != "" { for p in processes()? { if p.args.contains("$dir/") { std.sys.Process.kill(p.pid, 9) ?? () } } }
+    std.sys.Fs.remove_tree(dir) catch { e => fail wrong("can't delete $dir: $e") }
+    want(left == "", "processes were left behind: $left")?
+}
+
+pub struct Proc { pid: u64, parent: u64, args: str }
+pub fn processes() -> Vec<Proc> needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axww", "-o", "pid=,ppid=,command="]
+    let o = std.sys.Process.run_status(cmd) catch { e => fail wrong("ps failed: $e") }
+    let out: Vec<Proc> = []
+    for line in o.stdout.lines() {
+        let words = [x.clone() for x in line.trim().split(" ") if x != ""]
+        if words.len() < 3 { continue }
+        out.push(Proc { pid: std.num.parse_u64(words[0]) ?? 0, parent: std.num.parse_u64(words[1]) ?? 0, args: std.text.join(words.slice(2, words.len()), " ") })
+    }
+    out
+}
+/// Everything the server started, directly or not.
+pub fn World.descendants(w: World) -> Vec<Proc> needs { std.sys.Process } fails { Bad } { under(processes()?, [w.pid()]) }
+/// The processes below `roots`, without them.
+pub fn under(all: Vec<Proc>, roots: Vec<u64>) -> Vec<Proc> {
+    let known = roots.clone()
+    let out: Vec<Proc> = []
+    let i: u64 = 0
+    while i < known.len() {
+        for p in all {
+            if p.parent == known[i] && !known.contains(p.pid) {
+                known.push(p.pid)
+                out.push(p.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// A test app's source, pointed at this journey's fixture.
+pub fn World.source(w: World, name: str) -> str needs { std.sys.Fs } fails { Bad } {
+    let t = read_file("${w.setup.root}/tests/journeys/apps/$name.blood.txt")
+    want(t != "", "tests/journeys/apps/$name.blood.txt is missing")?
+    t.replace("SITE_A", w.a).replace("SITE_B", w.b)
+}
+
+// ---- The fixture's side of the story ----
+
+pub fn World.fixture_get(w: World, path: str) -> Reply needs { Outside } fails { Bad } { send(Ask { port: w.a_port, path: path.clone() })? }
+/// Requests the fixture saw, oldest first.
+pub fn World.seen(w: World) -> Vec<std.json.Value> needs { Outside } fails { Bad } { items(parse("/_log", w.fixture_get("/_log")?.body)?, "requests") }
+pub fn World.forget_seen(w: World) needs { Outside } fails { Bad } {
+    let r = send(Ask { port: w.a_port, method: "POST", path: "/_reset" })?
+    want(r.status < 300, "/_reset answered ${r.status}")?
+}
+/// How often the fixture saw this method and path.
+pub fn World.count(w: World, method: str, path: str) -> u64 needs { Outside } fails { Bad } {
+    let n: u64 = 0
+    for x in w.seen()? { if text(x, "method") == method && text(x, "path") == path { n += 1 } }
+    n
+}
+/// How the fixture names a credential in its log.
+pub fn print_of(kind: str, value: str) -> str { "$kind:${std.enc.hex_str(std.crypto.sha256(value))[0..12].clone()}" }

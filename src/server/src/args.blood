@@ -1,0 +1,62 @@
+namespace server
+
+/// Runs apps for agents and people on this computer. Everything about apps happens in the dashboard or through an agent.
+@derive(cli.Command)
+@cli.Command(name: "thews", version: "0.0.1", after_help: "THEWS_DATA and THEWS_ROOT set the data and project folders for every command.")
+pub struct Thews {
+    @cli.Command(help: "The data folder [default: data in ~/.thews, or .local in a checkout]", value_name: "DIR")
+    data: Option<str>,
+    @cli.Command(help: "The folder with Thews' own files, such as skills and .tools", value_name: "DIR", short_help: false)
+    root: Option<str>,
+    command: Command,
+}
+
+@derive(cli.Command)
+pub enum Command {
+    /// Without a command: start the server in the background if needed, and open the dashboard in your browser
+    @cli.Command(root: true)
+    Open,
+    /// Start the server in the background. On a Mac it also starts when you log in, until you stop it
+    Start,
+    /// Stop it
+    Stop,
+    /// Stop it and start it again
+    Restart,
+    /// Say whether it runs, and where everything is
+    Status,
+    /// Run the server here, until Ctrl-C
+    Serve(ServeOptions),
+    /// Print a one-use link that opens the dashboard
+    Pair,
+    /// Check the tools, sandbox, browser and data folder, and say how to fix what's wrong
+    Doctor,
+    /// For agents, not for people: an agent runs this to reach Thews over MCP
+    Mcp,
+    /// Install the newest version, or go back to the one before
+    Upgrade(UpgradeOptions),
+    /// Remove Thews from this computer. Your apps and accounts stay, unless you say otherwise
+    Uninstall(UninstallOptions),
+}
+@derive(cli.Command)
+pub struct UpgradeOptions {
+    @cli.Command(positional: true, help: "A downloaded thews-VERSION-SYSTEM.tar.gz, or its https:// address [default: the newest version]", value_name: "FROM")
+    from: Option<str>,
+    @cli.Command(help: "Go back to the version before this one")
+    rollback: bool,
+}
+@derive(cli.Command)
+pub struct UninstallOptions {
+    @cli.Command(help: "Also delete your apps, accounts and everything else in the data folder. This can't be undone")
+    delete_data: bool,
+}
+@derive(cli.Command)
+pub struct ServeOptions {
+    @cli.Command(help: "The port", default: "7433")
+    port: u16,
+    @cli.Command(help: "The IP address to listen on. 0.0.0.0 is every one of this computer's, and needs --url", value_name: "IP", default: "127.0.0.1")
+    listen: str,
+    @cli.Command(help: "The address people and services use to reach this server, such as https://thews.example.com", value_name: "URL")
+    url: Option<str>,
+    @cli.Command(help: "The browser for pages: auto (thews gets Helium by itself), blood (the same with Blood Browser), none, or the path of either [default: THEWS_BROWSER, or auto]", value_name: "BROWSER")
+    engine: Option<str>,
+}

@@ -1,0 +1,262 @@
+namespace dash
+
+/// Who started a run, linked to its page when `links` is set.
+priv fn source_of(via: str, connections: Vec<core.Connection>, links: bool) -> html.Html {
+    let (name, to): (str, str) = match via {
+        "" => return html""
+        "dashboard" => ("Dashboard", "")
+        "page" => ("The app's page", "")
+        "api" => ("API", "")
+        "mcp" => ("Agent on this computer", "")
+        "schedule" => ("Schedule", "")
+        "webhook" => ("Webhook", "")
+        "thews" => ("Thews", "")
+        _ => {
+            let at = connections.find_index { x => x.id == via }
+            if at is .Some(i) { (connections[i].name.clone(), href(.Connection(via.clone()))) } else if via.starts_with("run_") { ("Another run", href(.Run(via.clone()))) } else if via.starts_with("con_") { ("A deleted connection", "") } else { (core.cut(via, 24), "") }
+        }
+    }
+    if links && !to.is_empty() { html"<a class='u' href='$to'>$name</a>" } else { html"$name" }
+}
+/// Start to finish. Times are to the second at worst.
+priv fn took(r: core.Run) -> str {
+    if r.finished.is_empty() { return "" }
+    let a = std.time.parse_rfc3339(r.created) catch { std.Malformed { .. } => return "" }
+    let b = std.time.parse_rfc3339(r.finished) catch { std.Malformed { .. } => return "" }
+    if b.ns < a.ns { return "" }
+    let ms = ((b.ns - a.ns) / 1_000_000).to_u64()
+    if ms < 1000 { "$ms ms" } else if ms < 60000 { "${ms / 1000}.${ms % 1000 / 100} s" } else { "${ms / 60000} min" }
+}
+
+// ---- Activity ----
+
+/// Where a list of runs is: all of them, or one app's behind that app. `keep` has the filters, which every link in it carries along.
+priv struct Log { base: str, app: str = "", keep: str = "" }
+priv fn log_of(c: Ctx, v: Option<AppView>) -> Log {
+    let keep = std.text.join(["${enc(f.name)}=${enc(f.value)}" for f in c.query if f.name is "q" | "app" | "effect" | "status" | "via" | "hours" | "limit" && !f.value.is_empty()], "&")
+    if v is .Some(a) { Log { base: "${a.base}/activity", app: a.app.slug.clone(), keep } } else { Log { base: "/activity", keep } }
+}
+priv fn Log.link(l: Log, id: str) -> str { "${l.base}/${enc(id)}${if l.keep.is_empty() { "" } else { "?${l.keep}" }}" }
+
+priv fn run_row(c: Ctx, l: Log, r: core.Run, now: str, connections: Vec<core.Connection>, accounts: Vec<core.Account>) -> html.Html {
+    let who = source_of(r.via, connections, false)
+    let time = took(r)
+    let dot = html" · "
+    let used = html""
+    for a in accounts { if r.accounts.contains(a.id) { used.add(html"$dot${a.label}") } }
+    html"<a class='run' href='${l.link(r.id)}'${if r.id == now { html" aria-current='page'" } else { html"" }}><div><strong class='mono wrap'>${run_title(r)}</strong><small>${kind_text(kind_of(r))}${if who.is_empty() { html"" } else { html"$dot$who" }}$used$dot${when(c.now, r.created)}${if time.is_empty() { html"" } else { html"$dot$time" }}</small></div>${state_pill(state_of(r))}</a>"
+}
+/// The runs, with search and filters over them. What waits for the owner comes first, and no filter hides it.
+priv struct RunList { page: html.Html, first: str = "", live: bool = false }
+priv fn run_list(c: Ctx, l: Log, now: str) -> RunList needs { core.Host } {
+    let hours = std.text.parse_u64(val(c.query, "hours")) ?? 0
+    let f = core.RunFilter {
+        app: if l.app.is_empty() { val(c.query, "app") } else { l.app.clone() }, status: val(c.query, "status"), via: val(c.query, "via"), effect: val(c.query, "effect"), hours, q: val(c.query, "q").trim()
+        limit: std.num.clamp(std.text.parse_u64(val(c.query, "limit")) ?? 50, 50, 500)
+    }
+    let runs = core.Host.runs(f)
+    let connections = core.Host.connections()
+    let accounts = core.Host.accounts()
+    let apps = [Choice { value: a.slug.clone(), label: a.title.clone() } for a in core.Host.apps()]
+    let states = [Choice { value: s.0.clone(), label: s.2.clone() } for s in RUN_STATES]
+    let effects: Vec<Choice> = [Choice { value: "reads", label: "Reads only" }, Choice { value: "changes", label: "Can make changes" }]
+    let times: Vec<Choice> = [Choice { value: "24", label: "Last 24 hours" }, Choice { value: "168", label: "Last 7 days" }, Choice { value: "720", label: "Last 30 days" }]
+    let sources: Vec<Choice> = [
+        Choice { value: "dashboard", label: "Dashboard" }, Choice { value: "page", label: "Apps' pages" }, Choice { value: "api", label: "API" }, Choice { value: "mcp", label: "Agents on this computer, without a token" }
+        Choice { value: "schedule", label: "Schedules" }, Choice { value: "webhook", label: "Webhooks" }
+    ]
+    for x in connections { sources.push(Choice { value: x.id.clone(), label: x.name.clone() }) }
+    let on: u64 = if hours > 0 { 1 } else { 0 }
+    for x in [if l.app.is_empty() { f.app.clone() } else { "" }, f.status.clone(), f.via.clone(), f.effect.clone()] { if !x.is_empty() { on += 1 } }
+    let count = if on == 0 { html"" } else { html"<span class='count'>$on</span>" }
+    let clear = if on == 0 { html"" } else { html"<a class='btn g s' href='${l.base}${if f.q.is_empty() { "" } else { "?q=${enc(f.q)}" }}'>Clear filters</a>" }
+    let which = if l.app.is_empty() { select("app", "App", "All apps", apps, f.app) } else { html"" }
+    let filters = html"$which${select("effect", "Kind", "All kinds", effects, f.effect)}${select("status", "Status", "All statuses", states, f.status)}${select("via", "Called by", "Anyone", sources, f.via)}${select("hours", "Time range", "Any time", times, if hours == 0 { "" } else { "$hours" })}"
+    let bar = html"<form class='bar w auto find' role='search' action='${l.base}'><div><input type='search' name='q' value='${html.raw(f.q)}' maxlength='200' aria-label='Search activity' placeholder='Search or paste a run ID…'></div><details class='drop'><summary class='btn o'>Filter$count</summary><div class='box p f'>$filters<div class='row'>${submit("Filter", "s nojs")}$clear</div></div></details></form>"
+    let rows = html""
+    let first = ""
+    let live = false
+    let shown: Vec<str> = []
+    for a in core.Host.approvals("pending") {
+        if !l.app.is_empty() && a.app != l.app { continue }
+        let r = core.Host.run(a.run) catch { core.Fault { .. } => continue }
+        if shown.contains(r.id) { continue }
+        shown.push(r.id.clone())
+        live = true
+        if first.is_empty() { first = r.id.clone() }
+        rows.add(run_row(c, l, core.Run { status: "waiting", ..r }, now, connections, accounts))
+    }
+    for r in runs {
+        if shown.contains(r.id) { continue }
+        if is_live(state_of(r)) { live = true }
+        if first.is_empty() { first = r.id.clone() }
+        rows.add(run_row(c, l, r, now, connections, accounts))
+    }
+    let none = if runs.is_empty() && (on > 0 || !f.q.is_empty()) { html"<p class='muted small pad'>No matching runs.</p>" } else { html"" }
+    let more = if runs.len() == f.limit && f.limit < 500 {
+        let rest = std.text.join(["${enc(x.name)}=${enc(x.value)}" for x in c.query if x.name != "limit" && x.name != "done" && x.name != "ask"], "&")
+        html"<p class='pad'>${button("${l.base}?${if rest.is_empty() { "" } else { "$rest&" }}limit=${f.limit + 50}", "Show more", "o s")}</p>"
+    } else { html"" }
+    let title = if l.app.is_empty() { html"<h1 class='big'>Activity</h1>" } else { html"" }
+    RunList { page: html"$title$bar<nav class='fill items runs' aria-label='Runs'>$none$rows$more</nav>", first, live }
+}
+
+/// The runs on the left and one of them on the right. An empty `id` is the first page, which opens the newest one. A run that waits
+/// shows its request here, to be answered.
+priv fn log_page(c: Ctx, v: Option<AppView>, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let l = log_of(c, v)
+    let first = run_list(c, l, id)
+    let open = if id.is_empty() { first.first.clone() } else { id.clone() }
+    if open.is_empty() {
+        let none = if l.keep.is_empty() { empty("Nothing has run yet", "Run a tool from an app, or connect an agent and ask it to use one.", button("/connections", "Connect an agent", "")) } else { html"" }
+        return log_show(c, v, "", panes(true, "Runs", first.page, none), Sheet {})
+    }
+    let r = core.Host.run(open)?
+    if !l.app.is_empty() && r.app != l.app { fail core.fault("not_found", "This app has no such run.") }
+    let now = state_of(r)
+    let list = if id.is_empty() { run_list(c, l, open) } else { first }
+    let every = refresh_of(now)
+    let asking = is_live(now) && val(c.query, "ask") == "cancel"
+    let w = Sheet { title: if id.is_empty() { "" } else { run_title(r) }, listed: id.is_empty(), refresh: if asking { 0 } else if every > 0 { every } else if list.live && id.is_empty() { 10 } else { 0 } }
+    if now == .Waiting && !r.approval.is_empty() && !asking {
+        let a = core.Host.approval(r.approval)?
+        w.asked = a.id.clone()
+        if answer_state(a) == .Pending { return log_show(c, v, id, panes(id.is_empty(), "Runs", list.page, detail(l, request_view(c, a, new_draft(a.schema), html"")?)), w) }
+    }
+    log_show(c, v, id, panes(id.is_empty(), "Runs", list.page, detail(l, run_view(c, l, r, asking)?)), w)
+}
+priv fn log_show(c: Ctx, v: Option<AppView>, _id: str, body: html.Html, w: Sheet) -> core.Res needs { core.Host } {
+    if v is .Some(a) { return show_sheet(c, a, .Activity, body, w) }
+    show(c, Page { title: if w.title.is_empty() { "Activity" } else { w.title.clone() }, nav: .Activity, refresh: w.refresh, status: w.status, asked: w.asked.clone(), listed: w.listed, body: body.clone() })
+}
+/// On a phone, the way back to the list is on top.
+priv fn detail(l: Log, body: html.Html) -> html.Html { html"<div class='fill pad'><div class='read'><a class='up' href='${l.base}${if l.keep.is_empty() { "" } else { "?${l.keep}" }}'>${icon(.Left)}Activity</a>$body</div></div>" }
+
+/// An error about a missing account has a link to connect it. It opens on this dashboard, whatever address it names.
+priv fn connect_button(error: str) -> html.Html {
+    let at = error.find("/connect/") ?? return html""
+    let id = error[at + 9..error.len()].clone()
+    let end: u64 = 0
+    while end < id.len() && (std.text.is_ascii_alnum(id.byte(end)) || id.byte(end) == '_' || id.byte(end) == '-') { end += 1 }
+    if end == 0 { return html"" }
+    html"<p class='gapup'>${button("/connect/${id[0..end].clone()}", "Connect the account", "s")}</p>"
+}
+
+priv fn run_view(c: Ctx, l: Log, r: core.Run, asking: bool) -> html.Html needs { core.Host } fails { core.Fault } {
+    let id = r.id.clone()
+    let now = state_of(r)
+    let kind = kind_of(r)
+    let connections = core.Host.connections()
+    let head = html"<header class='rh'><h2 class='mono wrap'>${run_title(r)}</h2>${state_pill(now)}</header>"
+    let state = match now {
+        .Waiting => {
+            let a = if r.approval.is_empty() { html"" } else { button("/approvals/${enc(r.approval)}", "Review request", "s") }
+            html"<div class='note hm row sp'><div><strong>This run is waiting for you</strong><p>It continues after you answer.</p></div>$a</div>"
+        }
+        .Sleeping => notice(.Plain, "This run is sleeping", if r.wake.is_empty() { html"It continues later." } else { html"It continues ${when(c.now, r.wake)}." })
+        .Failed => notice(.Bad, "This run failed", html"<span class='pre'>${if r.error.is_empty() { "It gave no reason." } else { r.error.clone() }}</span>${connect_button(r.error)}")
+        .Denied => notice(.Plain, "This call was denied", "Nothing was sent or changed by it.")
+        .Unknown => notice(.Warn, "The outcome is unknown", "The server stopped while this was changing something, so it may have gone through. Check the other service before you run it again.")
+        .Queued | .Running | .Done => html""
+    }
+    let who = source_of(r.via, connections, true)
+    let time = took(r)
+    let rows = html""
+    if !r.app.is_empty() { rows.add(html"<dt>App</dt><dd><a class='u' href='/apps/${enc(r.app)}'>${app_title(r.app)}</a></dd>") }
+    rows.add(html"<dt>Kind</dt><dd>${kind_text(kind_of(r))}</dd>")
+    if !who.is_empty() { rows.add(html"<dt>Started by</dt><dd>$who</dd>") }
+    let used = html""
+    for a in core.Host.accounts() { if r.accounts.contains(a.id) { used.add(html"<a class='u' href='/accounts/${enc(a.id)}'>${a.label}</a> ") } }
+    if !used.is_empty() { rows.add(html"<dt>Account</dt><dd>$used</dd>") }
+    if !r.parent.is_empty() && r.parent != r.via { rows.add(html"<dt>Part of</dt><dd><a class='u' href='/activity/${enc(r.parent)}'>Another run</a></dd>") }
+    rows.add(html"<dt>Started</dt><dd>${when(c.now, r.created)}</dd>")
+    if !time.is_empty() { rows.add(html"<dt>Took</dt><dd>$time</dd>") }
+    for a in core.Host.approvals("") { if a.run == id && answer_state(a) != .Pending { rows.add(html"<dt>Request</dt><dd><a class='u' href='${href(.Approval(a.id.clone()))}'>${approval_title(a)}</a> ${answer_pill(a)}</dd>") } }
+    if !r.version.is_empty() { rows.add(html"<dt>Version</dt><dd>${short(r.version)}</dd>") }
+    rows.add(html"<dt>Run ID</dt><dd class='mono'>${r.id}</dd>")
+    let program = kind == .Program
+    let input = html"<section><h3 class='gapdown'>${if program { "Program" } else { "Input" }}</h3>${code(if program { program_text(r.input) } else { pretty(r.input) })}</section>"
+    let result = if now == .Done { html"<section><h3 class='gapdown'>Result</h3>${if r.result.is_empty() { html"<p class='muted small'>It returned nothing.</p>" } else { code(pretty(r.result)) }}</section>" } else { html"" }
+    let act = html""
+    if kind == .Tool && !is_live(now) { act.add(button("/apps/${enc(r.app)}/tools/${enc(r.name)}?from=${enc(r.id)}", "Edit and run again", "o s")) }
+    // A page that reloads by itself can't hold a fold-out open, so asking is a page that doesn't.
+    if asking {
+        act.add(html"<div class='box p danger'><p>This stops the run where it is. Anything it already changed stays changed.</p><div class='row gapup'>${form(c, "/activity/${enc(id)}/cancel", "", submit("Cancel run", "d s"))}${button(l.link(id), "Keep it running", "o s")}</div></div>")
+    } else if is_live(now) { act.add(button("${l.base}/${enc(id)}?${if l.keep.is_empty() { "" } else { "${l.keep}&" }}ask=cancel", "Cancel run…", "o s")) }
+    let more = timeline(core.Host.trace(id, TIMELINE_ROWS)?)
+    let doing = if act.is_empty() { html"" } else { html"<div class='row'>$act</div>" }
+    html"$head$state$result$input$more<dl class='kv'>$rows</dl>$doing"
+}
+
+priv fn app_title(slug: str) -> str needs { core.Host } { (core.Host.app(slug) catch { core.Fault { .. } => return slug.clone() }).title }
+
+// ---- Approvals ----
+
+priv fn approval_title(a: core.Approval) -> str {
+    if !a.title.is_empty() { return a.title.clone() }
+    if asks(a) { "${a.app} has a question" } else if a.tool.is_empty() { "New version of ${a.app}" } else { "Run ${a.app}.${a.tool}" }
+}
+priv fn answer_post(c: Ctx, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let a = core.Host.approval(id)?
+    if answer_state(a) != .Pending { return approval_page(c, a, new_draft(a.schema), notice(.Warn, "This was already answered", "Your answer wasn't used."), 409)? }
+    let answer = val(c.form, "action")
+    if asks(a) && answer != "deny" {
+        let (d, ready) = read_draft(c.form, a.schema)
+        if !ready { return approval_page(c, a, d, html"", if d.problem.is_empty() { 200 } else { 400 })? }
+        answer = d.json
+    } else if answer != "approve" && answer != "deny" { fail core.fault("invalid", "Choose approve or deny.") }
+    let r = core.Host.answer(core.owner(), a.id, answer)?
+    let next = val(c.form, "next")
+    if !next.is_empty() { return go("${local_path(next)}${if next.contains("?") { "&" } else { "?" }}done=answered") }
+    go("${href(.Run(r.id.clone()))}?done=answered")
+}
+
+/// What the owner is asked to decide, before the buttons.
+priv fn approval_subject(a: core.Approval, r: core.Run) -> html.Html needs { core.Host } fails { core.Fault } {
+    if asks(a) { return if a.detail.is_empty() { html"" } else { html"<p class='pre wrap'>${a.detail}</p>" } }
+    let own = r.app == a.app && r.name == a.tool
+    let main = if a.detail.is_empty() && own { r.input.clone() } else { a.detail.clone() }
+    let more = if own && !a.detail.is_empty() && pretty(a.detail) != pretty(r.input) { html"<h3>Input</h3>${code(pretty(r.input))}" } else { html"" }
+    html"<div class='stack'><h3>Exactly what will run</h3>${code(pretty(main))}$more</div>"
+}
+/// A request by its own address, which agents hand over.
+priv fn approval_page(c: Ctx, a: core.Approval, d: Draft, problem: html.Html, status: u16) -> core.Res needs { core.Host } fails { core.Fault } {
+    let l = Log { base: "/activity" }
+    log_show(c, .None, a.run, panes(false, "Runs", run_list(Ctx { query: [], ..c.clone() }, l, a.run).page, detail(l, request_view(c, a, d, problem)?)), Sheet { title: approval_title(a), status, asked: a.id.clone() })
+}
+priv fn request_view(c: Ctx, a: core.Approval, d: Draft, problem: html.Html) -> html.Html needs { core.Host } fails { core.Fault } {
+    let r = core.Host.run(a.run)?
+    let who = source_of(r.via, core.Host.connections(), true)
+    let rows = html""
+    if !a.app.is_empty() { rows.add(html"<dt>App</dt><dd><a class='u' href='/apps/${enc(a.app)}'>${app_title(a.app)}</a></dd>") }
+    if !a.tool.is_empty() {
+        rows.add(html"<dt>Tool</dt><dd class='mono'>${a.app}.${a.tool}</dd>")
+    }
+    // From the version that will run. The active one may say something else by now.
+    if a.subject is .Some(t) {
+        rows.add(html"<dt>Effect</dt><dd class='row'>${effect_pill(t)}</dd>")
+        if !t.description.is_empty() { rows.add(html"<dt>What it does</dt><dd class='pre'>${t.description}</dd>") }
+    }
+    if !who.is_empty() { rows.add(html"<dt>Started by</dt><dd>$who</dd>") }
+    if a.answered_by != "" && a.answered_by != "owner" { rows.add(html"<dt>Answered by</dt><dd>${source_of(a.answered_by, core.Host.connections(), true)}${if answer_state(a) == .Automatic { ", without asking anyone" } else { ", which passed on an answer" }}</dd>") }
+    rows.add(html"<dt>Asked</dt><dd>${when(c.now, a.created)}</dd>${if answer_state(a) == .Pending { html"" } else { html"<dt>Run</dt><dd><a class='u' href='${href(.Run(a.run.clone()))}'>${run_title(r)}</a></dd>" }}")
+    let here = href(.Approval(a.id.clone()))
+    let act = match answer_state(a) {
+        .Pending => if asks(a) {
+            // A run that's stuck in its browser can be helped right there.
+            let page = html""
+            for id in core.Host.open_profiles(a.run) { page.add(html"<p><a class='btn o s' target='_blank' href='${href(.Browser(id.clone()))}#agent'>Open the page${icon(.Out)}</a></p>") }
+            form(c, here, "f", html"$page${editor(a.schema, d)}<div class='row'><button class='btn' name='action' value='send'>Send answer</button><button class='btn o' name='action' value='deny' formnovalidate>Decline</button></div>")
+        } else {
+            form(c, here, "f", html"<p class='hint'>Approving covers this one call with exactly the input above.</p><div class='row'><button class='btn' name='action' value='approve'>Approve</button><button class='btn o' name='action' value='deny'>Deny</button></div>")
+        }
+        .Approved | .Automatic | .Denied | .Answered | .Expired => notice(.Plain, "This request is closed", "It can't be answered again.")
+    }
+    html"<header class='rh'><h2 class='wrap'>${approval_title(a)}</h2>${answer_pill(a)}</header>$problem${approval_subject(a, r)?}$act<dl class='kv'>$rows</dl>"
+}
+/// The code of a program as it was written. Its input has nothing else in it.
+priv fn program_text(input: str) -> str {
+    let v = std.json.Value.parse(input) catch { _ => return input.clone() }
+    let source = v.get("source") catch { _ => return input.clone() }
+    source.as_str() ?? input.clone()
+}

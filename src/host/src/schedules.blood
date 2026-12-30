@@ -1,0 +1,269 @@
+/// Work that starts by the clock. An app declares schedules, and the person can change their times and input, or make their own
+/// that call one of the app's tools.
+namespace host
+
+/// One schedule as it stands now: what the app declares, with what the person changed.
+priv struct Plan {
+    app: AppRow, manifest: core.Manifest, name: str, title: str, tool: str, timing: core.Timing, input: str, changed: bool
+    approvals: str, enabled: bool, next: i64, last: str
+}
+const PLAN_COLS: str = "name,enabled,next,last,timing,input,approvals,tool,title"
+/// `.None` for a schedule that this version of the app doesn't have.
+priv fn plan_of(a: AppRow, m: core.Manifest, r: Row) -> Option<Plan> {
+    let own = (try std.json.decode<core.Timing>(r.s(4))).ok()
+    let tool = r.s(7)
+    let p = Plan {
+        app: a.clone(), manifest: m.clone(), name: r.s(0), title: r.s(8), tool, timing: own.clone() ?? core.Timing {}, input: r.s(5), changed: own.is_some()
+        approvals: r.s(6), enabled: r.i(1) == 1, next: r.i(2), last: r.s(3)
+    }
+    if !p.tool.is_empty() {
+        p.changed = false
+        return .Some(p)
+    }
+    for s in m.schedules {
+        if s.name != p.name { continue }
+        p.title = s.title.clone()
+        if own.is_none() {
+            p.timing = timing_of(s)
+            p.input = s.input.clone()
+        }
+        return .Some(p)
+    }
+    .None
+}
+priv fn plans(c: Core, a: AppRow) -> Vec<Plan> needs { std.sys.Fs } fails { core.Fault } {
+    let m = manifest_of(c, a.active)? ?? return []
+    let out: Vec<Plan> = []
+    for r in rows(c, "SELECT $PLAN_COLS FROM schedules WHERE app=? ORDER BY tool<>'', rowid", [txt(a.uid)])? { if plan_of(a, m, r) is .Some(p) { out.push(p) } }
+    out
+}
+priv fn plan(c: Core, a: AppRow, name: str) -> Plan needs { std.sys.Fs } fails { core.Fault } {
+    let m = active_manifest(c, a)?
+    if row(c, "SELECT $PLAN_COLS FROM schedules WHERE app=? AND name=?", [txt(a.uid), txt(name)])? is .Some(r) && plan_of(a, m, r) is .Some(p) { return p }
+    fail core.fault("not_found", "the app has no schedule called ${core.cut(name, 60)}")
+}
+
+// ---- Times ----
+
+priv fn timing_of(s: core.ScheduleDef) -> core.Timing {
+    if daily_minute(s.daily) is .Some(m) { return core.Timing { cron: "${m % 60} ${m / 60} * * *" } }
+    core.Timing { every_seconds: s.every_seconds, cron: s.cron.clone(), zone: s.zone.clone() }
+}
+/// What's wrong with a schedule's times, leaving out whether this computer knows the zone.
+priv fn check_timing(t: core.Timing) fails { core.Fault } {
+    if t.cron.is_empty() == (t.every_seconds == 0) { fail core.fault("invalid", "a schedule needs either an interval or a cron rule") }
+    if t.cron.is_empty() && (t.every_seconds < 60 || t.every_seconds > 31_536_000) { fail core.fault("invalid", "the interval must be from 60 seconds to a year") }
+    if !t.cron.is_empty() { let _ = parse_cron(t.cron)? }
+}
+/// The next time after `now`. An interval keeps its rhythm unless it fell behind, so downtime never piles up runs.
+priv fn next_time(t: core.Timing, planned: i64, now: i64) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    if !t.cron.is_empty() { return (cron_next(parse_cron(t.cron)?, zone(t.zone)?, now / 1000) ?? fail core.fault("invalid", "this rule never happens")) * 1000 }
+    if t.every_seconds == 0 { fail core.fault("invalid", "the schedule has no times") }
+    let step = t.every_seconds.to_i64() * 1000
+    if planned > 0 && planned + step > now { planned + step } else { now + step }
+}
+priv fn upcoming(p: Plan, now: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let at = p.next
+    for _ in 0u64..3 {
+        if at <= 0 { break }
+        out.push(iso(at))
+        at = next_time(p.timing, at, std.num.max(at, now)) catch { core.Fault { .. } => 0 }
+    }
+    out
+}
+/// In plain words where the rule is simple.
+priv fn timing_text(t: core.Timing) -> str {
+    let n = t.every_seconds
+    if n > 0 { return if n % 86_400 == 0 { "every ${n / 86_400} d" } else if n % 3600 == 0 { "every ${n / 3600} h" } else if n % 60 == 0 { "every ${n / 60} min" } else { "every $n s" } }
+    let f = t.cron.split(" ")
+    let where_: str = if t.zone.is_empty() { "UTC" } else { t.zone.clone() }
+    if f.len() == 5 && f[2] == "*" && f[3] == "*" && cron_number(f[0]) is .Some(m) && cron_number(f[1]) is .Some(h) {
+        let days = if f[4] == "*" { "daily" } else { core.lower(f[4]).replace("mon-fri", "Monday to Friday").replace("1-5", "Monday to Friday") }
+        if days == "daily" || days == "Monday to Friday" { return "$days at ${two(h)}:${two(m)}, $where_" }
+    }
+    "${t.cron}, $where_"
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// Schedules in a manifest whose time zone this computer doesn't know.
+priv fn zone_problems(m: core.Manifest) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in m.schedules { if (try zone(s.zone)) is .Err(e) { out.push("schedule ${s.name}: ${e.message}") } }
+    out
+}
+
+// ---- What the person sees and does ----
+
+priv fn show_plan(c: Core, p: Plan, now: i64) -> core.Schedule needs { std.sys.Fs } fails { core.Fault } {
+    core.Schedule {
+        app: p.app.slug.clone(), name: p.name.clone(), title: p.title.clone(), rule: timing_text(p.timing), enabled: p.enabled, next: if p.enabled { iso(p.next) } else { "" }
+        last: p.last.clone(), timing: p.timing.clone(), tool: p.tool.clone(), input: p.input.clone(), approvals: p.approvals.clone(), changed: p.changed
+        upcoming: if p.enabled { upcoming(p, now) } else { [] }, needs: plan_needs(c, p)?
+    }
+}
+priv fn schedules(c: Core, app: str) -> Vec<core.Schedule> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let out: Vec<core.Schedule> = []
+    let apps: Vec<AppRow> = if app.is_empty() { app_rows(c)? } else { [app_row(c, app)?] }
+    for a in apps { for p in plans(c, a)? { out.push(show_plan(c, p, now_ms())?) } }
+    out
+}
+/// Why a schedule can't do its work now, or empty.
+priv fn plan_needs(c: Core, p: Plan) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let waits = app_needs(c, p.app, p.manifest)?
+    if !waits.is_empty() || p.tool.is_empty() { return waits }
+    let t = find_tool_def(p.manifest, p.tool) ?? return "The app no longer has the tool ${p.tool}"
+    try {
+        check_schema(parse_json(t.input, "the tool's schema")?, parse_json(p.input, "the input")?, "input")?
+        ""
+    } catch { core.Fault { message, .. } => "The tool ${p.tool} doesn't take this input any more: $message" }
+}
+/// What the person has to set up before an app can work: accounts and settings it can't do without.
+priv fn app_needs(c: Core, a: AppRow, m: core.Manifest) -> str needs { std.sys.Fs } fails { core.Fault } {
+    for s in m.accounts {
+        if s.optional || s.many { continue }
+        let fits = false
+        for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=?", [txt(a.uid), txt(s.name)])? { if mismatch(s, account_of(r)?).is_empty() { fits = true } }
+        if !fits { return "Account required: ${if s.title.is_empty() { s.name } else { s.title }}" }
+    }
+    let gaps = missing_settings(c, a, m)?
+    if gaps.is_empty() { "" } else { "Setting required: ${std.text.join(gaps, ", ")}" }
+}
+
+priv fn set_schedule(c: Core, app: str, name: str, enabled: bool) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let p = plan(c, a, name)?
+    let next = if enabled { next_time(p.timing, 0, now_ms())? } else { 0 }
+    atomically(c) { d => try {
+        let _ = run(mut d, "UPDATE schedules SET enabled=?, next=? WHERE app=? AND name=?", [flag(enabled), int(next), txt(a.uid), txt(name)])?
+    } }?
+    due_by(c, 0)
+}
+/// A new schedule starts at once: saving it is what the person came for.
+priv fn save_schedule(c: Core, app: str, e: core.ScheduleEdit) -> core.Schedule needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let m = active_manifest(c, a)?
+    let t = core.Timing { every_seconds: e.timing.every_seconds, cron: std.text.join([f.clone() for f in e.timing.cron.trim().split(" ") if !f.is_empty()], " "), zone: if e.timing.cron.trim().is_empty() { "" } else { e.timing.zone.trim() } }
+    check_timing(t)?
+    if !among(e.approvals, ["skip", "ask"]) { fail core.fault("invalid", "approvals must be skip or ask") }
+    if e.input.len() > MAX_INPUT { fail core.fault("limit", "the input is over 256 KB") }
+    let input = parse_json(if e.input.trim().is_empty() { "{}" } else { e.input }, "the input")?
+    let next = next_time(t, 0, now_ms())?
+    if !e.name.is_empty() {
+        let p = plan(c, a, e.name)?
+        if !p.tool.is_empty() { fits_tool(m, p.tool, input)? }
+        let title: str = if p.tool.is_empty() { "" } else { core.cut(e.title.trim(), 100) }
+        let _ = exec(c, "UPDATE schedules SET timing=?, input=?, approvals=?, title=?, next=CASE WHEN enabled=1 THEN ? ELSE 0 END WHERE app=? AND name=?", [txt(enc(t)), txt(input.encode()), txt(e.approvals), txt(title), int(next), txt(a.uid), txt(e.name)])?
+        due_by(c, 0)
+        return show_plan(c, plan(c, a, e.name)?, now_ms())?
+    }
+    let name = fits_tool(m, e.tool, input)?
+    let id = ""
+    atomically(c) { d => try {
+        // The app's own names don't have a dot, so the two never meet.
+        for i in 1u64..52 {
+            if i == 51 { fail core.fault("limit", "there are 50 schedules for ${e.tool} already") }
+            id = "${e.tool}.$i"
+            if one(mut d, "SELECT 1 FROM schedules WHERE app=? AND name=?", [txt(a.uid), txt(id)])?.is_none() { break }
+        }
+        let title: str = if e.title.trim().is_empty() { name.clone() } else { core.cut(e.title.trim(), 100) }
+        let _ = run(mut d, "INSERT INTO schedules(app,name,enabled,next,last,timing,input,approvals,tool,title) VALUES(?,?,1,?,'',?,?,?,?,?)", [txt(a.uid), txt(id), int(next), txt(enc(t)), txt(input.encode()), txt(e.approvals), txt(e.tool), txt(title)])?
+    } }?
+    due_by(c, 0)
+    show_plan(c, plan(c, a, id)?, now_ms())?
+}
+/// The tool's title, if it takes this input.
+priv fn fits_tool(m: core.Manifest, tool: str, input: std.json.Value) -> str fails { core.Fault } {
+    let t = find_tool_def(m, tool) ?? fail core.fault("not_found", "the app has no tool called ${core.cut(tool, 60)}")
+    check_schema(parse_json(t.input, "the tool's schema")?, input, "input")?
+    if t.title.is_empty() { t.name } else { t.title }
+}
+priv fn drop_schedule(c: Core, app: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let p = plan(c, a, name)?
+    if !p.tool.is_empty() {
+        let _ = exec(c, "DELETE FROM schedules WHERE app=? AND name=?", [txt(a.uid), txt(name)])?
+        return
+    }
+    let _ = exec(c, "UPDATE schedules SET timing='', input='' WHERE app=? AND name=?", [txt(a.uid), txt(name)])?
+    if p.enabled { set_schedule(c, app, name, true)? }
+}
+
+/// A new version may have other times. Enabled schedules move to them at once.
+priv fn retime(c: Core, slug: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let now = now_ms()
+    for p in plans(c, a)? {
+        if !p.enabled { continue }
+        let next = next_time(p.timing, 0, now) catch { core.Fault { .. } => continue }
+        if !p.timing.cron.is_empty() || next < p.next { let _ = exec(c, "UPDATE schedules SET next=? WHERE app=? AND name=? AND next=?", [int(next), txt(a.uid), txt(p.name), int(p.next)])? }
+    }
+}
+
+// ---- Running ----
+
+priv fn is_live(mut d: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    !id.is_empty() && one(mut d, "SELECT 1 FROM runs WHERE id=? AND status IN ($LIVE_STATES)", [txt(id)])?.is_some()
+}
+/// The run of a schedule, for whoever it stands for. With `skip`, saving the schedule was the yes to its own tool and input, and to
+/// what the app itself asks for on the way. 
+priv fn plan_draft(c: Core, p: Plan, via: str) -> Draft needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let who = core.Caller { kind: "system", id: "schedule", approvals: if p.approvals == "skip" { "automatic" } else { "browser" } }
+    if p.tool.is_empty() { return entry_draft(c, p.app, .Schedule, p.name, p.input, via, who)? }
+    let x = draft_call(c, Reach { who }, "${p.app.slug}.${p.tool}", p.input, via, false, .Free)?
+    if p.approvals == "skip" {
+        x.ask = false
+        x.passed = true
+    }
+    x
+}
+priv fn run_schedule(c: Core, app: str, name: str) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let p = plan(c, a, name)?
+    let waits = plan_needs(c, p)?
+    if !waits.is_empty() { fail core.fault("conflict", waits) }
+    let id = core.uid("run")
+    let x = plan_draft(c, p, "dashboard")?
+    let at = now_ms()
+    atomically(c) { d => try {
+        if is_live(mut d, last_in(mut d, a.uid, name)?)? { fail core.fault("busy", "the last run of this schedule hasn't finished") }
+        insert_run(mut d, id, x, at)?
+        let _ = run(mut d, "UPDATE schedules SET last=? WHERE app=? AND name=?", [txt(id), txt(a.uid), txt(name)])?
+    } }?
+    nudge(c)
+    show_run(run_row(c, id)?)
+}
+priv fn last_in(mut d: bsqlite.Database, uid: str, name: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    if one(mut d, "SELECT last FROM schedules WHERE app=? AND name=?", [txt(uid), txt(name)])? is .Some(r) { r.s(0) } else { "" }
+}
+/// One schedule that can't start doesn't hold up the others. It gets another chance in a minute.
+priv fn fire_schedules(c: Core) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let now = now_ms()
+    for r in rows(c, "SELECT a.slug,s.name,s.next,s.app FROM schedules s JOIN apps a ON a.uid=s.app WHERE s.enabled=1 AND s.next<=?", [int(now)])? {
+        fire_one(c, r.s(0), r.s(1), r.i(2), now) catch { core.Fault { .. } => {
+            let _ = exec(c, "UPDATE schedules SET next=? WHERE app=? AND name=? AND next=?", [int(now + 60_000), txt(r.s(3)), txt(r.s(1)), int(r.i(2))])?
+        } }
+    }
+}
+priv fn fire_one(c: Core, app: str, name: str, planned: i64, now: i64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let p = plan(c, a, name) catch { core.Fault { .. } => {
+        // This version doesn't have the schedule. Look again later, in case another one brings it back.
+        let _ = exec(c, "UPDATE schedules SET next=? WHERE app=? AND name=?", [int(now + 3_600_000), txt(a.uid), txt(name)])?
+        return
+    } }
+    let next = next_time(p.timing, planned, now)?
+    if !plan_needs(c, p)?.is_empty() {
+        // The dashboard says what's missing. A run for each time would only fail.
+        let _ = exec(c, "UPDATE schedules SET next=? WHERE app=? AND name=? AND enabled=1 AND next=?", [int(next), txt(a.uid), txt(name), int(planned)])?
+        return
+    }
+    let id = core.uid("run")
+    let x = plan_draft(c, p, "schedule")?
+    atomically(c) { d => try {
+        let last = last_in(mut d, a.uid, name)?
+        let busy = is_live(mut d, last)?
+        let took = run(mut d, "UPDATE schedules SET next=?, last=? WHERE app=? AND name=? AND enabled=1 AND next=?", [int(next), txt(if busy { last } else { id }), txt(a.uid), txt(name), int(planned)])?
+        if took == 1 && !busy { insert_run(mut d, id, x, now)? }
+    } }?
+    nudge(c)
+}

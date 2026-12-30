@@ -1,0 +1,134 @@
+namespace host
+
+/// Everything wrong with a manifest, in words for its author.
+priv fn manifest_problems(m: core.Manifest, o: Outbound) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.title.trim().is_empty() || m.title.len() > 200 { out.push("title must have 1 to 200 characters") }
+    if m.tools.len() > MAX_IMPORT || m.accounts.len() > 20 || m.skills.len() > 50 || m.schedules.len() > 50 || m.workflows.len() > 50 || m.webhooks.len() > 50 || m.events.len() > 100 || m.subscriptions.len() > 100 {
+        out.push("the manifest declares too many items")
+    }
+    let names: Vec<str> = []
+    for t in m.tools {
+        name_problem(mut out, mut names, "tool", t.name)
+        if effect_from(t.effect).is_none() { out.push("tool ${t.name}: effect must be read, write or destructive") }
+        if !among(t.approval, ["auto", "always", "input"]) { out.push("tool ${t.name}: approval must be auto, always or input") }
+        let v = std.json.Value.parse(t.input) catch { e => std.json.Value.Null }
+        if !v.is_object() || gets(v, "type") != "object" { out.push("tool ${t.name}: input must be a JSON Schema with type object") }
+        if !t.output.is_empty() && !is_json(t.output) { out.push("tool ${t.name}: output must be a JSON Schema") }
+    }
+    names = []
+    for s in m.accounts {
+        name_problem(mut out, mut names, "account slot", s.name)
+        if s.provider.is_empty() { out.push("slot ${s.name}: provider is missing") }
+        if s.hosts.is_empty() { out.push("slot ${s.name}: hosts is missing") }
+        if s.methods.is_empty() { out.push("slot ${s.name}: methods is missing") }
+        for h in s.hosts { if h == core.ANYWHERE && !s.methods.any({ m => m.kind != "browser" }) { continue }
+            check_rule(h, o) catch { core.Fault { code, message } => out.push("slot ${s.name}: $message") } }
+        if !s.check.url.is_empty() {
+            let u = net.parse(s.check.url) catch { core.Fault { code, message } => {
+                out.push("slot ${s.name}: check: $message")
+                continue
+            } }
+            if !is_allowed(u, s.hosts) { out.push("slot ${s.name}: the check goes to ${u.origin()}, which isn't one of the slot's hosts") }
+        }
+        let methods: Vec<str> = []
+        for a in s.methods {
+            name_problem(mut out, mut methods, "slot ${s.name} method", a.name)
+            method_problems(mut out, s.name, a, o)
+        }
+    }
+    names = []
+    for s in m.skills { name_problem(mut out, mut names, "skill", s.name) }
+    names = []
+    for s in m.schedules {
+        name_problem(mut out, mut names, "schedule", s.name)
+        if !s.daily.is_empty() && (daily_minute(s.daily).is_none() || s.every_seconds > 0 || !s.cron.is_empty()) { out.push("schedule ${s.name}: daily must be HH:MM, and alone") }
+        check_timing(timing_of(s)) catch { core.Fault { message, .. } => out.push("schedule ${s.name}: $message") }
+        if !is_json(s.input) { out.push("schedule ${s.name}: input is not JSON") }
+    }
+    names = []
+    for w in m.workflows {
+        name_problem(mut out, mut names, "workflow", w.name)
+        if effect_from(w.effect).is_none() { out.push("workflow ${w.name}: effect must be read, write or destructive") }
+        if !among(w.approval, ["auto", "always"]) { out.push("workflow ${w.name}: approval must be auto or always") }
+    }
+    webhook_problems(mut out, m)
+    watcher_problems(mut out, m)
+    setting_problems(mut out, m, o)
+    if !(core.site_name_ok(m.icon) || icon_ok(m.icon)) || !icon_ok(m.icon_dark) { out.push("an icon must be the name of a public site, such as notion.so, or an SVG or PNG picture of up to 64 KB") }
+    for s in m.skills { skill_problems(mut out, s) }
+    if m.calls.len() > 100 { out.push("the manifest declares too many items") }
+    for s in m.calls { if !core.slug_ok(s) { out.push("calls takes app slugs, not '${core.cut(s, 60)}'") } }
+    for e in m.events { if e.is_empty() || e.len() > 100 { out.push("event names need 1 to 100 characters") } }
+    for s in m.subscriptions { if !core.slug_ok(s.source) || s.name.is_empty() { out.push("a subscription needs a source app and an event name") } }
+    out
+}
+
+priv fn name_problem(mut out: Vec<str>, mut seen: Vec<str>, kind: str, name: str) {
+    if !item_name_ok(name) { out.push("$kind name '${core.cut(name, 60)}' must use lowercase letters, digits, - and _") }
+    if seen.contains(name) { out.push("$kind name '$name' is used twice") }
+    seen.push(name.clone())
+}
+priv fn item_name_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || (i > 0 && b == '-')) { return false }
+    }
+    true
+}
+priv fn method_problems(mut out: Vec<str>, slot: str, a: core.AuthMethod, o: Outbound) {
+    let at = "slot $slot method ${a.name}"
+    let .Some(kind) = auth_from(a.kind) else {
+        out.push("$at: unknown kind ${core.cut(a.kind, 40)}")
+        return
+    }
+    if kind == .Header && !header_name_ok(a.param) { out.push("$at: param must be a header name") }
+    if kind == .Query && a.param.is_empty() { out.push("$at: param is missing") }
+    if kind == .Custom {
+        for p in a.places {
+            let why = template_problem(p.value, a.fields)
+            if !why.is_empty() { out.push("$at: $why") }
+            if p.place == "header" && !header_name_ok(p.name) { out.push("$at: '${core.cut(p.name, 60)}' isn't a header name") }
+        }
+    }
+    if kind == .OAuth {
+        let urls: Vec<str> = if a.oauth.discover.is_empty() { [a.token_url.clone()] } else { [a.oauth.discover.clone()] }
+        if a.oauth.discover.is_empty() && !is_machine(a) { urls.push(a.authorize_url.clone()) }
+        if !a.oauth.revoke_url.is_empty() { urls.push(a.oauth.revoke_url.clone()) }
+        for x in a.oauth.params { if among(x.name, OWN_PARAMS.to_vec()) { out.push("$at: `params` can't set ${x.name}, because the host does") } }
+        for url in urls {
+            let u = net.parse(url) catch { core.Fault { code, message } => {
+                out.push("$at: $message")
+                continue
+            } }
+            need_secure(u, o) catch { core.Fault { code, message } => out.push("$at: $message") }
+        }
+    }
+}
+priv fn header_name_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+/// Minutes after midnight for `HH:MM`.
+priv fn daily_minute(s: str) -> Option<i64> {
+    if s.len() != 5 || s.byte(2) != ':' { return .None }
+    for i in [0u64, 1, 3, 4] { if !std.text.is_ascii_digit(s.byte(i)) { return .None } }
+    let h = std.num.parse_i64(s[0..2].clone()) ?? 99
+    let m = std.num.parse_i64(s[3..5].clone()) ?? 99
+    if h > 23 || m > 59 { .None } else { .Some(h * 60 + m) }
+}
+/// Notes about schema keywords that calls won't be checked against.
+priv fn schema_notes(m: core.Manifest) -> str {
+    let out = ""
+    for t in m.tools {
+        let v = std.json.Value.parse(t.input) catch { e => std.json.Value.Null }
+        let names = unenforced(v)
+        if !names.is_empty() { out.push("tool ${t.name}: the input schema uses ${std.text.join(names, ", ")}, which this host doesn't check\n") }
+    }
+    out
+}

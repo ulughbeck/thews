@@ -1,0 +1,245 @@
+namespace host
+
+const MAX_SOURCE: u64 = 1_048_576
+const MAX_FILES: u64 = 100
+/// What people keep beside an app's code. It's part of the source but not of the build.
+priv fn beside(path: str) -> bool { ["README.md", "LICENSE", ".gitignore", ".gitattributes", ".editorconfig"].to_vec().contains(path) }
+
+priv struct AppRow { uid: str, slug: str, title: str, policy: Policy, active: str, revision: str, created: i64, entry: str = "" }
+const APP_COLS: str = "uid,slug,title,policy,active,revision,created,entry"
+
+priv fn app_of(r: Row) -> AppRow {
+    AppRow { uid: r.s(0), slug: r.s(1), title: r.s(2), policy: policy_from(r.s(3)) ?? .Ask, active: r.s(4), revision: r.s(5), created: r.i(6), entry: r.s(7) }
+}
+priv fn find_app(mut d: bsqlite.Database, slug: str) -> AppRow needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT $APP_COLS FROM apps WHERE slug=?", [txt(slug)])? else { fail core.fault("not_found", "there is no app called ${core.cut(slug, 60)}") }
+    app_of(r)
+}
+priv fn app_row(c: Core, slug: str) -> AppRow needs { std.sys.Fs } fails { core.Fault } { with_db(c) { d => find_app(mut d, slug)? }? }
+priv fn app_rows(c: Core) -> Vec<AppRow> needs { std.sys.Fs } fails { core.Fault } {
+    [app_of(r) for r in rows(c, "SELECT $APP_COLS FROM apps ORDER BY slug", [])?]
+}
+priv fn manifest_in(mut d: bsqlite.Database, version: str) -> Option<core.Manifest> needs { std.sys.Fs } fails { core.Fault } {
+    if version.is_empty() { return .None }
+    let .Some(r) = one(mut d, "SELECT manifest FROM versions WHERE id=?", [txt(version)])? else { return .None }
+    .Some(read_manifest(r.s(0))?)
+}
+priv fn manifest_of(c: Core, version: str) -> Option<core.Manifest> needs { std.sys.Fs } fails { core.Fault } {
+    with_db(c) { d => manifest_in(mut d, version)? }?
+}
+priv fn read_manifest(text: str) -> core.Manifest fails { core.Fault } {
+    std.json.decode<core.Manifest>(text) catch { e => fail core.fault("internal", "a stored manifest is damaged") }
+}
+priv fn active_manifest(c: Core, a: AppRow) -> core.Manifest needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(m) = manifest_of(c, a.active)? else { fail core.fault("conflict", "${a.slug} isn't deployed yet") }
+    m
+}
+priv fn show_app(c: Core, a: AppRow) -> core.App needs { std.sys.Fs } fails { core.Fault } {
+    let m = manifest_of(c, a.active)?
+    let about: str = if m is .Some(x) { x.description.clone() } else { "" }
+    // An app that was never given a name goes by the one in its source.
+    let title: str = if a.title == a.slug && m is .Some(x) && !x.title.trim().is_empty() { core.cut(x.title.trim(), 200) } else { a.title.clone() }
+    core.App {
+        slug: a.slug.clone(), title, description: about, policy: policy_text(a.policy), active: a.active.clone()
+        revision: a.revision.clone(), created: iso(a.created), manifest: m, asks: asks_of(c, a.uid)?, entry: a.entry.clone()
+    }
+}
+
+priv fn list_apps(c: Core) -> Vec<core.App> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.App> = []
+    for a in app_rows(c)? { out.push(show_app(c, a)?) }
+    out
+}
+
+priv fn check_files(files: Vec<core.SourceFile>) fails { core.Fault } { check_paths([Sized { path: f.path.clone(), size: f.text.len() } for f in files])? }
+priv fn check_paths(files: Vec<Sized>) fails { core.Fault } {
+    if files.is_empty() { fail core.fault("invalid", "an app needs at least one source file") }
+    if files.len() > MAX_FILES { fail too_many() }
+    let total = 0u64
+    let seen: Vec<str> = []
+    for f in files {
+        total += f.size
+        if !path_ok(f.path) { fail core.fault("invalid", "bad file path: ${core.cut(f.path, 100)}") }
+        if seen.contains(f.path) { fail core.fault("invalid", "the file ${f.path} appears twice") }
+        // A path can't be both a file and a folder.
+        for other in seen { if other.starts_with("${f.path}/") || f.path.starts_with("$other/") { fail core.fault("invalid", "${f.path} and $other can't both exist") } }
+        seen.push(f.path.clone())
+    }
+    if total > MAX_SOURCE { fail core.fault("limit", "the source is over 1 MB") }
+}
+priv fn too_many() -> core.Fault { core.fault("limit", "an app can have up to $MAX_FILES files") }
+priv fn path_ok(p: str) -> bool {
+    if beside(p) { return true }
+    if p.is_empty() || p.len() > 200 { return false }
+    for part in p.split("/") {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false }
+        }
+    }
+    true
+}
+
+/// Who saved a revision, as it is stored.
+priv fn author(who: core.Caller) -> str { if who.kind == "owner" { "owner" } else { who.id.clone() } }
+priv fn create_app(c: Core, slug: str, title: str, files: Vec<core.SourceFile>, by: str = "owner") -> core.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    add_app(c, slug, title, .App, files, "created", by)?
+}
+priv fn add_app(c: Core, slug: str, title: str, policy: Policy, files: Vec<core.SourceFile>, note: str, by: str = "owner", entry: str = "", own: str = "") -> core.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if !core.slug_ok(slug) { fail core.fault("invalid", "the app ID must use lowercase letters, digits, - and _, starting with a letter") }
+    check_files(files)?
+    if slug == core.BUILT_IN && own.is_empty() { fail core.fault("conflict", "the app that comes with Thews has this name") }
+    let uid = if own.is_empty() { core.uid("app") } else { own.clone() }
+    let at = now_ms()
+    let name: str = if title.trim().is_empty() { slug.clone() } else { core.cut(title.trim(), 200) }
+    atomically(c) { d => try {
+        if one(mut d, "SELECT 1 FROM apps WHERE slug=?", [txt(slug)])?.is_some() { fail core.fault("conflict", "there is already an app called $slug") }
+        let _ = run(mut d, "INSERT INTO apps($APP_COLS) VALUES(?,?,?,?,'',?,?,?)", [txt(uid), txt(slug), txt(name), txt(policy_text(policy)), txt(add_revision(mut d, uid, "", note, files, at, by)?), int(at), txt(entry)])?
+    } }?
+    show_app(c, app_row(c, slug)?)?
+}
+priv fn copy_app(c: Core, slug: str, new_slug: str) -> core.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let _ = add_app(c, new_slug, "${a.title} copy", a.policy, source_of(c, a, "")?, "copied from $slug", "owner", a.entry)?
+    ask_before(c, new_slug, asks_of(c, a.uid)?)?
+}
+priv fn update_app(c: Core, slug: str, title: str, policy: str) -> core.App needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let next = if policy.is_empty() { a.policy } else { policy_from(policy) ?? fail core.fault("invalid", "the policy must be app, destructive, writes or ask") }
+    let name: str = if title.trim().is_empty() { a.title.clone() } else { core.cut(title.trim(), 200) }
+    let _ = exec(c, "UPDATE apps SET title=?, policy=? WHERE uid=?", [txt(name), txt(policy_text(next)), txt(a.uid)])?
+    show_app(c, app_row(c, slug)?)?
+}
+
+priv fn source_of(c: Core, a: AppRow, revision: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { core.Fault } {
+    with_db(c) { d => files_of(mut d, a.uid, if revision.is_empty() { a.revision } else { revision })? }?
+}
+priv fn save_source(c: Core, slug: str, files: Vec<core.SourceFile>, note: str, base: str, by: str = "owner") -> core.Revision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    check_files(files)?
+    let saved = ""
+    atomically(c) { d => try {
+        let a = find_app(mut d, slug)?
+        if !base.is_empty() && base != a.revision { fail core.fault("conflict", "the source changed since revision $base. Read it again before saving") }
+        saved = add_revision(mut d, a.uid, a.revision, note, files, now_ms(), by)?
+        let _ = run(mut d, "UPDATE apps SET revision=? WHERE uid=?", [txt(saved), txt(a.uid)])?
+    } }?
+    let .Some(r) = row(c, "SELECT id,note,created,by,parents FROM revisions WHERE app=? AND id=?", [txt(app_row(c, slug)?.uid), txt(saved)])? else { fail core.fault("not_found", "the app was deleted") }
+    revision_from(r)
+}
+/// An empty `revision` builds the working source as it is now.
+priv fn deploy(c: Core, who: core.Caller, slug: str, revision: str) -> core.Built needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = seen_app(c, who, slug)?
+    let from = if revision.is_empty() { a.revision.clone() } else { revision.clone() }
+    let source = source_of(c, a, from)?
+    let wrong = migration_problem(c, a, source)
+    if !wrong.is_empty() { return core.Built { ok: false, log: wrong } }
+    // Migrations are the host's to run. The compiler has no use for them.
+    let built = core.Runner.build("app", [f.clone() for f in source if !beside(f.path) && !f.path.starts_with(appdb.FOLDER)])
+    if !built.ok { return built }
+    let .Some(m) = built.manifest else { return core.Built { ok: false, log: "the app did not describe itself" } }
+    let problems = manifest_problems(m, c.opt.out)
+    for p in zone_problems(m) { problems.push(p.clone()) }
+    if !problems.is_empty() { return core.Built { ok: false, log: "The manifest has problems:\n${std.text.join(problems, "\n")}" } }
+    let id = core.uid("ver")
+    let at = now_ms()
+    let by = if who.kind == "owner" { "owner" } else { who.id.clone() }
+    atomically(c) { d => try {
+        // The app may have been deleted, or deleted and created again, while it was building.
+        if find_app(mut d, slug)?.uid != a.uid { fail core.fault("conflict", "the app was replaced during the build") }
+        let _ = run(mut d, "INSERT INTO versions(id,app,revision,created,module,manifest,by) VALUES(?,?,?,?,?,?,?)", [txt(id), txt(a.uid), txt(from), int(at), txt(built.module), txt(enc(m)), txt(by)])?
+    } }?
+    choose_version(c, a, id) catch { core.Fault { code, message } => {
+        // A version whose migrations fail could never be used.
+        let _ = exec(c, "DELETE FROM versions WHERE id=?", [txt(id)])?
+        if message.starts_with(appdb.FOLDER) { return core.Built { ok: false, log: "$message\nNothing was changed, and the version from before is still active." } }
+        fail core.Fault { code, message }
+    } }
+    core.Built { ok: true, module: built.module.clone(), manifest: .Some(m.clone()), log: "${built.log}${schema_notes(m)}", version: id }
+}
+priv fn seen_app(c: Core, who: core.Caller, slug: str) -> AppRow needs { std.sys.Fs } fails { core.Fault } {
+    if !who.sees(slug) { fail core.fault("not_found", "there is no app called ${core.cut(slug, 60)}") }
+    app_row(c, slug)?
+}
+/// The newest ones, and always the active one.
+priv fn versions(c: Core, slug: str) -> Vec<core.Version> needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let out: Vec<core.Version> = []
+    for r in rows(c, "SELECT id,revision,created,manifest,by,coalesce((SELECT created FROM copies WHERE version=versions.id),0) FROM versions WHERE app=?1 AND (id=?2 OR n IN (SELECT n FROM versions WHERE app=?1 ORDER BY n DESC LIMIT 100)) ORDER BY n DESC", [txt(a.uid), txt(a.active)])? {
+        out.push(core.Version { id: r.s(0), revision: r.s(1), created: iso(r.i(2)), active: r.s(0) == a.active, manifest: read_manifest(r.s(3))?, by: r.s(4), copied: iso(r.i(5)) })
+    }
+    out
+}
+priv fn activate(c: Core, who: core.Caller, slug: str, version: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    choose_version(c, seen_app(c, who, slug)?, version)?
+}
+priv struct VersionRow { revision: str, manifest: core.Manifest }
+priv fn version_in(mut d: bsqlite.Database, uid: str, version: str) -> VersionRow needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT revision,manifest FROM versions WHERE id=? AND app=?", [txt(version), txt(uid)])? else { fail core.fault("not_found", "there is no such version") }
+    VersionRow { revision: r.s(0), manifest: read_manifest(r.s(1))? }
+}
+/// Makes a version the active one, in one transaction with its migrations.
+priv fn choose_version(c: Core, a: AppRow, version: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let m = with_db(c) { d => version_in(mut d, a.uid, version)? }?.manifest
+    let keys = webhook_keys(m)?
+    switching(c, a, version, todo_of(c, a, version)?) { d => try {
+        if find_app(mut d, a.slug)?.uid != a.uid { fail core.fault("conflict", "the app was replaced in the meantime") }
+        set_active(mut d, a.uid, version, m, keys)?
+    } }?
+    note_origin(c, a.uid, version)?
+    // The new version may bring a schedule back.
+    retime(c, a.slug)?
+    due_by(c, 0)
+}
+
+priv struct HookKey { name: str, hash: str, sealed: host.vault.Sealed }
+priv fn webhook_keys(m: core.Manifest) -> Vec<HookKey> needs { core.Vault, std.sys.Random } fails { core.Fault } {
+    let out: Vec<HookKey> = []
+    for w in m.webhooks {
+        let key = secret_token("")
+        out.push(HookKey { name: w.name.clone(), hash: core.Vault.sha256(key), sealed: host.vault.plain(key).seal("webhook-key")? })
+    }
+    out
+}
+/// Schedules and webhooks start disabled. Ones the app already had keep their settings, even while a version lacks them.
+priv fn set_active(mut d: bsqlite.Database, uid: str, version: str, m: core.Manifest, keys: Vec<HookKey>) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "UPDATE apps SET active=? WHERE uid=?", [txt(version), txt(uid)])?
+    for s in m.schedules { let _ = run(mut d, "INSERT OR IGNORE INTO schedules(app,name,enabled,next,last) VALUES(?,?,0,0,'')", [txt(uid), txt(s.name)])? }
+    // One that registers itself is on from the start, since linking an account is what the person does for it.
+    for k in keys {
+        let on = (webhook_def(m, k.name) catch { core.Fault { .. } => continue }).account != ""
+        let _ = run(mut d, "INSERT OR IGNORE INTO webhooks(app,name,hash,key,secret,enabled) VALUES(?,?,?,?,'',?)", [txt(uid), txt(k.name), txt(k.hash), k.sealed.value(), flag(on)])?
+    }
+}
+
+priv fn delete_app(c: Core, slug: str) needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    take_hooks_back(c, a)?
+    atomically(c) { d => try {
+        for t in ["revisions", "objects", "versions", "links", "schedules", "webhooks", "hook_links", "watch_off", "settings", "starts", "oauth", "upstreams", "copies"] { let _ = run(mut d, "DELETE FROM $t WHERE app=?", [txt(a.uid)])? }
+        let _ = run(mut d, "DELETE FROM deliveries WHERE hook LIKE ?", [txt("${a.uid}/%")])?
+        let _ = run(mut d, "DELETE FROM apps WHERE uid=?", [txt(a.uid)])?
+    } }?
+    for r in rows(c, "SELECT id FROM runs WHERE app=? AND status IN ($LIVE_STATES)", [txt(a.uid)])? { stop_run(c, r.s(0), "not_found", "the app was deleted")? }
+    end_locals(c, a.uid)
+    drop_app_data(c, a.uid)?
+}
+
+/// The files in a folder and the ones below it.
+priv fn read_tree(c: Core, dir: str, prefix: str, mut out: Vec<core.SourceFile>, depth: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { e => return }
+    for e in entries {
+        let rel = "$prefix${e.name}"
+        if !path_ok(rel) || out.len() >= 100 { continue }
+        if e.kind is .Dir && depth < 4 { read_tree(c, "$dir/${e.name}", "$rel/", mut out, depth + 1) }
+        if e.kind is .File {
+            let text = std.sys.Fs.read_text("$dir/${e.name}") catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            out.push(core.SourceFile { path: rel, text })
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+}
+priv fn find_tool_def(m: core.Manifest, name: str) -> Option<core.ToolDef> {
+    for t in m.tools { if t.name == name { return .Some(t.clone()) } }
+    .None
+}

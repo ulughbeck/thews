@@ -1,0 +1,115 @@
+/// Waiting for the whole answer to a request that a site's own code makes.
+namespace engine
+
+/// Finds the first reply that `want` describes. Requests from before `since` don't count, and without one, neither does a reply that
+/// an earlier call returned.
+priv fn wait_response(b: Browsers, page: str, want: Want, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + ms.to_i64()
+    let passed: Vec<u64> = []
+    let unread = false
+    loop {
+        let found: Vec<Entry> = []
+        on_tab(b, page) { t =>
+            let from = want.since ?? t.log.answered
+            let home = origin_text(t.url)
+            for e in t.log.entries { if e.seq > from && !passed.contains(e.seq) && fits(want, e, home) { found.push(Entry { body: "", ..e.clone() }) } }
+        }?
+        for e in found {
+            if !e.done {
+                unread = unread || e.whole()
+                continue
+            }
+            if !sent_fields(b, page, e, want.fields) { passed.push(e.seq); continue }
+            if e.failed != "" { fail core.fault("upstream", "The request to ${core.cut(path_text(e.url), 200)} failed: ${e.failed}") }
+            on_tab(b, page) { t => t.log.answered = std.num.max(t.log.answered, e.seq) }?
+            return whole_reply(b, page, e)?
+        }
+        if now_ms() > until && unread { fail core.fault("upstream", "The reply came, but the page never read it, and then the browser keeps nothing of it.") }
+        if now_ms() > until { fail core.fault("not_found", "The page got no such reply from ${want.path} in time.") }
+        nap(20)
+    }
+}
+priv fn fits(w: Want, e: Entry, home: str) -> bool {
+    if !(e.kind is "XHR" | "Fetch") || path_text(e.url) != w.path.split("?")[0] { return false }
+    if w.path.contains("?") && query_text(e.url) != w.path[(w.path.find("?") ?? 0) + 1..] { return false }
+    if w.method != "" && e.method != w.method { return false }
+    // A redirect goes on as another request.
+    if e.status >= 300 && e.status < 400 && e.status != 304 { return false }
+    if w.host == "" { origin_text(e.url) == home } else { net.allowed(e.url, [w.host.clone()]) }
+}
+/// Whether the request sent these values, in its query, its form or at the top of its JSON.
+priv fn sent_fields(b: Browsers, page: str, e: Entry, fields: Vec<core.Field>) -> bool {
+    if fields.is_empty() { return true }
+    let sent = e.sent.clone()
+    if e.more {
+        let (profile, _) = where_is(b, page) catch { core.Fault { .. } => return false }
+        sent = text_in(call(b, profile, e.session, "Network.getRequestPostData", "{\"requestId\":${core.quote(e.id)}}", 5000) ?? "", "postData")
+    }
+    let all = form_pairs(query_text(e.url))
+    for p in body_pairs(sent, core.header(e.headers, "content-type") ?? "") { all.push(p.clone()) }
+    for f in fields {
+        let got = ""
+        for p in all { if p.name == f.name { got = p.value.clone(); break } }
+        if got != f.value { return false }
+    }
+    true
+}
+priv fn form_pairs(text: str) -> Vec<core.Field> {
+    let out: Vec<core.Field> = []
+    for part in text.split("&") {
+        if part == "" { continue }
+        let at = part.find("=") ?? part.len()
+        out.push(core.Field { name: unescaped(part[0..at]), value: if at < part.len() { unescaped(part[at + 1..]) } else { "" } })
+    }
+    out
+}
+priv fn unescaped(s: view str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s.to_owned())
+    out
+}
+priv fn body_pairs(body: str, kind: str) -> Vec<core.Field> {
+    if body == "" { return [] }
+    if core.lower(kind).starts_with("multipart/form-data") { return multipart_pairs(body, kind) }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if v is .Object { keys, values } { return [core.Field { name: keys.get(i).clone(), value: if values.get(i).is_null() { "" } else { values.get(i).as_str() ?? values.get(i).encode() } } for i in 0..keys.len()] }
+    if core.lower(kind).contains("urlencoded") { form_pairs(body) } else { [] }
+}
+priv fn multipart_pairs(body: str, kind: str) -> Vec<core.Field> {
+    let mark = (kind.split("boundary=").get_cloned(1) ?? return []).replace("\"", "").split(";")[0].clone()
+    let out: Vec<core.Field> = []
+    for part in body.split("--$mark") {
+        let at = part.find("\r\n\r\n") ?? continue
+        let head = part[0..at].clone()
+        let after = head.split("name=\"").get_cloned(1) ?? continue
+        let name = after.split("\"")[0].clone()
+        let file = head.contains("filename=")
+        out.push(core.Field { name, value: if file { "[file]" } else { std.text.strip_suffix(part[at + 4..], "\r\n") ?? part[at + 4..].clone() } })
+    }
+    out
+}
+
+const MAX_REPLY: u64 = 25_165_824
+/// `{"status","url","headers","body"}`, with `base64` instead of `body` for what isn't text.
+priv fn whole_reply(b: Browsers, page: str, e: Entry) -> str fails { core.Fault } {
+    let (profile, _) = where_is(b, page)?
+    let got = call(b, profile, e.session, "Network.getResponseBody", "{\"requestId\":${core.quote(e.id)}}", 30_000) catch { core.Fault { code, message } => {
+        if code == "conflict" { fail core.Fault { code, message } }
+        // An answer without a body has nothing to read, and Chromium calls that an error.
+        if e.size > 0 && e.status != 204 && e.status != 304 { fail core.fault("limit", "The reply is too large to keep, or the page has moved on since.") }
+        "{}"
+    } }
+    let c = std.json.Cursor.new(std.bytes.of_str(got))
+    let body = c.str_or("body", "") ?? ""
+    if body.len() > MAX_REPLY / 3 * 4 { fail core.fault("limit", "The reply is over ${MAX_REPLY / 1_048_576} MB.") }
+    reply_json(e, if c.bool_or("base64Encoded", false) ?? false { "base64" } else { "body" }, body)
+}
+priv fn reply_json(e: Entry, kind: str, body: str) -> str {
+    let kind = kind.clone()
+    let body = body.clone()
+    if kind == "base64" && (e.mime.contains("json") || e.mime.starts_with("text/")) {
+        // Text is easier to use as text.
+        if (try std.text.from_utf8(std.enc.base64_decode_vec(body, .Standard) ?? [])) is .Ok(t) { kind = "body"; body = t.clone() }
+    }
+    "{\"status\":${e.status},\"url\":${core.quote(e.url)},\"headers\":${std.json.encode(e.replied)},\"$kind\":${core.quote(body)}}"
+}

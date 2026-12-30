@@ -1,0 +1,252 @@
+namespace journeys
+
+/// The same site through a real browser: what only scripts can show, with each profile on its own.
+priv fn browser(mut w: World) needs { Outside } fails { Bad } {
+    if w.setup.engine == "none" { fail .Skipped("THEWS_BROWSER_ENGINE is none") }
+    w.engine = w.setup.engine.clone()
+    w.serve()?
+    let status = w.api("GET", "/api/status")?
+    // A journey never downloads one by itself.
+    if text(status, "engine") != "ready" { fail .Skipped("there is no browser yet. Run: scripts/browser") }
+    let can = ""
+    for c in items(status, "capabilities") { if text(c, "state") == "available" { can.push(" ${text(c, "name")},") } }
+    let b = w.sign_in()?
+    b.make("lab", w.source("lab")?)?
+    let ids: Vec<str> = []
+    for who in ["Alice", "Bob"] {
+        let here = "/apps/lab/accounts/site"
+        let p = b.submit(b.open(here)?, here, [head("label", who)])?
+        ids.push(opened(p)?)
+    }
+
+    // Steps may not type a password, because that's for the person. The page's own script can post the form.
+    let typed = w.api("POST", "/api/call", "{\"path\":\"lab.act\",\"input\":{\"account\":${quote(ids[0])},\"path\":\"/login\",\"steps\":[{\"op\":\"fill\",\"selector\":\"[name=password]\",\"text\":\"x\"}]},\"wait_ms\":50000}")?
+    same("typing into a password field", text(typed, "status"), "failed")?
+    for i in 0..2 {
+        let user = if i == 0 { "alice" } else { "bob" }
+        let enter = "const d = new URLSearchParams(new FormData(document.querySelector('#login'))); d.set('username', args.user); d.set('password', args.user + '-pass'); return (await fetch('/login', {method: 'POST', body: d})).url"
+        // Alice signs in through the dashboard's live view of the page, as from another computer.
+        if i == 0 {
+            w.sign_in_from_afar(b, ids[0])?
+            has("Alice's notes with the session from the dashboard", w.steps(ids[0], "/notes", "{\"op\":\"snapshot\"}")?.encode(), "Welcome note for alice")?
+            continue
+        }
+        let r = w.steps(ids[i], "/login", "{\"op\":\"eval\",\"script\":${quote(enter)},\"args\":{\"user\":\"$user\"}},{\"op\":\"goto\",\"url\":\"${w.a}/notes\"},{\"op\":\"snapshot\"}")?
+        has("$user's notes in the browser", r.encode(), "Welcome note for $user")?
+    }
+    for i in 0..2 {
+        let (user, other) = if i == 0 { ("alice", "bob") } else { ("bob", "alice") }
+        let r = w.steps(ids[i], "/app", "{\"op\":\"wait\",\"selector\":\"body[data-ready=true]\"},{\"op\":\"snapshot\"},{\"op\":\"click\",\"selector\":\"#load\"},{\"op\":\"wait_response\",\"path\":\"/app/message.json\"},{\"op\":\"fill\",\"selector\":\"#name\",\"text\":\"Thews\"},{\"op\":\"snapshot\"},{\"op\":\"network\"},{\"op\":\"screenshot\"}")?
+        let first = at(r, "1").encode()
+        has("the page after its script ran", first, "Rendered by script")?
+        has("the signed-in user on the page", first, user)?
+        // Not in the picture, where letters mean nothing.
+        for n in ["1", "5", "6"] { lacks("$user's page", at(r, n).encode(), other)? }
+        let later = at(r, "5").encode()
+        has("the page after a click", later, "Loaded by button")?
+        has("the page after typing", later, "Hello, Thews")?
+        has("the recorded requests", at(r, "6").encode(), "/app/data.json")?
+        want(at(r, "7").encode().len() > 1000, "the screenshot is empty: ${cut(at(r, "7").encode(), 200)}")?
+    }
+
+    // An app's own code between the steps, and other work with the same profile meanwhile. The first run only ends once all of that is done.
+    let long = w.api("POST", "/api/call", "{\"path\":\"lab.act\",\"input\":{\"account\":${quote(ids[0])},\"path\":\"/app\",\"steps\":[{\"op\":\"eval\",\"ms\":60000,\"script\":\"while (!localStorage.go) await new Promise(r => setTimeout(r, 50)); return 1\"}]},\"wait_ms\":0}")?
+    let t = w.call("lab.tour", "{\"account\":${quote(ids[0])}}")?
+    same("the page before", text(t, "before"), "")?
+    same("the page after", text(t, "message"), "Loaded by button")?
+    has("the reply that the click led to", text(t, "reply"), "Loaded by button")?
+    same("what the app typed from that reply", at(t, "echoes").encode(), "[\"Hello, Loaded\",\"Hello, by\",\"Hello, button\"]")?
+    same("whose page it is", text(t, "session"), "alice")?
+    same("the picture's type", text(t, "picture.mimeType"), "image/webp")?
+    has("the notes without the browser, while pages are open", w.call("lab.read", "{\"account\":${quote(ids[0])}}")?.encode(), "Welcome note for alice")?
+    same("the first run meanwhile", text(w.api("GET", "/api/runs/${text(long, "id")}")?, "status"), "running")?
+    let _ = w.steps(ids[0], "/app", "{\"op\":\"eval\",\"script\":\"localStorage.go = 1; return 1\"}")?
+    let _ = w.reaches(text(long, "id"), "done")?
+
+    // The page that the app watches brings it changes, for each profile that is signed in, until it's turned off.
+    let watched = w.noticed(ids[0], 2)?
+    has("what the watched page noticed", at(watched, "sources").encode(), "selector")?
+    has("the watched page as the app read it", text(watched, "text"), "Tick")?
+    same("going elsewhere with the watched page", text(watched, "refused"), "denied")?
+    same("whether the first run was told to look for more", text(watched, "gap"), "true")?
+    // A person who has the profile open is in nobody's way: apps go on in pages of their own, and so does the watched page.
+    let l = w.live(b, ids[0])?
+    let seen = try {
+        l.shows("url", w.a)?
+        has("a run while the person has the profile open", w.steps(ids[0], "/app", "{\"op\":\"wait\",\"selector\":\"body[data-ready=true]\"},{\"op\":\"snapshot\"}")?.encode(), "alice")?
+        l.shows("url", w.a)?
+    }
+    l.close()
+    seen?
+    let _ = w.noticed(ids[0], (std.num.parse_u64(text(w.call("lab.noticed", "{\"account\":${quote(ids[0])}}")?, "runs")) ?? 0) + 1)?
+    let tab = b.open("/apps/lab/automation")?
+    has("the watched pages in the dashboard", tab.main(), "Watching")?
+    let off = b.submit(tab, "/apps/lab/webhooks/ticks", [], "unwatch")?
+    has("after turning one off", off.main(), "Off")?
+
+    if can.contains(" webmcp,") {
+        let r = w.steps(ids[0], "/app", "{\"op\":\"wait\",\"selector\":\"body[data-ready=true]\"},{\"op\":\"webmcp.list\"},{\"op\":\"webmcp.call\",\"name\":\"add_numbers\",\"input\":{\"a\":19,\"b\":23}}")?
+        has("the page's WebMCP tools", at(r, "1").encode(), "set_message")?
+        has("a WebMCP call", at(r, "2").encode(), "42")?
+    }
+
+    w.explored(b)?
+    w.simplest(b)?
+
+    // Nothing reaches a host the slot doesn't name: no navigation, no request from the page.
+    let before = w.requests_at_b()?
+    let away = w.api("POST", "/api/call", "{\"path\":\"lab.act\",\"input\":{\"account\":${quote(ids[0])},\"path\":\"/app\",\"steps\":[{\"op\":\"goto\",\"url\":${quote("${w.b}/landing")}}]},\"wait_ms\":50000}")?
+    same("going to another host", text(away, "status"), "failed")?
+    let script = "try { const r = await fetch('${w.b}/landing', {mode: 'no-cors', credentials: 'include'}); return 'sent ' + r.type } catch (e) { return 'blocked' }"
+    let _ = w.steps(ids[0], "/app", "{\"op\":\"eval\",\"script\":${quote(script)}},{\"op\":\"eval\",\"script\":\"new Image().src = '${w.b}/landing?image'; await new Promise(r => setTimeout(r, 500)); return 1\"}")?
+    let _ = w.api("POST", "/api/call", "{\"path\":\"lab.act\",\"input\":{\"account\":${quote(ids[0])},\"path\":\"/redirect/cross\",\"steps\":[{\"op\":\"snapshot\"}]},\"wait_ms\":50000}")?
+    same("requests that reached the other host", "${w.requests_at_b()? - before}", "0")?
+
+    // The session the browser made works without it, also after a restart.
+    let quiet = w.call("lab.read", "{\"account\":${quote(ids[1])}}")?
+    has("Bob's notes without the browser", quiet.encode(), "Welcome note for bob")?
+    let _ = w.halt(15)?
+    w.serve()?
+    has("Bob's page after a restart", w.steps(ids[1], "/app", "{\"op\":\"wait\",\"selector\":\"body[data-ready=true]\"},{\"op\":\"snapshot\"}")?.encode(), "bob")?
+    b.submit(b.open("/accounts/${ids[0]}")?, "/accounts/${ids[0]}/delete")?
+    has("Bob's page after deleting Alice's profile", w.steps(ids[1], "/app", "{\"op\":\"wait\",\"selector\":\"body[data-ready=true]\"},{\"op\":\"snapshot\"}")?.encode(), "bob")?
+}
+/// The profile whose browser a new account's page led to.
+fn opened(p: Page) -> str fails { Bad } {
+    want(p.status == 200 && p.url.starts_with("/accounts/") && p.url.ends_with("/browser"), "a new profile led to ${p.url} (${p.status}): ${cut(p.main(), 400)}")?
+    p.url["/accounts/".len()..p.url.len() - "/browser".len()].clone()
+}
+/// Signs Alice in with nothing but what a person has: a page that moves, and a keyboard.
+pub fn World.sign_in_from_afar(w: World, b: Browser, id: str) needs { Outside } fails { Bad } {
+    let here = "/accounts/$id"
+    let own = "http://127.0.0.1:${w.port}"
+    has("the account before signing in", b.open(here)?.main(), "Not signed in yet")?
+    let p = b.open("$here/browser")?
+    want(p.status == 200, "opening the browser led to ${p.url} (${p.status}): ${cut(p.main(), 400)}")?
+    has("its policy", p.reply.header("content-security-policy"), "script-src 'sha256-")?
+    lacks("its policy", p.reply.header("content-security-policy"), "unsafe")?
+    // Only the owner gets the view, and only from the dashboard's own page.
+    same("the view for a stranger", w.ask_live("thews_session=nobody", id, own)?, "404")?
+    same("the view from another site", w.ask_live(b.cookie, id, "https://evil.test")?, "403")?
+
+    let l = w.live(b, id)?
+    let done = try {
+        // It opens where the app stopped, and the user name comes first there.
+        l.shows("url", "${w.a}/login")?
+        l.shows("loading", "false")?
+        l.key("Tab")?
+        l.tell("text", "{\"text\":\"alice\"}")?
+        l.key("Tab")?
+        for c in ["a", "l", "i", "c", "e", "-", "p", "a", "s", "s"] { l.key(c)? }
+        l.key("Enter")?
+        l.shows("url", "/notes")?
+        // It moves: there are pictures of more than one page.
+        let soon = now_ms() + 10_000
+        while l.pictures < 2 { l.next(soon)?; want(now_ms() < soon, "the page never moved: ${l.pictures} pictures, ${l.about.encode()}")? }
+        lacks("what the view says", l.about.encode(), "alice-pass")?
+    }
+    l.close()
+    done?
+    // Closing the window is all it takes.
+    let end = now_ms() + 60_000
+    while !b.open(here)?.main().contains("Ready") { want(now_ms() < end, "the account isn't ready after closing the window: ${cut(b.open(here)?.main(), 300)}")?; nap(200) }
+    w.not_on_disk("alice-pass")?
+}
+/// An agent looks around in a profile for any site, and a person says yes before it clicks. The sample app only knows public sites, so
+/// the fixture's address goes into its slot as well.
+pub fn World.explored(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let source = read_file("${w.setup.root}/tests/apps/browser-lab/app.blood").replace("[\"https://*\"]", "[\"https://*\", \"${w.a}\"]")
+    has("the sample app with the fixture in it", source, w.a)?
+    b.make("look", source)?
+    let here = "/apps/look/accounts/web"
+    let p = b.submit(b.open(here)?, here, [head("label", "Any")])?
+    let id = opened(p)?
+    // It's ready without a sign-in.
+    same("the profile for any site", text(at(w.call("look.explore_profiles", "{}")?, "0"), "id"), id)?
+    lacks("the account of a profile for any site", b.open("/accounts/$id")?.main(), "Not signed in yet")?
+    let l = w.live(b, id)?
+    let done = try {
+        l.shows("url", "about:blank")?
+        l.tell("go", "{\"to\":\"url\",\"url\":${quote("${w.a}/app")}}")?
+        l.shows("url", "${w.a}/app")?
+    }
+    l.close()
+    done?
+    let a = b.connect("explorer", ["look"])?
+    same("the profiles to explore with", text(at(a.done("look.explore_profiles")?, "0"), "label"), "Any")?
+    let app = quote("${w.a}/app")
+    let seen = a.done("look.explore_look", "{\"url\":$app,\"steps\":[{\"do\":\"Wait\",\"selector\":\"body[data-ready=true]\"}]}")?
+    has("what is on the page", at(seen, "snapshot").encode(), "Load message")?
+    has("what the page asked for", at(seen, "network").encode(), "/app/data.json")?
+    has("the page's own tools", at(seen, "tools").encode(), "add_numbers")?
+    has("a path without a site", a.call("look.explore_look", "{\"url\":\"/app\"}")?.text, "whole address")?
+    has("a click while only looking", a.call("look.explore_look", "{\"url\":$app,\"steps\":[{\"do\":\"Click\",\"selector\":\"#load\"}]}")?.text, "Only explore_act")?
+    let (run, link) = paused(a.call("look.explore_act", "{\"url\":$app,\"steps\":[{\"do\":\"Wait\",\"selector\":\"#load\"},{\"do\":\"Click\",\"selector\":\"#load\"},{\"do\":\"Tool\",\"value\":\"add_numbers\",\"input\":{\"a\":1,\"b\":2}}],\"see\":\"Changes\"}")?)?
+    let _ = b.answer(link, "approve")?
+    has("what an approved click changed", text(w.reaches(run, "done")?, "result"), "\"name\":\"Loaded by button")?
+    // A click that misses still shows the page, and says what comes closest.
+    let (missed, ask) = paused(a.call("look.explore_act", "{\"url\":$app,\"steps\":[{\"do\":\"Wait\",\"selector\":\"#load\"},{\"do\":\"Click\",\"selector\":\"button.load-message\"},{\"do\":\"Click\",\"selector\":\"#load\"}],\"see\":\"Text\"}")?)?
+    let _ = b.answer(ask, "approve")?
+    let shown = text(w.reaches(missed, "done")?, "result")
+    for part in ["\"step\":2", "not_found", "Closest: button", "at #load", "\"nodes\":"] { has("the page after a click that missed", shown, part)? }
+    lacks("the step after the one that failed", shown, "Loaded by button")?
+}
+/// An agent explores a site with the built-in app, the person signs in when it's needed, and the agent finds out how little a request
+/// needs. The app that comes out of it gets the same profile.
+pub fn World.simplest(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let a = b.connect("builder", [], "automatic")?
+    let notes = quote("${w.a}/notes")
+    let first = a.done("thews.explore_look", "{\"url\":$notes,\"see\":\"Text\"}")?
+    let id = text(first, "profile")
+    want(id.starts_with("acc_"), "the first look says no profile: ${cut(first.encode(), 300)}")?
+    has("a page that wants a sign-in", text(first, "url"), "/login")?
+    let asked = a.done("thews.accounts_connect", "{\"app\":\"thews\",\"slot\":\"site\",\"account\":${quote(id)}}")?
+    has("the link to sign in with", text(asked, "url"), "/connect/link_")?
+    let l = w.live(b, id)?
+    let done = try {
+        l.shows("url", "${w.a}/")?
+        l.shows("loading", "false")?
+        l.tell("go", "{\"to\":\"url\",\"url\":${quote("${w.a}/login")}}")?
+        l.shows("url", "/login")?
+        l.shows("loading", "false")?
+        l.key("Tab")?
+        l.tell("text", "{\"text\":\"bob\"}")?
+        l.key("Tab")?
+        l.tell("text", "{\"text\":\"bob-pass\"}")?
+        l.key("Enter")?
+        l.shows("url", "/notes")?
+    }
+    l.close()
+    done?
+    // The browser of the sign-in is still there, and shows the agent the same session.
+    let again = a.done("thews.explore_look", "{\"url\":$notes}")?
+    same("the profile of the second look", text(again, "profile"), id)?
+    has("the page after signing in", at(again, "snapshot").encode(), "Welcome note for bob")?
+    // A public file needs nothing, and what belongs to Bob needs his session.
+    let open = a.done("thews.explore_try", "{\"page\":$notes,\"url\":${quote("${w.a}/app/message.json")},\"expect\":\"Loaded by button\"}")?
+    same("the simplest way to a public answer", text(open, "way"), "direct")?
+    let his = a.done("thews.explore_try", "{\"page\":$notes,\"url\":${quote("${w.a}/app/data.json")},\"expect\":\"bob\"}")?
+    same("the simplest way to Bob's own data", text(his, "way"), "session")?
+    has("a request that may change something", a.call("thews.explore_try", "{\"page\":$notes,\"url\":$notes,\"method\":\"POST\",\"body\":\"{}\",\"expect\":\"bob\"}")?.text, "GraphQL query")?
+    let _ = a.done("thews.accounts_link", "{\"app\":\"lab\",\"slot\":\"site\",\"account\":${quote(id)}}")?
+    has("the app with the same profile", w.call("lab.read", "{\"account\":${quote(id)}}")?.encode(), "Welcome note for bob")?
+}
+/// Waits until the watched page of a profile started the app this often.
+pub fn World.noticed(w: World, account: str, runs: u64) -> std.json.Value needs { Outside } fails { Bad } {
+    let end = now_ms() + 120_000
+    loop {
+        let v = w.call("lab.noticed", "{\"account\":${quote(account)}}")?
+        if (std.num.parse_u64(text(v, "runs")) ?? 0) >= runs { return v }
+        if now_ms() > end { fail wrong("the watched page brought nothing: ${v.encode()}. ${cut(w.log(), 500)}") }
+        nap(300)
+    }
+}
+/// Runs steps on a page and returns their results.
+pub fn World.steps(w: World, account: str, path: str, steps: str) -> std.json.Value needs { Outside } fails { Bad } {
+    w.call("lab.act", "{\"account\":${quote(account)},\"path\":${quote(path)},\"steps\":[$steps]}")?
+}
+pub fn World.requests_at_b(w: World) -> u64 needs { Outside } fails { Bad } {
+    let n: u64 = 0
+    for x in w.seen()? { if text(x, "port") == "${w.b_port}" { n += 1 } }
+    n
+}

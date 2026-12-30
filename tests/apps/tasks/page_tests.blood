@@ -1,0 +1,28 @@
+namespace app
+
+const BINS: str = r#"{"id":7,"title":"Bins","due":"2026-01-01","done":false,"note":""}"#
+
+test "a ticked task looks done at once" {
+    let bins: Task = sdk.raw(BINS)?.read()?
+    let s = ui.testing.open<Page, Msg>()?
+    s.live(LIST, ListInput {}, [bins.clone()])?
+    s.check("Bins", true)?
+    assert s.called(FINISH)?.id == 7
+    assert (try s.check("Bins", true)).is_err() && s.shows("Bins")
+    // The answer comes with the new list.
+    s.live(LIST, ListInput {}, [])?
+    s.answer(FINISH, bins.clone())?
+    assert s.shows("All done")
+    s.click("Done")?
+    assert s.watches(LIST)?[0].show is .Done
+}
+test "the form is empty after a task was added" {
+    let s = ui.testing.open<Page, Msg>()?
+    s.fill("Task", "Bins")?
+    s.fill("Due", "2026-01-01")?
+    s.click("Add")?
+    let i = s.called(ADD)?
+    assert i.title == "Bins" && i.due == "2026-01-01"
+    s.answer(ADD, sdk.raw(BINS)?.read()?)?
+    assert s.state()?.added == 1
+}

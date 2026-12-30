@@ -1,0 +1,236 @@
+namespace runner
+
+const SLICE_NS: u64 = 50_000_000
+const MAX_LOG: u64 = 16384
+const MAX_NOISE: u64 = 4_194_304
+const SEC: u64 = 1_000_000_000
+
+/// The Wasmtime flags a module is compiled and run with. Both must agree.
+fn engine_flags(l: Limits) -> Vec<str> {
+    [
+        // Its cache would be in the home folder, which may be read-only and isn't ours to fill.
+        "-C", "cache=n",
+        "-W", "max-wasm-stack=${l.stack},trap-on-grow-failure=y",
+        "-W", "max-instances=1,max-memories=1,max-tables=4,max-table-elements=100000",
+        "-W", "nan-canonicalization=y,relaxed-simd=n,threads=n,unknown-imports-trap=y"
+    ]
+}
+
+/// Starts a module and writes its first line.
+fn spawn(r: Runner, module: str, first: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let l = r.cfg.limits
+    if !module_ok(module) { fail core.fault("invalid", "That isn't a module ID") }
+    let path = ready(r, module)?
+    let line = one_line(first, l.reply)?
+    let full = std.sync.Shared.with_mutex(r.table) { mut t => t.tickets.len() >= l.processes }
+    if full { fail core.fault("busy", "Too many runs at once. Try again shortly") }
+    let cmd = std.sys.command(r.wasmtime)
+    cmd.args = ["run"]
+    for f in engine_flags(l) { cmd.args.push(f.clone()) }
+    cmd.args.push("--allow-precompiled")
+    cmd.args.push(path)
+    cmd.env = .Some([])
+    cmd.cwd = r.cfg.data.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail core.fault("internal", "Couldn't start Wasmtime: $e") }
+    let sent = try child.write_all(line)
+    if sent.is_err() {
+        std.sys.IoChild.abort(move child)
+        fail core.fault("internal", "The app ended before reading its input")
+    }
+    let pid = child.pid().to_u64()
+    std.sync.Shared.with_mutex(r.table) { mut t =>
+        let id = t.next
+        t.next += 1
+        t.tickets.insert(id, Ticket { pid })
+        t.idle.push_linear(Guest { id, child: move child, buf: std.bytes.Bytes.new(), log: std.bytes.Bytes.new() })
+        id
+    }
+}
+
+/// Takes the guest out of the table.
+fn take(r: Runner, id: u64) -> Guest fails { core.Fault } {
+    std.sync.Shared.with_mutex(r.table) { mut t =>
+        let .Some(k) = t.tickets.lookup(id) else { fail core.fault("not_found", "That run isn't live") }
+        if k.busy { fail core.fault("busy", "Another call is using this run") }
+        t.tickets.insert(id, Ticket { busy: true, ..k })
+        pull(mut t.idle, id)?
+    }
+}
+priv fn pull(mut idle: Vec<Guest>, id: u64) -> Guest fails { core.Fault } {
+    let rest: Vec<Guest> = Vec.new_linear<Guest>()
+    let found: Vec<Guest> = Vec.new_linear<Guest>()
+    while (try idle.pop_linear()).ok() is .Some(g) {
+        if g.id == id { found.push_linear(move g) } else { rest.push_linear(move g) }
+    }
+    Vec.drain_with(move rest) { move g => idle.push_linear(move g) }
+    let got = try found.pop_linear()
+    Vec.drain_with(move found) { move g => idle.push_linear(move g) }
+    match move got {
+        .Ok(g) => move g,
+        .Err(_) => fail core.fault("not_found", "That run isn't live"),
+    }
+}
+/// Puts the guest back, or ends it when it was stopped meanwhile.
+priv fn put_back(r: Runner, move g: Guest) needs { std.sys.Process } {
+    let id = g.id
+    let stopped = std.sync.Shared.with_mutex(r.table) { mut t =>
+        let k = t.tickets.lookup(id) ?? Ticket { pid: 0, stopped: true }
+        t.tickets.insert(id, Ticket { busy: false, ..k })
+        t.idle.push_linear(move g)
+        k.stopped
+    }
+    if stopped { halt(r, id) }
+}
+/// Forgets the guest, then kills and reaps it. In that order, `halt` can't signal a process ID that was given away.
+priv fn end(r: Runner, move g: Guest) needs { std.sys.Process } {
+    let id = g.id
+    std.sync.Shared.with_mutex(r.table) { mut t => let _ = t.tickets.remove(id) }
+    let Guest { child, .. } = move g
+    std.sys.IoChild.abort(move child)
+}
+fn halt(r: Runner, id: u64) needs { std.sys.Process } {
+    let idle = std.sync.Shared.with_mutex(r.table) { mut t =>
+        let k = t.tickets.lookup(id) ?? return false
+        t.tickets.insert(id, Ticket { stopped: true, ..k })
+        // Its reader sees the end of the output and cleans up.
+        if k.busy { let _ = try std.sys.Process.kill(k.pid, 9) }
+        !k.busy
+    }
+    if idle {
+        let g = take(r, id) catch { core.Fault { .. } => return }
+        end(r, move g)
+    }
+}
+fn halt_all(r: Runner) needs { std.sys.Process } {
+    let ids = std.sync.Shared.with_mutex(r.table) { mut t => t.tickets.keys() }
+    for id in ids { halt(r, id) }
+}
+
+priv enum Step { Line { text: str }, Exit, Fail { fault: core.Fault } }
+
+fn next_line(r: Runner, id: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { core.Fault } {
+    let g = take(r, id)?
+    match pump(mut g, r.cfg.limits) {
+        .Line(text) => {
+            put_back(r, move g)
+            .Some(text)
+        },
+        .Exit => {
+            end(r, move g)
+            .None
+        },
+        .Fail(fault) => {
+            end(r, move g)
+            fail fault
+        },
+    }
+}
+priv fn failed(code: str, message: str) -> Step { .Fail(core.fault(code, message)) }
+
+priv fn pump(mut g: Guest, l: Limits) -> Step needs { std.sys.Clock } {
+    while true {
+        let n = g.buf.len()
+        let at = std.bytes.find_byte(g.buf, g.scanned, n, '\n')
+        if at < n {
+            if at > l.line { return too_long(l) }
+            let text = g.buf.to_str_range(0, at) ?? return failed("internal", "The app wrote text that isn't UTF-8")
+            g.buf.consume(at + 1)
+            g.scanned = 0
+            if !is_object(text) { return failed("internal", "The app wrote a line that isn't a JSON object") }
+            return .Line(text)
+        }
+        g.scanned = n
+        if n > l.line { return too_long(l) }
+        // `halt` kills the process, and then this sees its output end.
+        let got: Option<u64> = try { .Some(g.child.read_stdout_within(mut g.buf, SLICE_NS)?) } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => .None,
+            std.sys.IoError { .. } => .Some(0),
+        }
+        drain_log(mut g, 0)
+        if g.noise > MAX_NOISE { return failed("limit", "The app wrote too much to standard error") }
+        if got == .Some(0) { return ended(mut g) }
+    }
+    .Exit
+}
+priv fn too_long(l: Limits) -> Step { failed("limit", "The app wrote a line longer than ${l.line / 1048576} MiB") }
+priv fn is_object(text: str) -> bool {
+    let at: u64 = 0
+    let ok = try std.json.skip_value(text, mut at)
+    ok.is_ok() && text.trim().starts_with("{") && text[at..].trim() == ""
+}
+/// Keeps the end of standard error, where Wasmtime says why it stopped.
+priv fn drain_log(mut g: Guest, wait_ns: u64) {
+    while true {
+        let before = g.log.len()
+        let k = g.child.read_stderr_within(mut g.log, wait_ns) ?? 0
+        if k == 0 { return }
+        g.noise += k
+        if g.log.len() > MAX_LOG { g.log.consume(g.log.len() - MAX_LOG) }
+        if g.noise > MAX_NOISE { return }
+        if before == g.log.len() && k < 4096 { return }
+    }
+}
+
+/// Standard output is closed: a clean exit, or the reason it stopped.
+priv fn ended(mut g: Guest) -> Step {
+    drain_log(mut g, SEC)
+    let exit = g.child.wait_within(2 * SEC) ?? .None
+    if exit is .Some(std.sys.Exit.Code { code: 0 }) {
+        if g.buf.len() > 0 { return failed("internal", "The app ended in the middle of a line") }
+        return .Exit
+    }
+    let log = g.log.clone().into_str_lossy()
+    if log.contains("forcing trap when growing memory") { return failed("limit", "There wasn't enough memory for the app") }
+    if log.contains("call stack exhausted") { return failed("limit", "The app ran out of stack. Is there an endless recursion?") }
+    if exit is .Some(std.sys.Exit.Signal { number }) { return failed("internal", "The system ended the app with signal $number. Is the computer short of memory?") }
+    let why = trap_reason(log)
+    let place = trap_place(log)
+    failed("internal", if place == "" { "The app stopped: $why" } else { "The app stopped in $place: $why" })
+}
+priv fn trap_reason(log: str) -> str {
+    let known: Vec<(str, str)> = [
+        ("bounds_check", "an index is out of range"), ("assertion_failed", "an assert failed"),
+        ("integer_overflow", "an integer overflowed"), ("division_by_zero", "a division by zero"),
+        ("utf8_boundary", "a text was cut inside a character"), ("shift_out_of_bounds", "a shift is too large"),
+        ("requires_violation", "a function was called with arguments its `requires` refuses"),
+        ("empty_read", "an empty value was read"), ("ensures_violation", "an `ensures` was broken")
+    ]
+    for k in known { if log.contains("__blood_trap_${k.0}") { return k.1.clone() } }
+    "a check failed"
+}
+/// The innermost function of the app in Wasmtime's backtrace, such as `app.add`.
+priv fn trap_place(log: str) -> str {
+    for line in log.lines() {
+        let at = line.find("!blood$$app_") ?? continue
+        let name = line[at + 11..]
+        let end = name.find("$$") ?? name.len()
+        let out = name[0..end].clone()
+        // Some names carry a long hash after an underscore.
+        if (try out.rfind("_")).ok() is .Some(cut) { if out.len() - cut > 40 { out = out[0..cut].clone() } }
+        if name_like(out) && !out.starts_with("entry.") { return out }
+    }
+    ""
+}
+priv fn name_like(s: str) -> bool {
+    for c in s.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') { return false }
+    }
+    s != "" && s.len() < 120
+}
+
+/// One JSON object on one line, ending in a line break.
+priv fn one_line(text: str, limit: u64) -> str fails { core.Fault } {
+    if text.len() > limit { fail core.fault("limit", "That is larger than ${limit / 1048576} MiB") }
+    if !is_object(text) { fail core.fault("invalid", "Expected one JSON object") }
+    let line = text.trim().replace("\r", " ").replace("\n", " ")
+    line.push("\n")
+    line
+}
+fn answer(r: Runner, id: u64, text: str) needs { std.sys.Process } fails { core.Fault } {
+    let line = one_line(text, r.cfg.limits.reply)?
+    let g = take(r, id)?
+    let sent = try g.child.write_all(line)
+    // When the app is gone, the next `next` says why.
+    put_back(r, move g)
+    if sent.is_err() { fail core.fault("internal", "The app ended before reading the reply") }
+}

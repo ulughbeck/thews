@@ -1,0 +1,291 @@
+namespace runner
+
+const SMALL: str = """
+    namespace app
+    @derive(std.Json, sdk.Schema)
+    pub struct AddInput { title: str }
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest {
+            sdk.Manifest { title: "Small", tools: [sdk.tool<AddInput, u64>("add", "Adds", .Write)] }
+        }
+        fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+            match name { "add" => sdk.json(add(input.read()?)?), _ => fail sdk.no("tool", name) }
+        }
+    }
+    fn add(i: AddInput) -> u64 needs { sdk.Host } fails { sdk.Error } {
+        let n = sdk.kv.get<u64>("n")? ?? 0
+        if i.title == "" { fail sdk.invalid("Give it a title") }
+        sdk.kv.set("n", n + i.title.len())?
+        sdk.kv.get<u64>("n")? ?? 0
+    }
+    """
+
+const WAITS: str = """
+    namespace app
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest { sdk.Manifest { title: "Waits" } }
+        fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+            match name {
+                "echo" => {
+                    let n = input.get("n").as_u64()?
+                    let got = sdk.call("x.y", n)?
+                    sdk.obj().set("n", n).set("got", got)
+                }
+                "spin" => {
+                    let i: u64 = 1
+                    while i != 0 { i = i.wrapping_add(2) }
+                    sdk.json(i)
+                }
+                _ => sdk.null(),
+            }
+        }
+    }
+    """
+const ECHO: str = "{\"entry\":\"tool\",\"name\":\"echo\",\"input\":{\"n\":5}}"
+
+fn tool_line(name: str) -> str { "{\"entry\":\"tool\",\"name\":\"$name\",\"input\":{}}" }
+
+test "builds are cached and leave nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.limits.wide = true
+        let r = open(cfg)?
+        defer close(move r)
+        provide { Local(r) } {
+            let nonce = core.uid("n")
+            let files = fake.app("// $nonce\n$SMALL")
+            files.push(core.SourceFile { path: "skills/how-to/SKILL.md", text: "---\nname: how-to\ndescription: About it\n---\n# Hi\nText" })
+            let b = core.Runner.build("app", files)
+            assert b.ok && module_ok(b.module)
+            let .Some(m) = b.manifest else { return }
+            assert m.title == "Small" && m.tools[0].effect == "write" && m.tools[0].input.contains("\"title\"")
+            assert m.skills[0].name == "how-to" && m.skills[0].description == "About it" && m.skills[0].text == "# Hi\nText"
+            let s = fake.play(b.module, "{\"entry\":\"tool\",\"name\":\"add\",\"input\":{\"title\":\"abc\"}}", [])
+            assert s.value == "3" && s.ops.len() == 3
+            // The same source comes from the cache. Any other source is another module.
+            let before = std.sys.Fs.stat(wasm_path(r, b.module))?.inode
+            assert core.Runner.build("app", files).module == b.module
+            assert std.sys.Fs.stat(wasm_path(r, b.module))?.inode == before
+            files[1].text = "${files[1].text} more"
+            assert core.Runner.build("app", files).module != b.module
+            // Machine code for another Wasmtime is made again from the module.
+            std.sys.Fs.remove(code_path(r, b.module))?
+            assert fake.play(b.module, tool_line("nope"), []).code == "not_found"
+            // Nothing is left in the build directory.
+            for e in std.sys.Fs.list("${r.cfg.data}/builds")? {
+                let kept = std.sys.Fs.read_text("${r.cfg.data}/builds/${e.name}/w/app/src/app.blood") ?? ""
+                assert !kept.contains(nonce)
+            }
+            assert (try core.Runner.start("../../etc/passwd", ECHO)).err() is .Some(e) && e.code == "invalid"
+            assert (try core.Runner.start("${"0"}${b.module[1..]}", ECHO)).err() is .Some(_)
+            assert (try core.Runner.start(b.module, "nope")).err() is .Some(e) && e.code == "invalid"
+        }
+    }
+}
+
+test "guests wait, stop and run side by side" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.limits.processes = 12
+        let r = open(cfg)?
+        defer close(move r)
+        provide { Local(r) } {
+            let b = core.Runner.build("app", fake.app(WAITS))
+            if !b.ok { dbg(b.log.clone()) }
+            assert b.ok
+
+            let h = core.Runner.start(b.module, ECHO)?
+            assert core.Runner.next(h)? is .Some(line) && line.contains("x.y")
+            std.sys.Clock.sleep(std.time.millis(300))
+            core.Runner.reply(h, "{\"ok\":\"a\\nb\"}")?
+            assert core.Runner.next(h)? == .Some("{\"op\":\"return\",\"args\":{\"value\":{\"n\":5,\"got\":\"a\\nb\"}}}")
+            assert core.Runner.next(h)?.is_none()
+            assert (try core.Runner.next(h)).err() is .Some(e) && e.code == "not_found"
+            core.Runner.stop(h)
+
+            // A run that computes without end doesn't hold up the others.
+            let endless = core.Runner.start(b.module, tool_line("spin"))?
+            // A bad reply is refused before it reaches the guest, which can still go on.
+            let k = core.Runner.start(b.module, ECHO)?
+            let _ = core.Runner.next(k)?
+            for bad in ["", "[1]", "{\"ok\":1} {\"ok\":2}", "{"] { assert (try core.Runner.reply(k, bad)).err() is .Some(e) && e.code == "invalid" }
+            core.Runner.reply(k, "{\n\"ok\":\n1}")?
+            assert core.Runner.next(k)? is .Some(line) && line.contains("\"got\":1")
+            core.Runner.stop(k)
+
+            // Many at once, each with its own answers.
+            let good = std.sync.Atomic.new(0u64)
+            let each: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+            std.tasks.par_for(each) { i => side(b.module, i, good) }
+            assert good.load(.SeqCst) == 8
+
+            // No more than `processes`.
+            let live: Vec<u64> = []
+            for _ in 0..11 { live.push(core.Runner.start(b.module, ECHO)?) }
+            assert (try core.Runner.start(b.module, ECHO)).err() is .Some(e) && e.code == "busy"
+            for id in live { core.Runner.stop(id) }
+            core.Runner.stop(core.Runner.start(b.module, ECHO)?)
+            core.Runner.stop(endless)
+        }
+    }
+}
+fn side(module: str, i: u64, good: std.sync.Atomic<u64>) needs { core.Runner } {
+    let s = fake.play(module, "{\"entry\":\"tool\",\"name\":\"echo\",\"input\":{\"n\":$i}}", [("tools.call", "$i")])
+    if s.value == "{\"n\":$i,\"got\":$i}" { let _ = good.fetch_add(1, .SeqCst) }
+}
+
+test "stopping from another thread kills the process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        let r = open(cfg)?
+        defer close(move r)
+        provide { Local(r) } {
+            let b = core.Runner.build("app", fake.app(WAITS))
+            assert b.ok
+            let h = core.Runner.start(b.module, tool_line("spin"))?
+            let pid = std.sync.Shared.with_mutex(r.table) { mut t => (t.tickets.lookup(h) ?? Ticket { pid: 0 }).pid }
+            assert (try std.sys.Process.kill(pid, 0)).is_ok()
+            let t = std.sys.Clock.now()
+            let ended = std.sync.Atomic.new(0u64)
+            scope {
+                let reader = fork { wait_end(h, ended) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert (try core.Runner.next(h)).err() is .Some(e) && e.code == "busy"
+                core.Runner.stop(h)
+                std.tasks.Task.join_ok(move reader)
+            }
+            assert ended.load(.SeqCst) == 1 && std.sys.Clock.now() - t < 3_000_000_000
+            assert (try std.sys.Process.kill(pid, 0)).is_err()
+        }
+    }
+}
+fn wait_end(h: u64, ended: std.sync.Atomic<u64>) needs { core.Runner } {
+    if (try core.Runner.next(h)).is_err() { let _ = ended.fetch_add(1, .SeqCst) }
+}
+
+test "programs come as a body or as a file" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("body", "let r = sdk.call(\"notes.find\", sdk.obj().set(\"limit\", 2u64))?\nsdk.json(r.items().len())", "3", ""),
+        ("file", "@derive(std.Json) struct N { id: str }\npub fn run() -> Vec<str> needs { sdk.Host } fails { sdk.Error } {\n  let r: Vec<N> = sdk.call(\"notes.find\", sdk.Empty {})?.read()?\n  [n.id.clone() for n in r]\n}", "[\"a\",\"b\",\"c\"]", ""),
+        ("mistake", "let x = 1u64\nlet y = nope\nsdk.json(x)", "", "program.blood:2:9"),
+        ("mistake on line 1", "let y = nope; sdk.null()", "", "program.blood:1:9"),
+        ("no signature", "fn run() { }", "", "The program needs `pub fn run()")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            for c in cases {
+                let b = core.Runner.build("program", [core.SourceFile { path: "main.blood", text: c.1.clone() }])
+                if b.ok != (c.3 == "") || !b.log.contains(c.3) { dbg("${c.0}: ${b.log}") }
+                assert b.ok == (c.3 == "") && b.log.contains(c.3)
+                if b.ok {
+                    let s = fake.play(b.module, "{\"entry\":\"program\",\"name\":\"\",\"input\":{}}", [("tools.call", r#"[{"id":"a"},{"id":"b"},{"id":"c"}]"#)])
+                    assert s.value == c.2
+                }
+            }
+        }
+    }
+}
+
+test "mistakes in app code get useful errors" {
+    let head = "namespace app\npub layer Main: sdk.App needs { sdk.Host } {\n  fn manifest() -> sdk.Manifest { sdk.Manifest { title: \"T\", MORE } }\n  fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { sdk.json(go()?) }\n}\n"
+    let fine = "fn go() -> u64 needs { sdk.Read } fails { sdk.Error } { 1 }"
+    let cases: Vec<(str, str, str, str)> = [
+        ("a read function that writes", "ui: false", "fn go() -> u64 needs { sdk.Read } fails { sdk.Error } { sdk.kv.set(\"a\", 1u64)?; 1 }", "needs `sdk.Write`"),
+        ("a read function that posts", "ui: false", "fn go() -> u64 needs { sdk.Read } fails { sdk.Error } { sdk.mcp.call(\"u\", \"t\", 1u64)?.as_u64()? }", "needs `sdk.Send`"),
+        ("a schedule that runs too often", "schedules: [sdk.every(\"x\", 5)]", fine.clone(), "outside the range"),
+        ("an hour that doesn't exist", "schedules: [sdk.daily(\"x\", 24, 0)]", fine.clone(), "app.blood:3"),
+        ("an effect that doesn't exist", "tools: [sdk.tool<sdk.Empty, u64>(\"a\", \"\", .Delete)]", fine.clone(), "Delete"),
+        ("no schema", "tools: [sdk.tool<In, u64>(\"a\", \"\", .Read)]", "@derive(std.Json) struct In { a: str }\n$fine", "app.blood:3"),
+        ("a bad tool name", "tools: [sdk.tool<sdk.Empty, u64>(\"Add It\", \"\", .Read)]", fine.clone(), "The tool name 'Add It' must start with a lowercase letter"),
+        ("two tools with one name", "tools: [sdk.tool<sdk.Empty, u64>(\"a\", \"\", .Read), sdk.tool<sdk.Empty, u64>(\"a\", \"\", .Read)]", fine.clone(), "two entries for tool 'a'"),
+        ("a bad host", "accounts: [sdk.SlotDef { name: \"a\", provider: \"a\", hosts: [\"example.com/x\"], methods: [sdk.auth.bearer()] }]", fine.clone(), "isn't an origin")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            for c in cases {
+                let b = core.Runner.build("app", fake.app("${head.replace("MORE", c.1)}${c.2}"))
+                if !b.log.contains(c.3) { dbg("${c.0}: ${b.log}") }
+                assert !b.ok && b.log.contains(c.3)
+            }
+            let none = core.Runner.build("app", fake.app("namespace app\npub fn x() -> u64 { 1 }"))
+            assert none.log.starts_with("app.blood needs")
+            let asks = core.Runner.build("app", fake.app("namespace app\npub layer Main: sdk.App needs { sdk.Host } { fn manifest() -> sdk.Manifest { sdk.Manifest { title: sdk.now() ?? \"none\" } } }"))
+            assert !asks.ok && asks.log.contains("`manifest` can't use operations")
+        }
+    }
+}
+
+test "manifests are checked" {
+    let good = core.Manifest {
+        title: "T"
+        tools: [core.ToolDef { name: "a" }]
+        accounts: [core.SlotDef { name: "s", provider: "example.com", hosts: ["https://*.example.com", "http://127.0.0.1:4001"], methods: [core.AuthMethod { name: "m", kind: "bearer" }] }]
+        schedules: [core.ScheduleDef { name: "s", daily: "23:59" }, core.ScheduleDef { name: "t", every_seconds: 60 }]
+        webhooks: [core.WebhookDef { name: "w", verify: "hmac-sha256", header: "X-Sig" }]
+        subscriptions: [core.SubscriptionDef { source: "notes", name: "added" }]
+    }
+    for p in problems(good) { dbg(p.clone()) }
+    assert problems(good).is_empty()
+    let bad: Vec<(core.Manifest, str)> = [
+        (core.Manifest { title: "", ..good.clone() }, "title is empty"),
+        (core.Manifest { tools: [core.ToolDef { name: "a", input: "{" }], ..good.clone() }, "isn't a JSON object"),
+        (core.Manifest { tools: [core.ToolDef { name: "a", input: "{\"type\":\"string\"}" }], ..good.clone() }, "\"type\":\"object\""),
+        (core.Manifest { tools: [core.ToolDef { name: "a", effect: "x" }], ..good.clone() }, "read, write, destructive"),
+        (core.Manifest { tools: [core.ToolDef { name: "a", approval: "x" }], ..good.clone() }, "auto, always, input"),
+        (core.Manifest { schedules: [core.ScheduleDef { name: "a", every_seconds: 60, input: "x" }], ..good.clone() }, "JSON text"),
+        (core.Manifest { subscriptions: [core.SubscriptionDef { source: "../x", name: "a" }], ..good.clone() }, "app slug"),
+        (core.Manifest { events: ["A"], ..good.clone() }, "event name")
+    ]
+    for b in bad {
+        let got = std.text.join(problems(b.0), "\n")
+        if !got.contains(b.1) { dbg(got.clone()) }
+        assert got.contains(b.1)
+    }
+    for o in ["https://a.com/", "https://a.com/x", "ftp://a.com", "https://", "https://*.com", "http://*.a.com", "https://a.com:0", "https://a.com:99999", "https://u@a.com", "https://A.com", "https://a..com", "https://a.com:080", "https://a.com?x", "*"] {
+        if origin_ok(o) { dbg(o.clone()) }
+        assert !origin_ok(o)
+    }
+}
+
+test "skill folders and icons become part of the manifest" {
+    let m = core.Manifest { title: "T" }
+    add_side_files(mut m, [
+        core.SourceFile { path: "icon.svg", text: "<svg/>" }
+        core.SourceFile { path: "skills/deep/SKILL.md", text: "---\nname: deep\ndescription: Goes deep\n---\nRead more.md" }
+        core.SourceFile { path: "skills/deep/more.md", text: "More" }, core.SourceFile { path: "skills/deep/data/x.JSON", text: "{}" }
+    ])
+    assert m.icon == "data:image/svg+xml;base64,PHN2Zy8+" && m.icon_dark == ""
+    assert [s.name.clone() for s in m.skills] == ["deep"]
+    assert m.skills[0].description == "Goes deep" && m.skills[0].text == "Read more.md"
+    assert [f.path.clone() for f in m.skills[0].files] == ["more.md", "data/x.JSON"]
+    // A picture in the manifest wins over the file.
+    let own = core.Manifest { title: "T", icon: "data:own" }
+    add_side_files(mut own, [core.SourceFile { path: "icon.svg", text: "<svg/>" }])
+    assert own.icon == "data:own"
+}
+
+test "pruning keeps the modules that are still used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        let dir = std.r#test.TempDir.with_prefix("prune")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        r.cfg.data = dir.path().clone()
+        std.sys.Fs.make_dir_all("${r.cfg.data}/modules")?
+        let a = hash(["a"])
+        let b = hash(["b"])
+        for name in ["$a.wasm", "$a.json", "$b.wasm", "$b.0123.cwasm", "other"] { std.sys.write_text("${r.cfg.data}/modules/$name", "")? }
+        let now = "${r.cfg.data}/seed/${r.key[0..32]}"
+        let old = "${r.cfg.data}/seed/${"0123456789abcdef"}${"0123456789abcdef"}"
+        for d in [now.clone(), old.clone()] { std.sys.Fs.make_dir_all("$d/x")? }
+        prune(r, [a.clone()])
+        assert std.sys.Fs.exists(now)? && !std.sys.Fs.exists(old)?
+        let left = [e.name.clone() for e in std.sys.Fs.list("${r.cfg.data}/modules")?]
+        left.sort()
+        assert left == ["$a.json", "$a.wasm", "other"]
+    }
+}

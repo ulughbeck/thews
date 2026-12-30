@@ -1,0 +1,176 @@
+/// The operations of `core.Engine.act`, decoded and checked once. Past this file nothing reads the caller's JSON.
+namespace engine
+
+/// `ms` is how long the step may take or wait.
+priv enum Step {
+    Goto { url: str, ms: u64 }
+    /// Back, forward or a new load, by how many steps through the history.
+    Move { by: i64, ms: u64 }
+    Click { selector: str, count: u64, right: bool, ms: u64 }
+    Fill { selector: str, text: str, ms: u64 }
+    /// An empty selector means the focused element.
+    Press { selector: str, key: Key, ms: u64 }
+    Select { selector: str, value: str, ms: u64 }
+    Hover { selector: str, ms: u64 }
+    /// An empty selector means the page.
+    Scroll { selector: str, x: i64, y: i64, ms: u64 }
+    Drag { from: str, to: str, ms: u64 }
+    Wait { selector: str, ms: u64 }
+    /// Loaded, and no request for a moment.
+    Idle { ms: u64 }
+    Eval { code: str, args: std.json.Value, ms: u64 }
+    /// The address, title and status.
+    Where
+    /// `long` lists up to 2000 elements instead of 200.
+    Snapshot { long: bool }
+    Text { selector: str, ms: u64 }
+    /// `marks` numbers the usable elements on the image.
+    Screenshot { format: str, marks: bool, full: bool }
+    Network { wait: bool }
+    ToolList
+    ToolCall { name: str, input: std.json.Value, ms: u64 }
+    Fetch { method: str, path: str, body: str, kind: str, ms: u64 }
+    Upload { selector: str, files: Vec<FileAt>, ms: u64 }
+    Download { selector: str, ms: u64 }
+    /// Where `wait_response` may start to look.
+    Mark
+    WaitResponse { want: Want, ms: u64 }
+    /// What to say to the next alert, question or the like. The answer has those that came.
+    Dialog { accept: bool, text: str }
+    /// The pages that this one opened.
+    Popups
+    /// How large the window is, for looking at a page as on another device.
+    Size(core.ViewSize)
+}
+/// A file of the host's, under the name that the page should see.
+priv struct FileAt { path: str, name: str }
+/// A reply to look for. `host` is an exact origin or `https://*.example.com`, or empty for the page's own. `fields` are values that the
+/// request sent in its query, its form or at the top of its JSON, and an empty one stands for absent. `since` is a mark, or 0 for
+/// anything that no earlier call returned.
+priv struct Want { host: str, path: str, method: str, fields: Vec<core.Field>, since: Option<u64> }
+
+priv fn step_of(op: str, args: str) -> Step fails { core.Fault } {
+    if args.len() > 1048576 { fail core.fault("limit", "The arguments are larger than 1 MB.") }
+    let v = std.json.Value.parse(if args == "" { "{}" } else { args }) catch { std.json.Bad { .. } => fail invalid("The arguments are not valid JSON.") }
+    if !v.is_object() { fail invalid("The arguments must be a JSON object.") }
+    let ms = time(v, "ms", 5000, 60000)
+    match op {
+        "goto" => .Goto { url: need(v, "url", 8192)?, ms: time(v, "ms", 30000, 120000) }
+        "back" => .Move { by: -1, ms: time(v, "ms", 30000, 120000) }
+        "forward" => .Move { by: 1, ms: time(v, "ms", 30000, 120000) }
+        "reload" => .Move { by: 0, ms: time(v, "ms", 30000, 120000) }
+        "click" => .Click { selector: selector(v)?, count: std.num.clamp(whole(v, "count", 1), 1, 3), right: field(v, "button") == "right", ms }
+        "fill" => .Fill { selector: selector(v)?, text: string(v, "text", 500000)?, ms }
+        "press" => .Press { selector: maybe_selector(v)?, key: key(v)?, ms }
+        "select" => .Select { selector: selector(v)?, value: string(v, "value", 2048)?, ms }
+        "hover" => .Hover { selector: selector(v)?, ms }
+        "scroll" => .Scroll { selector: maybe_selector(v)?, x: offset(v, "x")?, y: offset(v, "y")?, ms }
+        "drag" => .Drag { from: need(v, "from", 2048)?, to: need(v, "to", 2048)?, ms }
+        "wait" => if !flag(v, "idle")? { .Wait { selector: selector(v)?, ms: time(v, "ms", 10000, 120000) } }
+            else if v.get_view("selector").is_some() { fail invalid("Wait for a selector or for idle, not both.") }
+            else { .Idle { ms: time(v, "ms", 10000, 60000) } }
+        "eval" => .Eval { code: need(v, "script", 262144)?, args: v.get("args") ?? std.json.Value.Null, ms: time(v, "ms", 20000, 120000) }
+        "where" => .Where
+        "snapshot" => .Snapshot { long: flag(v, "long")? }
+        "text" => .Text { selector: maybe_selector(v)?, ms }
+        "screenshot" => .Screenshot { format: image_kind(v)?, marks: flag(v, "marks")?, full: flag(v, "full")? }
+        "network" => .Network { wait: true }
+        "webmcp.list" => .ToolList
+        "webmcp.call" => .ToolCall { name: need(v, "name", 200)?, input: tool_input(v)?, ms: time(v, "ms", 20000, 120000) }
+        "fetch" => fetch_step(v)?
+        "upload" => .Upload { selector: selector(v)?, files: files(v)?, ms }
+        "download" => .Download { selector: selector(v)?, ms: time(v, "ms", 60000, 300000) }
+        "mark" => .Mark
+        "wait_response" => .WaitResponse { want: want(v)?, ms: time(v, "ms", 15000, 60000) }
+        "dialog" => .Dialog { accept: flag(v, "accept")?, text: field(v, "text") }
+        "popups" => .Popups
+        "size" => .Size(std.json.decode<core.ViewSize>(args) catch { _ => fail invalid("The size is not valid.") })
+        _ => fail core.fault("unsupported", "The browser has no operation called ${core.cut(op, 40)}.")
+    }
+}
+
+priv fn invalid(message: str) -> core.Fault { core.fault("invalid", message) }
+
+priv fn field(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn whole(v: std.json.Value, name: str, other: u64) -> u64 { if v.get_view(name) is .Some(x) { x.as_u64() ?? other } else { other } }
+/// A string argument that may be empty but has to be there.
+priv fn string(v: std.json.Value, name: str, most: u64) -> str fails { core.Fault } {
+    let .Some(x) = v.get_view(name) else { fail invalid("The $name argument is missing.") }
+    let s = x.as_str() ?? fail invalid("The $name argument must be a string.")
+    if s.len() > most { fail invalid("The $name argument is too long.") }
+    s
+}
+priv fn need(v: std.json.Value, name: str, most: u64) -> str fails { core.Fault } {
+    let s = string(v, name, most)?
+    if s.trim() == "" { fail invalid("The $name argument is empty.") }
+    s
+}
+priv fn selector(v: std.json.Value) -> str fails { core.Fault } { need(v, "selector", 2048)? }
+priv fn maybe_selector(v: std.json.Value) -> str fails { core.Fault } {
+    if v.get_view("selector") is .Some(x) && !x.is_null() && x.as_str() != .Some("") { selector(v)? } else { "" }
+}
+priv fn time(v: std.json.Value, name: str, usual: u64, most: u64) -> u64 { std.num.min(whole(v, name, usual), most) }
+
+priv fn offset(v: std.json.Value, name: str) -> i64 fails { core.Fault } {
+    let .Some(x) = v.get_view(name) else { return 0 }
+    let n = x.as_f64() ?? fail invalid("The $name argument must be a number.")
+    if !(n >= -100000.0 && n <= 100000.0) { fail invalid("The $name argument is too large.") }
+    n.to_i64()
+}
+priv fn key(v: std.json.Value) -> Key fails { core.Fault } {
+    key_of(string(v, "key", 64)?) ?? fail invalid("The key must be one character, or a name such as Enter, Tab, Escape, ArrowDown or F5, with Shift+, Control+, Alt+, Meta+ or ControlOrMeta+ before it if needed.")
+}
+priv fn flag(v: std.json.Value, name: str) -> bool fails { core.Fault } {
+    let .Some(x) = v.get_view(name) else { return false }
+    x.as_bool() ?? fail invalid("The $name argument must be true or false.")
+}
+priv fn image_kind(v: std.json.Value) -> str fails { core.Fault } {
+    match field(v, "format") { "" | "png" => "png", "jpeg" => "jpeg", "webp" => "webp", _ => fail invalid("The format must be png, jpeg or webp.") }
+}
+/// A path on the page's own origin, or with `queries` false the bare path of one.
+priv fn own_path(v: std.json.Value, name: str) -> str fails { core.Fault } {
+    let p = need(v, name, 4096)?
+    let ok = p.starts_with("/") && !p.starts_with("//")
+    for i in 0..p.len() { if p.byte(i) <= ' ' || p.byte(i) > 126 || p.byte(i) == '\\' || p.byte(i) == '#' { ok = false } }
+    if !ok { fail invalid("The $name must start with one / and hold no spaces, backslashes or fragment.") }
+    p
+}
+priv fn tool_input(v: std.json.Value) -> std.json.Value fails { core.Fault } {
+    let .Some(x) = v.get_view("input") else { return std.json.Value.parse("{}") ?? std.json.Value.Null }
+    if !x.is_object() { fail invalid("The input must be a JSON object.") }
+    x.to_owned()
+}
+/// A string body goes out as it is, and anything else as JSON.
+priv fn fetch_step(v: std.json.Value) -> Step fails { core.Fault } {
+    let method = if field(v, "method") == "" { "GET" } else { field(v, "method") }
+    match method {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" => {}
+        _ => fail invalid("The method must be GET, HEAD, POST, PUT, PATCH or DELETE.")
+    }
+    let (body, usual) = match v.get_view("body") {
+        .None => ("", "")
+        .Some(b) => if b.is_null() { ("", "") } else if b.as_str() is .Some(s) { (s, "text/plain;charset=UTF-8") } else { (b.encode(), "application/json") }
+    }
+    if body != "" && (method == "GET" || method == "HEAD") { fail invalid("A GET or HEAD request can't have a body.") }
+    let kind = if field(v, "type") == "" { usual } else { core.cut(field(v, "type"), 200) }
+    .Fetch { method, path: own_path(v, "path")?, body, kind, ms: time(v, "ms", 20000, 60000) }
+}
+priv fn files(v: std.json.Value) -> Vec<FileAt> fails { core.Fault } {
+    let out: Vec<FileAt> = []
+    if v.get_view("files") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(f) {
+        out.push(FileAt { path: field(f, "path"), name: plain_name(field(f, "name")) })
+    } } }
+    if out.is_empty() { fail invalid("There is no file to upload.") }
+    out
+}
+priv fn want(v: std.json.Value) -> Want fails { core.Fault } {
+    let fields: Vec<core.Field> = []
+    if v.get_view("fields") is .Some(f) && f is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(core.Field { name: keys.get(i).clone(), value: if values.get(i).is_null() { "" } else { values.get(i).as_str() ?? values.get(i).encode() } }) }
+    }
+    if fields.len() > 16 { fail invalid("Name at most 16 fields.") }
+    let host = field(v, "host")
+    if host != "" && !net.host_rule_ok(host) { fail invalid("The host must be an origin such as https://api.example.com or https://*.example.com.") }
+    let since: Option<u64> = if v.get_view("since") is .Some(x) { x.as_u64() } else { .None }
+    Want { host, path: own_path(v, "path")?, method: std.text.ascii_upper_str(field(v, "method")), fields, since }
+}

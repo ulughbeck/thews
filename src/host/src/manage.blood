@@ -1,0 +1,114 @@
+/// What agents may change about an app's setup, through the built-in app. Each change is a call like any other, so it asks for
+/// approval and shows up in the history. Credentials and settings aren't here.
+namespace host
+
+@derive(Copy, Eq, Show)
+priv enum Chore { Rename, Copy, Delete, Link, Unlink, Schedule, Unschedule, RunSchedule, Webhook, TryWebhook }
+/// The arguments of any change. Each uses the ones that it needs.
+@derive(std.Json)
+priv struct Changing {
+    title: str = "", slug: str = "", slot: str = "", account: str = "", name: str = "", enabled: Option<bool> = .None
+    every_seconds: u64 = 0, cron: str = "", zone: str = "", tool: str = "", @std.Json(raw, omit_empty) input: str = ""
+    body: str = "", headers: Map<str, str> = Map.new(), query: Map<str, str> = Map.new()
+}
+/// Deleting can't be undone, so no mode says yes to it by itself.
+priv fn yes_for_change(x: Chore) -> Yes { if x == .Delete { .Someone } else { .App } }
+
+/// What the person is asked, in words.
+priv fn change_title(c: Core, a: AppRow, op: Chore, x: Changing) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let app = a.title.clone()
+    match op {
+        .Rename => {
+            if x.title.trim().is_empty() { fail core.fault("invalid", "rename needs title") }
+            "rename $app to ${core.cut(x.title.trim(), 200)}"
+        }
+        .Copy => {
+            if !core.slug_ok(x.slug) { fail core.fault("invalid", "copy needs the new app's ID") }
+            "copy $app as ${x.slug}"
+        }
+        .Delete => "delete $app with its data, source and history"
+        .Link => "let $app use the account ${label_of(c, x.account)?} as ${x.slot}"
+        .Unlink => "stop $app from using the account ${label_of(c, x.account)?} as ${x.slot}"
+        .Schedule => {
+            let old = schedule_of(c, a.slug, x.name)?
+            if old.is_none() && x.tool.is_empty() { fail core.fault("not_found", "the app has no schedule called ${core.cut(x.name, 60)}. A new one needs tool") }
+            if old.is_none() { "run ${a.slug}.${x.tool} on a schedule" } else if x.enabled is .Some(on) { "turn the schedule ${x.name} of $app ${if on { "on" } else { "off" }}" } else { "change the schedule ${x.name} of $app" }
+        }
+        .Unschedule => "remove the schedule ${x.name} of $app, or put it back to what the app set"
+        .RunSchedule => "run the schedule ${x.name} of $app now"
+        .TryWebhook => "try the webhook ${x.name} of $app with a made-up delivery"
+        .Webhook => {
+            let on = x.enabled ?? fail core.fault("invalid", "webhook needs enabled")
+            "turn the webhook ${x.name} of $app ${if on { "on" } else { "off" }}"
+        }
+    }
+}
+priv fn label_of(c: Core, id: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT label FROM accounts WHERE id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such account") }
+    if r.s(0).is_empty() { id.clone() } else { r.s(0) }
+}
+priv fn schedule_of(c: Core, app: str, name: str) -> Option<core.Schedule> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    for s in schedules(c, app)? { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn read_change(args: str) -> Changing fails { core.Fault } {
+    std.json.decode<Changing>(args) catch { e => fail core.fault("invalid", "the change's arguments can't be read: ${e.format()}") }
+}
+priv fn make_change(c: Core, kind: Chore, app: str, x: Changing) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    match kind {
+        .Rename => "{\"title\":${core.quote(update_app(c, app, x.title, "")?.title)}}"
+        .Copy => "{\"slug\":${core.quote(copy_app(c, app, x.slug)?.slug)}}"
+        .Delete => {
+            delete_app(c, app)?
+            "{\"deleted\":${core.quote(app)}}"
+        }
+        .Link => {
+            link(c, app, x.slot, x.account)?
+            "{\"linked\":true}"
+        }
+        .Unlink => {
+            unlink(c, app, x.slot, x.account)?
+            "{\"linked\":false}"
+        }
+        .Schedule => enc(change_schedule(c, app, x)?)
+        .Unschedule => {
+            drop_schedule(c, app, x.name)?
+            "{\"removed\":true}"
+        }
+        .RunSchedule => "{\"started\":${core.quote(run_schedule(c, app, x.name)?.id)}}"
+        .TryWebhook => try_webhook(c, app, x)?
+        .Webhook => {
+            set_webhook(c, app, x.name, x.enabled ?? false, "")?
+            "{\"enabled\":${x.enabled ?? false}}"
+        }
+    }
+}
+/// Keeps what the agent left out. A schedule that an agent made asks when its tool does.
+priv fn change_schedule(c: Core, app: str, x: Changing) -> core.Schedule needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let old = schedule_of(c, app, x.name)?
+    let timed = x.every_seconds > 0 || !x.cron.trim().is_empty()
+    let name = x.name.clone()
+    if old.is_none() || timed || !x.title.is_empty() || !x.input.is_empty() {
+        let e = core.ScheduleEdit { title: x.title.clone(), tool: x.tool.clone(), timing: core.Timing { every_seconds: x.every_seconds, cron: x.cron.clone(), zone: x.zone.clone() }, input: x.input.clone(), approvals: "ask" }
+        if old is .Some(s) {
+            e.name = s.name.clone()
+            e.tool = s.tool.clone()
+            // The person's yes to run without asking was for the input that they saw.
+            e.approvals = if x.input.is_empty() { s.approvals.clone() } else { "ask" }
+            if x.title.is_empty() { e.title = s.title.clone() }
+            if !timed { e.timing = s.timing.clone() }
+            if x.input.is_empty() { e.input = s.input.clone() }
+        }
+        name = save_schedule(c, app, e)?.name
+    }
+    if x.enabled is .Some(on) { set_schedule(c, app, name, on)? }
+    schedule_of(c, app, name)? ?? fail core.fault("not_found", "the schedule is gone")
+}
+
+/// Changes whenever a caller's tools may have.
+priv fn tools_mark(c: Core, who: core.Caller) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let out = enc(who)
+    for r in rows(c, "SELECT a.slug,a.title,a.active,(SELECT group_concat(account) FROM links WHERE app=a.uid) FROM apps a ORDER BY a.slug", [])? { if who.sees(r.s(0)) { out.push("\n${r.s(0)} ${r.s(1)} ${r.s(2)} ${r.s(3)}") } }
+    out
+}

@@ -1,0 +1,136 @@
+namespace dash
+
+/// Text that leans towards what breaks pages: markup, quotes, escapes, line ends, wide and invisible characters.
+priv fn nasty(mut t: std.Tape, max: u64) -> str {
+    let bits: [str; 28] = ["<", ">", "&", "\"", "'", "/", "%", "+", "=", ";", "#", "?", "\\", "\n", "\r", " ", "~", "$", "a", "Z", "0", "&lt;", "%3C", "</textarea>", "é", "€", "\u{202E}", "\u{0}"]
+    let out = ""
+    for _i in 0..t.uint_span(0, max) { out.push(if t.pick(8) == 0 { t.utf8(4) } else { bits[t.pick(28)].clone() }) }
+    out
+}
+priv fn unescape_html(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+test "property: no text can become markup, and form values survive" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let s = nasty(mut t, 24)
+        t.show("text", s)
+        let shown = html"$s".text()
+        let bad = false
+        for ch in shown.chars() { if html.hidden(ch) || ch == '<' || ch == '>' || ch == '"' || ch == '\'' { bad = true } }
+        !bad && unescape_html(html.raw(s).text()) == s && !html.raw(s).text().contains("<")
+    }
+}
+test "property: forms decode to what was sent" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let sent: Vec<core.Field> = []
+        for _i in 0..t.uint_span(0, 6) { sent.push(core.Field { name: "n${nasty(mut t, 5)}", value: nasty(mut t, 10) }) }
+        let body = std.text.join(["${enc(f.name)}=${enc(f.value)}" for f in sent], "&")
+        t.show("body", body)
+        let got = parse_form(body) ?? []
+        got.len() == sent.len() && std.json.encode(got) == std.json.encode(sent)
+    }
+}
+test "property: any form text is decoded or refused" {
+    verify.property(seed: 3, trials: 400) { mut t =>
+        let s = nasty(mut t, 30)
+        t.show("text", s)
+        let r = try parse_form(s)
+        r.is_ok() || r.is_err()
+    }
+}
+test "property: redirects never leave this server" {
+    verify.property(seed: 4, trials: 400) { mut t =>
+        let s = "${["", "/", "//", "/\\", "https://"][t.pick(5)]}${nasty(mut t, 12)}"
+        t.show("target", s)
+        let p = local_path(s)
+        p.starts_with("/") && !p.starts_with("//") && !p.contains("\\") && !p.contains("\n") && !p.contains("\r")
+    }
+}
+test "property: every page address leads back to its page" {
+    verify.property(seed: 5, trials: 500) { mut t =>
+        let id = "x${nasty(mut t, 6)}"
+        let view: View = match t.pick(22) {
+            0 => .Draft, 1 => .Accounts, 2 => .Connect(id.clone()), 3 => .Tools, 4 => .Tool(id.clone()), 5 => .Skills, 6 => .Workflows, 7 => .Automation, 8 => .Activity
+            9 => .Source, 10 => .History, 11 => .Revision(id.clone()), 12 => .Versions, 13 => .Version(id.clone())
+            14 => .Skill(id.clone()), 15 => .NewSkill, 16 => .Schedule(id.clone()), 17 => .NewSchedule, 18 => .Webhook(id.clone()), 19 => .Icon, 20 => .Run(id.clone()), _ => .Settings
+        }
+        let r: Route = match t.pick(20) {
+            0 | 1 => .Apps, 2 => .Add, 3 => .AddFrom(.Scratch), 4 => .AddFrom(.Graphql), 5 => .AddFrom(.Mcp), 6 => .AddFrom(.OpenApi), 7 => .Accounts, 8 => .Account(id.clone())
+            9 | 10 => .Approval(id.clone()), 11 => .Activity, 12 => .Run(id.clone()), 13 => .Connections, 14 => .Connection(id.clone()), 15 => .Settings, 16 => .Browser(id.clone())
+            17 => .Entry(id.clone())
+            _ => .App { slug: id.clone(), view }
+        }
+        let path = href(r)
+        t.show("path", path)
+        let back = route_of(segments(path) ?? [])
+        back is .Some(x) && x == r
+    }
+}
+test "property: a diff holds both files" {
+    verify.property(seed: 6, trials: 300) { mut t =>
+        let old = std.text.join([["a", "b", "c", ""][t.pick(4)].clone() for _i in 0..t.uint_span(0, 9)], "\n")
+        let new = std.text.join([["a", "b", "c", ""][t.pick(4)].clone() for _i in 0..t.uint_span(0, 9)], "\n")
+        t.show("old", old)
+        t.show("new", new)
+        let left: Vec<str> = []
+        let right: Vec<str> = []
+        for r in diff_rows(old, new) {
+            if r.op != "add" { left.push(r.text.clone()) }
+            if r.op != "del" { right.push(r.text.clone()) }
+        }
+        left == lines_of(old) && right == lines_of(new)
+    }
+}
+
+/// A schema and a value a person could type into its form.
+priv struct Sample { schema: str, value: str }
+priv fn typed(mut t: std.Tape) -> str { "v${nasty(mut t, 5).replace("\r", "")}" }
+priv fn one_line(mut t: std.Tape) -> str { typed(mut t).replace("\n", "") }
+priv fn a_number(mut t: std.Tape, whole: bool) -> str {
+    let n = "${if t.bool() { "-" } else { "" }}${t.uint_span(1, 9)}${t.uint_span(0, 99999)}"
+    if whole { n } else { "$n${["", ".5", ".250", "e3", "E-2"][t.pick(5)]}" }
+}
+priv fn a_sample(mut t: std.Tape, depth: u64) -> Sample {
+    let schemas: Vec<str> = []
+    let values: Vec<str> = []
+    let need: Vec<str> = []
+    for i in 0..t.uint_span(1, 4) {
+        let key = core.quote("$i${nasty(mut t, 3)}")
+        let (s, v): (str, str) = match t.pick(if depth < 3 { 8 } else { 7 }) {
+            0 => ("{\"type\":\"string\"}", core.quote(typed(mut t)))
+            1 => ("{\"type\":\"integer\"}", a_number(mut t, true))
+            2 => ("{\"type\":[\"number\",\"null\"]}", a_number(mut t, false))
+            3 => ("{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"null\"}]}", if t.bool() { "true" } else { "false" })
+            4 => ("{\"enum\":[\"x\",\"<y>\",7]}", ["\"x\"", "\"<y>\"", "7"][t.pick(3)].clone())
+            5 => ("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "[${core.quote(one_line(mut t))},${core.quote(one_line(mut t))}]")
+            6 => ("{}", "{\"any\":[${a_number(mut t, false)},null]}")
+            _ => {
+                let inner = a_sample(mut t, depth + 1)
+                (inner.schema, inner.value)
+            }
+        }
+        schemas.push("$key:$s")
+        let required = t.bool()
+        if required { need.push(key.clone()) }
+        // An optional group with nothing in it can't be shown as a form, so the page keeps that input as JSON.
+        if required || (t.bool() && !blank(parse_json(v) ?? .Null)) { values.push("$key:$v") }
+    }
+    Sample { schema: "{\"type\":\"object\",\"properties\":{${std.text.join(schemas, ",")}},\"required\":[${std.text.join(need, ",")}]}", value: "{${std.text.join(values, ",")}}" }
+}
+test "property: a value survives JSON to form to JSON" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let x = a_sample(mut t, 0)
+        t.show("schema", x.schema)
+        t.show("value", x.value)
+        if exact_fields(x.schema, x.value) is .Some(f) {
+            // What a browser does between showing a form and posting it.
+            let body = std.text.join(["${enc(v.name)}=${enc(v.value.replace("\n", "\r\n"))}" for v in f], "&")
+            let page = schema_form(x.schema, f, []).text()
+            let shown = true
+            for v in f { if !page.contains("name='${html.raw(v.name).text()}'") || !page.contains(html.raw(v.value).text()) { shown = false } }
+            let back = from_fields(x.schema, parse_form(body) ?? [])
+            shown && back.errors.is_empty() && fits(parse_json(x.value) ?? .Null, parse_json(back.json) ?? .Bool(false))
+        } else { false }
+    }
+}

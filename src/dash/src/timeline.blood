@@ -1,0 +1,160 @@
+/// Where a run spent its time: its steps and the runs it called, each with a bar on one scale.
+///
+/// Waiting for an answer and sleeping are taken out of the scale. A run that waited two hours for a yes would otherwise be one long
+/// bar with everything else too thin to see. A wait is a thin mark instead, with its length beside it.
+namespace dash
+
+const TIMELINE_ROWS: u64 = 300
+/// How wide the picture is, and the room for a wait in it, in its own units.
+priv const WIDE: u64 = 1000
+priv const PAUSE: u64 = 12
+/// The app's own computing between two steps is a row when it's at least this part of the whole.
+priv const WORTH: u64 = 20
+
+priv struct Gap { from: u64, to: u64 }
+/// `pauses` don't overlap and are in order. `busy` is how long the run took without them.
+struct Scale { from: u64, to: u64, busy: u64, pauses: Vec<Gap> }
+
+/// Joins what overlaps, in order of time.
+priv fn joined(list: Vec<Gap>) -> Vec<Gap> {
+    let list = list.clone()
+    list.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Gap> = []
+    for g in list {
+        if g.to <= g.from { continue }
+        let n = out.len()
+        if n > 0 && g.from <= out[n - 1].to { out[n - 1].to = std.num.max(out[n - 1].to, g.to) } else { out.push(g.clone()) }
+    }
+    out
+}
+/// What's left of `list` outside `other`. Both are joined.
+priv fn without(list: Vec<Gap>, other: Vec<Gap>) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    for g in list {
+        let at = g.from
+        for o in other {
+            if o.to <= at || o.from >= g.to { continue }
+            if o.from > at { out.push(Gap { from: at, to: o.from }) }
+            at = o.to
+        }
+        if at < g.to { out.push(Gap { from: at, to: g.to }) }
+    }
+    out
+}
+priv fn length(list: Vec<Gap>) -> u64 {
+    let n: u64 = 0
+    for g in list { n += g.to - g.from }
+    n
+}
+priv fn gap_of(s: core.Span) -> Gap { Gap { from: s.began, to: s.began + s.took } }
+
+/// Whether other rows are inside this one.
+priv fn holds(spans: Vec<core.Span>, i: u64) -> bool { i + 1 < spans.len() && spans[i + 1].depth > spans[i].depth }
+
+fn scale_of(spans: Vec<core.Span>) -> Scale {
+    let waits: Vec<Gap> = []
+    let work: Vec<Gap> = []
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.began == 0 { continue }
+        if from == 0 || s.began < from { from = s.began }
+        to = std.num.max(to, s.began + s.took)
+        // While one call waits, another beside it may be working, and that has to stay visible.
+        if s.kind == "wait" { waits.push(gap_of(s)) } else if !holds(spans, i) { work.push(gap_of(s)) }
+    }
+    let pauses = without(joined(waits), joined(work))
+    Scale { from, to, busy: to - from - length(pauses), pauses }
+}
+/// Where a moment is in the picture, from 0 to `WIDE`.
+fn place(s: Scale, t: u64) -> u64 {
+    let t = std.num.max(std.num.min(t, s.to), s.from)
+    let gone: u64 = 0
+    let passed: u64 = 0
+    for p in s.pauses {
+        if t <= p.from { break }
+        gone += std.num.min(t, p.to) - p.from
+        if t >= p.to { passed += 1 }
+    }
+    let marks = std.num.min(s.pauses.len() * PAUSE, WIDE / 2)
+    let each = if s.pauses.is_empty() { 0 } else { marks / s.pauses.len() }
+    let room = WIDE - each * s.pauses.len()
+    let on = if s.busy == 0 { 0 } else { (t - s.from - gone) * room / s.busy }
+    on + passed * each
+}
+
+/// 850 ms, 4.2 s, 3 min.
+fn lasted(us: u64) -> str {
+    if us < 1000 { return "<1 ms" }
+    let ms = us / 1000
+    if ms < 1000 { "$ms ms" } else if ms < 60_000 { "${ms / 1000}.${ms % 1000 / 100} s" } else if ms < 5_400_000 { "${ms / 60_000} min" } else if ms < 172_800_000 { "${(ms + 1_800_000) / 3_600_000} h" } else { plural(ms / 86_400_000, "day") }
+}
+
+/// What the time went to, longest first: each service, the app itself, other parts of Thews, and what it waited for. Things that
+/// went on at the same time count once.
+fn totals(spans: Vec<core.Span>) -> Vec<(str, u64)> {
+    let names: Vec<str> = []
+    let parts: Vec<Vec<Gap>> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.began == 0 || holds(spans, i) || s.kind == "run" { continue }
+        let name = if !s.host.is_empty() { s.host.clone() } else { match s.kind { "app" => "the app's own work", "wait" => waited(s.op, "asleep"), _ => "Thews" } }
+        let at: u64 = 0
+        while at < names.len() && names[at] != name { at += 1 }
+        if at == names.len() { names.push(name); parts.push([]) }
+        parts[at].push(gap_of(s))
+    }
+    let out = [(names[i].clone(), length(joined(parts[i]))) for i in 0..names.len()]
+    out.sort_by { a, b => b.1.cmp(a.1) }
+    out
+}
+
+priv fn bar(scale: Scale, s: core.Span) -> html.Html {
+    if s.began == 0 { return html"<span></span>" }
+    let x = std.num.min(place(scale, s.began), WIDE - 4)
+    let wide = std.num.min(std.num.max(std.num.max(place(scale, s.began + s.took), x) - x, 4), WIDE - x)
+    let look = if s.kind == "wait" { "w" } else if s.status == "failed" || s.status == "unknown" { "b" } else if s.kind == "app" { "a" } else if s.kind == "run" { "r" } else { "" }
+    html"<svg class='tb $look' viewBox='0 0 $WIDE 10' preserveAspectRatio='none' aria-hidden='true'><rect x='$x' width='$wide' height='10'/></svg>"
+}
+
+priv fn waited(op: str, asleep: str) -> str { match op { "sleep" => asleep.clone(), "queued" => "waiting for a free worker", _ => "waiting for you" } }
+priv fn row_name(s: core.Span) -> str {
+    match s.kind {
+        "app" => if s.op == "start" { "starting the app" } else { "the app's own work" }
+        "wait" => waited(s.op, "sleep")
+        "run" => s.detail.clone()
+        _ => s.op.clone()
+    }
+}
+
+/// The rows, or nothing for a run that hasn't done anything.
+priv fn timeline(t: core.Trace) -> html.Html {
+    let spans = t.spans
+    if spans.len() < 2 { return html"" }
+    let scale = scale_of(spans)
+    let out = html""
+    // A tool that this run called is one row, its own run. How deep the calls are that have no row, so that the rest moves out by as much.
+    let hidden: Vec<u64> = []
+    for i in 1..spans.len() {
+        let s = spans[i]
+        while hidden.len() > 0 && hidden[hidden.len() - 1] >= s.depth { let _ = try hidden.pop() }
+        if s.op == "tools.call" && holds(spans, i) && spans[i + 1].kind == "run" {
+            hidden.push(s.depth)
+            continue
+        }
+        if (s.kind == "app" || s.op == "queued") && s.took < scale.busy / WORTH { continue }
+        let time = if s.began == 0 { "" } else if s.kind == "wait" { "${lasted(s.took)} wait" } else { lasted(s.took) }
+        let state = match s.status { "failed" => "failed", "unknown" => "outcome unknown", "denied" => "denied", "started" | "running" => "running", "waiting" | "paused" => "waiting", _ => "" }
+        let mark = if state.is_empty() { html"" } else { html"<small class='${if state == "failed" || state == "outcome unknown" { "bad" } else { "" }}'>$state</small>" }
+        let more = if s.kind == "run" { "" } else { core.cut(s.detail.replace("https://", ""), 200) }
+        let line = html"<span class='tn d${std.num.min(s.depth - hidden.len(), 6)}'><strong class='mono'>${row_name(s)}</strong> $mark <small>$more</small></span>${bar(scale, s)}<span class='tt'>$time</span>"
+        if s.kind == "run" { out.add(html"<li><a class='tr' href='/activity/${enc(s.run)}'>$line</a></li>") }
+        else if s.detail.len() > 60 { out.add(html"<li><details><summary class='tr'>$line</summary><p class='small muted pre wrap'>${core.cut(s.detail, 2000)}</p></details></li>") }
+        else { out.add(html"<li><div class='tr'>$line</div></li>") }
+    }
+    if t.left > 0 { out.add(html"<li class='muted small'>${plural(t.left, "more step")}</li>") }
+    let sums = html""
+    for x in totals(spans) { if x.1 >= 1000 && x.1 >= scale.busy / 100 { sums.add(html"<span><b>${lasted(x.1)}</b> ${x.0}</span>") } }
+    html"<section><h3 class='gapdown'>Timeline</h3>${if sums.is_empty() { html"" } else { html"<p class='sums'>$sums</p>" }}<ol class='box time'>$out</ol></section>"
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "guest", caps: [.Stdio]
+    // In .tools/libs, and beside the SDK in an app's build.
+    deps: [Dep { name: "time", source: .Path { path: "../time" }, caps: [] }]
+}

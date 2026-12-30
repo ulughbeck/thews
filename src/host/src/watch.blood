@@ -1,0 +1,200 @@
+/// Watched pages: an app names a page of its site and what to look for there, and for each account that is linked, the page stays open
+/// and starts the app when something changes. What the browser notices are only hints, so nothing is lost by grouping them.
+namespace host
+
+/// Hints that wait for the app. With more, it hears that some are missing.
+const MAX_NOTICED: u64 = 64
+
+@derive(std.Json)
+priv struct Noticed { id: str, source: str, at: str }
+@derive(std.Json)
+priv struct Spotted { id: str, source: str, at: i64 }
+@derive(std.Json)
+priv struct Signals { events: Vec<Spotted> = [], gap: bool = false }
+
+/// One account's watched page. Hints stay in `batch` until a run has taken them well, and `sent` says how many the current run got.
+/// `gap` means that something may have been missed. `opens` and `sends` are the earliest times to try these again, and `fails` counts
+/// how often the last thing went wrong in a row.
+pub struct Watching {
+    page: str = "", error: str = "", batch: Vec<Noticed> = [], gap: bool = true, run: str = "", sent: u64 = 0, sent_gap: bool = false
+    opens: i64 = 0, sends: i64 = 0, fails: u64 = 0, last: str = ""
+}
+/// A page that should be watched now.
+priv struct Wanted { key: str, app: AppRow, def: core.WatcherDef, slot: core.SlotDef, account: AccountRow }
+
+priv fn watch_key(uid: str, name: str, account: str) -> str { "watch:$uid/$name/$account" }
+/// Twice as long after each failure, up to ten minutes.
+priv fn patience(fails: u64) -> i64 { std.num.min((500u64 << std.num.min(fails, 11)).to_i64(), 600_000) }
+
+priv fn watcher_problems(mut out: Vec<str>, m: core.Manifest) {
+    let names: Vec<str> = []
+    for w in m.watchers {
+        name_problem(mut out, mut names, "watcher", w.name)
+        let at = "watcher ${w.name}"
+        let is_browser = false
+        for s in m.accounts { if s.name == w.account { for x in s.methods { if x.kind == "browser" { is_browser = true } } } }
+        if !is_browser { out.push("$at: account must name a slot with the browser method") }
+        if !(w.url.is_empty() || w.url.starts_with("/") || w.url.starts_with("https://") || w.url.starts_with("http://")) || w.url.len() > 2000 { out.push("$at: url must be a path on the site, such as /inbox") }
+        if w.selector.is_empty() && !w.notifications && w.response_path.is_empty() && w.socket_path.is_empty() { out.push("$at: say what to look for: selector, notifications, response_path or socket_path") }
+        if w.selector.len() > 512 { out.push("$at: the selector is over 512 bytes") }
+        for p in [w.response_path.clone(), w.socket_path.clone()] {
+            if !p.is_empty() && (!p.starts_with("/") || p.starts_with("//") || p.len() > 512 || p.contains("?") || p.contains("#") || p.contains(" ")) { out.push("$at: '${core.cut(p, 60)}' must be a path without a query, such as /api/messages") }
+        }
+    }
+    if m.watchers.len() > 10 { out.push("an app can have at most 10 watchers") }
+}
+
+priv fn linked_there(c: Core, uid: str, slot: core.SlotDef) -> Vec<AccountRow> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<AccountRow> = []
+    for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? ORDER BY a.n", [txt(uid), txt(slot.name)])? {
+        let x = account_of(r)?
+        if mismatch(slot, x).is_empty() { out.push(x) }
+    }
+    out
+}
+priv fn is_off(c: Core, uid: str, name: str, account: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    row(c, "SELECT 1 FROM watch_off WHERE app=? AND name=? AND account=?", [txt(uid), txt(name), txt(account)])?.is_some()
+}
+priv fn wanted_watches(c: Core) -> Vec<Wanted> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<Wanted> = []
+    // Text inside the manifest has its quotes escaped, so only a real list matches.
+    if row(c, "SELECT 1 FROM apps a JOIN versions v ON v.id=a.active WHERE instr(v.manifest,'\"watchers\":[{')>0 LIMIT 1", [])?.is_none() { return out }
+    for a in app_rows(c)? {
+        let m = manifest_of(c, a.active)? ?? continue
+        if m.watchers.is_empty() { continue }
+        for w in m.watchers {
+            let s = slot_of(m, w.account) catch { core.Fault { .. } => continue }
+            for x in linked_there(c, a.uid, s)? { if !is_off(c, a.uid, w.name, x.id)? {
+                out.push(Wanted { key: watch_key(a.uid, w.name, x.id), app: a.clone(), def: w.clone(), slot: s.clone(), account: x.clone() })
+            } }
+        }
+    }
+    out
+}
+
+/// Keeps the watched pages open and hands on what they noticed. Call it about once a second, from one task only.
+pub fn watch(c: Core) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let want = wanted_watches(c) catch { core.Fault { .. } => return }
+    let keep = [w.key.clone() for w in want]
+    let gone = with_live(c) { l =>
+        let keys = [k.clone() for k in l.watches.keys() if !keep.contains(k)]
+        let pages: Vec<(str, str)> = []
+        for i in 0..keys.len() { if l.watches.remove(keys[i]) is .Some(x) { pages.push((keys[i].clone(), x.page.clone())) } }
+        pages
+    }
+    for (key, page) in gone { if !page.is_empty() { core.Engine.close(key, page) } }
+    for w in want {
+        let x = with_live(c) { l => l.watches.lookup(w.key) ?? Watching {} }
+        if (try watch_page(c, w, mut x)) is .Err(f) { x.error = f.message.clone() }
+        with_live(c) { l => l.watches.insert(w.key.clone(), x.clone()) }
+    }
+}
+priv fn watch_page(c: Core, w: Wanted, mut x: Watching) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let now = now_ms()
+    if !x.run.is_empty() { settle_batch(c, mut x, now)? }
+    if w.account.state != "ready" {
+        if !x.page.is_empty() { core.Engine.close(w.key, x.page) }
+        x.page = ""
+        x.gap = true
+        return
+    }
+    if x.page.is_empty() {
+        if now < x.opens { return }
+        let page = profile_page(c, w.account, slot_reach(w.slot, w.account.site), w.def.url)?
+        let sources = "{\"selector\":${core.quote(w.def.selector)},\"notifications\":${w.def.notifications},\"response_path\":${core.quote(w.def.response_path)},\"socket_path\":${core.quote(w.def.socket_path)}}"
+        match try core.Engine.open(core.ProfilePage { owner: w.key.clone(), fresh: true, watch: sources, ..page }) {
+            .Ok(id) => {
+                x.page = id
+                x.error = ""
+            }
+            .Err(f) => {
+                x.fails += 1
+                x.opens = now + 10_000 + patience(x.fails)
+                fail f
+            }
+        }
+    } else {
+        match try core.Engine.signals(x.page) {
+            .Ok(text) => {
+                let got = std.json.decode<Signals>(text) catch { e => Signals {} }
+                for e in got.events { x.batch.push(Noticed { id: e.id.clone(), source: e.source.clone(), at: iso(e.at) }) }
+                if got.gap { x.gap = true }
+                while x.batch.len() > MAX_NOTICED {
+                    let _ = try x.batch.remove(0)
+                    x.gap = true
+                    if x.sent > 0 { x.sent -= 1 }
+                }
+            }
+            // It crashed, or the browser made room for a run.
+            .Err(_) => {
+                x.page = ""
+                x.gap = true
+                x.opens = now + 10_000
+            }
+        }
+    }
+    if x.run.is_empty() && !x.page.is_empty() && now >= x.sends && (x.gap || !x.batch.is_empty()) {
+        let id = core.uid("run")
+        let input = "{\"account\":${core.quote(w.account.id)},\"page\":${core.quote(x.page)},\"events\":${enc(x.batch)},\"gap\":${x.gap}}"
+        start_run(c, id, entry_draft(c, w.app, .Watcher, w.def.name, input, "watcher", system())?)?
+        x.run = id
+        x.sent = x.batch.len()
+        x.sent_gap = x.gap
+        x.gap = false
+    }
+}
+/// Forgets the hints that a run took well, and keeps them for another try when it failed.
+priv fn settle_batch(c: Core, mut x: Watching, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let end = if row(c, "SELECT status FROM runs WHERE id=?", [txt(x.run)])? is .Some(r) { state_from(r.s(0))? } else { State.Failed }
+    if !is_final(end) { return }
+    x.last = std.mem.replace(mut x.run, "")
+    if end == .Done {
+        for _ in 0..x.sent { let _ = try x.batch.remove(0) }
+        x.fails = 0
+        x.sends = now + 1000
+        x.error = ""
+    } else {
+        x.gap = x.gap || x.sent_gap
+        x.fails += 1
+        x.sends = now + patience(x.fails)
+        x.error = "The app couldn't handle the last change."
+    }
+    x.sent = 0
+}
+
+/// For the dashboard: each watcher with each linked account.
+priv fn watches(c: Core, slug: str) -> Vec<core.Watch> needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let m = active_manifest(c, a)?
+    if m.watchers.is_empty() { return [] }
+    let out: Vec<core.Watch> = []
+    for w in m.watchers {
+        for x in linked_there(c, a.uid, slot_of(m, w.account)?)? {
+            let now = with_live(c) { l => l.watches.lookup(watch_key(a.uid, w.name, x.id)) ?? Watching {} }
+            let state = if is_off(c, a.uid, w.name, x.id)? { "off" } else if x.state != "ready" { "signin" } else if !now.error.is_empty() { "failed" } else if now.page.is_empty() { "starting" } else { "watching" }
+            out.push(core.Watch {
+                watcher: w.name.clone(), title: w.title.clone(), slot: w.account.clone(), account: x.id.clone(), label: x.label.clone()
+                error: if state == "failed" { now.error.clone() } else { "" }, state, run: if now.run.is_empty() { now.last.clone() } else { now.run.clone() }
+            })
+        }
+    }
+    out
+}
+priv fn set_watch(c: Core, slug: str, name: str, account: str, on: bool) needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let m = active_manifest(c, a)?
+    if !m.watchers.any({ w => w.name == name }) { fail core.fault("not_found", "the app has no watcher called ${core.cut(name, 60)}") }
+    let _ = account_row(c, account)?
+    let sql = if on { "DELETE FROM watch_off WHERE app=? AND name=? AND account=?" } else { "INSERT OR IGNORE INTO watch_off VALUES(?,?,?)" }
+    let _ = exec(c, sql, [txt(a.uid), txt(name), txt(account)])?
+}
+
+/// Whose page a step is about. A run that a watched page started may also look at that page, without opening it again. It can't act
+/// there or go elsewhere, because that would end the watching or look like news.
+priv fn page_owner(ctx: Ctx, page: str, step: PageStep) -> str fails { core.Fault } {
+    if ctx.run.kind != .Watcher { return ctx.run.id.clone() }
+    let v = std.json.Value.parse(ctx.run.input) catch { e => std.json.Value.Null }
+    if gets(v, "page") != page { return ctx.run.id.clone() }
+    if !(step is .Where | .Text | .Snapshot | .Screenshot | .ToolList) { fail core.fault("denied", "a watched page can only be looked at. Open a page of your own to do more") }
+    watch_key(ctx.run.app, ctx.run.name, gets(v, "account"))
+}

@@ -1,0 +1,215 @@
+namespace host
+
+priv fn store_file(name: str, more: str) -> str { say("file.put", "{\"name\":\"$name\",$more}") }
+priv fn about(name: str) -> str { say("file.info", "{\"name\":\"$name\"}") }
+priv fn blobs(c: Core, app: str) -> u64 needs { std.sys.Fs } fails { core.Fault } { (std.sys.Fs.list(files_dir(c, app_row(c, app)?.uid)) ?? []).len() }
+
+test "an app's database and keys are its own" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        install(c, "two", "ops", OPS_APP)?
+        let make = say("sql.exec", "{\"sql\":\"CREATE TABLE n(id INTEGER PRIMARY KEY, t, x)\",\"params\":[]}")
+        let add = say("sql.exec", "{\"sql\":\"INSERT INTO n(t,x) VALUES(?,?) RETURNING id\",\"params\":[\"it's\",2.5]}")
+        let read = say("sql.query", "{\"sql\":\"SELECT id,t,x,NULL AS z FROM n\",\"params\":[]}")
+        let r = ask_for(c, core.owner(), "one.write", ops_input([make, add, read.clone()]))?
+        assert r.result == "[{\"changes\":0,\"last_insert_rowid\":0,\"rows\":[]},{\"changes\":1,\"last_insert_rowid\":1,\"rows\":[{\"id\":1}]},[{\"id\":1,\"t\":\"it's\",\"x\":2.5,\"z\":null}]]"
+        let other = ask_for(c, core.owner(), "two.write", ops_input([read.clone()]))?
+        assert other.result.contains("invalid: the database refused")
+        // Nothing of the host's is in the app's database, and it can't be reached from there.
+        let look = ask_for(c, core.owner(), "one.write", ops_input([SAVE, say("sql.query", "{\"sql\":\"SELECT name FROM sqlite_master\"}"), say("sql.exec", "{\"sql\":\"ATTACH 'keys.db' AS k\"}")]))?
+        assert look.result.contains("[{\"name\":\"n\"}]") && look.result.contains("attach isn't a statement")
+        let keys = ask_for(c, core.owner(), "one.write", ops_input([say("kv.set", "{\"key\":\"b/2\",\"value\":2}"), say("kv.set", "{\"key\":\"b/1\",\"value\":\"x\"}"), say("kv.set", "{\"key\":\"c\",\"value\":null}"), say("kv.delete", "{\"key\":\"c\"}"), say("kv.list", "{\"prefix\":\"b/\",\"limit\":\"\"}"), say("kv.set", "{\"key\":\"\",\"value\":1}")]))?
+        assert keys.result.contains("[{\"key\":\"b/1\",\"value\":\"x\"},{\"key\":\"b/2\",\"value\":2}]")
+        assert keys.result.contains("invalid: keys need")
+    }
+}
+test "a batch is one change, and a read tool can't make one" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let good = say("sql.batch", "{\"statements\":[{\"sql\":\"CREATE TABLE n(x UNIQUE)\"},{\"sql\":\"INSERT INTO n VALUES(1)\"}]}")
+        let bad = say("sql.batch", "{\"statements\":[{\"sql\":\"INSERT INTO n VALUES(2)\"},{\"sql\":\"INSERT INTO n VALUES(1)\"}]}")
+        let count = say("sql.query", "{\"sql\":\"SELECT count(*) AS n FROM n\"}")
+        let r = ask_for(c, core.owner(), "one.write", ops_input([good, bad.clone(), count]))?
+        assert r.result.contains("it breaks a unique key. Nothing was changed") && r.result.ends_with("[{\"n\":1}]]")
+        assert run_steps(c, r.id)?.len() == 3 && run_steps(c, r.id)?[0].detail == "CREATE TABLE n(x UNIQUE); INSERT INTO n VALUES(1)"
+        assert ask_for(c, core.owner(), "one.read", ops_input([bad, store_file("a", "\"text\":\"x\"")]))?.result.contains("denied: a read tool can't store data")
+        assert harm_of(.SqlBatch, .Null) == .Host && starts_first(.SqlBatch, .Host)
+    }
+}
+test "keys can be listed to the end" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let uid = app_row(c, "one")?.uid
+        for k in ["a", "n/", "n/1", "n/2", "n/3", "n/é", "n/\u{10fffd}", "o"] { let _ = kv_set(c, uid, k, "1")? }
+        let page = kv_list(c, uid, "n/", 2, "")?
+        assert page == "[{\"key\":\"n/\",\"value\":1},{\"key\":\"n/1\",\"value\":1}]"
+        assert kv_list(c, uid, "n/", 2, "n/1")? == "[{\"key\":\"n/2\",\"value\":1},{\"key\":\"n/3\",\"value\":1}]"
+        assert kv_list(c, uid, "n/", 9, "n/3")? == "[{\"key\":\"n/é\",\"value\":1},{\"key\":\"n/\u{10fffd}\",\"value\":1}]"
+        assert kv_list(c, uid, "n/", 9, "n/\u{10fffd}")? == "[]"
+        assert kv_list(c, uid, "", 9, "n/\u{10fffd}")? == "[{\"key\":\"o\",\"value\":1}]"
+        // Large values make a page shorter, never fail it.
+        let big = core.quote(std.text.repeat("x", 2_000_000))
+        for i in 0u64..10 { let _ = kv_set(c, uid, "z/$i", big)? }
+        let first = parse_json(kv_list(c, uid, "z/", 100, "")?, "list")?.len()
+        assert first == 8
+        assert parse_json(kv_list(c, uid, "z/", 100, "z/${first - 1}")?, "list")?.len() == 2
+        assert (try kv_set(c, uid, "k", core.quote(std.text.repeat("x", 2_097_152)))).is_err()
+    }
+}
+test "keys from an older data folder are still there" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let uid = app_row(c, "one")?.uid
+        std.sys.Fs.make_dir_all(app_dir(c, uid))?
+        {
+            let old = open_db(store_path(c, uid, .Data))?
+            defer bsqlite.Database.close(move old)
+            script(mut old, "CREATE TABLE thews_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO thews_kv VALUES('a','[1]')")?
+        }
+        assert kv_get(c, uid, "a")? == "[1]"
+        let _ = kv_delete(c, uid, "a")?
+        assert kv_get(c, uid, "a")? == "null"
+    }
+}
+test "files keep bytes, in one go or in parts" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let uid = app_row(c, "one")?.uid
+        let r = ask_for(c, core.owner(), "one.write", ops_input([
+            store_file("a/logo.png", "\"base64\":\"/wD+\",\"type\":\"image/png\""), store_file("a/log", "\"text\":\"one\""), store_file("a/log", "\"text\":\" two é\",\"append\":true"), store_file("b", "\"text\":\"\"")
+            say("file.get", "{\"name\":\"a/logo.png\"}"), say("file.get", "{\"name\":\"a/log\",\"offset\":4}"), say("file.get", "{\"name\":\"a/log\",\"offset\":0,\"length\":9}"), say("file.get", "{\"name\":\"a/log\",\"offset\":99}")
+            about("nothing"), say("file.get", "{\"name\":\"nothing\"}"), store_file("", "\"text\":\"x\""), store_file("a", "\"base64\":\"?\"")
+        ]))?
+        assert r.error == ""
+        let out = parse_json(r.result, "result")?
+        let at = [(out.at_view(i) ?? std.json.Value.Null).encode() for i in 0..out.len()]
+        assert at[0].starts_with("{\"name\":\"a/logo.png\",\"size\":3,\"type\":\"image/png\",\"changed\":\"20")
+        assert at[2].starts_with("{\"name\":\"a/log\",\"size\":10,\"type\":\"application/octet-stream\"")
+        assert at[4] == "{\"offset\":0,\"size\":3,\"body\":\"\",\"base64\":\"/wD+\"}"
+        assert at[5] == "{\"offset\":4,\"size\":10,\"body\":\"two é\"}"
+        // A part that ends inside a character is given as bytes.
+        assert at[6] == "{\"offset\":0,\"size\":10,\"body\":\"\",\"base64\":\"b25lIHR3byDD\"}"
+        assert at[7] == "{\"offset\":99,\"size\":10,\"body\":\"\"}"
+        assert at[8] == "null" && at[9].contains("not_found: there is no file") && at[10].contains("file names need") && at[11].contains("isn't valid Base64")
+        let more = ask_for(c, core.owner(), "one.write", ops_input([
+            say("file.list", "{\"prefix\":\"a/\",\"limit\":1}"), say("file.list", "{\"prefix\":\"a/\",\"after\":\"a/log\"}"), say("file.copy", "{\"from\":\"a/log\",\"to\":\"c\"}"), say("file.copy", "{\"from\":\"a/log\",\"to\":\"b\",\"rename\":true}")
+            about("a/log"), say("file.get", "{\"name\":\"b\"}"), say("file.delete", "{\"name\":\"c\"}"), say("file.delete", "{\"name\":\"c\"}"), say("file.list", "{}")
+        ]))?
+        assert more.error == "" && more.result.contains("[{\"name\":\"a/log\",") && more.result.contains(",null,{\"offset\":0,\"size\":10,\"body\":\"one two é\"},null,null,[{\"name\":\"a/logo.png\"")
+        // Replaced, moved and deleted contents are gone from the disk too.
+        assert blobs(c, "one")? == 2
+        std.sys.Fs.write("${files_dir(c, uid)}/left-over", [1])?
+        sweep_files(c)?
+        assert blobs(c, "one")? == 2
+        assert (try put_file(c, uid, parse_json("{\"name\":\"x\",\"append\":true,\"text\":\"${std.text.repeat("x", 25_165_825)}\"}", "x")?)).is_err()
+        delete_app(c, "one")?
+        assert !(std.sys.Fs.exists(files_dir(c, uid))?)
+    }
+}
+test "one app can't fill the disk with files" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let uid = app_row(c, "one")?.uid
+        let big = FileRow { name: "big", blob: "none", size: MAX_FILE, kind: "x", changed: 1 }
+        for i in 0u64..5 { let _ = adopt(c, uid, FileRow { name: "f$i", ..big.clone() })? }
+        assert (try adopt(c, uid, FileRow { name: "more", size: 1, ..big.clone() })) is .Err(e) && e.code == "limit"
+        // Replacing one makes room for it.
+        let _ = adopt(c, uid, FileRow { name: "f0", size: 10, ..big.clone() })?
+        assert with_store(c, uid, .Keys, false) { d => room(mut d, 0)? }? == MAX_FILE - 10
+        assert (try adopt(c, uid, FileRow { size: MAX_FILE + 1, ..big })).is_err()
+    }
+}
+test "the cache lets one caller load while the others go on" {
+    let f = new_fake()
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_mutex(move f)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.Clock.Live } { provide { std.sys.MemFs, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let get = say("cache.get", "{\"key\":\"k\",\"load\":true}")
+        let set = say("cache.set", "{\"key\":\"k\",\"value\":{\"n\":1},\"fresh_ms\":1000,\"stale_ms\":5000}")
+        // A read tool may use it.
+        let r = ask_for(c, core.owner(), "one.read", ops_input([get.clone(), set.clone(), get.clone()]))?
+        assert r.result == "[{\"value\":null,\"found\":false,\"fresh\":false,\"load\":true},null,{\"value\":{\"n\":1},\"found\":true,\"fresh\":true,\"load\":false}]"
+        advance(t, 2000)
+        let old = ask_for(c, core.owner(), "one.read", ops_input([get.clone(), get.clone()]))?
+        assert old.result == "[{\"value\":{\"n\":1},\"found\":true,\"fresh\":false,\"load\":true},{\"value\":{\"n\":1},\"found\":true,\"fresh\":false,\"load\":false}]"
+        // Loading failed, so the next one tries.
+        let again = ask_for(c, core.owner(), "one.read", ops_input([say("cache.set", "{\"key\":\"k\"}"), get.clone(), set.clone()]))?
+        assert again.result.contains("\"fresh\":false,\"load\":true")
+        advance(t, 7000)
+        assert ask_for(c, core.owner(), "one.read", ops_input([say("cache.get", "{\"key\":\"k\"}")]))?.result.contains("\"found\":false,\"fresh\":false,\"load\":false")
+        let gone = ask_for(c, core.owner(), "one.read", ops_input([set.clone(), say("cache.delete", "{\"key\":\"k\"}"), say("cache.get", "{\"key\":\"k\"}"), set]))?
+        assert gone.result.contains("\"found\":false")
+        // Another version starts with an empty one.
+        assert deploy(c, core.owner(), "one", "")?.ok
+        assert ask_for(c, core.owner(), "one.read", ops_input([say("cache.get", "{\"key\":\"k\"}")]))?.result.contains("\"found\":false")
+    } }
+}
+test "the cache drops what expires first when it's full" {
+    provide { std.sys.MemFs } {
+        let d = open_db("/c.db")?
+        defer bsqlite.Database.close(move d)
+        script(mut d, "CREATE TABLE cache(scope TEXT, key TEXT, size INTEGER, fresh INTEGER, until INTEGER, claimed INTEGER, value TEXT, PRIMARY KEY(scope, key))")?
+        for i in 0u64..70 { let _ = run(mut d, "INSERT INTO cache VALUES('','k'||?1,2000000,0,1000-?1,0,'')", [int(i.to_i64())])? }
+        make_room(mut d)?
+        assert one(mut d, "SELECT count(*), max(until), min(until) FROM cache", [])? is .Some(r) && r.i(0) == 67 && r.i(1) == 1000 && r.i(2) == 934
+    }
+}
+test "real: storage opens while other programs start" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, net.Crypto, std.tasks.PoolTasks, FakeRunner(f), FakeNet(f), FakeEngine(f) } {
+        let tmp = std.r#test.TempDir.with_prefix("lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        provide { net.FileVault("$dir/key") } {
+            let c = open(Options { data_dir: "$dir/data" })?
+            defer close(move c)
+            let uids: Vec<str> = []
+            for i in 0..60 {
+                let _ = add_app(c, "a$i", "A", .App, [core.SourceFile { path: "app.blood", text: "x" }], "", "owner", "")?
+                uids.push(app_row(c, "a$i")?.uid.clone())
+            }
+            let bad = std.sync.Shared.new_mutex(0u64)
+            let jobs: Vec<u64> = [i for i in 0..180]
+            std.tasks.par_for(jobs) { i =>
+                if i % 3 == 0 {
+                    let r = try with_store(c, uids[i / 3], .Keys, false) { d => all(mut d, "SELECT key FROM kv", [])?.len() }
+                    if r is .Err(e) {
+                        dbg("${e.code} ${e.message}")
+                        std.sync.Shared.with_mutex(bad) { mut b => b += 1 }
+                    }
+                } else { for _ in 0..4 { let _o: Option<std.sys.Output> = try std.sys.Process.run(std.sys.command("/usr/bin/true")) } }
+            }
+            assert std.sync.Shared.with_mutex(bad) { b => b.clone() } == 0
+            std.sync.Shared.release_mutex(move bad)
+        }
+    }
+}

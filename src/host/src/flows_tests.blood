@@ -1,0 +1,80 @@
+namespace host
+
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value { if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn begin_with(name: str, input: str, key: str) -> str { say("workflow.start", "{\"name\":\"$name\",\"input\":$input,\"key\":\"$key\"}") }
+
+test "a key starts a workflow once" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "busy", "ops", BUSY_APP)?
+        let r = ask_for(c, core.owner(), "busy.write", ops_input([begin_with("w", "{\"a\":1}", "k"), begin_with("w", "{\"a\":1}", "k"), begin_with("w", "{\"a\":2}", "k"), begin_with("w", "{\"a\":1}", ""), begin_with("w", "{\"a\":1}", "")]))?
+        let v = parse_json(r.result, "result")?
+        assert gets(item(v, 0), "run") == gets(item(v, 1), "run") && is_true(item(v, 0), "started") && !is_true(item(v, 1), "started")
+        assert (item(v, 2).as_str() ?? "").starts_with("conflict: this key already started")
+        assert gets(item(v, 3), "run") != gets(item(v, 4), "run")
+        assert rows(c, "SELECT 1 FROM runs WHERE kind='workflow'", [])?.len() == 3
+    }
+}
+test "an app looks at its own workflow runs and stops them" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "busy", "ops", BUSY_APP)?
+        install(c, "other", "ops", BUSY_APP)?
+        let long = "{\"ops\":[{\"op\":\"step.begin\",\"args\":{\"name\":\"nap\",\"attempt\":2}},{\"op\":\"sleep\",\"args\":{\"ms\":500000}}]}"
+        let a = start_workflow(c, core.owner(), "busy", "w", long)?.id
+        let b = start_workflow(c, core.owner(), "busy", "w", "{}")?.id
+        let theirs = start_workflow(c, core.owner(), "other", "w", "{}")?.id
+        pump(c)?
+        let r = ask_for(c, core.owner(), "busy.read", ops_input([say("workflow.get", "{\"run\":\"$a\"}"), say("workflow.get", "{\"run\":\"$theirs\"}"), say("workflow.list", "{\"limit\":1}"), say("workflow.list", "{\"after\":\"$b\"}"), say("workflow.stop", "{\"run\":\"$a\"}")]))?
+        let v = parse_json(r.result, "result")?
+        assert gets(item(v, 0), "status") == "sleeping" && gets(item(v, 0), "step") == "nap, attempt 2"
+        assert (item(v, 1).as_str() ?? "").starts_with("not_found")
+        assert item(v, 2).len() == 1 && gets(item(item(v, 2), 0), "id") == b && gets(item(item(v, 2), 0), "status") == "done"
+        assert item(v, 3).len() == 1 && gets(item(item(v, 3), 0), "id") == a
+        // A read tool can't stop one.
+        assert (item(v, 4).as_str() ?? "").starts_with("denied")
+        let _ = ask_for(c, core.owner(), "busy.write", ops_input([say("workflow.stop", "{\"run\":\"$a\"}"), say("workflow.stop", "{\"run\":\"$a\"}")]))?
+        assert run_row(c, a)?.status == .Failed && run_row(c, a)?.code == "stopped"
+        assert run_row(c, theirs)?.status == .Done
+    }
+}
+test "a step that runs out of time does nothing more, also after a pause" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "busy", "ops", BUSY_APP)?
+        let step = [say("step.begin", "{\"name\":\"s\",\"attempt\":1,\"timeout_ms\":5000}"), say("sleep", "{\"ms\":6000}"), say("kv.set", "{\"key\":\"a\",\"value\":1}"), say("step.end", "{\"name\":\"s\"}"), say("kv.set", "{\"key\":\"b\",\"value\":1}")].to_vec()
+        let r = start_workflow(c, core.owner(), "busy", "w", ops_input(step))?
+        pump(c)?
+        advance(t, 7000)
+        tick(c)?
+        pump(c)?
+        assert run_row(c, r.id)?.result == "[null,null,\"limit: the step ran out of time\",null,null]"
+        // Sleeping until a time that has passed goes on at once.
+        assert ask_for(c, core.owner(), "busy.read", ops_input([say("sleep", "{\"ms\":0,\"until\":\"2020-01-01T00:00:00Z\"}"), say("sleep", "{\"ms\":0,\"until\":\"soon\"}")]))?.result.starts_with("[null,\"invalid: until must be")
+    }
+}
+test "requests at once answer in order, and can't get around a read tool" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "busy", "ops", BUSY_APP)?
+        let calls = "{\"calls\":[{\"url\":\"https://api.test/v1/a\"},{\"url\":\"https://api.test/fail\"},{\"url\":\"https://api.test/v1/b\"}]}"
+        let r = ask_for(c, core.owner(), "busy.read", ops_input([say("http.all", calls), say("http.all", "{\"calls\":[{\"url\":\"https://api.test/v1/a\"},{\"url\":\"https://api.test/v1/a\",\"method\":\"POST\"}]}"), say("http.all", "{\"calls\":[]}")]))?
+        let v = parse_json(r.result, "result")?
+        assert item(v, 0).len() == 3 && item(item(v, 0), 0).encode().contains("/v1/a") && item(item(v, 0), 1).encode().contains("upstream") && item(item(v, 0), 2).encode().contains("/v1/b")
+        assert (item(v, 1).as_str() ?? "").starts_with("denied") && (item(v, 2).as_str() ?? "").starts_with("invalid")
+    }
+}

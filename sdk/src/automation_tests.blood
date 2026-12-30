@@ -1,0 +1,84 @@
+namespace sdk
+
+priv fn flaky(mut n: u64, code: str) -> u64 fails { Error } {
+    n += 1
+    if n < 3 { fail error(code, "not yet") }
+    n
+}
+test "a step is tried again until it works, or can't" {
+    provide { sdk.testing.Fake([]) } {
+        let n: u64 = 0
+        let got = step("load", Retry { times: 5, delay_ms: 100 }) { try flaky(mut n, "upstream") }?
+        assert got == 3
+        assert sdk.testing.Sent.ops() == ["step.begin", "step.end", "sleep", "step.begin", "step.end", "sleep", "step.begin", "step.end"]
+        assert sdk.testing.Sent.args(3).get("attempt").as_u64()? == 2
+        assert sdk.testing.Sent.args(5).get("ms").as_u64()? == 200
+        n = 0
+        let few = try step("load", Retry { times: 1 }) { try flaky(mut n, "busy") }
+        assert few.is_err() && n == 2
+        // A change that may have gone through isn't repeated.
+        n = 0
+        let once = try step("pay", Retry { times: 5 }) { try flaky(mut n, "outcome_unknown") }
+        assert once.is_err() && n == 1
+    }
+}
+test "the time between tries grows as asked, up to a day" {
+    let r = Retry { delay_ms: 1000 }
+    assert [pause_ms(r, i) for i in 1u64..5] == [1000, 2000, 4000, 8000]
+    assert pause_ms(r, 1000) == 86400000
+    assert [pause_ms(Retry { delay_ms: 1000, backoff: .Linear }, i) for i in 1u64..4] == [1000, 2000, 3000]
+    assert pause_ms(Retry { delay_ms: 7, backoff: .Constant }, 9) == 7
+    assert pause_ms(Retry { delay_ms: 18446744073709551615, backoff: .Linear }, 18446744073709551615) == 86400000
+}
+test "several requests answer in order, each with its own result" {
+    provide { sdk.testing.Fake([("http.all", r#"[{"ok":{"status":200,"body":"a"}},{"error":{"code":"upstream","message":"gone"}}]"#)]) } {
+        let got = sdk.http.get_all(["https://a.test/1", "https://a.test/2"])?
+        assert got.len() == 2
+        assert got[0] is .Ok(r) && r.body == "a"
+        assert got[1] is .Err(e) && e.code == "upstream"
+        assert sdk.testing.Sent.args(0).get("calls").at(1).get("url").as_str()? == "https://a.test/2"
+    }
+}
+test "settings, workflow runs and registrations read what the host sends" {
+    let script: Vec<(str, str)> = [
+        ("setting.get", "5"), ("setting.get", "null"), ("setting.get", "null"), ("workflow.start", r#"{"run":"run_1","started":false}"#),
+        ("workflow.get", r#"{"id":"run_1","workflow":"w","status":"done","finished":"2026-01-01T00:00:00Z","result":{"n":1}}"#), ("setting.get", "\"thews-secret-1\"")
+    ]
+    provide { sdk.testing.Fake(script) } {
+        assert sdk.settings.get<u64>("limit")? == 5
+        assert sdk.settings.find<str>("zone")?.is_none()
+        assert (try sdk.settings.get<str>("zone")).is_err()
+        assert !sdk.workflows.start("w", Empty {}, "order-1")?.started
+        let r = sdk.workflows.get("run_1")?
+        assert r.is_over() && r.result.get("n").as_u64()? == 1
+        assert Registration { account: Account { id: "acc_1" } }.secret()? == "thews-secret-1"
+    }
+}
+test "a webhook's bytes and header names" {
+    let headers = Map.new()
+    headers.insert("x-topic", "orders")
+    let r = WebhookRequest { headers: move headers, base64: "//4A" }
+    assert r.header("X-Topic") == "orders"
+    assert r.bytes() == [255u8, 254, 0]
+    assert WebhookRequest { body: "{\"a\":1}" }.json<Json>()?.get("a").as_u64()? == 1
+    assert sdk.hooks.json(Empty {}).body == "{}"
+    assert sdk.hooks.github("push", title: "Pushes").prefix == "sha256="
+}
+
+test "a JWT signs exactly the two encoded parts" {
+    provide { sdk.testing.Fake([("setting.sign", "\"sig_1-\"")]) } {
+        let claims = obj().set("iss", "example").set("exp", 123u64)
+        let token = sdk.settings.jwt("key", claims, "ES256", "kid-1")?
+        let parts = token.split(".")
+        assert parts.len() == 3 && parts[2] == "sig_1-" && !token.contains("=")
+        let header = raw(std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[0], .UrlNoPad)?))?
+        assert header.get("alg").as_str()? == "ES256" && header.get("kid").as_str()? == "kid-1"
+        assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[1], .UrlNoPad)?) == claims.text
+        let args = sdk.testing.Sent.args(0)
+        assert args.get("name").as_str()? == "key" && args.get("algorithm").as_str()? == "ES256"
+        assert args.get("text").as_str()? == "${parts[0]}.${parts[1]}" && args.get("encoding").as_str()? == "base64url"
+        assert (try sdk.settings.jwt("key", claims, "none")).is_err()
+        assert (try sdk.settings.jwt("key", null())).is_err()
+        assert sdk.testing.Sent.ops() == ["setting.sign"]
+    }
+}

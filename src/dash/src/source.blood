@@ -1,0 +1,269 @@
+namespace dash
+
+/// What the source page shows. `base` is the revision the text started from.
+priv struct Edit { files: Vec<core.SourceFile>, base: str, note: str = "", notice: html.Html = html.none(), log: str = "", overwrite: bool = false, status: u16 = 200 }
+
+priv fn source_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    source_page(c, v, Edit { files: core.Host.source(v.app.slug, "")?, base: v.app.revision.clone() })
+}
+
+/// Whether no version was made of the saved source yet.
+priv fn undeployed(v: AppView) -> bool needs { core.Host } { !(core.Host.versions(v.app.slug) ?? []).any({ x => x.revision == v.app.revision }) }
+
+/// The editor. It sits in the Versions tab, beside the list of them.
+priv fn source_page(c: Ctx, v: AppView, d: Edit) -> core.Res needs { core.Host } {
+    let state = if undeployed(v) { pill(.Warn, "Not deployed") } else { html"" }
+    let files = html""
+    for i in 0..d.files.len() {
+        let f = d.files[i].clone()
+        let open = if d.files.len() <= 3 || i == 0 || d.log.contains(f.path) { " open" } else { "" }
+        files.add(file_box("$i", f, open, html"<label class='row'><input type='checkbox' name='drop.$i' value='yes'>Remove when I save</label>"))
+    }
+    let fresh = html"<details class='box file'><summary>${icon(.File)}Add a file</summary><div class='tools'><label class='row grow' for='p-new'>Path<input class='mono' id='p-new' name='path.new' placeholder='skills/notes/SKILL.md' autocapitalize='none' spellcheck='false'></label></div><textarea class='mono src' name='text.new' aria-label='New file text' spellcheck='false' wrap='off'></textarea></details>"
+    let save = if d.overwrite { "Save over the newer source" } else { "Save" }
+    let bar = html"<div class='row end'><div class='grow'>${input(Input { name: "note", label: "What changed", value: d.note.clone(), optional: true })}</div><button class='btn o' name='action' value='save'>$save</button><button class='btn' name='action' value='deploy'>Save and deploy</button></div>"
+    let edit = form(c, "${v.base}/source", "stack", html"${hidden("base", d.base)}${hidden("count", "${d.files.len()}")}$files$fresh$bar")
+    let side = if d.log.is_empty() { html"" } else { html"<aside class='stack' aria-label='Compiler errors'>${log_view(d.log, d.files)}</aside>" }
+    let head = strip(html"<h2>Edit source</h2>$state", html"${button("${v.base}/versions${if undeployed(v) { "/$DRAFT" } else { "" }}", "Cancel", "o s")}")
+    let main = html"$head<div class='fill pad'>${d.notice}<div class='ed${if side.is_empty() { "" } else { " two" }}'>$edit$side</div>${git_box(v.app.slug)}</div>"
+    show_sheet(c, v, .Versions, panes(false, "Versions", version_list(c, v, sorted_versions(v), DRAFT, html""), main), Sheet { title: "Edit source", status: d.status, now: DRAFT.clone() })
+}
+/// How to work on the source in another editor.
+priv fn git_box(slug: str) -> html.Html needs { core.Host } {
+    html"<details class='box p gapup'><summary>Edit it on your computer with Git</summary><pre class='code copy gapup' tabindex='0'>git clone ${core.Host.status().address}/git/$slug</pre><p class='hint gapup'>Git asks you to sign in. Any name works, and the password is the token of a <a class='u' href='/connections'>connection</a> that has this app.</p><p class='hint'><code>git push</code> saves your commits here without deploying them. <code>git push -o deploy</code> deploys them too.</p></details>"
+}
+priv fn file_box(id: str, f: core.SourceFile, open: str, extra: html.Html) -> html.Html {
+    let odd = if has_hidden(f.text) { pill(.Warn, "Hidden characters") } else { html"" }
+    html"<details class='box file' id='file-$id'$open><summary>${icon(.File)}<span class='wrap'>${f.path}</span>$odd</summary><div class='tools'><label class='row grow' for='p-$id'>Path<input class='mono' id='p-$id' name='path.$id' value='${html.raw(f.path)}' autocapitalize='none' spellcheck='false'></label>$extra</div><textarea class='mono src' name='text.$id' aria-label='${f.path}' spellcheck='false' wrap='off'>\n${html.raw(f.text)}</textarea></details>"
+}
+
+/// The editor can't mark invisible or direction-changing characters, so the page says when there are some.
+priv fn has_hidden(s: str) -> bool {
+    for ch in s.chars() { if html.hidden(ch) && ch != '\r' { return true } }
+    false
+}
+
+/// The files as posted. A new or changed path needs text only if it's kept.
+priv fn posted_files(form: Vec<core.Field>) -> Vec<core.SourceFile> fails { core.Fault } {
+    let count = std.text.parse_u64(val(form, "count")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if count > 500 { fail core.fault("limit", "This app has too many files to edit here.") }
+    let out: Vec<core.SourceFile> = []
+    for i in 0..count {
+        if !has(form, "path.$i") || !has(form, "text.$i") { fail core.fault("invalid", "The form was incomplete, so nothing was saved.") }
+        if val(form, "drop.$i") != "yes" { out.push(core.SourceFile { path: val(form, "path.$i").trim(), text: unix(val(form, "text.$i")) }) }
+    }
+    let path = val(form, "path.new").trim()
+    let text = unix(val(form, "text.new"))
+    if !path.is_empty() || !text.is_empty() { out.push(core.SourceFile { path, text }) }
+    out
+}
+priv fn files_problem(files: Vec<core.SourceFile>) -> str {
+    if files.is_empty() { return "An app needs at least one file." }
+    let seen: Vec<str> = []
+    for f in files {
+        if f.path.is_empty() { return "Give every file a path." }
+        if seen.contains(f.path) { return "Two files are named ${f.path}." }
+        seen.push(f.path.clone())
+    }
+    ""
+}
+
+priv fn source_post(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    let slug = v.app.slug.clone()
+    // The button beside the saved source, which has no editor around it.
+    if val(c.form, "action") == "as-saved" { return deploy_saved(c, v, core.Host.source(slug, "")?, v.app.revision)? }
+    let note = val(c.form, "note").trim()
+    let base = val(c.form, "base")
+    let files = posted_files(c.form)?
+    let wrong = files_problem(files)
+    if !wrong.is_empty() { return source_page(c, v, Edit { files, base, note, notice: notice(.Bad, "Nothing was saved", wrong), status: 400 }) }
+    let saved = core.Host.source(slug, "")?
+    // Exactly what this form had gets deployed, even if someone saves again in the meantime.
+    let mine = v.app.revision.clone()
+    if base != v.app.revision || files != saved {
+        try { mine = core.Host.save_source(core.owner(), slug, files, note, base)?.id } catch {
+            core.Fault { code, message } => {
+                if code != "conflict" { return source_page(c, v, Edit { files, base, note, notice: fault_notice(core.fault(code, message)), status: problem(code).status }) }
+                let now = load_app(slug)?
+                let newer = core.Host.source(slug, "")?
+                let text = html"Someone or something saved this app after you opened it. Your edits are below and aren't saved. <a class='u' href='${v.base}/source'>Discard them and open the newer source</a>, or save over it."
+                let diff = html"<details><summary>What your edits change in the newer source</summary>${diff_files(newer, files)}</details>"
+                return source_page(c, now, Edit { files, base: now.app.revision.clone(), note, notice: html"${notice(.Warn, "The source changed since you opened it", text)}$diff", overwrite: true, status: 409 })
+            }
+        }
+    }
+    if val(c.form, "action") != "deploy" { return go("${v.base}/source?done=saved") }
+    deploy_saved(c, v, files, mine)?
+}
+/// Deploys a saved revision. When it doesn't build, the editor opens with what the compiler says.
+priv fn deploy_saved(c: Ctx, v: AppView, files: Vec<core.SourceFile>, revision: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let built = core.Host.deploy(core.owner(), v.app.slug, revision)?
+    if built.ok { return go("${v.base}?done=deployed") }
+    let now = load_app(v.app.slug)?
+    let kept = if v.live { "The version that was running still is." } else { "The app has no running version yet." }
+    source_page(c, now, Edit { files: files.clone(), base: now.app.revision.clone(), notice: notice(.Bad, "The source was saved, but it didn't build", kept), log: if built.log.is_empty() { "The compiler gave no details." } else { built.log.clone() }, status: 422 })
+}
+
+/// A place in a file that the compiler named.
+@derive(Copy)
+priv struct Spot { file: u64, line: u64 }
+priv fn spots(log: str, files: Vec<core.SourceFile>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for line in log.split("\n") {
+        for i in 0..files.len() {
+            let mark = "${files[i].path}:"
+            let at = line.find(mark) catch { std.NotFound { .. } => continue }
+            if at > 0 && !" /(".contains(line[at - 1..at].clone()) { continue }
+            let n: u64 = 0
+            let k = at + mark.len()
+            while k < line.len() && std.text.is_ascii_digit(line.byte(k)) && n < 1000000 {
+                n = n * 10 + (line.byte(k) - '0').to_u64()
+                k += 1
+            }
+            let known = false
+            for s in out { if s.file == i && s.line == n { known = true } }
+            if n > 0 && n <= files[i].text.split("\n").len() && !known && out.len() < 8 { out.push(Spot { file: i, line: n }) }
+        }
+    }
+    out
+}
+priv fn log_view(log: str, files: Vec<core.SourceFile>) -> html.Html {
+    let places = html""
+    for s in spots(log, files) {
+        let f = files[s.file].clone()
+        let lines = f.text.split("\n")
+        let rows = html""
+        let from = if s.line > 3 { s.line - 3 } else { 0 }
+        for i in from..std.num.min(lines.len(), s.line + 2) {
+            rows.add(html"<tr class='${if i + 1 == s.line { "d" } else { "" }}'><td class='ln'>${i + 1}</td><td>${lines[i]}</td></tr>")
+        }
+        places.add(html"<section class='box file'><h3><a class='mono u wrap' href='#file-${s.file}'>${f.path}, line ${s.line}</a></h3><div class='diff' tabindex='0'><table>$rows</table></div></section>")
+    }
+    html"<h2>Compiler errors</h2>${code(log)}$places"
+}
+
+// ---- History ----
+
+priv fn history_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = core.Host.revisions(v.app.slug)?
+    let connections = core.Host.connections()
+    let rows = html""
+    for r in all {
+        let who = if r.by.is_empty() { html"" } else if r.by == "owner" { html"<span>You</span>" } else { html"<span>${source_of(r.by, connections, false)}</span>" }
+        let now = if r.id == v.app.revision { html"<span class='pill'>Current</span>" } else { html"" }
+        rows.add(html"<a class='li' href='${v.base}/history/${enc(r.id)}'><div><strong class='name wrap'>${if r.note.is_empty() { "No description" } else { r.note.clone() }}</strong><p class='meta'>${short(r.id)}$who<span>${when(c.now, r.created)}</span></p></div>$now</a>")
+    }
+    let list = if rows.is_empty() { html"<p class='muted small'>Nothing saved yet.</p>" } else { html"<div class='box list'>$rows</div>" }
+    show_app(c, v, .Versions, "History", html"<div class='body t'>${back("${v.base}/versions", "Versions")}<h2 class='big gapdown'>History</h2>$list</div>")
+}
+priv fn revision_page(c: Ctx, v: AppView, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = core.Host.revisions(v.app.slug)?
+    for i in 0..all.len() {
+        if all[i].id != id { continue }
+        let r = all[i].clone()
+        let files = core.Host.source(v.app.slug, id)?
+        let first = r.parent.is_empty()
+        let before = if first { [] } else { core.Host.source(v.app.slug, r.parent)? }
+        let what = if first { html"This is the first revision." } else { html"Compared with <a class='u' href='${v.base}/history/${enc(r.parent)}'>${short(r.parent)}</a>, which it changed." }
+        return show_app(c, v, .Versions, "Revision", html"<div class='body'>${back("${v.base}/history", "History")}<div class='gapdown'><h2 class='big wrap'>${if r.note.is_empty() { "No description" } else { r.note.clone() }}</h2><p class='meta'>${short(r.id)}<span>${when(c.now, r.created)}</span><span>$what</span></p></div>${diff_files(before, files)}</div>")
+    }
+    fail core.fault("not_found", "This app has no such revision.")
+}
+
+// ---- Versions ----
+
+/// The saved source that no version has yet, where the list has a version's ID.
+priv const DRAFT: str = "draft"
+
+priv fn sorted_versions(v: AppView) -> Vec<core.Version> needs { core.Host } {
+    let all = core.Host.versions(v.app.slug) catch { core.Fault { .. } => [] }
+    all.sort_by { a, b => std.text.cmp(b.created, a.created) }
+    all
+}
+/// The saved source's date, or the app's own.
+priv fn last_saved(v: AppView) -> str needs { core.Host } {
+    for r in core.Host.revisions(v.app.slug) ?? [] { if r.id == v.app.revision { return r.created.clone() } }
+    v.app.created.clone()
+}
+/// The versions, and below them the files of the one that's open.
+priv fn version_list(c: Ctx, v: AppView, all: Vec<core.Version>, now: str, files: html.Html) -> html.Html needs { core.Host } {
+    let list = html""
+    if now == DRAFT || undeployed(v) {
+        list.add(html"<a href='${v.base}/versions/$DRAFT'${if now == DRAFT { html" aria-current='page'" } else { html"" }}><strong class='row sp'>Draft${if undeployed(v) { pill(.Warn, "Not deployed") } else { html"" }}</strong><small>${when(c.now, last_saved(v))}</small></a>")
+    }
+    for i in 0..all.len() {
+        let x = all[i].clone()
+        let on = if x.id == now { html" aria-current='page'" } else { html"" }
+        let mark = if x.id == v.app.active { pill(.Good, "Active") } else { html"" }
+        list.add(html"<a href='${v.base}/versions/${enc(x.id)}'$on><strong class='row sp'>Version ${all.len() - i}$mark</strong><small>${version_by(c, x)}</small></a>")
+    }
+    html"<div class='fill'><nav class='items' aria-label='Versions'>$list<a class='muted' href='${v.base}/history'>History of the source</a></nav>$files</div>"
+}
+/// `item` is a version ID, `draft`, or empty for the tab's first page. `?file=` picks a file, and `?show=changes` compares with the
+/// version before.
+priv fn versions_tab(c: Ctx, v: AppView, item: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = sorted_versions(v)
+    if item == DRAFT || all.is_empty() { return draft_view(c, v, all)? }
+    let at: u64 = 0
+    let running = all.len()
+    for i in 0..all.len() { if all[i].id == v.app.active { running = i } }
+    if item.is_empty() { at = if running < all.len() { running } else { 0 } } else {
+        at = all.len()
+        for i in 0..all.len() { if all[i].id == item { at = i } }
+        if at == all.len() { fail core.fault("not_found", "This app has no such version.") }
+    }
+    let x = all[at].clone()
+    let number = all.len() - at
+    let here = "${v.base}/versions/${enc(x.id)}"
+    let act = if at == running { button("${v.base}/source", "Edit", "o s") } else {
+        form(c, here, "", submit(if running < all.len() && at > running { "Roll back to version $number" } else { "Activate version $number" }, "o s"))
+    }
+    let diff = val(c.query, "show") == "changes" && at + 1 < all.len()
+    let views = if at + 1 >= all.len() { html"" } else { html"<nav class='seg' aria-label='View'><a href='$here'${if diff { html"" } else { html" aria-current='page'" }}>Source</a><a href='$here?show=changes'${if diff { html" aria-current='page'" } else { html"" }}>Changes</a></nav>" }
+    let head = strip(html"<h2>Version $number</h2>${if at == running { pill(.Good, "Active") } else { html"" }}", html"$views$act")
+    let files = core.Host.source(v.app.slug, x.revision)?
+    let shown = file_browser(here, files, val(c.query, "file"))
+    if !x.copied.is_empty() { head.add(html"<div class='undo'><p class='small'>This version changed or removed saved data. A copy from ${when(c.now, x.copied)} is kept.</p>${confirm_with(c, "$here/undo", html"The app gets that data back, and the version that used it. What it saved since then is lost.", "Undo this version", html"")}</div>") }
+    let body = if diff { html"<div class='fill pad'>${diff_files(core.Host.source(v.app.slug, all[at + 1].revision)?, files)}</div>" } else { shown.text }
+    show_sheet(c, v, .Versions, panes(false, "Versions", version_list(c, v, all, x.id, if diff { html"" } else { shown.tree }), html"$head$body"), Sheet { now: x.id.clone() })
+}
+/// The saved source, and the button that makes a version of it.
+priv fn draft_view(c: Ctx, v: AppView, all: Vec<core.Version>) -> core.Res needs { core.Host } fails { core.Fault } {
+    let new = undeployed(v)
+    let state = if new { pill(.Warn, "Not deployed") } else { html"" }
+    let diff = val(c.query, "show") == "changes" && new && v.live
+    let here = "${v.base}/versions/$DRAFT"
+    let views = if !new || !v.live { html"" } else { html"<nav class='seg' aria-label='View'><a href='$here'${if diff { html"" } else { html" aria-current='page'" }}>Source</a><a href='$here?show=changes'${if diff { html" aria-current='page'" } else { html"" }}>Changes</a></nav>" }
+    let head = strip(html"<h2>Draft</h2>$state", html"$views${button("${v.base}/source", "Edit", "o s")}${if new { deploy_form(c, v, "s") } else { html"" }}")
+    let files = core.Host.source(v.app.slug, "")?
+    let shown = file_browser(here, files, val(c.query, "file"))
+    let body = if diff { html"<div class='fill pad'>${diff_files(core.Host.source(v.app.slug, running_revision(v))?, files)}</div>" } else { shown.text }
+    show_sheet(c, v, .Versions, panes(false, "Versions", version_list(c, v, all, DRAFT, if diff { html"" } else { shown.tree }), html"$head$body"), Sheet { title: "Draft", now: DRAFT.clone() })
+}
+priv fn deploy_form(c: Ctx, v: AppView, style: str) -> html.Html { form(c, "${v.base}/source", "", html"<button class='btn $style' name='action' value='as-saved'>Deploy</button>") }
+/// The revision that the version in use was made of.
+priv fn running_revision(v: AppView) -> str needs { core.Host } {
+    for x in core.Host.versions(v.app.slug) ?? [] { if x.id == v.app.active { return x.revision.clone() } }
+    ""
+}
+/// What deploying would change. The frame has the button.
+priv fn draft_page(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    if !undeployed(v) || !v.live { return go("${v.base}/versions") }
+    let old = core.Host.source(v.app.slug, running_revision(v))?
+    let new = core.Host.source(v.app.slug, "")?
+    let by = html""
+    for r in core.Host.revisions(v.app.slug)? { if r.id == v.app.revision && !r.by.is_empty() { by = if r.by == "owner" { html"by you" } else { html"by ${source_of(r.by, core.Host.connections(), false)}" } } }
+    let (more, less) = (0u64, 0u64)
+    for f in new { for r in diff_rows(source_text(old, f.path) ?? "", f.text) { if r.op == "add" { more += 1 } else if r.op == "del" { less += 1 } } }
+    for f in old { if source_text(new, f.path).is_none() { less += lines_of(f.text).len() } }
+    let shell = Shell {
+        look: .Draft
+        here: html"<div class='here'>${app_picture(v.app, false)}<b>Draft</b><span>$by</span></div>"
+        mid: html"<div class='pillbar big'><span>Draft $by</span><span class='mono'>+$more −$less</span>${deploy_form(c, v, "")}</div>"
+        end: html"${tool_button("${v.base}/versions/$DRAFT", "Source of the draft", .Code, html"")}${tool_button(v.base, "Leave the draft", .Close, html" data-front='${v.base}'")}"
+        side: html.none()
+        foot: html"<div class='bigbar'>${deploy_form(c, v, "")}</div>"
+    }
+    let head = html"<div class='top'><div class='cell'>${app_picture(v.app, true)}<h1>What changes in ${v.app.title}</h1></div>${button("${v.base}/source", "Edit", "o s")}</div>"
+    show(c, Page { title: "Draft · ${v.app.title}", nav: .Apps, shell, body: html"<div class='page review'>$head${diff_files(old, new)}</div>" })
+}

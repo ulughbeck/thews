@@ -1,0 +1,61 @@
+namespace host
+
+/// One result row. Columns are read by position.
+pub struct Row { vals: Vec<bsqlite.OwnedVal> }
+
+pub fn Row.s(r: Row, i: u64) -> str {
+    match r.vals[i] {
+        .Text(b) => std.text.from_utf8_lossy(b)
+        .Int(n) => "$n"
+        _ => ""
+    }
+}
+pub fn Row.b(r: Row, i: u64) -> Vec<u8> { if r.vals[i] is .Blob(b) { b.clone() } else { [] } }
+pub fn Row.i(r: Row, i: u64) -> i64 { if r.vals[i] is .Int(n) { n } else { 0 } }
+
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+
+priv fn db_fault(e: bsqlite.Error) -> core.Fault {
+    core.fault(if e is .Busy { "busy" } else { "internal" }, "storage: ${bsqlite.error_text(e)}")
+}
+
+priv fn all(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Row> needs { std.sys.Fs } fails { core.Fault } {
+    let set = db.query_params(sql, params.view_of()) catch { e => fail db_fault(e) }
+    let out: Vec<Row> = []
+    for r in set.rows { out.push(Row { vals: r.vals.clone() }) }
+    out
+}
+priv fn one(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<Row> needs { std.sys.Fs } fails { core.Fault } {
+    all(mut db, sql, params)?.get_cloned(0)
+}
+/// Runs one write and returns how many rows changed.
+priv fn run(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    db.exec_params(sql, params.view_of()) catch { e => fail db_fault(e) }
+}
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = db.exec(sql) catch { e => fail db_fault(e) }
+}
+
+/// Commits when the body succeeds, rolls back when it fails. No `errdefer` here: it doesn't run for a failure that a `try`
+/// in the same function catches.
+priv fn tx(mut db: bsqlite.Database, body: (mut bsqlite.Database) -> Result<(), core.Fault>) -> Result<(), core.Fault> needs { std.sys.Fs } {
+    if (try script(mut db, "BEGIN IMMEDIATE")) is .Err(e) { return .Err(core.fault(e.code, e.message)) }
+    let done = body(mut db)
+    if done.is_ok() { done = try script(mut db, "COMMIT") }
+    if done.is_err() { undo(mut db) }
+    done
+}
+priv fn undo(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() { let _ = try script(mut db, "ROLLBACK") }
+}
+
+/// Opens or creates a database file with write-ahead logging and a flush on every commit.
+priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { core.Fault } {
+    let db = bsqlite.Database.open_writer(path, "") catch { e => fail db_fault(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    script(mut db, "PRAGMA journal_mode=WAL")?
+    db
+}

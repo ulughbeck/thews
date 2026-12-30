@@ -1,0 +1,15 @@
+/// Who is asking, checked once. Only this file can make these, so forgetting the check doesn't compile.
+namespace host.permit
+
+/// Proof that the owner is asking, checked once.
+pub struct Owner { priv kind: str }
+pub fn owner(who: core.Caller) -> Option<Owner> { if who.kind == "owner" { .Some(Owner { kind: who.kind.clone() }) } else { .None } }
+
+/// Proof that someone may answer a request about a run that is theirs to see. An agent may when its connection's mode passes
+/// answers on.
+pub struct Answerer { priv by: str }
+pub fn answerer(who: core.Caller, passes_on: bool) -> Option<Answerer> {
+    if who.kind == "owner" { return .Some(Answerer { by: "owner" }) }
+    if who.kind == "agent" && passes_on { .Some(Answerer { by: who.id.clone() }) } else { .None }
+}
+pub fn Answerer.name(a: Answerer) -> str { a.by.clone() }

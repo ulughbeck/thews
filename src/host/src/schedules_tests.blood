@@ -1,0 +1,151 @@
+namespace host
+
+const NOON: i64 = 43_200_000
+priv fn every(n: u64) -> core.Timing { core.Timing { every_seconds: n } }
+priv fn by_cron(rule: str, zone: str = "") -> core.Timing { core.Timing { cron: rule.clone(), zone: zone.clone() } }
+
+test "when a schedule runs next" {
+    provide { std.sys.MemFs } {
+        // schedule, planned, now, next
+        assert next_time(every(60), 0, 1000)? == 61_000
+        assert next_time(every(60), 61_000, 61_400)? == 121_000
+        // After a day of downtime it runs once and goes on from now.
+        assert next_time(every(60), 61_000, 86_400_000)? == 86_460_000
+        assert next_time(timing_of(core.ScheduleDef { name: "s", daily: "12:30" }), 0, NOON)? == NOON + 1_800_000
+        assert next_time(timing_of(core.ScheduleDef { name: "s", daily: "12:00" }), 0, NOON)? == NOON + 86_400_000
+        assert next_time(by_cron("*/5 * * * *"), 0, NOON + 1)? == NOON + 300_000
+        assert (try next_time(core.Timing {}, 0, NOON)).is_err()
+        assert (try next_time(by_cron("0 9 * * *", "Nowhere/Else"), 0, NOON)).is_err()
+    }
+    for bad in ["24:00", "1:00", "+1:00"] { assert daily_minute(bad).is_none() }
+    for bad in [every(59), every(31_536_001), core.Timing {}, core.Timing { every_seconds: 60, cron: "* * * * *" }, by_cron("x")] { assert (try check_timing(bad)).is_err() }
+}
+test "times in words" {
+    assert timing_text(every(7200)) == "every 2 h"
+    assert timing_text(by_cron("5 7 * * *")) == "daily at 07:05, UTC"
+    assert timing_text(by_cron("0 9 * * MON-FRI", "Europe/Berlin")) == "Monday to Friday at 09:00, Europe/Berlin"
+    assert timing_text(by_cron("*/5 * 1 * *")) == "*/5 * 1 * *, UTC"
+}
+const CLOCK_APP: str = "{\"title\":\"Clock\",\"accounts\":[{\"name\":\"api\",\"title\":\"The API\",\"provider\":\"p\",\"hosts\":[\"https://api.test\"],\"methods\":[{\"name\":\"b\",\"kind\":\"bearer\"}],\"optional\":true}],\"tools\":[{\"name\":\"read\"},{\"name\":\"careful\",\"title\":\"Take care\",\"effect\":\"write\",\"approval\":\"always\",\"input\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"n\\\":{\\\"type\\\":\\\"integer\\\"}},\\\"required\\\":[\\\"n\\\"]}\"}],\"schedules\":[{\"name\":\"s\",\"cron\":\"0 9 * * *\",\"input\":\"{\\\"a\\\":1}\"}]}"
+
+test "the person changes a schedule, makes one of their own and removes it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "clock", "echo", CLOCK_APP)?
+        let first = schedules(c, "clock")?[0]
+        assert first.rule == "daily at 09:00, UTC" && !first.changed && first.upcoming.is_empty()
+        let e = core.ScheduleEdit { name: "s", timing: every(120), input: "{\"a\":2}", approvals: "ask" }
+        let edited = save_schedule(c, "clock", e)?
+        assert edited.changed && edited.rule == "every 2 min" && !edited.enabled && edited.approvals == "ask"
+        set_schedule(c, "clock", "s", true)?
+        assert schedules(c, "clock")?[0].upcoming.len() == 3
+        advance(t, 121_000)
+        tick(c)?
+        pump(c)?
+        let r = runs(c, core.RunFilter { app: "clock", limit: 1 })?[0]
+        assert r.kind == "schedule" && r.result == "{\"a\":2}"
+        // Back to what the app says. It stays on.
+        drop_schedule(c, "clock", "s")?
+        let back = schedules(c, "clock")?[0]
+        assert !back.changed && back.enabled && back.rule == "daily at 09:00, UTC" && back.input == "{\"a\":1}"
+
+        // One of their own calls a tool with an input. Saving it is the yes, even for a tool that always asks.
+        let own = core.ScheduleEdit { tool: "careful", timing: every(60), input: "{\"n\":7}" }
+        for bad in [
+            core.ScheduleEdit { tool: "careful", timing: every(60) }, core.ScheduleEdit { tool: "none", timing: every(60) }, core.ScheduleEdit { tool: "careful", timing: every(5), input: "{\"n\":7}" }
+            core.ScheduleEdit { tool: "careful", timing: by_cron("0 9 * * *", "Not/AZone"), input: "{\"n\":7}" }, core.ScheduleEdit { tool: "careful", timing: every(60), input: "{\"n\":7}", approvals: "maybe" }
+        ] { assert (try save_schedule(c, "clock", bad)).is_err() }
+        let mine = save_schedule(c, "clock", own)?
+        assert mine.enabled && mine.tool == "careful" && mine.title == "Take care" && mine.name == "careful.1"
+        advance(t, 61_000)
+        tick(c)?
+        pump(c)?
+        let done = runs(c, core.RunFilter { app: "clock", status: "done", via: "schedule", limit: 5 })?[0]
+        assert done.kind == "tool" && done.name == "careful" && done.result == "{\"n\":7}"
+        // Waiting in the browser holds up the next times.
+        let _ = save_schedule(c, "clock", core.ScheduleEdit { name: "careful.1", approvals: "ask", ..own.clone() })?
+        advance(t, 61_000)
+        tick(c)?
+        pump(c)?
+        let waits = runs(c, core.RunFilter { app: "clock", status: "waiting", limit: 5 })?
+        assert waits.len() == 1
+        advance(t, 200_000)
+        tick(c)?
+        assert runs(c, core.RunFilter { app: "clock", status: "waiting", limit: 5 })?.len() == 1
+        let _ = answer_request(c, core.owner(), waits[0].approval, "approve")?
+        pump(c)?
+        assert run_row(c, waits[0].id)?.status == .Done
+        drop_schedule(c, "clock", "careful.1")?
+        assert schedules(c, "clock")?.len() == 1
+        assert (try drop_schedule(c, "clock", "careful.1")).is_err()
+    }
+}
+test "a schedule waits for what's missing, and moves with a new version" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let strict = CLOCK_APP.replace(",\"optional\":true", "").replace("\"cron\":\"0 9 * * *\"", "\"every_seconds\":60")
+        install(c, "clock", "echo", strict)?
+        set_schedule(c, "clock", "s", true)?
+        assert schedules(c, "clock")?[0].needs == "Account required: The API"
+        assert code_of(try run_schedule(c, "clock", "s")) == "conflict"
+        advance(t, 61_000)
+        tick(c)?
+        assert runs(c, core.RunFilter { app: "clock", limit: 5 })?.is_empty()
+        let _ = add_account(c, "clock", "api", "b", "Mine", [core.Field { name: "token", value: "tok-1" }])?
+        assert schedules(c, "clock")?[0].needs.is_empty()
+        advance(t, 61_000)
+        tick(c)?
+        assert runs(c, core.RunFilter { app: "clock", limit: 5 })?.len() == 1
+        // Rarer times in a new version count from now on.
+        let _ = save_source(c, "clock", app_files("echo", CLOCK_APP), "", "")?
+        let was = schedules(c, "clock")?[0].next
+        let _ = deploy(c, core.owner(), "clock", "")?
+        assert schedules(c, "clock")?[0].next != was
+        // A tool that is gone, or that wants another input, stops the person's schedule in words.
+        let _ = save_schedule(c, "clock", core.ScheduleEdit { tool: "careful", timing: every(60), input: "{\"n\":7}" })?
+        let _ = save_source(c, "clock", app_files("echo", CLOCK_APP.replace("\\\"n\\\"", "\\\"m\\\"")), "", "")?
+        let _ = deploy(c, core.owner(), "clock", "")?
+        assert schedules(c, "clock")?[1].needs.contains("doesn't take this input any more")
+        let _ = save_source(c, "clock", app_files("echo", "{\"title\":\"Clock\"}"), "", "")?
+        let _ = deploy(c, core.owner(), "clock", "")?
+        assert schedules(c, "clock")?.len() == 1 && schedules(c, "clock")?[0].needs.contains("no longer has the tool")
+    }
+}
+test "a schedule doesn't get past the owner's own rule or code they haven't seen" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let calls = "{\"title\":\"Outer\",\"calls\":[\"inner\"],\"schedules\":[{\"name\":\"s\",\"every_seconds\":60,\"input\":\"{\\\"ops\\\":[{\\\"op\\\":\\\"tools.call\\\",\\\"args\\\":{\\\"path\\\":\\\"inner.go\\\",\\\"input\\\":{}}}]}\"}]}"
+        let inner = "{\"title\":\"Inner\",\"tools\":[{\"name\":\"go\",\"effect\":\"write\",\"approval\":\"always\"}],\"calls\":[\"x\"]}"
+        install(c, "outer", "ops", calls)?
+        install(c, "inner", "echo", inner)?
+        set_schedule(c, "outer", "s", true)?
+        // What the app asks for by itself is covered.
+        let _ = update_app(c, "inner", "", "app")?
+        let a = run_schedule(c, "outer", "s")?
+        pump(c)?
+        assert run_row(c, a.id)?.status == .Done
+        // An agent that may change the app sees how it went, and nobody else's agent does. It can't stop it or answer for it.
+        let mine = core.Caller { kind: "agent", id: "con_x", apps: ["outer"], manage: true }
+        assert wait(c, mine, a.id, 0)?.status == "done" && (try visible_run(c, mine, a.id)).is_err()
+        for other in [core.Caller { manage: false, ..mine.clone() }, core.Caller { apps: ["inner"], ..mine.clone() }, core.Caller { limits: [core.Limit { app: "outer", tools: .Some(["x"]) }], ..mine.clone() }] {
+            assert (try wait(c, other, a.id, 0)) is .Err(e) && e.code == "not_found"
+        }
+        let _ = update_app(c, "inner", "", "writes")?
+        let b = run_schedule(c, "outer", "s")?
+        pump(c)?
+        assert run_row(c, b.id)?.status == .Waiting
+    }
+}

@@ -1,0 +1,167 @@
+/// The reference of what app source can use, made from the sources that apps are built with. So it's always about this version.
+namespace gate
+
+/// One declaration with its comment.
+priv struct Entry { space: str, text: str }
+/// What of Blood's standard library an app has use for. The rest needs an operating system, or is for the insides of programs.
+priv const STD: [str; 32] = [
+    "std", "std.BTreeMap", "std.BTreeSet", "std.BinaryHeap", "std.Map", "std.Option", "std.OrderedMap", "std.Result", "std.Set", "std.Vec", "std.VecDeque"
+    "std.bigint", "std.bytes", "std.compress.deflate", "std.compress.gzip", "std.compress.zstd", "std.crypto", "std.enc", "std.f64", "std.hash", "std.i64", "std.json"
+    "std.mime", "std.num", "std.rand", "std.slice", "std.text", "std.time", "std.u64", "std.u8", "std.url", "std.utf16"
+]
+
+/// What a source file offers: its public declarations without the bodies of functions.
+priv fn outline(source: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let space = ""
+    let docs = ""
+    let at: u64 = 0
+    while at < source.len() {
+        let end = source.find_from("\n", at) ?? source.len()
+        let line = source[at..end].clone()
+        if line.starts_with("namespace ") { space = line[10..].trim(); docs = "" }
+        else if line.starts_with("///") { docs.push("$line\n") }
+        else if line.starts_with("pub ") {
+            let whole = !line.starts_with("pub fn ") && !line.starts_with("pub const ")
+            let stop = declared(source, at, whole)
+            let text = source[at..stop].trim()
+            // A long constant is about its name.
+            if line.starts_with("pub const ") && text.len() > 160 { text = "${core.cut(text, 160)}…" }
+            out.push(Entry { space: space.clone(), text: "$docs$text" })
+            docs = ""
+            at = std.num.max(stop, end)
+            // The rest of a body is skipped line by line: nothing in it starts at the margin.
+            at = (source.find_from("\n", at) ?? source.len()) + 1
+            continue
+        } else if !line.starts_with("@") { docs = "" }
+        at = end + 1
+    }
+    out
+}
+/// Where a declaration ends: after its braces when it's `whole`, or else before its body.
+priv fn declared(s: str, from: u64, whole: bool) -> u64 {
+    let i = from
+    let round: u64 = 0
+    let curly: u64 = 0
+    let word = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            while i < s.len() && s.byte(i) != '"' { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+        } else if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' {
+            while i + 1 < s.len() && s.byte(i + 1) != '\n' { i += 1 }
+        } else if b == '(' || b == '[' { round += 1 }
+        else if b == ')' || b == ']' { if round > 0 { round -= 1 } }
+        else if b == '{' {
+            let row = s[word..i].trim()
+            // The rows of what a function needs and how it fails are braces too.
+            if !whole && round == 0 && curly == 0 && !row.ends_with("needs") && !row.ends_with("fails") { return i }
+            curly += 1
+        } else if b == '}' {
+            if curly > 0 { curly -= 1 }
+            word = i + 1
+            if whole && curly == 0 && round == 0 { return i + 1 }
+        } else if b == '\n' && curly == 0 && round == 0 {
+            // A declaration without braces, unless its next line goes on with it.
+            let rest = s[i + 1..std.num.min(s.len(), i + 40)].trim()
+            if !rest.starts_with("needs") && !rest.starts_with("fails") && !rest.starts_with("->") && !rest.starts_with("{") { return i }
+        }
+        i += 1
+    }
+    std.num.min(i, s.len())
+}
+
+priv fn read_folder(dir: str, depth: u64, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let below: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .Dir { if e.name != "tests" { below.push(e.name.clone()) } }
+        else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && !e.name.starts_with("testing") && e.name != "package.blood" { names.push(e.name.clone()) }
+    }
+    names.sort()
+    below.sort()
+    for n in names { for x in outline(std.sys.Fs.read_text("$dir/$n") ?? "") { out.push(x.clone()) } }
+    if depth > 0 { for n in below { read_folder("$dir/$n", depth - 1, mut out) } }
+}
+/// Everything that app source can use, by namespace. Of a page's own library only what an app's page needs is in the guide, and the rest here.
+priv fn usable(root: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for dir in ["sdk/src", "sdk/ui/src", "sdk/libs", ".tools/libs"] { read_folder("$root/$dir", 3, mut out) }
+    let std_spaces = STD.to_vec()
+    for line in (std.sys.Fs.read_text("$root/.tools/share/skill/std.sig") ?? "").lines() {
+        if std_space(line) is .Some(s) && std_spaces.contains(s) { out.push(Entry { space: s, text: line.clone() }) }
+    }
+    out
+}
+/// The namespace of a line such as `fn std.enc.hex_str(bs: [u8]) -> str`. What belongs to `std` itself goes by type, such as `std.Vec`.
+priv fn std_space(line: str) -> Option<str> {
+    if line.starts_with("#") || line.starts_with("impl") { return .None }
+    let name = name_of(line)
+    if !name.starts_with("std.") { return .None }
+    let out: Vec<str> = []
+    let parts = name.split(".")
+    for i in 0..parts.len() - 1 {
+        let first = parts[i].byte(0)
+        if first >= 'A' && first <= 'Z' {
+            if out.len() == 1 { out.push(parts[i].clone()) }
+            break
+        }
+        out.push(parts[i].clone())
+    }
+    .Some(std.text.join(out, "."))
+}
+/// The name that a declaration declares.
+priv fn name_of(text: str) -> str {
+    let words = ["pub", "fn", "struct", "enum", "const", "trait", "service", "layer", "extern", "type", "linear", "shareable", "alias"].to_vec()
+    for line in text.lines() {
+        if line.starts_with("//") { continue }
+        for w in line.split(" ") {
+            if words.contains(w) { continue }
+            let end = w.len()
+            for i in 0..w.len() { let b = w.byte(i); if b == '<' || b == '(' || b == ':' || b == '{' { end = i; break } }
+            return w[..end].clone()
+        }
+    }
+    ""
+}
+priv fn spaces_of(all: Vec<Entry>) -> Vec<str> {
+    let spaces: Vec<str> = []
+    for x in all { if !spaces.contains(x.space) { spaces.push(x.space.clone()) } }
+    spaces.sort()
+    spaces
+}
+/// `space` is a namespace, or empty for the list of them.
+priv fn reference(all: Vec<Entry>, space: str) -> str fails { core.Fault } {
+    let spaces = spaces_of(all)
+    if space.is_empty() {
+        let lines: Vec<str> = []
+        for s in spaces {
+            let names: Vec<str> = []
+            for x in all { if x.space == s { let n = name_of(x.text); let short = std.text.strip_prefix(n, "$s.") ?? n; if !names.contains(short) { names.push(short.clone()) } } }
+            lines.push("- `api/$s.md`: ${std.text.join(names, ", ")}")
+        }
+        return "# Reference\n\nEverything that app source can use, by namespace. A namespace's file has the exact signatures and what they do:\n`skills({\"app\":\"thews\",\"name\":\"app-authoring\",\"file\":\"api/sdk.http.md\"})`.\n\n${std.text.join(lines, "\n")}\n"
+    }
+    let here = [x.text.clone() for x in all if x.space == space]
+    if here.is_empty() { fail core.fault("not_found", "There is no namespace ${core.cut(space, 60)}. api.md lists them with their names.") }
+    "# `$space`\n\n```blood\n${std.text.join(here, "\n\n")}\n```\n"
+}
+
+test "a reference has signatures, comments and types, and no bodies" {
+    let source = "/// About the file.\nnamespace a.b\n\n// Not this.\npub const N: u64 = 3\n\n/// Gets one.\npub fn get(url: str, o: Options = Options {}, t: str = \"{\") -> Page needs { sdk.Read } fails { sdk.Error } {\n    work({ x => x })\n}\nfn own() {}\n/// A page.\n@derive(std.Json)\npub struct Page {\n    /// Its status.\n    status: u64 = 0\n}\npub fn Page.ok(p: Page) -> bool { p.status < 400 }\npub fn long(a: str)\n    -> str\n    fails { sdk.Error } { a }\npub enum E { A, B { x: u64 } }\n"
+    let got = outline(source)
+    assert [x.text.clone() for x in got] == [
+        "pub const N: u64 = 3", "/// Gets one.\npub fn get(url: str, o: Options = Options {}, t: str = \"{\") -> Page needs { sdk.Read } fails { sdk.Error }"
+        "/// A page.\npub struct Page {\n    /// Its status.\n    status: u64 = 0\n}", "pub fn Page.ok(p: Page) -> bool", "pub fn long(a: str)\n    -> str\n    fails { sdk.Error }", "pub enum E { A, B { x: u64 } }"
+    ]
+    for x in got { assert x.space == "a.b" }
+}
+test "a line of the standard library finds its file" {
+    for (line, space) in [
+        ("fn std.enc.hex_str(bs: [u8]) -> str", "std.enc"), ("fn std.Map.union_with<K: std.Eq>(move a: Map<K, V>)", "std.Map"), ("fn std.bytes.Bytes.push_hex(mut b: std.bytes.Bytes)", "std.bytes")
+        ("enum std.enc.Case { Lower, Upper }", "std.enc"), ("const std.enc.HEX_VALUES: [u8; 256]", "std.enc")
+    ] { assert std_space(line) == .Some(space.clone()) }
+    assert std_space("impl Hash for u8") is .None && std_space("fn cli.run()") is .None
+    assert name_of("/// Gets one.\npub fn get<T>(url: str) -> T") == "get"
+}

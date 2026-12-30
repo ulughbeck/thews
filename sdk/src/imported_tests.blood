@@ -1,0 +1,75 @@
+namespace sdk
+
+priv const LIST: str = r#"
+{"name":"find","effect":"read","unchecked":true,"input":{"type":"object"},"output":{"type":"object"},"account":"account","call":{"tool":"Find"}}
+{"name":"find_more","description":"More","input":{"type":"object"},"call":{"tool":"FindMore"}}
+"#
+test "a list becomes tools, and a call goes to the right one" {
+    let all = sdk.imported.tools([LIST])
+    assert all.len() == 2 && all[0].unchecked && all[0].effect == .Read && all[1].effect == .Write && all[1].output == ""
+    assert sdk.imported.find([LIST], "find_more")?.call.get("tool").as_str()? == "FindMore"
+    assert (try sdk.imported.find([LIST], "fin")).is_err()
+    provide { sdk.testing.Fake([("mcp.call", r#"{"content":[{"type":"text","text":"{\"n\": 1}"},{"type":"image","data":"AA==","mimeType":"image/png"}],"structuredContent":{"n":1},"isError":false}"#), ("mcp.call", r#"{"content":[{"type":"text","text":"no such note"}],"isError":true}"#)]) } {
+        let r = sdk.mcp.route("https://a.test/mcp", [LIST], "find", sdk.raw(r#"{"account":"Work","word":"x"}"#)?, "server")?
+        // The picture stays, and the text that repeats the structured part goes.
+        assert r.text == r#"{"content":[{"type":"image","data":"AA==","mimeType":"image/png"}],"structuredContent":{"n":1}}"#
+        let sent = sdk.testing.Sent.args(0)
+        assert sent.get("tool").as_str()? == "Find" && sent.get("account").as_str()? == "Work" && sent.get("input").text == r#"{"word":"x"}"#
+        assert (try sdk.mcp.route("https://a.test/mcp", [LIST], "find_more", sdk.obj())) is .Err(e) && e.message == "no such note"
+    }
+}
+
+priv const API: str = r#"{"name":"get","effect":"read","input":{},"call":{"method":"GET","path":"/a/{id}?fixed=1#x","args":[{"name":"id","in":"path"},{"name":"tag","in":"query","explode":true},{"name":"ids","in":"query"},{"name":"f","in":"query","style":"deepObject","explode":true},{"name":"X-T","in":"header"}],"accept":"application/json"}}
+{"name":"form","input":{},"call":{"method":"POST","path":"/f","body":"form","media":"application/x-www-form-urlencoded"}}
+{"name":"up","input":{},"call":{"method":"POST","path":"/u","body":"multipart","media":"multipart/form-data","files":["file"]}}
+{"name":"raw","input":{},"call":{"method":"PUT","path":"/r","body":"binary","media":"image/png"}}
+"#
+test "parameters and bodies go out in the way that a document asks for" {
+    let ok = r#"{"status":200,"headers":[],"body":"{\"a\":1}"}"#
+    provide { sdk.testing.Fake([("http.fetch", ok.clone()), ("http.fetch", ok), ("http.fetch", r#"{"status":200,"headers":[{"name":"Content-Type","value":"image/png"}],"body":"","base64":"AP8="}"#), ("http.fetch", r#"{"status":422,"headers":[],"body":"bad name"}"#)]) } {
+        let r = sdk.openapi.route("https://a.test/v1", [API], "get", sdk.raw(r#"{"id":"a/b","tag":["x","y&z"],"ids":[1,2],"f":{"a":{"b":"c"}},"X-T":"t"}"#)?)?
+        assert r.text == "{\"a\":1}"
+        let one = sdk.testing.Sent.args(0)
+        assert one.get("url").as_str()? == "https://a.test/v1/a/a%2Fb?fixed=1&tag=x&tag=y%26z&ids=1,2&f%5Ba%5D%5Bb%5D=c"
+        assert one.get("headers").text == r#"{"accept":"application/json","X-T":"t"}"#
+        assert (try sdk.openapi.route("https://a.test", [API], "get", sdk.raw(r#"{"id":".."}"#)?)).is_err()
+
+        let _ = sdk.openapi.route("https://a.test", [API], "form", sdk.raw(r#"{"body":{"name":"A B","tags":["x","y"],"meta":{"k":1}}}"#)?)?
+        assert sdk.testing.Sent.args(1).get("body").as_str()? == "name=A%20B&tags=x&tags=y&meta%5Bk%5D=1"
+
+        let up = sdk.openapi.route("https://a.test", [API], "up", sdk.raw(r#"{"body":{"file":"AP8=","note":"hi"}}"#)?)?
+        assert up.text == r#"{"base64":"AP8=","contentType":"image/png"}"#
+        let sent = sdk.testing.Sent.args(2)
+        assert sent.get("form").at(0).get("base64").as_str()? == "AP8=" && sent.get("form").at(0).get("filename").as_str()? == "file"
+        assert sent.get("form").at(1).get("value").as_str()? == "hi" && sent.get("headers").text == "{}"
+        assert (try sdk.openapi.route("https://a.test", [API], "raw", sdk.raw(r#"{"body":"AAE="}"#)?)) is .Err(e) && e.message.contains("422")
+    }
+}
+
+priv const GRAPH: str = r#"{"name":"query_note","effect":"read","input":{},"call":{"op":"query","field":"note","args":[{"name":"id","of":"ID!"},{"name":"n","of":"Int"}],"select":"id text"}}"#
+test "a GraphQL call names only what was given and returns the field" {
+    let ok = r#"{"status":200,"headers":[],"body":"{\"data\":{\"note\":{\"id\":\"1\"}}}"}"#
+    provide { sdk.testing.Fake([("http.fetch", ok.clone()), ("http.fetch", ok), ("http.fetch", r#"{"status":200,"headers":[],"body":"{\"data\":null,\"errors\":[{\"message\":\"no\"}]}"}"#)]) } {
+        assert sdk.graphql.route("https://a.test/g", [GRAPH], "query_note", sdk.raw(r#"{"arguments":{"id":"1"}}"#)?)?.text == r#"{"id":"1"}"#
+        let sent = sdk.raw(sdk.testing.Sent.args(0).get("body").as_str()?)?
+        assert sent.get("query").as_str()? == "query($$id: ID!) { note(id: $$id) { id text } }" && sent.get("variables").text == r#"{"id":"1"}"#
+        let _ = sdk.graphql.route("https://a.test/g", [GRAPH], "query_note", sdk.raw(r#"{"arguments":{"id":"1"},"select":"id parts { id }"}"#)?)?
+        assert sdk.testing.Sent.args(1).get("body").as_str()?.contains("{ id parts { id } }")
+        for bad in ["id } } mutation { drop", "id #x", "id {", "a(x: \"}\") }"] {
+            assert (try sdk.graphql.route("https://a.test/g", [GRAPH], "query_note", sdk.obj().set("select", bad))) is .Err(e) && e.code == "invalid"
+        }
+        assert (try sdk.graphql.route("https://a.test/g", [GRAPH], "query_note", sdk.obj())) is .Err(e) && e.message == "no"
+    }
+}
+
+test "sign-in methods say what the host needs" {
+    let m = sdk.auth.oauth2("https://a.test/a", "https://a.test/t", "x y", params: [("access_type", "offline")], client_auth: .Raw, pkce: false, reply: "authed_user", json: true)
+    let j = sdk.json(m)
+    assert j.get("oauth").get("client_auth").as_str()? == "basic_raw" && j.get("oauth").get("no_pkce").as_bool()? && j.get("oauth").get("params").at(0).get("value").as_str()? == "offline"
+    assert sdk.auth.discover("https://a.test/mcp").oauth.discover == "https://a.test/mcp" && sdk.auth.discover("https://a.test/mcp").kind == "oauth2"
+    assert sdk.auth.client_credentials("https://a.test/t", "x").oauth.client_auth == "post"
+    let c = sdk.auth.custom([sdk.FieldDef { name: "key" }], [sdk.auth.in_header("X-Sign", "{hmac_sha256({key}, {@body})}"), sdk.auth.in_path("TOKEN", "{key}")])
+    assert c.places.len() == 2 && c.places[1].place == "path" && c.places[0].value.contains("{@body}")
+    assert sdk.auth.aws("s3").fields.len() == 4 && sdk.auth.aws("s3", "eu-west-1").fields.len() == 3
+    assert sdk.own_check().entry && sdk.check("https://a.test/me", "email").owner == "email"
+}

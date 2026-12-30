@@ -1,0 +1,83 @@
+namespace dash
+
+priv const TICKET: str = r##"{"type":"object","required":["title","priority","labels","notify"],"properties":{
+"title":{"type":"string","description":"Short summary"},"body":{"type":"string","maxLength":4000},
+"priority":{"type":"integer","minimum":1,"maximum":5},"weight":{"type":["number","null"]},
+"state":{"enum":["open","closed",3]},"notify":{"type":"boolean"},
+"labels":{"type":"array","items":{"type":"string"}},"days":{"type":"array","items":{"enum":["mon","tue"]}},
+"owner":{"$ref":"#/$defs/person"},"extra":{"type":"object"},"a/b~c":{"type":"string"}},
+"$defs":{"person":{"type":"object","required":["email"],"properties":{"email":{"type":"string","format":"email"},"team":{"type":"string"}}}}}"##
+
+priv fn fields(text: str) -> Vec<core.Field> { parse_form(text) ?? [] }
+
+test "a form becomes JSON with the schema's types" {
+    let r = from_fields(TICKET, fields("in/title=Fix%20it&in/body=a%0D%0Ab&in/priority=2&in/weight=1.50&in/state=3&in/notify=false&in/labels=ui%0D%0A%0D%0Aapi&in/days=%22mon%22&in/days=%22tue%22&in/owner/email=a@b.co&in/extra={%22k%22:[1]}&in/a~1b~0c=x"))
+    assert r.errors.is_empty()
+    assert r.json == "{\"title\":\"Fix it\",\"body\":\"a\\nb\",\"priority\":2,\"weight\":1.50,\"state\":3,\"notify\":false,\"labels\":[\"ui\",\"api\"],\"days\":[\"mon\",\"tue\"],\"owner\":{\"email\":\"a@b.co\"},\"extra\":{\"k\":[1]},\"a/b~c\":\"x\"}"
+}
+test "empty optional fields are left out and mistakes name their field" {
+    let r = from_fields(TICKET, fields("in/title=&in/priority=two&in/weight=0x1&in/state=%22gone%22&in/notify=maybe&in/owner/team=x&in/extra={"))
+    assert [f.name.clone() for f in r.errors] == ["in/title", "in/priority", "in/weight", "in/state", "in/notify", "in/owner/email", "in/extra"]
+    let ok = from_fields(TICKET, fields("in/title=t&in/priority=1&in/notify=true"))
+    assert ok.errors.is_empty()
+    assert ok.json == "{\"title\":\"t\",\"priority\":1,\"notify\":true,\"labels\":[]}"
+    assert !from_fields(TICKET, fields("in/title=t&in/priority=1.5&in/notify=true")).errors.is_empty()
+    assert !from_fields(TICKET, fields("in/title=t&in/priority=1&in/notify=true&in/days=%22sun%22")).errors.is_empty()
+}
+test "JSON survives a trip through the form" {
+    for input in [
+        "{\"title\":\"t\",\"priority\":1,\"notify\":true,\"labels\":[]}"
+        "{\"labels\":[\"a\",\"b c\"],\"notify\":false,\"title\":\"q\\\"<x>\\nline\",\"priority\":5,\"state\":\"open\",\"owner\":{\"email\":\"x\",\"team\":\"y\"},\"extra\":{\"a\":{\"b\":null}},\"days\":[\"tue\"],\"weight\":-0.5e3}"
+    ] {
+        let .Some(f) = exact_fields(TICKET, input) else { fail core.fault("lost", input) }
+        assert same(std.json.Value.parse(from_fields(TICKET, f).json)?, std.json.Value.parse(input)?)
+        assert schema_form(TICKET, f, []).text().contains("value='${val(f, "in/priority")}'")
+    }
+}
+test "input a form can't hold stays as JSON" {
+    let rest = "\"title\":\"t\",\"priority\":1,\"notify\":true"
+    for input in [
+        "{$rest,\"labels\":[],\"unknown\":1}", "{$rest,\"labels\":[\"two\\nlines\"]}", "{$rest,\"labels\":[],\"body\":\"\"}"
+        "{$rest,\"labels\":[],\"weight\":null}", "{\"title\":\"\"}", "[]", "nonsense"
+    ] { assert exact_fields(TICKET, input).is_none() }
+}
+test "schemas without a form" {
+    assert formable(TICKET)
+    assert formable("{\"type\":\"object\"}")
+    assert !formable("{\"type\":\"array\"}")
+    assert !formable("{\"type\":\"object\",\"oneOf\":[{\"type\":\"object\"},{\"type\":\"string\"}]}")
+    assert !formable("not json")
+    assert !formable("{\"$$ref\":\"#\"}")
+    let wide = std.text.join(["\"p$i\":{\"$$ref\":\"#/$$defs/n\"}" for i in 0u64..12], ",")
+    assert !formable("{\"$$ref\":\"#/$$defs/n\",\"$$defs\":{\"n\":{\"type\":\"object\",\"properties\":{$wide}}}}")
+}
+test "form markup" {
+    let bad: Vec<core.Field> = [core.Field { name: "in/title", value: "Fill in this field." }]
+    let html = schema_form(TICKET, [], bad).text()
+    assert html.contains("<label for='f-in%2Ftitle'>title</label>")
+    assert html.contains("aria-describedby='f-in%2Ftitle-h f-in%2Ftitle-e' aria-invalid='true' required")
+    assert html.contains("type='number' value='' id='f-in%2Fpriority'")
+    assert html.contains("min='1' max='5' step='1'")
+    let evil = schema_form("{\"type\":\"object\",\"properties\":{\"'><script>\":{\"type\":\"string\",\"title\":\"<img src=x>\",\"description\":\"</p><script>\",\"default\":\"' autofocus onfocus=x '\"},\"e\":{\"enum\":[\"<b>\"]},\"n\":{\"type\":\"number\",\"minimum\":\"' x\"}}}", defaults("{\"type\":\"object\",\"properties\":{\"'><script>\":{\"type\":\"string\",\"default\":\"' autofocus onfocus=x '\"}}}"), []).text()
+    assert !evil.contains("<script") && !evil.contains("<img") && !evil.contains("<b>") && !evil.contains("' autofocus") && !evil.contains("min=")
+}
+test "optional types from the SDK keep their notes" {
+    let sdk = "{\"type\":\"object\",\"properties\":{\"due\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}],\"description\":\"When\",\"default\":\"now\"}},\"additionalProperties\":false}"
+    assert formable(sdk)
+    assert val(defaults(sdk), "in/due") == "now"
+    assert schema_form(sdk, [], []).text().contains(">When</p>")
+    assert schema_form(sdk, [], []).text().contains("type='text'")
+}
+test "switching between form and JSON" {
+    let blank = read_draft(fields("mode=form&action=json&in/title=&in/priority="), TICKET)
+    assert !blank.1 && !blank.0.form && !blank.0.json.contains("title")
+    let back = read_draft(fields("mode=json&action=form&json={}"), TICKET)
+    assert back.0.form && !back.1
+    let bad = read_draft(fields("mode=form&action=json&in/priority=x"), TICKET)
+    assert bad.0.form && !bad.0.problem.is_empty()
+    let odd = read_draft(fields("mode=json&action=form&json={%22zz%22:1}"), TICKET)
+    assert !odd.0.form && odd.0.problem.contains("stays as JSON")
+    assert !read_draft(fields("mode=json&action=send&json={"), TICKET).1
+    let ok = read_draft(fields("mode=json&action=send&json={%22a%22:1}"), TICKET)
+    assert ok.1 && ok.0.json == "{\"a\":1}"
+}

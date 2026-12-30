@@ -1,0 +1,41 @@
+/// What an app does by itself and what the person sets for it: schedules, webhooks, settings and its own programs.
+namespace core
+
+/// Every so many seconds, or by the five fields of a cron rule in a time zone such as Europe/Berlin. An empty zone is UTC.
+@derive(std.Json, Eq)
+pub struct Timing { every_seconds: u64 = 0, cron: str = "", zone: str = "" }
+
+/// What the person chose for a schedule. An empty `name` makes a new one of their own, which calls `tool` with `input`. An empty
+/// `tool` belongs to a schedule of the app. `approvals`: skip (saving it is the approval), or ask (each run waits for a yes).
+pub struct ScheduleEdit { name: str = "", title: str = "", tool: str = "", timing: Timing, input: str = "{}", approvals: str = "skip" }
+
+/// Something the person sets on the app's page. `kind`: text, choice, number, switch, secret or generated.
+/// `default` is text for every kind. A secret never reaches the app: it goes only to `hosts`, into the variable `env` of
+/// programs that the app starts, and into signatures. `check` says that the app can test the value.
+@derive(std.Json)
+pub struct SettingDef {
+    name: str, title: str = "", description: str = "", kind: str = "text", default: str = "", choices: Vec<str> = [],
+    min: Option<f64> = .None, max: Option<f64> = .None, optional: bool = false, hosts: Vec<str> = [], env: str = "", check: bool = false
+}
+/// `value` stays empty for a secret, and `set` says whether there is one. `missing` is one that the app can't do without.
+@derive(std.Json)
+pub struct Setting { def: SettingDef, value: str = "", set: bool = false, missing: bool = false }
+
+/// One linked account that a webhook registered itself for. `state`: registering, active, failed or removing.
+@derive(std.Json)
+pub struct HookLink { account: str, label: str = "", state: str, error: str = "", run: str = "" }
+
+/// A page that stays open for each account linked to the slot `account`, and starts the app's `watcher` entry when something changes
+/// there. `url` is a path on the profile's site. What to look for: elements that match `selector`, notifications that the page makes,
+/// good replies from `response_path`, and WebSocket messages at `socket_path`.
+@derive(std.Json)
+pub struct WatcherDef {
+    name: str, title: str = "", account: str, url: str = "", selector: str = "", notifications: bool = false, response_path: str = "", socket_path: str = ""
+}
+/// `state`: watching, starting, signin (the account needs it), failed or off.
+@derive(std.Json)
+pub struct Watch { watcher: str, title: str = "", slot: str = "", account: str, label: str = "", state: str, error: str = "", run: str = "" }
+
+/// A program that an app keeps running between calls.
+@derive(std.Json)
+pub struct AppProgram { id: str, command: str, started: str = "", used: str = "" }

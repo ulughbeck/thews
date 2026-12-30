@@ -1,0 +1,101 @@
+/// Answers that an app keeps for a while. A `read` tool may use it too, because it isn't the app's data: the app has to work without
+/// it, and it's empty after each deploy. When a value gets old, one caller is told to load it again. The others still get the
+/// old one meanwhile, or wait for the first one.
+namespace host
+
+const MAX_CACHED: u64 = 2_097_152
+const MAX_CACHE_BYTES: i64 = 134_217_728
+const MAX_CACHED_MS: u64 = 604_800_000
+/// How long a caller has to load a value before somebody else may try, and how long the others wait for it.
+const CLAIM_MS: i64 = 90_000
+const WAIT_MS: u64 = 10_000
+
+/// Values of another version may look different, and those of another account aren't for this one. An account that someone signed
+/// in to again counts as another one.
+priv fn cache_scope(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    let slot = gets(args, "slot")
+    if slot.is_empty() { return ctx.run.version.clone() }
+    let .Some(a) = linked(c, ctx, slot_of(ctx.manifest, slot)?, gets(args, "account"))? else { return ctx.run.version.clone() }
+    let signed = if row(c, "SELECT signed FROM accounts WHERE id=?", [txt(a.id)])? is .Some(r) { r.i(0) } else { 0 }
+    "${ctx.run.version} ${a.id} $signed"
+}
+priv fn cache_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let key = gets(args, "key")
+    if key.is_empty() || key.len() > 8192 { fail core.fault("invalid", "cache keys need 1 to 8192 bytes") }
+    let uid = ctx.run.app.clone()
+    let scope = cache_scope(c, ctx, args)?
+    match op {
+        "cache.get" => cache_get(c, uid, scope, key, is_true(args, "load"))?
+        "cache.set" => cache_set(c, uid, scope, key, args)?
+        _ => {
+            let _ = with_store(c, uid, .Cache, true) { d => run(mut d, "DELETE FROM cache WHERE scope=? AND key=?", [txt(scope), txt(key)])? }?
+            "null"
+        }
+    }
+}
+
+/// What the cache has for a key: `value` when `found`, `fresh` while it's new enough, and `load` when this caller should load it.
+priv struct Cached { value: str = "null", found: bool = false, fresh: bool = false, load: bool = false }
+priv fn Cached.json(x: Cached) -> str { "{\"value\":${x.value},\"found\":${x.found},\"fresh\":${x.fresh},\"load\":${x.load}}" }
+
+priv fn cache_get(c: Core, uid: str, scope: str, key: str, load: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let until = std.sys.Clock.now() + WAIT_MS * 1_000_000
+    let nap: i64 = 5
+    loop {
+        let x = with_store(c, uid, .Cache, false) { d => cached(mut d, scope, key, now_ms())?.0 }?
+        if x.fresh || !load { return x.json() }
+        // Checked again together with the claim, because someone may have been faster.
+        x = with_store(c, uid, .Cache, true) { d => claim_load(mut d, scope, key, now_ms())? }?
+        if x.found || x.load { return x.json() }
+        if std.sys.Clock.now() >= until { return Cached { load: true }.json() }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 100)
+    }
+}
+/// The value and whether someone is loading it.
+priv fn cached(mut d: bsqlite.Database, scope: str, key: str, now: i64) -> (Cached, bool) needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT value,fresh,until,claimed FROM cache WHERE scope=? AND key=?", [txt(scope), txt(key)])? else { return (Cached {}, false) }
+    let claimed = r.i(3) > now
+    if r.i(2) <= now || r.s(0).is_empty() { return (Cached {}, claimed) }
+    (Cached { value: r.s(0), found: true, fresh: r.i(1) > now }, claimed)
+}
+priv fn claim_load(mut d: bsqlite.Database, scope: str, key: str, now: i64) -> Cached needs { std.sys.Fs } fails { core.Fault } {
+    let (x, claimed) = cached(mut d, scope, key, now)?
+    if x.fresh || claimed { return x }
+    let _ = run(mut d, "INSERT INTO cache(scope,key,size,value,fresh,until,claimed) VALUES(?1,?2,0,'',0,?3,?3) ON CONFLICT(scope,key) DO UPDATE SET claimed=?3", [txt(scope), txt(key), int(now + CLAIM_MS)])?
+    Cached { load: true, ..x }
+}
+
+/// `fresh_ms` is how long the value counts as new, and `stale_ms` how much longer it may still be served. Without a value, this only
+/// gives up a claim whose loading failed.
+priv fn cache_set(c: Core, uid: str, scope: str, key: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let now = now_ms()
+    let .Some(v) = args.get_view("value") else {
+        let _ = with_store(c, uid, .Cache, true) { d => run(mut d, "UPDATE cache SET claimed=0 WHERE scope=? AND key=?", [txt(scope), txt(key)])? }?
+        return "null"
+    }
+    let value = v.encode()
+    if value.len() > MAX_CACHED { fail core.fault("limit", "a cached value can have up to 2 MB") }
+    let fresh = std.num.min(getn(args, "fresh_ms", 0), MAX_CACHED_MS)
+    let until = now + std.num.min(fresh + std.num.min(getn(args, "stale_ms", 0), MAX_CACHED_MS), MAX_CACHED_MS).to_i64()
+    with_store(c, uid, .Cache, true) { d =>
+        let done = tx(mut d) { d => try {
+            let _ = run(mut d, "DELETE FROM cache WHERE until<=? OR (scope=? AND key=?)", [int(now), txt(scope), txt(key)])?
+            let _ = run(mut d, "INSERT INTO cache(scope,key,size,value,fresh,until,claimed) VALUES(?,?,?,?,?,?,0)", [txt(scope), txt(key), int((key.len() + value.len()).to_i64()), txt(value), int(now + fresh.to_i64()), int(until)])?
+            make_room(mut d)?
+        } }
+        done?
+    }?
+    "null"
+}
+/// Drops what expires first until the rest fits.
+priv fn make_room(mut d: bsqlite.Database) needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT coalesce(sum(size),0) FROM cache", [])? else { return }
+    let over = r.i(0) - MAX_CACHE_BYTES
+    if over <= 0 { return }
+    for x in all(mut d, "SELECT rowid,size FROM cache ORDER BY until LIMIT 10000", [])? {
+        if over <= 0 { return }
+        let _ = run(mut d, "DELETE FROM cache WHERE rowid=?", [int(x.i(0))])?
+        over -= x.i(1)
+    }
+}

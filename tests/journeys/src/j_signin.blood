@@ -1,0 +1,110 @@
+namespace journeys
+
+const VERIFIER: str = "a-verifier-that-is-long-enough-for-pkce-0123456789"
+
+/// An MCP client finds out how to sign in, the person says yes in the dashboard, and the client works as a connection.
+priv fn signin(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    b.make("tally", w.source("ledger")?)?
+    let home = "http://127.0.0.1:${w.port}"
+
+    // From a bare 401 to the addresses.
+    let first = send(Ask { port: w.port, method: "POST", path: "/mcp", headers: [head("Content-Type", "application/json")], body: hello() })?
+    same("MCP without a token", "${first.status}", "401")?
+    let hint = first.header("www-authenticate")
+    has("the challenge", hint, "resource_metadata=\"$home/.well-known/oauth-protected-resource/mcp\"")?
+    let about = parse("the resource's description", send(Ask { port: w.port, path: "/.well-known/oauth-protected-resource/mcp" })?.body)?
+    same("the resource", text(about, "resource"), "$home/mcp")?
+    let issuer = text(about, "authorization_servers.0")
+    let server = parse("the server's description", send(Ask { port: w.port, path: "/.well-known/oauth-authorization-server" })?.body)?
+    same("the issuer", text(server, "issuer"), issuer)?
+
+    let made = send(Ask { port: w.port, method: "POST", path: "/oauth/register", headers: [head("Content-Type", "application/json")], body: "{\"client_name\":\"Journey <i>\",\"redirect_uris\":[\"http://127.0.0.1/callback\"]}" })?
+    same("registering", "${made.status}", "201")?
+    let id = text(parse("the registration", made.body)?, "client_id")
+    let evil = send(Ask { port: w.port, method: "POST", path: "/oauth/register", headers: [head("Content-Type", "application/json")], body: "{\"client_name\":\"x\",\"redirect_uris\":[\"http://evil.test/callback\"]}" })?
+    same("registering a plain HTTP address elsewhere", "${evil.status}", "400")?
+
+    // Nobody who isn't signed in to the dashboard gets past this, and no other address gets the answer.
+    let there = authorize(id, "http://127.0.0.1:4777/callback", "$home/mcp")
+    same("the consent page for a stranger", "${Browser { port: w.port }.open(there)?.status}", "401")?
+    let other = b.open(authorize(id, "https://evil.test/callback", "$home/mcp"))?
+    want(other.status == 403 && other.reply.header("location") == "", "an address that isn't the client's gave ${other.status}")?
+    let page = b.open(there)?
+    has("the consent page", page.main(), "Journey <i>")?
+    has("the consent page", page.main(), "127.0.0.1:4777")?
+
+    let no = b.submit(page, "/oauth/authorize", [], "deny")?.reply.header("location")
+    want(no.starts_with("http://127.0.0.1:4777/callback?error=access_denied&state=xyz&iss="), "saying no led to $no")?
+    let code = b.allowed(there, [head("name", "Journey"), head("scope", "some"), head("app", "ledger"), head("approvals", "browser")])?
+    lacks("the connections before the code is used", b.open("/connections")?.main(), "Journey")?
+
+    let bad = w.tokens("grant_type=authorization_code&client_id=$id&code=$code&redirect_uri=http%3A%2F%2F127.0.0.1%3A4777%2Fcallback&code_verifier=another-verifier-that-is-long-enough-for-pkce-01")?
+    want(bad.status == 400 && bad.body.contains("invalid_grant"), "a wrong verifier gave ${bad.status} ${bad.body}")?
+    let fresh = b.allowed(there, [head("name", "Journey"), head("scope", "some"), head("app", "ledger"), head("approvals", "browser")])?
+    let (access, refresh) = w.exchange(id, fresh)?
+    let a = Agent { port: w.port, token: access.clone() }
+    has("the connections", b.open("/connections")?.main(), "Journey")?
+
+    // It's a connection: its app and no other, and no way to approve or to use anything but MCP.
+    let names = [text(t, "name") for t in items(parse("tools/list", a.post(rpc(2, "tools/list", "{}"))?.body)?, "result.tools")]
+    want(names.contains("ledger") && !names.contains("tally"), "the signed-in client sees ${std.text.join(names, ", ")}")?
+    let (run, link) = paused(a.call("ledger.add", "{\"text\":\"signed\"}")?)?
+    same("the API with an access token", "${w.api_as(access, "POST", "/api/approvals/${link["/approvals/".len()..]}", "{\"answer\":\"approve\"}")?.status}", "401")?
+    b.answer(link, "approve")?
+    same("the approved run", text(a.resume(run)?.value, "status"), "done")?
+
+    // Tokens are renewed, and survive a restart.
+    let (next, again) = w.renew(id, refresh)?
+    let _ = w.halt(15)?
+    w.serve()?
+    let _ = Agent { port: w.port, token: next.clone() }.done("ledger.list")?
+    for s in [access.clone(), refresh, next.clone(), again.clone(), fresh] { w.not_on_disk(s)? }
+
+    // Signing in again can go on with the same connection.
+    let back = b.open(there)?
+    has("the second consent page", back.main(), "Keeps its settings: 1 app")?
+    let twice = b.allowed(there, [])?
+    let (second, _) = w.exchange(id, twice)?
+    let _ = Agent { port: w.port, token: second.clone() }.done("ledger.list")?
+    same("connections", "${items(w.api("GET", "/api/connections")?, "").len()}", "1")?
+    // The same code again ends that sign-in only.
+    let reused = w.tokens("grant_type=authorization_code&client_id=$id&code=$twice&redirect_uri=http%3A%2F%2F127.0.0.1%3A4777%2Fcallback&code_verifier=$VERIFIER")?
+    same("a used code", "${reused.status}", "400")?
+    same("the sign-in of a code used twice", "${Agent { port: w.port, token: second }.post(hello())?.status}", "401")?
+    let _ = Agent { port: w.port, token: next.clone() }.done("ledger.list")?
+
+    // Deleting the connection ends it all.
+    let con = text(w.api("GET", "/api/connections")?, "0.id")
+    b.submit(b.open("/connections/$con")?, "/connections/$con/delete")?
+    same("MCP after the connection is deleted", "${Agent { port: w.port, token: next }.post(hello())?.status}", "401")?
+    let gone = w.tokens("grant_type=refresh_token&client_id=$id&refresh_token=$again")?
+    want(gone.status == 400 && gone.body.contains("invalid_grant"), "renewing after deletion gave ${gone.status} ${gone.body}")?
+}
+priv fn authorize(client: str, redirect: str, resource: str) -> str {
+    let challenge = std.enc.base64_str(std.crypto.sha256(VERIFIER), .UrlNoPad)
+    "/oauth/authorize?response_type=code&client_id=$client&redirect_uri=${enc(redirect)}&state=xyz&code_challenge=$challenge&code_challenge_method=S256&resource=${enc(resource)}"
+}
+/// Says yes on the consent page and returns the code from the address that the browser is sent to.
+priv fn Browser.allowed(b: Browser, there: str, fill: Vec<Head>) -> str needs { Outside } fails { Bad } {
+    let p = b.submit(b.open(there)?, "/oauth/authorize", fill, "allow")?
+    let to = p.reply.header("location")
+    want(p.status == 303 && to.starts_with("http://127.0.0.1:4777/callback?code="), "saying yes led to ${p.status} $to: ${cut(p.main(), 400)}")?
+    same("the state", param(to, "state"), "xyz")?
+    same("the issuer in the answer", param(to, "iss"), "http://127.0.0.1:${b.port}")?
+    param(to, "code")
+}
+priv fn World.tokens(w: World, body: str) -> Reply needs { Outside } fails { Bad } {
+    send(Ask { port: w.port, method: "POST", path: "/oauth/token", headers: [head("Content-Type", "application/x-www-form-urlencoded")], body: body.clone() })?
+}
+priv fn World.exchange(w: World, client: str, code: str) -> (str, str) needs { Outside } fails { Bad } {
+    w.pair_of(w.tokens("grant_type=authorization_code&client_id=$client&code=$code&redirect_uri=http%3A%2F%2F127.0.0.1%3A4777%2Fcallback&code_verifier=$VERIFIER&resource=${enc("http://127.0.0.1:${w.port}/mcp")}")?)?
+}
+priv fn World.renew(w: World, client: str, refresh: str) -> (str, str) needs { Outside } fails { Bad } { w.pair_of(w.tokens("grant_type=refresh_token&client_id=$client&refresh_token=$refresh")?)? }
+priv fn World.pair_of(w: World, r: Reply) -> (str, str) fails { Bad } {
+    want(r.status == 200, "the token endpoint answered ${r.status}: ${r.body}")?
+    let v = parse("tokens", r.body)?
+    (text(v, "access_token"), text(v, "refresh_token"))
+}

@@ -1,0 +1,347 @@
+/// The built-in app `thews`: the same kind of app as any other, whose tools look after the others. Its code comes with Thews, and it
+/// has one host op of its own, `thews.do`, which ends here. Only agents that may manage apps, and the owner, can see it.
+namespace host
+
+/// Fixed, so that a new version of Thews finds it again.
+const OWN_UID: str = "app_thews"
+priv const OWN_NAMES: [str; 10] = [
+    "apps_list", "apps_catalog", "apps_source", "apps_versions", "capabilities", "accounts_list", "accounts_status", "schedules_list", "webhooks_list", "site_profile"
+]
+/// Whether a tool of the built-in app only looks. `site_profile` may make an empty profile, which has nothing in it to protect.
+priv fn only_looks(tool: str) -> bool { OWN_NAMES.to_vec().contains(tool) }
+
+/// Puts the built-in app in place, or a newer one, once the compiler is there. Until then agents have everything but its tools.
+pub fn install_own(c: Core) needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let files: Vec<core.SourceFile> = []
+    read_tree(c, c.opt.own_dir, "", mut files, 0)
+    if files.is_empty() { return }
+    let mark = core.Vault.sha256("${c.opt.version}\n${enc(files)}")
+    let old = row(c, "SELECT entry,active FROM apps WHERE uid=?", [txt(OWN_UID)])?
+    if old is .Some(r) { if r.s(0) == mark && !r.s(1).is_empty() { return } }
+    if old.is_none() { let _ = add_app(c, core.BUILT_IN, "Thews", .App, files, "comes with Thews", "owner", "", OWN_UID)? } else {
+        let _ = save_source(c, core.BUILT_IN, files, "comes with Thews ${c.opt.version}", "")?
+    }
+    let built = deploy(c, core.owner(), core.BUILT_IN, "")?
+    if !built.ok { fail core.fault("internal", "the built-in app doesn't build: ${core.cut(built.log, 2000)}") }
+    let _ = exec(c, "UPDATE apps SET entry=? WHERE uid=?", [txt(mark), txt(OWN_UID)])?
+}
+/// The owner can choose when it asks, but its code belongs to Thews.
+priv fn not_own(slug: str) fails { core.Fault } {
+    if slug == core.BUILT_IN { fail core.fault("denied", "this app is part of Thews, so it can't be changed or deleted") }
+}
+
+@derive(std.Json)
+priv struct DeskArgs {
+    slug: str = "", title: str = "", files: Vec<core.SourceFile> = [], remove: Vec<str> = [], replace: bool = false, note: str = "", base: str = "", path: str = ""
+    revision: str = "", offset: u64 = 0, version: str = "", kind: str = "", url: str = "", only: str = "", new_slug: str = "", query: str = "", limit: u64 = 20
+    entry: str = "", app: str = "", slot: str = "", account: str = "", link: str = "", name: str = "", another: bool = false, edits: Vec<Edit> = [], deploy: bool = false
+}
+/// Replaces `old`, which is in the file exactly once.
+@derive(std.Json)
+priv struct Edit { path: str, old: str, new: str = "" }
+/// An app of the catalog. `signs_in` says how, when that's known, `docs` how to get access, and `added` which apps came from it.
+@derive(std.Json)
+priv struct EntryLine {
+    entry: str, title: str, description: str, kind: str, source: str, @std.Json(omit_empty) signs_in: str, @std.Json(omit_empty) docs: str
+    @std.Json(omit_empty) added: Vec<str>
+}
+@derive(std.Json)
+priv struct EntryLines { apps: Vec<EntryLine>, total: u64, @std.Json(omit_empty) next: Option<u64> = .None, @std.Json(omit_empty) note: str = "" }
+@derive(std.Json)
+priv struct AppLine { slug: str, title: str, description: str, policy: str, active: str, revision: str }
+@derive(std.Json)
+priv struct AppLines { apps: Vec<AppLine> }
+@derive(std.Json)
+priv struct Abilities { capabilities: Vec<core.Capability> }
+@derive(std.Json)
+priv struct FileView { path: str, bytes: u64, @std.Json(omit_empty) text: Option<str> = .None, @std.Json(omit_empty) next: Option<u64> = .None }
+@derive(std.Json)
+priv struct SourceView { slug: str, revision: str, files: Vec<FileView>, @std.Json(omit_empty) note: str = "" }
+@derive(std.Json)
+priv struct VersionLine { id: str, revision: str, created: str, active: bool }
+@derive(std.Json)
+priv struct VersionLines { versions: Vec<VersionLine> }
+/// `active` only comes with success: a failed build says nothing about the version in use.
+@derive(std.Json)
+priv struct BuiltView { ok: bool, @std.Json(omit_empty) active: Option<bool> = .None, @std.Json(omit_empty) version: str = "", tools: Vec<str> = [], @std.Json(omit_empty) url: str = "", @std.Json(omit_empty) log: str = "", @std.Json(omit_empty) note: str = "" }
+@derive(std.Json)
+priv struct LinkReply { link: str, url: str, instructions: str }
+@derive(std.Json)
+priv struct AccountLine { id: str, provider: str, label: str, state: str, @std.Json(omit_empty) site: str, @std.Json(omit_empty) links: Vec<core.Link> }
+/// `missing` marks the slots that have no account yet, though the app can't do without.
+@derive(std.Json)
+priv struct SlotLine { app: str, slot: str, provider: str, title: str, many: bool, optional: bool, accounts: Vec<str>, @std.Json(omit_empty) missing: Option<bool> }
+@derive(std.Json)
+priv struct AccountLines { accounts: Vec<AccountLine>, slots: Vec<SlotLine> }
+@derive(std.Json)
+priv struct ScheduleLine { app: str, name: str, title: str, rule: str, enabled: bool, @std.Json(omit_empty) next: str, @std.Json(omit_empty) last: str, @std.Json(omit_empty) needs: str }
+@derive(std.Json)
+priv struct ScheduleLines { schedules: Vec<ScheduleLine> }
+/// Without the address, whose path is a secret, and with it only in the dashboard.
+@derive(std.Json)
+priv struct WebhookLine { app: str, name: str, title: str, enabled: bool, ready: bool, @std.Json(omit_empty) guide: str, @std.Json(omit_empty) last: str }
+@derive(std.Json)
+priv struct WebhookLines { webhooks: Vec<WebhookLine>, note: str = "The person copies an address, and enters a signing secret, in the dashboard on the app's Automation page." }
+
+/// A part of a long file, so that one answer stays readable for an agent.
+priv const TEXT_PART: u64 = 24_000
+
+/// Which change of an app's setup a tool of the built-in app makes. The person answers for these before they run.
+priv fn chore_of(tool: str) -> Option<Chore> {
+    match tool {
+        "apps_rename" => .Some(.Rename), "apps_copy" => .Some(.Copy), "apps_delete" => .Some(.Delete), "accounts_link" => .Some(.Link), "accounts_unlink" => .Some(.Unlink)
+        "schedules_set" => .Some(.Schedule), "schedules_remove" => .Some(.Unschedule), "schedules_run" => .Some(.RunSchedule), "webhooks_set" => .Some(.Webhook), "webhooks_try" => .Some(.TryWebhook), _ => .None
+    }
+}
+/// The same input under the names that a change uses.
+priv fn chore_args(tool: str, input: std.json.Value) -> (str, Changing) fails { core.Fault } {
+    let x = read_change(input.encode())?
+    let app = gets(input, "app")
+    if tool.starts_with("apps_") {
+        app = gets(input, "slug")
+        x.slug = gets(input, "new_slug")
+    }
+    (app, x)
+}
+/// What the person is asked before a tool of the built-in app runs, and whether anyone has to be asked however the connection is set.
+/// Empty for a tool that only builds or looks.
+priv fn chore_question(c: Core, who: core.Caller, tool: str, input: std.json.Value) -> (str, Yes) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(kind) = chore_of(tool) else { return ("", .Nobody) }
+    let (app, x) = chore_args(tool, input)?
+    may_change(who, app)?
+    if kind is .Delete | .Copy | .Rename { not_own(app)? }
+    if kind == .Link { may_link(c, who, x.account)? }
+    if kind == .Copy && !who.sees(x.slug) { fail core.fault("denied", "this connection can't create an app named ${core.cut(x.slug, 60)}") }
+    (change_title(c, app_row(c, app)?, kind, x)?, yes_for_change(kind))
+}
+
+/// One tool of the built-in app, for the caller of its run.
+priv fn desk(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if ctx.run.app != OWN_UID { fail core.fault("denied", "only the app that comes with Thews can do this") }
+    let who = as_now(c, ctx.run.caller)?
+    need_manager(who)?
+    let tool = gets(args, "tool")
+    let input = parse_json(getj(args, "input"), "the input")?
+    if chore_of(tool) is .Some(kind) {
+        let (app, x) = chore_args(tool, input)?
+        may_change(who, app)?
+        if kind is .Delete | .Copy | .Rename { not_own(app)? }
+        if kind == .Link { may_link(c, who, x.account)? }
+        return make_change(c, kind, app, x)?
+    }
+    let a = std.json.decode<DeskArgs>(input.encode()) catch { e => fail core.fault("invalid", "the input can't be read: ${e.format()}") }
+    if tool.starts_with("apps_") && !among(tool, ["apps_list", "apps_catalog", "apps_install", "apps_create", "apps_import"]) { may_change(who, a.slug)? }
+    match tool {
+        "apps_list" => enc(AppLines { apps: [AppLine { slug: x.slug.clone(), title: x.title.clone(), description: core.cut(x.description, 200), policy: x.policy.clone(), active: x.active.clone(), revision: x.revision.clone() } for x in apps_for(c, who, "")?] })
+        "apps_catalog" => desk_catalog(c, who, a)?
+        "apps_install" => {
+            if a.entry.is_empty() { fail core.fault("invalid", "entry is missing. apps_catalog lists them") }
+            let e = entry_of(c, a.entry)?
+            let slug = if a.slug.is_empty() { e.slug.clone() } else { a.slug.clone() }
+            may_add(who, slug)?
+            let got = add_from_catalog(c, who, e, slug, a.title)?
+            if got.app is .Some(_) { return desk_deploy(c, who, slug, "")? }
+            enc(sign_in_first(slug, got.link))
+        }
+        "apps_create" => {
+            may_add(who, a.slug)?
+            if a.files.is_empty() { fail core.fault("invalid", "give the app's files, with app.blood among them") }
+            let _ = create_app(c, a.slug, if a.title.is_empty() { a.slug } else { a.title }, a.files, author(who))?
+            if a.deploy { return desk_deploy(c, who, a.slug, "")? }
+            app_line(c, a.slug)?
+        }
+        "apps_import" => {
+            may_add(who, a.slug)?
+            let got = begin_import(c, who, a.slug, a.title, a.kind, a.url, a.only)?
+            if got.app.is_none() { return enc(sign_in_first(a.slug, got.link)) }
+            app_line(c, a.slug)?
+        }
+        "apps_refresh" => {
+            let r = refresh_tools(c, who, a.slug)?
+            let b = r.built.clone() ?? core.Built { ok: true }
+            let note = if r.built.is_none() { "The server still has the same tools." } else { "Added: ${listed(r.added)}. Changed: ${listed(r.changed)}. Gone: ${listed(r.removed)}." }
+            enc(BuiltView { ok: b.ok, active: when_built(b), version: b.version.clone(), log: core.cut(b.log, 12_000), note })
+        }
+        "apps_source" => desk_source(c, a)?
+        "apps_save" => {
+            not_own(a.slug)?
+            let saved = desk_save(c, who, a)?
+            if a.deploy { return desk_deploy(c, who, a.slug, saved.id)? }
+            enc(saved)
+        }
+        "apps_deploy" => {
+            not_own(a.slug)?
+            desk_deploy(c, who, a.slug, a.revision)?
+        }
+        "apps_versions" => {
+            let out: Vec<VersionLine> = []
+            for v in versions(c, a.slug)? { if out.len() < 50 { out.push(VersionLine { id: v.id.clone(), revision: v.revision.clone(), created: v.created.clone(), active: v.active }) } }
+            enc(VersionLines { versions: out })
+        }
+        "apps_activate" => {
+            not_own(a.slug)?
+            activate(c, who, a.slug, a.version)?
+            let names = ["${a.slug}.${x.name}" for x in active_manifest(c, app_row(c, a.slug)?)?.tools]
+            enc(BuiltView { ok: true, active: .Some(true), version: a.version.clone(), tools: names })
+        }
+        "apps_look" => look_at(c, ctx, who, a.slug, input)?
+        "capabilities" => enc(Abilities { capabilities: capabilities(c) })
+        "accounts_list" => desk_accounts(c, who, a.app)?
+        "accounts_connect" => {
+            let url = connect_link(c, who, a.app, a.slot, a.account)?
+            enc(LinkReply { link: url.clone(), url, instructions: "Give the user url. They sign in or enter the credentials there, never in the chat. accounts_status with link says how it went." })
+        }
+        "accounts_status" => enc(connect_state(c, who, a.link)?)
+        "site_profile" => enc(core.Link { app: core.BUILT_IN.clone(), slot: "site", account: site_profile(c, a.url, a.another)? })
+        "schedules_list" => {
+            let out: Vec<ScheduleLine> = []
+            for x in apps_for(c, who, a.app)? { for s in schedules(c, x.slug)? { out.push(ScheduleLine { app: s.app.clone(), name: s.name.clone(), title: s.title.clone(), rule: s.rule.clone(), enabled: s.enabled, next: s.next.clone(), last: s.last.clone(), needs: s.needs.clone() }) } }
+            enc(ScheduleLines { schedules: out })
+        }
+        "webhooks_list" => {
+            let out: Vec<WebhookLine> = []
+            for x in apps_for(c, who, a.app)? { for w in webhooks(c, x.slug)? { out.push(WebhookLine { app: w.app.clone(), name: w.name.clone(), title: w.title.clone(), enabled: w.enabled, ready: w.verify == "none" || w.has_secret, guide: w.guide.clone(), last: w.last.clone() }) } }
+            enc(WebhookLines { webhooks: out })
+        }
+        _ => fail core.fault("not_found", "there is no tool called ${core.cut(tool, 60)}")
+    }
+}
+/// The apps that `slug` names, or all that the caller sees. The built-in one has nothing to set up.
+priv fn apps_for(c: Core, who: core.Caller, slug: str) -> Vec<core.App> needs { std.sys.Fs } fails { core.Fault } {
+    if !slug.is_empty() { let _ = seen_app(c, who, slug)? }
+    [x.clone() for x in list_apps(c)? if who.sees(x.slug) && x.slug != core.BUILT_IN && (slug.is_empty() || x.slug == slug)]
+}
+priv fn may_link(c: Core, who: core.Caller, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    if kept_from(c, who, account)? { fail core.fault("denied", "this connection may not use that account. The owner can allow it in the dashboard, under Connections") }
+}
+priv fn may_add(who: core.Caller, slug: str) fails { core.Fault } {
+    if !core.slug_ok(slug) { fail core.fault("invalid", "a slug is up to 48 lowercase letters, digits, - or _, starting with a letter") }
+    if !who.sees(slug) || slug == core.BUILT_IN { fail core.fault("denied", "this connection can't create an app named $slug") }
+}
+priv fn app_line(c: Core, slug: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let x = show_app(c, app_row(c, slug)?)?
+    enc(AppLine { slug: x.slug.clone(), title: x.title.clone(), description: core.cut(x.description, 200), policy: x.policy.clone(), active: x.active.clone(), revision: x.revision.clone() })
+}
+priv fn sign_in_first(slug: str, link: str) -> LinkReply {
+    LinkReply { link: link.clone(), url: link.clone(), instructions: "The service wants a sign-in before it shows its tools. Give the user url. Once they have signed in, the app $slug appears by itself, with its tools. accounts_status with link says how it went." }
+}
+priv fn when_built(b: core.Built) -> Option<bool> { if b.ok { .Some(true) } else { .None } }
+/// Builds a version and makes it live.
+priv fn desk_deploy(c: Core, who: core.Caller, slug: str, revision: str) -> str needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let b = deploy(c, who, slug, revision)?
+    let names: Vec<str> = if b.manifest is .Some(m) { ["$slug.${x.name}" for x in m.tools] } else { [] }
+    let note = if !b.ok && !app_row(c, slug)?.active.is_empty() { "Nothing was deployed. The version from before is still in use." } else if b.ok && row(c, "SELECT 1 FROM copies WHERE version=?", [txt(b.version)])?.is_some() { "Its migrations changed or removed saved data. A copy from before is kept: the user can undo this version on the app's Versions page." } else if b.manifest is .Some(m) && b.ok && m.description.trim().is_empty() { "The manifest has no description, so agents don't learn what this app is for." } else { "" }
+    let url = if !b.ok { "" } else { "${c.opt.address}/apps/$slug${if b.manifest is .Some(m) && m.ui { "/window" } else { "" }}" }
+    enc(BuiltView { url, ok: b.ok, active: when_built(b), version: b.version.clone(), tools: names, log: core.cut(b.log, 12_000), note })
+}
+priv fn desk_catalog(c: Core, who: core.Caller, a: DeskArgs) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if a.limit == 0 || a.limit > 100 { fail core.fault("invalid", "limit must be 1 to 100") }
+    let all = catalog(c)
+    if !all.problem.is_empty() { fail core.fault("unsupported", "there's no catalog now: ${all.problem}. Import the service by its address, or write an app") }
+    let found = core.find_entries(all.entries, a.query)
+    let mine = apps_for(c, who, "")?
+    let from = std.num.min(a.offset, found.len())
+    let to = std.num.min(found.len(), from + a.limit)
+    let out: Vec<EntryLine> = []
+    for i in from..to {
+        let e = found[i].clone()
+        out.push(EntryLine { entry: e.id.clone(), title: e.title.clone(), description: e.description.clone(), kind: e.kind.clone(), source: e.url.clone(), signs_in: e.signing(), docs: e.docs(), added: [x.slug.clone() for x in mine if x.entry == e.id] })
+    }
+    let note = if found.is_empty() { "Nothing matches. Try fewer or other words. If the service isn't there, import its own MCP server or API document by its address." } else { "" }
+    enc(EntryLines { apps: out, total: found.len(), next: if to < found.len() { .Some(to) } else { .None }, note })
+}
+priv fn listed(xs: Vec<str>) -> str { if xs.is_empty() { "none" } else { std.text.join(xs, ", ") } }
+
+/// From a byte to at most `TEXT_PART` later, at the edges of characters, and where the next part starts or zero.
+priv fn text_part(text: str, offset: u64) -> (str, u64) {
+    let from = std.num.min(offset, text.len())
+    while from < text.len() && (text.byte(from) & 192) == 128 { from += 1 }
+    let to = std.num.min(text.len(), from + TEXT_PART)
+    while to < text.len() && (text.byte(to) & 192) == 128 { to -= 1 }
+    (text[from..to].clone(), if to < text.len() { to } else { 0 })
+}
+priv fn desk_source(c: Core, a: DeskArgs) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let app = app_row(c, a.slug)?
+    let out = SourceView { slug: a.slug.clone(), revision: if a.revision.is_empty() { app.revision.clone() } else { a.revision.clone() }, files: [] }
+    let size: u64 = 0
+    for f in source_of(c, app, a.revision)? {
+        if !a.path.is_empty() && f.path != a.path { continue }
+        let v = FileView { path: f.path.clone(), bytes: f.text.len() }
+        if !a.path.is_empty() {
+            let (text, next) = text_part(f.text, a.offset)
+            v.text = .Some(text)
+            if next > 0 { v.next = .Some(next) }
+        } else if size + f.text.len() <= TEXT_PART {
+            size += f.text.len()
+            v.text = .Some(f.text.clone())
+        } else { out.note = "Files without text were left out for size. Read one with path, and continue it with offset." }
+        out.files.push(v)
+    }
+    if !a.path.is_empty() && out.files.is_empty() { fail core.fault("not_found", "the app has no file ${core.cut(a.path, 80)}") }
+    enc(out)
+}
+/// Changes only the named files unless `replace` is set. `base` is the revision that the change was made from.
+priv fn desk_save(c: Core, who: core.Caller, a: DeskArgs) -> core.Revision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if a.files.is_empty() && a.remove.is_empty() && a.edits.is_empty() { fail core.fault("invalid", "give files, edits or remove") }
+    if a.replace && !a.edits.is_empty() { fail core.fault("invalid", "replace gives the whole source, so it takes no edits") }
+    if a.replace { return save_source(c, a.slug, a.files, a.note, a.base, author(who))? }
+    let app = app_row(c, a.slug)?
+    let base = if a.base.is_empty() { app.revision.clone() } else { a.base.clone() }
+    let merged = a.files.clone()
+    let before = source_of(c, app, base)?
+    for e in a.edits {
+        if merged.find_index({ f => f.path == e.path }).is_none() {
+            let at = before.find_index({ f => f.path == e.path }) ?? fail core.fault("not_found", "there is no file ${core.cut(e.path, 100)} to edit")
+            merged.push(before[at].clone())
+        }
+        for f in mut merged { if f.path == e.path { f.text = edited(f.text, e)? } }
+    }
+    for f in before { if !a.remove.contains(f.path) && !merged.any({ n => n.path == f.path }) { merged.push(f.clone()) } }
+    save_source(c, a.slug, merged, a.note, base, author(who))?
+}
+priv fn edited(text: str, e: Edit) -> str fails { core.Fault } {
+    let shown = core.cut(e.old, 80)
+    let at: Option<u64> = if e.old.is_empty() { .None } else { (try text.find(e.old)).ok() }
+    let .Some(from) = at else { fail core.fault("not_found", "${e.path} doesn't have this text, so nothing was saved: $shown") }
+    let end = from + e.old.len()
+    if (try text.find_from(e.old, from + 1)).is_ok() { fail core.fault("conflict", "${e.path} has this text more than once, so nothing was saved. Give more of the lines around it: $shown") }
+    "${text[..from]}${e.new}${text[end..]}"
+}
+/// Accounts that the caller's apps have or could use. Others stay out of sight.
+priv fn desk_accounts(c: Core, who: core.Caller, app: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let out = AccountLines { accounts: [], slots: [] }
+    let all_links: Vec<core.Link> = []
+    let providers: Vec<str> = []
+    for x in apps_for(c, who, app)? {
+        let every = links(c, x.slug)?
+        let own = [l.clone() for l in every if who.uses(x.slug, l.account)]
+        for l in own { all_links.push(l.clone()) }
+        let .Some(m) = x.manifest.clone() else { continue }
+        for s in m.accounts {
+            providers.push(s.provider.clone())
+            let has = [l.account.clone() for l in own if l.slot == s.name]
+            out.slots.push(SlotLine { app: x.slug.clone(), slot: s.name.clone(), provider: s.provider.clone(), title: s.title.clone(), many: s.many, optional: s.optional, missing: if !s.optional && !every.any({ l => l.slot == s.name }) { .Some(true) } else { .None }, accounts: has })
+        }
+    }
+    for x in accounts(c)? {
+        let mine = [l.clone() for l in all_links if l.account == x.id]
+        if mine.is_empty() && (!providers.contains(x.provider) || kept_from(c, who, x.id)?) { continue }
+        out.accounts.push(AccountLine { id: x.id.clone(), provider: x.provider.clone(), label: x.label.clone(), state: x.state.clone(), site: x.site.clone(), links: mine })
+    }
+    enc(out)
+}
+/// The profile to explore a site with: the one that was used there last, or else a new and empty one.
+priv fn site_profile(c: Core, url: str, another: bool = false) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let site = net.parse(url)?.origin()
+    check_rule(site, c.opt.out)?
+    let (a, s) = slot_def(c, core.BUILT_IN, "site")?
+    // Two calls at once would otherwise make two.
+    let held = lease(c, "explore:$site", 15_000)?
+    defer release(c, move held)
+    if !another && row(c, "SELECT a.id FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? AND a.site=? ORDER BY a.used DESC, a.n DESC LIMIT 1", [txt(a.uid), txt(s.name), txt(site)])? is .Some(r) { return r.s(0) }
+    let host = net.parse(site)?.host
+    let name = host.clone()
+    let n = 2u64
+    while row(c, "SELECT 1 FROM accounts WHERE label=? AND site=?", [txt(name), txt(site)])?.is_some() { name = "$host $n"; n += 1 }
+    store_account(c, a.uid, core.SlotDef { provider: host.clone(), hosts: [site.clone()], ..s.clone() }, s.methods[0], name, host.vault.Creds {}, "ready", site)?.id
+}

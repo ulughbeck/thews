@@ -1,0 +1,96 @@
+namespace runner
+
+/// Checks the tools and prepares `data`. End it with `close`. The first build takes several seconds longer, because it
+/// compiles the SDK.
+pub fn open(cfg: Config) -> Runner needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Fault } {
+    let c = cfg.clone()
+    try {
+        for d in ["modules", "builds", "seed"] { std.sys.Fs.make_dir_all("${cfg.data}/$d")? }
+        // The sandbox compares real paths.
+        c.data = std.sys.Fs.resolve(cfg.data)?
+        c.tools = std.sys.Fs.resolve(cfg.tools)?
+        c.sdk = std.sys.Fs.resolve(cfg.sdk)?
+        // Left over from a build that was killed. One that can't be removed, or that another runner just removed, is no reason to stop.
+        let old = std.sys.Clock.wall().ns - 3_600_000_000_000
+        for e in std.sys.Fs.list("${c.data}/builds")? {
+            let path = "${c.data}/builds/${e.name}"
+            let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            if info.modified.ns < old { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => {} } }
+        }
+    } catch { std.sys.IoError { path, kind } => fail core.fault("internal", "Can't use ${path}: $kind") }
+    if c.cc == "" { c.cc = find_cc() }
+    if !c.shared { end_orphans("${c.data}/modules/") }
+    let wasmtime = std.sys.Fs.resolve("${c.tools}/wasmtime") catch { _ => fail core.fault("internal", "There's no wasmtime in ${c.tools}") }
+    let parts: Vec<str> = [FORMAT.clone(), c.toolchain.clone()]
+    for program in ["${c.tools}/blood", wasmtime.clone()] {
+        let cmd = std.sys.command(program)
+        cmd.args = ["--version"]
+        cmd.env = .Some(["BLOOD_TOOLCHAIN=local"])
+        let v = execute(cmd, 4096, 20000)
+        if v.code != 0 { fail core.fault("internal", "$program doesn't run: ${core.cut(v.err, 300)}") }
+        parts.push(v.out)
+    }
+    let engine = parts.clone()
+    for f in engine_flags(c.limits) { engine.push(f.clone()) }
+    for f in sdk_files(c.sdk) catch { e => fail core.fault("internal", "Can't read the SDK: ${e.kind}") } {
+        parts.push(f.path.clone())
+        parts.push(f.text.clone())
+    }
+    for f in kit_files(c.sdk) catch { e => fail core.fault("internal", "Can't read the SDK: ${e.kind}") } {
+        parts.push(f.path.clone())
+        parts.push(f.text.clone())
+    }
+    let libs = lib_files(c) catch { e => fail core.fault("internal", "Can't read the packages for apps: ${e.path}. scripts/setup gets them") }
+    for f in libs {
+        parts.push(f.path.clone())
+        parts.push(f.text.clone())
+    }
+    let builds = c.limits.builds
+    Runner {
+        key: "${hash(parts)[0..32]}${hash(engine)[0..32]}", sandbox: find_sandbox(c.confine), wasmtime, libs: lib_names(libs)
+        table: std.sync.Shared.new_mutex(Table { tickets: Map.new(), idle: Vec.new_linear<Guest>() })
+        programs: std.sync.Shared.new_mutex(Programs { next: (std.sys.Clock.wall().ns / 1_000_000).to_u64(), tickets: Map.new(), idle: Vec.new_linear<Running>() })
+        gate: std.sync.Shared.new(std.sync.Semaphore.new(builds)), ending: std.sync.Shared.new(std.sync.Atomic.new(false)), cfg: move c
+    }
+}
+/// Stops the builds that go on, and lets no other start. Call it as soon as Thews has to end.
+pub fn wind_down(r: Runner) { std.sync.Shared.with(r.ending) { e => e.store(true, .SeqCst) } }
+/// Stops every run and program.
+pub fn close(move r: Runner) needs { std.sys.Process } {
+    halt_all(r)
+    stop_programs(r, "", .None)
+    let Runner { table, programs, gate, ending, .. } = move r
+    std.sync.Shared.release_mutex_with(move programs) { move t => drop_programs(move t) }
+    std.sync.Shared.release_mutex_with(move table) { move t => empty(move t) }
+    std.sync.Shared.release(move gate)
+    std.sync.Shared.release(move ending)
+}
+priv fn empty(move t: Table) needs { std.sys.Process } {
+    let Table { idle, .. } = move t
+    Vec.drain_with(move idle) { move g => scrap(move g) }
+}
+priv fn scrap(move g: Guest) needs { std.sys.Process } {
+    let Guest { child, .. } = move g
+    std.sys.IoChild.abort(move child)
+}
+/// `sandbox-exec`, `landlock`, or `none` when this machine can't isolate builds.
+pub fn sandbox_name(r: Runner) -> str {
+    if r.sandbox.ends_with("sandbox-exec") { "sandbox-exec" } else if r.sandbox != "" { "landlock" } else { "none" }
+}
+
+pub layer Local(r: Runner): core.Runner needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn build(kind: str, files: Vec<core.SourceFile>) -> core.Built {
+        make(r, kind, files) catch { core.Fault { message, .. } => core.Built { ok: false, log: message } }
+    }
+    fn page(module: str) -> core.PageFiles fails { core.Fault } { page_of(r, module)? }
+    fn start(module: str, first: str) -> u64 fails { core.Fault } { spawn(r, module, first)? }
+    fn next(handle: u64) -> Option<str> fails { core.Fault } { next_line(r, handle)? }
+    fn reply(handle: u64, line: str) fails { core.Fault } { answer(r, handle, line)? }
+    fn stop(handle: u64) { halt(r, handle) }
+    fn start_program(run: str, p: core.Program) -> u64 fails { core.Fault } { start_program(r, run, p)? }
+    fn write_program(run: str, id: u64, data: Vec<u8>, close: bool) fails { core.Fault } { write_program(r, run, id, data, close)? }
+    fn read_program(run: str, id: u64, wait_ms: u64, text: bool) -> core.ProgramOutput fails { core.Fault } { read_program(r, run, id, wait_ms, text)? }
+    fn signal_program(run: str, id: u64, signal: u64) fails { core.Fault } { signal_program(r, run, id, signal)? }
+    fn end_programs(run: str, id: Option<u64>) { stop_programs(r, run, id) }
+    fn program_runs() -> Vec<str> { program_runs(r) }
+}

@@ -1,0 +1,72 @@
+namespace server
+
+fn shown(args: Vec<str>) -> str {
+    try {
+        let e = cli.parse<Thews>(args)?
+        let data = e.data ?? "-"
+        match e.command {
+            .Serve(o) => "serve ${o.port} ${o.engine ?? "auto"} $data"
+            _ => "other $data"
+        }
+    } catch { cli.Usage { message, code, .. } => "$code $message" }
+}
+test "commands" {
+    assert shown(["serve"]) == "serve 7433 auto -"
+    assert shown(["serve", "--port", "80", "--data", "/d"]) == "serve 80 auto /d"
+    assert shown(["--data=/d", "doctor"]) == "other /d"
+    for bad in ["serve --port 70000", "serve --yes", "bogus", "pair x", "open", "browser", "upgrade a b"] {
+        let words: Vec<str> = []
+        for w in bad.split(" ") { if w != "" { words.push(w.clone()) } }
+        assert shown(words).starts_with("2 ")
+    }
+    // No command opens the dashboard.
+    assert shown([]) == "other -" && shown(["upgrade", "--rollback"]) == "other -" && shown(["uninstall", "--delete-data"]) == "other -"
+    assert shown(["--help"]).starts_with("0 ")
+    assert shown(["--version"]).trim().ends_with(core.VERSION)
+    assert shown(["serve", "--help"]).contains("--listen")
+}
+
+fn where(listen: str, url: str) -> str needs { std.sys.Env } {
+    let o = ServeOptions { port: 7433, listen: listen.clone(), url: if url == "" { .None } else { .Some(url.clone()) }, engine: .None }
+    match try reach(o) { .Ok((_, s)) => std.text.join(s.origins, " "), .Err(f) => f.code.clone() }
+}
+test "listening beyond this computer needs a safe public address" {
+    provide { std.sys.Host } {
+        let here = "http://127.0.0.1:7433 http://localhost:7433"
+        assert where("127.0.0.1", "") == here
+        assert where("0.0.0.0", "https://Thews.Example.com") == "$here https://thews.example.com"
+        assert where("127.0.0.1", "https://thews.example.com:8443/") == "$here https://thews.example.com:8443"
+        assert where("0.0.0.0", "http://192.168.1.5:7433") == "$here http://192.168.1.5:7433"
+        for (listen, url) in [("0.0.0.0", ""), ("::", ""), ("example.com", ""), ("0.0.0.0", "http://thews.example.com"), ("0.0.0.0", "http://8.8.8.8"), ("0.0.0.0", "https://thews.example.com/app"), ("0.0.0.0", "javascript:1")] {
+            assert where(listen, url) == "usage"
+        }
+    }
+}
+
+test "an installed Thews and a checkout" {
+    assert install_home("/home/me/.thews/versions/0.0.2") == "/home/me/.thews"
+    for root in ["/src/thews", "/versions-of-thews/x", "/", ""] { assert install_home(root) == "" }
+}
+test "the settings file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert settings("/d")?.is_empty()
+        std.sys.write_text("/d/settings", "# note\n\n PORT = 80\nTHEWS_URL=https://a.test/?x=1\n")?
+        assert settings("/d")? == [("PORT", "80"), ("THEWS_URL", "https://a.test/?x=1")]
+        for bad in ["PORT", "PATH=/x", "=1", "LD_PRELOAD=x"] {
+            std.sys.write_text("/d/settings", bad)?
+            assert (try settings("/d")).is_err()
+        }
+    }
+}
+test "what launchd is told" {
+    let text = agent_file("thews.1", ["/a & b/thews", "serve"], ["PATH=/bin", "THEWS_URL=https://a.test/?x=1&y=2", "THEWS_TOKEN=secret", "OTHER_KEY=secret"], "/d", "/d/server.log")
+    for part in ["<array><string>/a &amp; b/thews</string><string>serve</string></array>", "<dict><key>PATH</key><string>/bin</string><key>THEWS_URL</key><string>https://a.test/?x=1&amp;y=2</string></dict>"] {
+        assert text.contains(part)
+    }
+    assert text.starts_with("<?xml") && !text.contains("secret")
+}
+test "only the usual data folder starts at login" { provide { std.sys.Host } {
+    let own = Thews { data: .Some("/d"), root: .None, command: .Start }
+    assert agent(own).is_none()
+} }

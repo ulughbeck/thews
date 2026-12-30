@@ -1,0 +1,33 @@
+namespace host
+
+test "words" {
+    assert words_of("getHTTPPage list_repo-issues, Entries 2x") == ["get", "http", "page", "list", "repo", "issue", "entry", "2x"]
+    assert words_of("Größe class bus is") == ["größe", "class", "bus", "is"]
+    assert words_of(" -- ") == []
+}
+test "ranking" {
+    let wanted = ["mail", "send"].to_vec()
+    let docs: Vec<Doc> = [doc_of(words_of("send mail"), wanted), doc_of(words_of("send a file to a printer in the office"), wanted), doc_of(words_of("read mail mail mail"), wanted), doc_of(words_of("weather"), wanted)]
+    let s = rank(docs, 2)
+    assert s[0] > s[2] && s[2] > s[1] && s[1] > 0.0 && s[3] == 0.0
+    assert rank([], 2).is_empty()
+}
+test "search finds whole words, fields, plurals and accounts" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "post", "ops", "{\"title\":\"Mail\",\"tools\":[{\"name\":\"threads\",\"description\":\"Lists conversations\"},{\"name\":\"act\",\"input\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"archive\\\":{\\\"description\\\":\\\"Put it away\\\"}}}\"}],\"accounts\":[{\"name\":\"api\",\"provider\":\"p\",$HOSTS,\"methods\":[$BEARER]}]}")?
+        install(c, "art", "ops", "{\"title\":\"Pictures\",\"tools\":[{\"name\":\"start\",\"description\":\"Party artwork\"}]}")?
+        assert paths_for(c, "thread") == ["post.threads"]
+        assert paths_for(c, "archiving away") == ["post.act"]
+        // Part of a word isn't one.
+        assert paths_for(c, "art") == ["art.start"] && paths_for(c, "star").is_empty()
+        assert paths_for(c, "work").is_empty()
+        let _ = add_account(c, "post", "api", "key", "Work", token("tok-secret-1"))?
+        assert paths_for(c, "work").len() == 2
+        assert paths_for(c, "") == ["art.start", "post.threads", "post.act"]
+    }
+}
+fn paths_for(c: Core, query: str) -> Vec<str> needs { std.sys.Fs } { [t.path.clone() for t in (search(c, Reach { who: agent() }, query, 0) ?? [])] }

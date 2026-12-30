@@ -1,0 +1,53 @@
+/// Mail messages as mail servers and Gmail's API have them. This only makes and reads them. Sending one is a request to a service:
+///
+///     let m = mail.Mail { from: "me@a.test", to: ["Ann Lee <ann@b.test>"], subject: "Hi", text: "See you!", date: sdk.now()? }
+///     let raw = std.enc.base64_str(mail.write(m)?, .UrlNoPad)                             // what Gmail takes as `raw`
+///     let got = mail.read(std.enc.base64_decode_vec(raw, .UrlNoPad)?)?                    // got.text, got.files[0].name
+namespace mail
+
+/// Addresses are `ann@b.test` or `Ann Lee <ann@b.test>`. `date` is RFC 3339, and a read message that has none has an empty one. `id` and `answers` are
+/// message IDs without their brackets: the message's own, and those before it in its thread, the oldest first. `headers` has the rest.
+@derive(Eq, Show)
+pub struct Mail {
+    from: str = "", to: Vec<str> = [], cc: Vec<str> = [], bcc: Vec<str> = [], reply_to: Vec<str> = [], subject: str = "", date: str = "", text: str = "", html: str = ""
+    files: Vec<File> = [], id: str = "", answers: Vec<str> = [], headers: Vec<(str, str)> = []
+}
+/// `kind` is a type such as `application/pdf`. A picture inside `html` has an `id`, and is there as `<img src="cid:ID">`.
+@derive(Eq, Show)
+pub struct File { name: str, kind: str = "application/octet-stream", data: Vec<u8> = [], id: str = "" }
+
+/// A message that can't be written or read, and why.
+@derive(Eq)
+pub struct BadMail { message: str }
+impl Show for BadMail { fn show(x: BadMail, mut s: str) { s.push(x.message) } }
+priv fn bad(why: str) -> BadMail { BadMail { message: why.clone() } }
+
+/// An answer to `m` in its thread, for everyone who `m` says should get it.
+pub fn reply(m: Mail, from: str, text: str, date: str = "") -> Mail {
+    let answers = m.answers.clone()
+    if !m.id.is_empty() { answers.push(m.id.clone()) }
+    let again = std.text.ascii_lower_str(m.subject).starts_with("re:")
+    Mail { from: from.clone(), to: if m.reply_to.is_empty() { [m.from.clone()] } else { m.reply_to.clone() }, subject: if again { m.subject.clone() } else { "Re: ${m.subject}" }, text: text.clone(), date: date.clone(), answers }
+}
+/// The address alone: `ann@b.test` of `Ann Lee <ann@b.test>`.
+pub fn email(address: str) -> str {
+    let from = std.text.rfind(address, "<") ?? return address.trim().clone()
+    let end = address.find_from(">", from) ?? address.len()
+    address[from + 1..end].trim().clone()
+}
+/// The name before the address, or empty.
+pub fn name(address: str) -> str { if (try std.text.rfind(address, "<")) is .Ok(at) { unquoted(address[0..at].clone()) } else { "" } }
+priv fn unquoted(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() < 2 || !t.starts_with("\"") || !t.ends_with("\"") { return t }
+    let out = ""
+    let i = 1u64
+    while i < t.len() - 1 {
+        if t.byte(i) == '\\' && i + 2 < t.len() { i += 1 }
+        let end = i + 1
+        while !t.is_char_boundary(end) { end += 1 }
+        out.push(t[i..end])
+        i = end
+    }
+    out
+}

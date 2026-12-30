@@ -1,0 +1,449 @@
+namespace runner
+
+/// Changes whenever a build would come out differently for the same source, SDK and tools.
+const FORMAT: str = "6"
+
+/// Module IDs are BLAKE3 hashes in hex, so they are safe in paths.
+fn module_ok(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+fn hash(parts: Vec<str>) -> str {
+    let all = ""
+    for p in parts { all.push("${p.len()}:$p") }
+    std.enc.hex_str(std.hash.blake3(all))
+}
+priv fn refuse(log: str) -> core.Built { core.Built { ok: false, log: log.clone() } }
+fn io(e: std.sys.IoError) -> core.Fault { core.fault("internal", "The runner's data directory failed: ${e.kind}") }
+
+// ---- Files ----
+
+priv fn part_ok(s: str) -> bool {
+    for c in s.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false } }
+    s != "" && s.len() <= 60
+}
+/// Whether a file belongs to a skill or is the app's icon, and so is kept as it is and never compiled.
+fn beside_code(path: str) -> bool { path == "icon.svg" || path == "icon-dark.svg" || path.starts_with("skills/") }
+priv fn side_problem(path: str, files: Vec<core.SourceFile>) -> str {
+    let parts = path.split("/")
+    if parts.len() == 1 { return "" }
+    if parts.len() == 2 { return "isn't allowed: a skill is a folder with a ${core.SKILL_FILE}, such as skills/${std.text.strip_suffix(parts[1], ".md") ?? "notes"}/${core.SKILL_FILE}" }
+    for i in 2..parts.len() {
+        for c in parts[i].chars() { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') { return "isn't a usable path. Use letters, digits, dots, - and _" } }
+        if parts[i] == "" || parts[i].starts_with(".") || parts[i].len() > 60 { return "isn't a usable path" }
+    }
+    if parts.len() > 6 { return "is too deep in its folder" }
+    let main = "skills/${parts[1]}/${core.SKILL_FILE}"
+    for f in files { if f.path == main { return if path == main { core.skill_problem(parts[1], f.text) } else { "" } } }
+    "needs a $main next to it, which says what the skill is for"
+}
+/// What's wrong with a set of files, or "".
+pub fn file_problem(kind: str, files: Vec<core.SourceFile>, l: Limits) -> str {
+    if kind != "app" && kind != "program" { return "Unknown kind '${core.cut(kind, 20)}'" }
+    if files.len() > l.files { return "There are more than ${l.files} files" }
+    let seen = Set.new<str>()
+    let total: u64 = 0
+    let code: u64 = 0
+    for f in files {
+        let shown = core.cut(f.path, 100)
+        if !seen.insert(f.path.clone()) { return "There are two files named '$shown'" }
+        if f.text.len() > l.file_bytes { return "'$shown' is larger than ${l.file_bytes / 1024} KiB" }
+        total += f.text.len()
+        if beside_page(f.path) {
+            let why = asset_problem(f)
+            if why != "" { return "'$shown' $why" }
+            continue
+        }
+        if beside_code(f.path) {
+            let why = side_problem(f.path, files)
+            if why != "" { return "'$shown' $why" }
+            continue
+        }
+        let parts = f.path.split("/")
+        let last = parts[parts.len() - 1].clone()
+        let blood = last.ends_with(".blood")
+        let stem = if blood { last[0..last.len() - 6].clone() } else { "" }
+        for i in 0..parts.len() - 1 {
+            if !part_ok(parts[i]) { return "'$shown' isn't a usable path. Use lowercase letters, digits, - and _ in folder names" }
+        }
+        if last.ends_with(".md") { return "'$shown' isn't allowed: Markdown files go in a skill's folder, such as skills/notes/${core.SKILL_FILE}" }
+        if !part_ok(stem) || parts.len() > 4 { return "'$shown' isn't a usable path. Files are called like app.blood or lib/dates.blood" }
+        if stem == "package" || stem == "workspace" { return "'$shown' isn't allowed: the package manifest, its dependencies and its capabilities are fixed" }
+        code += 1
+    }
+    if total > l.source_bytes { return "The files are larger than ${l.source_bytes / 1024} KiB together" }
+    if kind == "app" && !seen.contains("app.blood") { return "An app needs a file app.blood" }
+    if kind == "program" && (code != 1 || files.len() != 1) { return "A program is exactly one .blood file" }
+    ""
+}
+
+const APP_ENTRY: str = "namespace entry\npub fn main() -> u8 { provide { std.sys.SystemStdio, sdk.Pipe, app.Main } { sdk.serve() } }\n"
+const PROGRAM_ENTRY: str = """
+    namespace entry
+    priv layer Run: sdk.Program needs { sdk.Host } { fn run() -> sdk.Json fails { sdk.Error } { sdk.json(program.run()?) } }
+    pub fn main() -> u8 { provide { std.sys.SystemStdio, sdk.Pipe, Run } { sdk.serve_program() } }
+    """
+/// Goes before a program that is only the body of `run`, on its first line so that line numbers stay right.
+const PROLOGUE: str = "namespace program; pub fn run() -> sdk.Json needs { sdk.Host } fails { sdk.Error } { "
+
+/// A program is a file with `pub fn run`, or just that function's body.
+fn program_text(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("pub fn run") || t.starts_with("fn run") {
+            return if text.contains("namespace ") { text.clone() } else { "namespace program; $text" }
+        }
+    }
+    "$PROLOGUE$text\n}\n"
+}
+
+/// The code a build starts from while the caches are being filled. It touches most of the SDK, and the packages that apps use most.
+const SAMPLE: str = """
+    namespace app
+    @derive(std.Json, sdk.Schema)
+    pub struct In { title: str, n: u64 = 1, tags: Vec<str> = [], due: Option<str> }
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest { sdk.Manifest { title: "Sample", tools: [sdk.tool<In, Vec<In>>("a", "A", .Read)] } }
+        fn tool(_name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+            let i: In = input.read()?
+            sdk.kv.set("a", i.title)?
+            let _ = sdk.sql.exec("a", [sdk.json(i.n)])?
+            let _ = sdk.http.get_json<In>("a")?
+            let _ = sdk.site.get("a", "b")?
+            let _ = [sdk.time.zone("a")?.local("a")?, used(i.title) catch { _ => "" }]
+            sdk.json(sdk.sql.query<In>("a")?)
+        }
+    }
+    priv fn used(s: str) -> str fails { dom.BadSelector, mail.BadMail, sheets.BadFile, pdftext.BadFile, std.Malformed, std.Overflow } {
+        let page = dom.parse(s)
+        let book = sheets.write_xlsx([sheets.Table { name: s.clone(), rows: [[.Text(s.clone()), .Date(s.clone())]] }])?
+        let letter = mail.read(mail.write(mail.Mail { from: s.clone(), text: s.clone() })?)?
+        let parts: Vec<str> = [md.to_html(page.text(page.first("a")? ?? 0)), decimal.Decimal.parse(s)?.checked_add(decimal.Decimal.ONE)?.to_str(), letter.text, sheets.write_csv(sheets.read_csv(s)?)?, std.text.show(sheets.read_xlsx(book)?.len()), pdftext.read_all(book)?]
+        std.text.join(parts, "")
+    }
+    """
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// Whether the next build starts warm.
+pub fn prepared(r: Runner) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${r.cfg.data}/seed/${r.key[0..32]}") ?? false }
+/// Compiles the SDK ahead of the first app, which would otherwise wait for it.
+pub fn prepare(r: Runner) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if r.sandbox == "" && !r.cfg.allow_unsandboxed_builds { return }
+    std.sync.Shared.with(r.gate) { g => std.sync.Semaphore.acquire(g, 1) }
+    defer let_go(r)
+    let _ = seed(r)?
+}
+
+/// A directory with the SDK built once, so later builds start warm. Every build gets its own copy: compiling runs code
+/// from the app, and nothing it writes may reach another build. The source is in `w`, and the caches are beside it, because Blood keeps
+/// none inside the source.
+priv fn seed(r: Runner) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let dir = "${r.cfg.data}/seed/${r.key[0..32]}"
+    if std.sys.Fs.exists(dir) ?? false { return dir }
+    let tmp = "${r.cfg.data}/builds/${core.uid("seed")}"
+    let source = "$tmp/w"
+    try {
+        for d in ["home", "cache", "tmp"] { std.sys.Fs.make_dir_all("$tmp/$d")? }
+        lay_out(r, source, true)?
+        lay_out_libs(lib_files(r.cfg)?, source)?
+        for f in sdk_files(r.cfg.sdk)? { write("$source/sdk/${f.path}", f.text)? }
+        write("$source/app/entry.blood", APP_ENTRY)?
+        write("$source/app/src/app.blood", SAMPLE)?
+        lay_out_page(r, source)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            fail io(e)
+        }
+    }
+    // This is our own code, and it compiles the standard library. A small server needs minutes for that.
+    let out = compile(r, source, true, r.cfg.limits.first_build_ms)
+    if out.why != "" {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        fail core.fault("internal", "The SDK doesn't build: ${out.why}")
+    }
+    try {
+        std.sys.Fs.remove_tree("$source/app/src")?
+        std.sys.Fs.remove("$source/app.wasm")?
+        std.sys.Fs.remove("$source/page.wasm")?
+        std.sys.Fs.make_dir_all("${r.cfg.data}/seed")?
+        std.sys.Fs.rename(tmp, dir)?
+    } catch { e => {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        // Another runner on the same data finished first, and its copy is just as good.
+        if std.sys.Fs.exists(dir) ?? false { return dir }
+        fail io(e)
+    } }
+    dir
+}
+
+fn sdk_files(sdk: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<core.SourceFile> = [read_file(sdk, "package.blood")?]
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list("$sdk/src")? {
+        if !e.name.starts_with(".") && e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for n in names { out.push(read_file(sdk, "src/$n")?) }
+    out
+}
+fn read_file(dir: str, path: str) -> core.SourceFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text("$dir/$path") catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "$dir/$path"),
+    }
+    core.SourceFile { path: path.clone(), text: move text }
+}
+
+/// Builds the source in `dir`, writing `app.wasm`, and `page.wasm` for an app with a page. `why` is the cleaned-up compiler output on failure.
+struct Compiled { why: str = "" }
+const STOPPING: str = "Thews is stopping, so the build was stopped too"
+priv fn app_build() -> Vec<str> { ["build", "entry.main", "--target", "wasm32-wasip1", "--dev", "-o", "app.wasm"] }
+priv fn compile(r: Runner, dir: str, page: bool, ms: u64) -> Compiled needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // A build looks only at what `main` reaches. A check covers every function and the tests.
+    let checked = tool(r, dir, ["check"], ms)
+    if checked.why != "" { return checked }
+    let built = tool(r, dir, app_build(), ms)
+    if built.why != "" || !page { built } else { compile_page(r, dir, ms) }
+}
+/// The same with each step in a copy of the build's directory, all at once.
+priv fn compile_wide(r: Runner, box: str, page: bool, ms: u64) -> Compiled needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Fault } {
+    let (one, two) = ("$box-check", "$box-page")
+    defer { discard(one); discard(two) }
+    copy_tree(r, box, one)?
+    if page { copy_tree(r, box, two)? }
+    let (checked, shown) = scope {
+        let a = fork { tool(r, "$one/w", ["check"], ms) }
+        let b = fork { if page { compile_page(r, "$two/w", ms) } else { Compiled {} } }
+        let built = tool(r, "$box/w", app_build(), ms)
+        let checked = std.tasks.Task.join_ok(move a)
+        let shown = std.tasks.Task.join_ok(move b)
+        // The check has the most to say.
+        (if checked.why != "" { checked } else { built }, shown)
+    }
+    if checked.why != "" || shown.why != "" { return if checked.why != "" { checked } else { shown } }
+    if page { std.sys.Fs.rename("$two/w/page.wasm", "$box/w/page.wasm") catch { e => fail io(e) } }
+    Compiled {}
+}
+fn tool(r: Runner, dir: str, args: Vec<str>, ms: u64) -> Compiled needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cmd = std.sys.command("${r.cfg.tools}/blood")
+    let box = std.path.parent(dir) ?? dir.clone()
+    cmd.args = args.clone()
+    cmd.args.push("--db")
+    cmd.args.push("$box/db")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([
+        "PATH=${r.cfg.tools}:/usr/bin:/bin", "HOME=$box/home", "TMPDIR=$box/tmp", "XDG_CACHE_HOME=$box/cache",
+        "BLOOD_CC=${r.cfg.cc}",
+        "BLOOD_TOOLCHAIN=local", "BLOOD_OFFLINE=1", "BLOOD_TOOLCHAIN_AUTO=0"
+    ])
+    let done = execute_until(r.ending, sandboxed(r, box, cmd), 1_048_576, ms, r.cfg.limits.build_memory)
+    if done.cut { return Compiled { why: STOPPING.clone() } }
+    if done.fat { return Compiled { why: "The build needed more than ${r.cfg.limits.build_memory / 1048576} MiB of memory and was stopped" } }
+    if done.late { return Compiled { why: "The build took longer than ${ms / 1000} seconds and was stopped" } }
+    if done.flood { return Compiled { why: "The compiler wrote too much output and was stopped" } }
+    if done.code == 0 { return Compiled {} }
+    let why = clean(r, dir, "${done.err}\n${done.out}")
+    Compiled { why: if why == "" { "The compiler stopped without a message" } else { why } }
+}
+
+/// The compiler's messages with paths as the author wrote them and nothing about this machine.
+priv fn clean(r: Runner, dir: str, log: str) -> str {
+    let out = ""
+    let last = ""
+    for raw in log.replace(PROLOGUE, "").replace("namespace program; ", "").lines() {
+        let line = raw.replace("$dir/", "").replace("app/src/", "").replace("app/entry.blood", "(entry)").replace("sdk/src/", "sdk/").replace("ui/src/", "ui/").replace("page/src/entry.blood", "(page entry)")
+        line = line.replace("${r.cfg.tools}/", "").replace("app:", "").replace("guest:", "")
+        // Expression numbers only mean something to the compiler.
+        if (try line.find(" (expr ")).ok() is .Some(at) {
+            let end = line.find_from(")", at) ?? line.len() - 1
+            line = "${line[0..at]}${line[end + 1..]}"
+        }
+        if line.contains("/Users/") || line.contains("/home/") || line.contains("/private/") { line = hide_paths(line) }
+        line = first_column(line).replace("contract_violation_static", "contract_violation_static: a value on this line is outside the range its parameter allows")
+        if line == last || line.starts_with("pkg: ") { continue }
+        out.push("$line\n")
+        last = move line
+    }
+    let text = out.trim().clone()
+    if text.contains("app.Main") && text.contains("(entry)") { return "app.blood needs `namespace app` and `pub layer Main: sdk.App needs { sdk.Host } { .. }`\n${core.cut(text, 2000)}" }
+    if text.contains("(page entry)") { return "page.blood needs `@derive(std.Json) pub struct Page`, `@derive(std.Json) pub enum Msg` and `impl ui.Page<Msg> for Page { .. }`\n${core.cut(text, 2000)}" }
+    if text.contains("(entry)") && text.contains("program.run") { return "The program needs `pub fn run() -> sdk.Json needs { sdk.Host } fails { sdk.Error } { .. }`\n${core.cut(text, 2000)}" }
+    if text.contains("does not declare capabilit") || text.contains("must declare the `ffi`") {
+        text = "Apps can't reach the system directly. Use the operations in `sdk`. `package.blood` is fixed, so ignore hints about it.\n$text"
+    }
+    core.cut(text, 16000)
+}
+priv fn hide_paths(line: str) -> str {
+    let words: Vec<str> = []
+    for w in line.split(" ") {
+        words.push(if w.contains("/Users/") || w.contains("/home/") || w.contains("/private/") || w.contains("/root/") || w.contains("/opt/") || w.contains("/srv/") || w.contains("/var/") { "(path)" } else { w.clone() })
+    }
+    std.text.join(words, " ")
+}
+/// Columns on line 1 of a program don't count what was put before it.
+priv fn first_column(line: str) -> str {
+    let key = "program.blood:1:"
+    let at = line.find(key) ?? return line.clone()
+    let from = at + key.len()
+    let to = from
+    while to < line.len() && line.byte(to) >= '0' && line.byte(to) <= '9' { to += 1 }
+    let col = std.num.parse_u64(line[from..to]) ?? return line.clone()
+    let skip = if col > PROLOGUE.len() { PROLOGUE.len() } else { 0 }
+    "${line[0..from]}${col - skip}${line[to..]}"
+}
+
+/// Copies the seed. A clone costs nothing on APFS, Btrfs and XFS.
+priv fn copy_tree(r: Runner, from: str, to: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let cmd = std.sys.command("/bin/cp")
+    cmd.args = if std.os.target() is .MacOs { ["-cR", from.clone(), to.clone()] } else { ["-a", "--reflink=auto", from.clone(), to.clone()] }
+    cmd.env = .Some([])
+    let done = execute_until(r.ending, cmd, 65536, r.cfg.limits.build_ms, 0)
+    if done.cut { fail core.fault("unavailable", STOPPING) }
+    if done.code != 0 { fail core.fault("internal", "Couldn't copy the build seed") }
+}
+
+// ---- Modules ----
+
+priv fn wasm_path(r: Runner, id: str) -> str { "${r.cfg.data}/modules/$id.wasm" }
+/// Machine code for this exact Wasmtime.
+priv fn code_path(r: Runner, id: str) -> str { "${r.cfg.data}/modules/$id.${r.key[32..48]}.cwasm" }
+priv fn info_path(r: Runner, id: str) -> str { "${r.cfg.data}/modules/$id.json" }
+
+/// The machine code of a module, compiled again when Wasmtime or its flags changed.
+fn ready(r: Runner, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let path = code_path(r, id)
+    if std.sys.Fs.exists(path) ?? false { return path }
+    if !(std.sys.Fs.exists(wasm_path(r, id)) ?? false) { fail core.fault("not_found", "That module was never built here") }
+    // Wasmtime runs these files without checking them. So they're made here, never in a directory a build could write to.
+    let tmp = "${r.cfg.data}/modules/${core.uid("tmp")}"
+    let cmd = std.sys.command(r.wasmtime)
+    cmd.args = ["compile"]
+    for f in engine_flags(r.cfg.limits) { cmd.args.push(f.clone()) }
+    for a in [wasm_path(r, id), "-o", tmp.clone()] { cmd.args.push(a.clone()) }
+    cmd.env = .Some([])
+    let done = execute_until(r.ending, cmd, 65536, r.cfg.limits.build_ms, 0)
+    if done.code != 0 {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail core.fault("internal", "Wasmtime refused the module")
+    }
+    std.sys.Fs.rename(tmp, path) catch { e => fail io(e) }
+    path
+}
+
+/// Compiles, checks and describes. Bad source is an answer with `ok: false`. A fault is this runner's own trouble.
+fn make(r: Runner, kind: str, files: Vec<core.SourceFile>) -> core.Built needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { core.Fault } {
+    let l = r.cfg.limits
+    let wrong = file_problem(kind, files, l)
+    if wrong != "" { return refuse(wrong) }
+    if r.sandbox == "" && !r.cfg.allow_unsandboxed_builds { return refuse(no_sandbox()) }
+    let sorted = files.clone()
+    sorted.sort_by { a, b => a.path.cmp(b.path) }
+    let parts: Vec<str> = [r.key.clone(), kind.clone()]
+    for f in sorted {
+        parts.push(f.path.clone())
+        parts.push(f.text.clone())
+    }
+    let id = hash(parts)
+    if cached(r, id) is .Some(b) { return b }
+    std.sync.Shared.with(r.gate) { g => std.sync.Semaphore.acquire(g, 1) }
+    defer let_go(r)
+    // Someone else may have built the same thing meanwhile.
+    if cached(r, id) is .Some(b) { return b }
+    let base = seed(r)?
+    let box = "${r.cfg.data}/builds/${core.uid("b")}"
+    copy_tree(r, base, box)?
+    defer discard(box)
+    let dir = "$box/w"
+    let page = kind == "app" && has_page(files)
+    try {
+        for f in sorted {
+            if kind == "program" { write("$dir/app/src/program.blood", program_text(f.text))? }
+            else if f.path.ends_with(".blood") && !beside_code(f.path) && !beside_page(f.path) { write("$dir/app/src/${f.path}", f.text)? }
+        }
+        if kind == "program" { write("$dir/app/entry.blood", PROGRAM_ENTRY)? }
+        if !page { lay_out(r, dir, false)? }
+    } catch { e => fail io(e) }
+    let got = if l.wide { compile_wide(r, box, page, l.build_ms)? } else { compile(r, dir, page, l.build_ms) }
+    if got.why != "" { return refuse(got.why) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/app.wasm", l.module_bytes) catch {
+        std.sys.IoError { .. } => return refuse("The compiled app is missing or larger than ${l.module_bytes / 1048576} MiB"),
+    }
+    let wasm = std.bytes.Bytes.into_vec(move bytes)
+    let bad = vet(mut wasm)
+    if bad != "" { return refuse(bad) }
+    std.sys.Fs.write_atomic(wasm_path(r, id), wasm) catch { e => fail io(e) }
+    let text = describe(r, id) catch { core.Fault { message, .. } => return refuse("The app builds, but its manifest can't be read. $message") }
+    let m = std.json.decode<core.Manifest>(text) catch { b => return refuse("The manifest isn't as expected: ${b.format_in(text)}") }
+    add_side_files(mut m, sorted)
+    m.ui = page
+    let list = problems(m)
+    if !list.is_empty() { return refuse("The app builds, but its manifest has problems:\n- ${core.cut(std.text.join(list, "\n- "), 8000)}") }
+    if page {
+        let why = keep_page(r, dir, id, m.title, sorted)?
+        if why != "" { return refuse(why) }
+    }
+    std.sys.Fs.write_atomic(info_path(r, id), std.json.encode(m)) catch { e => fail io(e) }
+    core.Built { ok: true, module: id, manifest: .Some(m) }
+}
+priv fn let_go(r: Runner) { std.sync.Shared.with(r.gate) { g => std.sync.Semaphore.release(g, 1) } }
+priv fn discard(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+priv fn cached(r: Runner, id: str) -> Option<core.Built> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(wasm_path(r, id)) ?? false) { return .None }
+    let text = std.sys.Fs.read_text(info_path(r, id)) ?? return .None
+    let m = std.json.decode<core.Manifest>(text) ?? return .None
+    .Some(core.Built { ok: true, module: id.clone(), manifest: .Some(m) })
+}
+
+/// The skills, and the icon unless the manifest has one of its own.
+priv fn add_side_files(mut m: core.Manifest, files: Vec<core.SourceFile>) {
+    for f in files {
+        let parts = f.path.split("/")
+        if f.path == "icon.svg" && m.icon == "" { m.icon = svg_data(f.text) }
+        if f.path == "icon-dark.svg" && m.icon_dark == "" { m.icon_dark = svg_data(f.text) }
+        if parts[0] != "skills" { continue }
+        if parts.len() == 3 && parts[2] == core.SKILL_FILE {
+            let t = core.read_skill(f.text)
+            let s = core.SkillDef { name: parts[1].clone(), description: t.description, text: t.text, more: t.more }
+            let folder = "skills/${parts[1]}/"
+            for x in files { if x.path.starts_with(folder) && x.path != f.path { s.files.push(core.SourceFile { path: x.path[folder.len()..].clone(), text: x.text.clone() }) } }
+            m.skills.push(s)
+        }
+    }
+}
+priv fn svg_data(text: str) -> str { "data:image/svg+xml;base64,${std.enc.base64_str(text, .Standard)}" }
+
+/// Runs the `describe` entry, answering no operations.
+priv fn describe(r: Runner, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let h = spawn(r, id, "{\"entry\":\"describe\",\"name\":\"\",\"input\":null}")?
+    defer halt(r, h)
+    let .Some(line) = next_line(r, h)? else { fail core.fault("internal", "It ended without an answer") }
+    let c = std.json.Cursor.new(line)
+    let op = c.str_or("op", "") ?? ""
+    let args = c.field("args") ?? fail core.fault("internal", "Its answer has no `args`")
+    if op == "fail" { fail core.fault("invalid", args.str_or("message", "It failed") ?? "It failed") }
+    if op != "return" { fail core.fault("invalid", "`manifest` can't use operations, but it called '${core.cut(op, 40)}'") }
+    let v = args.field("value") ?? fail core.fault("internal", "Its answer has no `value`")
+    std.text.from_utf8_slice(v.raw() ?? fail core.fault("internal", "Its answer isn't JSON")) ?? fail core.fault("internal", "Its answer isn't UTF-8")
+}
+
+/// Removes modules that aren't in `keep`, and compiled SDKs from before an update. A paused run needs its module, so list
+/// those too. Nothing may be building.
+pub fn prune(r: Runner, keep: Vec<str>) needs { std.sys.Fs } {
+    let kept = Set.new<str>()
+    for k in keep { kept.insert(k.clone()) }
+    let dir = "${r.cfg.data}/modules"
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let id = if e.name.len() >= 64 { e.name[0..e.name.floor_char_boundary(64)].clone() } else { "" }
+        if module_ok(id) && !kept.contains(id) { let _ = try std.sys.Fs.remove("$dir/${e.name}") }
+    }
+    for e in std.sys.Fs.list("${r.cfg.data}/seed") ?? [] {
+        if e.name.len() == 32 && e.name != r.key[0..32] { let _ = try std.sys.Fs.remove_tree("${r.cfg.data}/seed/${e.name}") }
+    }
+}

@@ -1,0 +1,97 @@
+namespace web
+
+priv fn names(ns: Vec<PageNode>) -> str {
+    let out = ""
+    for n in ns { out.push("${n.role}:${n.name}:${n.selector}\n") }
+    out
+}
+
+test "title, text and hidden parts" {
+    let p = page("https://a.test/x", 200, "<title> My\n page </title><h1>Notes</h1><p>One <b>two</b><br>three<p hidden>no1<div style='color:red; Display : NONE'>no2</div><script>no3</script><style>no4</style><template><p>no5</template><ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3<td>4</table><select><option>no6</select><textarea>no7</textarea><pre>x\n  y</pre>")
+    assert p.title == "My page"
+    assert p.text == "Notes\n\nOne two\nthree\n\n- a\n- b\n\n1 | 2\n3 | 4\n\nx\n  y"
+    assert p.status == 200
+    assert p.truncated.is_empty()
+}
+test "links are absolute and honor base" {
+    let p = page("https://a.test/dir/x?q=1#f", 200, "<base href='/sub/'><base href='https://evil.test/'><a href=y>Y</a><a href='?z'>Z</a><a href='//b.test/p'>B</a><a href='java\nscript:alert(1)'>J</a><a href='data:text/html,x'>D</a><a href='mailto:a@a.test'>M</a><a href='https://user:pw@c.test/'>C</a><a>none</a><a href=h hidden>H</a><a href='http://[bad'>E</a><a href=i><img src=i alt='Pic'></a>")
+    let urls: Vec<str> = []
+    for l in p.links { urls.push(l.url.clone()) }
+    assert urls == ["https://a.test/sub/y", "https://a.test/sub/?z", "https://b.test/p", "mailto:a@a.test", "https://c.test/", "https://a.test/sub/i"]
+    assert p.links[5].text == "Pic"
+    assert page("https://a.test/d/x", 200, "<base href='javascript:x'><a href=y>Y</a>").links[0].url == "https://a.test/d/y"
+}
+test "credential parameters are redacted in links and actions" {
+    assert hushed("https://a.test/p;jsessionid=AB1?x=1&access_token=S1&Sid=S2&y=%20&to%6ben=S3&token=#id_token=S4&z=2") == "https://a.test/p;jsessionid=[redacted]?x=1&access_token=[redacted]&Sid=[redacted]&y=%20&to%6ben=[redacted]&token=#id_token=[redacted]&z=2"
+    assert hushed("https://a.test/p?page_token=abc&q=token&next=1") == "https://a.test/p?page_token=abc&q=token&next=1"
+    assert hushed("https://a.test/p?token=a?b=c&d=1") == "https://a.test/p?token=[redacted]&d=1"
+    assert hushed("https://a.test/") == "https://a.test/"
+    let s = load("https://a.test/", 200, "<a href='/out?token=TOPSECRET'>Out</a><form method=post action='/go?csrf=TOPSECRET'><input name=a></form>")
+    assert !std.json.encode(s.page()).contains("TOPSECRET")
+    assert submit(s, "", [], "")?.url == "https://a.test/go?csrf=TOPSECRET"
+}
+test "roles, names and selectors" {
+    let p = page("https://a.test/", 200, "<body><h1 id=top>Hi</h1><div><label for=q>Search</label><input id=q type=search><label>Mail <input name=mail type=email></label><button aria-label='Close it'>x</button><a href=/ aria-hidden=true>no</a><input type=submit><img src=x alt=''><img src=x alt=Cat></div><div id=':r1:'><p><a href=/z>Z</a></div>")
+    assert names(p.nodes) == "heading:Hi:#top\nsearchbox:Search:#q\ntextbox:Mail:input[name=\"mail\"]\nbutton:Close it:body > div:nth-child(2) > button:nth-child(4)\nbutton:Submit:body > div:nth-child(2) > input:nth-child(6)\nimg:Cat:body > div:nth-child(2) > img:nth-child(8)\nlink:Z:[id=\":r1:\"] > p:nth-child(1) > a:nth-child(1)\n"
+}
+test "a duplicate id never names the wrong element" {
+    let p = page("https://a.test/", 200, "<a id=x href=1>A</a><a id=x href=2>B</a>")
+    assert p.nodes[0].selector == "#x"
+    assert p.nodes[1].selector == "body > a:nth-child(2)"
+}
+test "forms list fields, choices and buttons" {
+    let p = page("https://a.test/f?x=1", 200, "<form id=one name=n action=go method=POST><label>Name<input name=who required value=Ada></label><input type=radio name=r value=1><label><input type=radio name=r value=2 checked>Two</label><input type=checkbox name=ok><select name=s><option value=a>A<option selected>B b</select><textarea name=t>\nhi</textarea><input name=u disabled><button name=act value=save>Save</button><button type=button name=js>JS</button></form><input name=late form=one><form></form>")
+    assert p.forms.len() == 2
+    let f = p.forms[0].clone()
+    assert f.method == "POST" && f.action == "https://a.test/go" && f.name == "n" && f.id == "one"
+    assert p.forms[1].method == "GET" && p.forms[1].action == "https://a.test/f?x=1"
+    let seen = ""
+    for x in f.fields { seen.push("${x.name}/${x.r#type}/${x.value}/${x.label}/${x.options.len()}/${x.required}/${x.disabled}\n") }
+    assert seen == "who/text/Ada/Name/0/true/false\nr/radio/2//2/false/false\nok/checkbox///1/false/false\ns/select/B b//2/false/false\nt/textarea/hi//0/false/false\nu/text///0/false/true\nlate/text///0/false/false\n"
+    assert f.fields[1].options[1].selected && f.fields[1].options[1].label == "Two"
+    assert f.buttons.len() == 1 && f.buttons[0].name == "act" && f.buttons[0].label == "Save"
+}
+test "secrets never reach the page JSON but are submitted" {
+    let s = load("https://a.test/login", 200, "<form method=post><input type=hidden name=csrf_token value=SEKRET1><input type=hidden name=x value=abcDEF1234567890SEKRET2ghij><input type=password name=pw value=SEKRET3><input type=text style='display:none' name=authToken value=SEKRET4><textarea name=SAMLResponse>SEKRET5</textarea><button name=token value=SEKRET6>Go</button><input type=hidden name=next value=/home></form><script>var t='SEKRET7'</script><meta name=csrf content=SEKRET8><!-- SEKRET9 --><div data-token=SEKRET10>hello</div>")
+    let json = std.json.encode(s.page())
+    assert !json.contains("SEKRET")
+    assert json.contains("/home")
+    let f = s.page().forms[0].fields[0].clone()
+    assert f.secret && f.present && f.value.is_empty()
+    let body = submit(s, "", [], "")?.body
+    assert body == "csrf_token=SEKRET1&x=abcDEF1234567890SEKRET2ghij&pw=SEKRET3&authToken=SEKRET4&SAMLResponse=SEKRET5&token=SEKRET6&next=%2Fhome"
+}
+test "pages that need a browser" {
+    let app = page("https://a.test/", 200, "<title>App</title><div id=root></div><script src=/app.js></script>")
+    assert app.needs_js && !app.js_reason.is_empty()
+    let warned = page("https://a.test/", 200, "<noscript>You need to enable JavaScript to run this app.</noscript><div id=root></div>")
+    assert warned.needs_js && warned.js_reason.contains("says")
+    let long = std.text.repeat("Real words here. ", 60)
+    assert !page("https://a.test/", 200, "<noscript>Please enable JavaScript.</noscript><p>$long</p><script>x</script>").needs_js
+    assert !page("https://a.test/", 200, "<p>Short.</p>").needs_js
+    assert !page("https://a.test/", 200, "<form><input name=u><button>Log in</button></form><script>x</script>").needs_js
+    assert !page("https://a.test/", 200, "<p>Short.</p><script type='application/ld+json'>{}</script>").needs_js
+}
+test "output is capped and says so" {
+    let p = page("https://a.test/", 200, "${std.text.repeat("<a href=x>link text</a> ", 9000)}${std.text.repeat("<form><input name=a></form>", 60)}")
+    assert p.links.len() == MAX_LINKS && p.nodes.len() == MAX_NODES_OUT && p.forms.len() == MAX_FORMS
+    assert p.text.len() <= MAX_TEXT
+    assert p.truncated == ["text", "nodes", "links", "forms"]
+    let q = page("https://a.test/", 200, "<form>${std.text.repeat("<input name=a value=b>", 6000)}</form>")
+    assert q.truncated.contains("fields") && q.forms[0].fields.len() == MAX_FIELDS
+}
+test "hostile pages stay fast" {
+    let deep = std.text.repeat("<h1><a href=x aria-labelledby=big><b>", 20000)
+    let blank = std.text.repeat(" ", 1000000)
+    assert page("https://a.test/", 200, "<div id=big>$blank</div>$deep").nodes.len() == MAX_NODES_OUT
+    let radios = std.text.repeat("<input type=radio name=r checked><label>x", 30000)
+    assert page("https://a.test/", 200, "<form>$radios").forms.len() == 1
+    let same = std.text.repeat("<p id=a><input id=a name=a form=a>", 20000)
+    assert page("https://a.test/", 200, "<form id=f>$same").status == 200
+    assert page("https://a.test/", 200, std.text.repeat("<div style='${std.text.repeat("d", 2000)}'>", 1500)).text.is_empty()
+}
+test "broken URLs and odd text don't trap" {
+    assert page("not a url", 200, "<a href=x>x</a><form><input name=a></form>").links.is_empty()
+    assert page("", 0, "").text.is_empty()
+    assert page("https://a.test/", 200, "日本<b>語</b>\u{0}\u{7}x&nbsp;y&#x200b;<").text == "日本語 x y <"
+}

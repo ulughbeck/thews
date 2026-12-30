@@ -1,0 +1,249 @@
+namespace sdk
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Effect { Read, Write, Destructive }
+/// Whether a tool asks a person before it runs. `Auto` doesn't, `Always` does each time, and `Input` leaves it to the app's
+/// `approval` entry, which sees the input. The owner can be stricter for an app or a tool, never looser.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum Approval { Auto, Always, Input }
+/// What the `approval` entry answers: run it, ask a person first, or refuse it.
+@derive(std.Json, Eq, Copy, Show)
+@std.Json(rename_all: "lowercase")
+pub enum Decision { Approve, Ask, Deny }
+
+@derive(std.Json)
+pub struct ToolDef {
+    name: str, title: str = "", description: str = "", input: str, output: str = "",
+    effect: Effect = .Read, approval: Approval = .Auto, unchecked: bool = false
+}
+/// `unchecked`: set it on a `.Read` tool that uses `sdk.Send`, for example an API that searches with POST. The host can't
+/// prove such a call changes nothing, so people see the tool as "may change things". Other tools don't need it.
+pub struct ToolOptions { title: str = "", approval: Approval = .Auto, unchecked: bool = false }
+/// A tool whose schemas come from its input and output types:
+/// `sdk.tool<AddInput, Note>("add", "Adds a note", .Write)`, optionally with `title: "Add"` or `approval: .Always`.
+pub fn tool<I: Schema, O: Schema>(name: str, description: str, effect: Effect, more: ToolOptions = ToolOptions {}) -> ToolDef {
+    ToolDef {
+        name: name.clone(), title: more.title.clone(), description: description.clone(),
+        input: schema<I>(), output: schema<O>(), effect, approval: more.approval, unchecked: more.unchecked
+    }
+}
+
+/// A tool's name together with its types, so that the manifest and the app's page can't disagree about them:
+///
+///     pub const FIND: sdk.Tool<FindInput, Vec<Note>> = sdk.Tool { name: "find" }
+///
+/// Declare it with `FIND.def("Lists notes.", .Read)`, and use it in the page with `v.live(FIND, input)` or `cx.call(FIND, input)`.
+pub struct Tool<I, O> { name: str }
+/// The same as `sdk.tool<I, O>(..)`.
+pub fn Tool.def<I: Schema, O: Schema>(t: Tool<I, O>, description: str, effect: Effect, more: ToolOptions = ToolOptions {}) -> ToolDef {
+    tool<I, O>(t.name, description, effect, more)
+}
+
+@derive(std.Json)
+pub struct FieldDef { name: str, title: str = "", description: str = "", secret: bool = true, optional: bool = false }
+/// Where a request carries a credential. Build one with `sdk.auth.in_header(..)` and its siblings.
+@derive(std.Json)
+pub struct Placement { place: str, name: str, value: str }
+@derive(std.Json)
+pub struct Param { name: str, value: str }
+/// How an OAuth provider is found or differs from the usual. `sdk.auth.oauth2` and its siblings fill it.
+@derive(std.Json)
+pub struct OAuthDef {
+    discover: str = "", issuer: str = "", revoke_url: str = "", resource: str = "", client_auth: str = "", grant: str = "", tokens: str = "",
+    reply: str = "", separator: str = "", params: Vec<Param> = [], no_pkce: bool = false, client_guide: str = ""
+}
+/// How someone signs in to a slot. Build one with `sdk.auth.bearer(..)` and its siblings.
+@derive(std.Json)
+pub struct AuthMethod {
+    name: str, title: str = "", kind: str, param: str = "", prefix: str = "", guide: str = "",
+    fields: Vec<FieldDef> = [], authorize_url: str = "", token_url: str = "", scopes: str = "", oauth: OAuthDef = OAuthDef {}, places: Vec<Placement> = []
+}
+/// How the host can tell that an account works, and whose it is. Build one with `sdk.check(..)` or `sdk.own_check()`.
+@derive(std.Json)
+pub struct CheckDef { url: str = "", owner: str = "", entry: bool = false, mcp: bool = false }
+/// A read that only works with a good credential, such as the service's address for the current user. `owner` is the path of a
+/// name in its JSON answer, such as `user.email`. The host shows it next to the account.
+pub fn check(url: str, owner: str = "") -> CheckDef { CheckDef { url: url.clone(), owner: owner.clone() } }
+/// Runs the app's `check` entry instead, for a service that needs more than one GET.
+pub fn own_check() -> CheckDef { CheckDef { entry: true } }
+/// For an MCP server: lists its tools with the account.
+pub fn mcp_check(url: str) -> CheckDef { CheckDef { url: url.clone(), mcp: true } }
+/// An account the app needs. Credentials go only to `hosts`: exact origins, or `https://*.example.com`.
+/// Apps naming the same `provider`, methods and hosts can share accounts.
+@derive(std.Json)
+pub struct SlotDef {
+    name: str, title: str = "", provider: str, hosts: Vec<str>, methods: Vec<AuthMethod>,
+    many: bool = false, optional: bool = false, check: CheckDef = CheckDef {}
+}
+@derive(std.Json)
+pub struct SkillDef { name: str, description: str = "", text: str }
+/// Build one with `sdk.every`, `sdk.daily` or `sdk.cron`.
+@derive(std.Json)
+pub struct ScheduleDef { name: str, title: str = "", every_seconds: u64 = 0, daily: str = "", input: str = "{}", cron: str = "", zone: str = "" }
+/// A minute to a year.
+pub type Interval = u64 where self >= 60 && self <= 31536000
+/// An hour of the day in UTC.
+pub type Hour = u64 where self < 24
+pub type Minute = u64 where self < 60
+pub struct ScheduleOptions { title: str = "", input: Json = obj() }
+/// `sdk.every("sync", 300, title: "Sync")` runs the `schedule` entry every 5 minutes, with `input` if you give one.
+pub fn every(name: str, seconds: Interval, o: ScheduleOptions = ScheduleOptions {}) -> ScheduleDef {
+    ScheduleDef { name: name.clone(), title: o.title.clone(), every_seconds: seconds, input: o.input.text.clone() }
+}
+/// `sdk.daily("digest", 7, 30)` runs it every day at 07:30 UTC.
+pub fn daily(name: str, hour: Hour, minute: Minute, o: ScheduleOptions = ScheduleOptions {}) -> ScheduleDef {
+    ScheduleDef { name: name.clone(), title: o.title.clone(), daily: "${pad(hour)}:${pad(minute)}", input: o.input.text.clone() }
+}
+priv fn pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// `effect` says what the workflow does at most, like a tool's. A `.Read` workflow can't change anything. `approval` says whether
+/// starting it from outside asks first: `.Auto` or `.Always`.
+@derive(std.Json)
+pub struct WorkflowDef { name: str, title: str = "", description: str = "", effect: Effect = .Destructive, approval: Approval = .Auto }
+/// Build one with `sdk.hooks`, such as `sdk.hooks.github("push")`. For a sender that isn't there: `verify` is none, token, hmac-sha1,
+/// hmac-sha256 or hmac-sha512. `header` and `time` name a header, or a part of one such as `Stripe-Signature#v1`. `signed` is what was
+/// signed, with `{body}`, `{time}` and `{id}`. `tolerance` is how old a signed time may be, in seconds. `id` and `id_field` say where a
+/// delivery's ID is: in a header, or in the JSON body. `encoding` is hex or base64, and `key` says whether the secret is text or base64.
+/// `open_get` lets GET requests in without a signature.
+@derive(std.Json)
+pub struct WebhookDef {
+    name: str, title: str = "", verify: str = "none", header: str = "", prefix: str = "", encoding: str = "hex", signed: str = "{body}"
+    time: str = "", tolerance: u64 = 300, key: str = "text", id: str = "", id_field: str = "", answers: str = "", open_get: bool = false
+    secret: str = "", made: bool = false, account: str = "", guide: str = ""
+}
+/// Something that the person sets on the app's page. Build one with `sdk.settings`, such as `sdk.settings.text("zone")`.
+@derive(std.Json)
+pub struct SettingDef {
+    name: str, title: str = "", description: str = "", kind: str = "text", default: str = "", choices: Vec<str> = [],
+    min: Option<f64> = .None, max: Option<f64> = .None, optional: bool = false, hosts: Vec<str> = [], env: str = "", check: bool = false
+}
+/// Runs the `event` entry whenever the app `source` publishes `name`.
+@derive(std.Json)
+pub struct SubscriptionDef { source: str, name: str }
+
+/// A page that stays open for each account linked to the slot `account`, and runs the `watcher` entry when something changes there. `url` is
+/// a path on the profile's site. Say what to look for: elements that match `selector`, notifications that the page makes, successful
+/// replies from `response_path`, or WebSocket messages at `socket_path`. Both paths are exact, and a query doesn't count.
+@derive(std.Json)
+pub struct WatcherDef {
+    name: str, title: str = "", account: str, url: str = "", selector: str = "", notifications: bool = false, response_path: str = "", socket_path: str = ""
+}
+
+/// What the app is. Skills from `skills/` and the picture from `icon.svg` are added when the app is
+/// built. `icon` is the name of a site whose logo to show instead, such as `notion.so`, or a picture as a `data:` address.
+/// `calls` lists the slugs of other apps whose tools this app uses. `sdk.call`, `sdk.tools.search` and
+/// `sdk.tools.describe` reach no others. `programs` has to be true for an app that uses `sdk.program`.
+@derive(std.Json)
+pub struct Manifest {
+    title: str, description: str = "", tools: Vec<ToolDef> = [], accounts: Vec<SlotDef> = [],
+    skills: Vec<SkillDef> = [], schedules: Vec<ScheduleDef> = [], workflows: Vec<WorkflowDef> = [],
+    webhooks: Vec<WebhookDef> = [], events: Vec<str> = [], subscriptions: Vec<SubscriptionDef> = [],
+    calls: Vec<str> = [], programs: bool = false, settings: Vec<SettingDef> = [], watchers: Vec<WatcherDef> = [], @std.Json(omit_empty) icon: str = ""
+}
+
+/// Sign-in methods for a slot. All take optional `name:`, `title:` and `guide:` at the end.
+namespace sdk.auth
+
+/// `name` tells a slot's methods apart. `guide` tells the person where to find the credential.
+/// `prefix` goes before the key of a `header` method.
+pub struct Options { name: str = "", title: str = "", guide: str = "", prefix: str = "" }
+
+priv fn method(kind: str, title: str, o: Options, fields: Vec<sdk.FieldDef>) -> sdk.AuthMethod {
+    sdk.AuthMethod {
+        name: if o.name == "" { kind.clone() } else { o.name.clone() }, title: if o.title == "" { title.clone() } else { o.title.clone() },
+        kind: kind.clone(), prefix: o.prefix.clone(), guide: o.guide.clone(), fields: fields.clone()
+    }
+}
+/// `Authorization: Bearer ..`
+pub fn bearer(o: Options = Options {}) -> sdk.AuthMethod {
+    method("bearer", "Access token", o, [sdk.FieldDef { name: "token", title: "Token" }])
+}
+/// An API key in the header `param`.
+pub fn header(param: str, o: Options = Options {}) -> sdk.AuthMethod {
+    sdk.AuthMethod { param: param.clone(), ..method("header", "API key", o, [sdk.FieldDef { name: "token", title: "Key" }]) }
+}
+/// An API key in the query parameter `param`.
+pub fn query(param: str, o: Options = Options {}) -> sdk.AuthMethod {
+    sdk.AuthMethod { param: param.clone(), ..method("query", "API key", o, [sdk.FieldDef { name: "token", title: "Key" }]) }
+}
+/// HTTP basic authentication.
+pub fn basic(o: Options = Options {}) -> sdk.AuthMethod {
+    method("basic", "Password", o, [
+        sdk.FieldDef { name: "username", title: "Username", secret: false },
+        sdk.FieldDef { name: "password", title: "Password" }
+    ])
+}
+
+/// How a client proves itself to the token address. `Any` leaves it to the provider's own documents. The others are: not at all, with its secret in the form, or in a Basic header. `Raw` is
+/// Basic without form encoding.
+@derive(Eq, Copy)
+pub enum ClientAuth { Any, None, Post, Basic, Raw }
+priv fn auth_name(a: ClientAuth) -> str { match a { .Any => "", .None => "none", .Post => "post", .Basic => "basic", .Raw => "basic_raw" } }
+/// What a provider does differently. Its documents say so. `issuer` lets the host check who answered. `revoke_url` is called when
+/// the account is removed. `params` go into the sign-in address, such as `("access_type", "offline")`. `separator` goes between
+/// scopes. `json` sends token requests as JSON. `reply` is the member of the token reply that holds the tokens, such as
+/// `authed_user`. `resource` names what the token is for, and `-` keeps a discovered name from being sent. `pkce: false` is for a
+/// provider that refuses it from a client with a secret. `client_guide` tells the person how to make a client there.
+pub struct OAuth {
+    name: str = "", title: str = "", guide: str = "", issuer: str = "", revoke_url: str = "", params: Vec<(str, str)> = [], separator: str = "",
+    json: bool = false, reply: str = "", resource: str = "", client_auth: ClientAuth = .Any, pkce: bool = true, client_guide: str = ""
+}
+priv fn oauth(o: OAuth, title: str, scopes: str) -> sdk.AuthMethod {
+    let m = method("oauth2", title, Options { name: o.name.clone(), title: o.title.clone(), guide: o.guide.clone() }, [])
+    m.scopes = scopes.clone()
+    m.oauth = sdk.OAuthDef {
+        issuer: o.issuer.clone(), revoke_url: o.revoke_url.clone(), resource: o.resource.clone(), client_auth: auth_name(o.client_auth)
+        tokens: if o.json { "json" } else { "" }, reply: o.reply.clone(), separator: o.separator.clone()
+        params: [sdk.Param { name: p.0.clone(), value: p.1.clone() } for p in o.params], no_pkce: !o.pkce, client_guide: o.client_guide.clone()
+    }
+    m
+}
+/// OAuth 2 with PKCE. `scopes` are separated by spaces.
+pub fn oauth2(authorize_url: str, token_url: str, scopes: str, o: OAuth = OAuth {}) -> sdk.AuthMethod {
+    sdk.AuthMethod { authorize_url: authorize_url.clone(), token_url: token_url.clone(), ..oauth(o, "Sign in", scopes) }
+}
+/// OAuth 2 where the service publishes how: `url` is its issuer, or the address of what the token is for, such as an MCP server.
+/// The host finds the rest, and registers a client by itself when the service takes that. Prefer this one. Without `scopes`, the
+/// service's own list for that address counts.
+pub fn discover(url: str, scopes: str = "", o: OAuth = OAuth {}) -> sdk.AuthMethod {
+    let m = oauth(o, "Sign in", scopes)
+    m.oauth.discover = url.clone()
+    m
+}
+/// For a service that signs in as itself, without a person: the client ID and secret are exchanged for a token.
+pub fn client_credentials(token_url: str, scopes: str, o: OAuth = OAuth {}) -> sdk.AuthMethod {
+    let m = sdk.AuthMethod { token_url: token_url.clone(), ..oauth(o, "Client credentials", scopes) }
+    m.oauth.grant = "client_credentials"
+    if m.oauth.client_auth == "" { m.oauth.client_auth = "post" }
+    m
+}
+
+/// Several fields, put wherever the service wants them. In a value, `{key}` stands for the field `key`, and `{base64({user}:{key})}`
+/// for text with fields in it, encoded. `{hmac_sha256({secret}, {@time}{@method}{@path}{@body})}` signs the request, as hex, and
+/// `hmac_sha256_base64` as Base64. The parts are `@method`, `@url`, `@path`, `@query`, `@body`, `@body_sha256`, `@time` in seconds
+/// and `@time_ms`. In Blood text, a `$` or a quote needs its usual escape, but a `{` doesn't.
+pub fn custom(fields: Vec<sdk.FieldDef>, places: Vec<sdk.Placement>, o: Options = Options {}) -> sdk.AuthMethod {
+    sdk.AuthMethod { places: places.clone(), ..method("custom", "Credentials", o, fields) }
+}
+/// Signs requests for an AWS service with Signature Version 4: `sdk.auth.aws("s3", "eu-central-1")`. `zone` is the region. Without
+/// one, the person enters it.
+pub fn aws(service: str, zone: str = "", o: Options = Options {}) -> sdk.AuthMethod {
+    let fields: Vec<sdk.FieldDef> = [
+        sdk.FieldDef { name: "key", title: "Access key ID", secret: false }, sdk.FieldDef { name: "secret", title: "Secret access key" }
+        sdk.FieldDef { name: "session_token", title: "Session token", optional: true }
+    ]
+    if zone == "" { fields.push(sdk.FieldDef { name: "region", title: "Region", secret: false }) }
+    let m = method("aws", "AWS keys", o, fields)
+    m.param = service.clone()
+    m.prefix = zone.clone()
+    m
+}
+pub fn in_header(name: str, value: str) -> sdk.Placement { sdk.Placement { place: "header", name: name.clone(), value: value.clone() } }
+pub fn in_query(name: str, value: str) -> sdk.Placement { sdk.Placement { place: "query", name: name.clone(), value: value.clone() } }
+/// Replaces `text` in the path of the app's own address, such as `TOKEN` in `https://api.telegram.org/botTOKEN/getMe`.
+pub fn in_path(text: str, value: str) -> sdk.Placement { sdk.Placement { place: "path", name: text.clone(), value: value.clone() } }
+/// The same in the request's body. Pick a text that can't come from anywhere else, such as `__API_KEY__`.
+pub fn in_body(text: str, value: str) -> sdk.Placement { sdk.Placement { place: "body", name: text.clone(), value: value.clone() } }
+/// A site profile the person signs in to. `sdk.site` and `sdk.browser` use it.
+pub fn browser(o: Options = Options {}) -> sdk.AuthMethod { method("browser", "Browser profile", o, []) }

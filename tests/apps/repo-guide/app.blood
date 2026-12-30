@@ -1,0 +1,62 @@
+/// Answers questions about public GitHub repositories, through DeepWiki's MCP server, which needs no sign-in. It shows how to put a
+/// remote server's tools behind your own: with types, checks and names that say what they're for. To take over all tools of a server
+/// as they are, use Add app, From an MCP server instead.
+namespace app
+
+const SERVER: str = "https://mcp.deepwiki.com/mcp"
+
+@derive(std.Json, sdk.Schema)
+pub struct AskInput {
+    /// The repository, such as `facebook/react`.
+    repo: str
+    question: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct RepoInput {
+    /// The repository, such as `facebook/react`.
+    repo: str
+}
+@derive(std.Json) struct Asking { @std.Json(rename: "repoName") repo: str, question: str }
+@derive(std.Json) struct Naming { @std.Json(rename: "repoName") repo: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Repository guide", description: "Explains public GitHub repositories."
+            // The server only reads, but the host can't check that. So the tools are marked `unchecked`.
+            tools: [
+                sdk.tool<AskInput, str>("ask", "Answers a question about how a repository works.", .Read, unchecked: true)
+                sdk.tool<RepoInput, str>("topics", "Lists what the guide to a repository covers.", .Read, unchecked: true)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "ask" => sdk.json(ask(input.read()?)?)
+            "topics" => sdk.json(topics(input.read()?)?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+
+pub fn ask(i: AskInput) -> str needs { sdk.Send } fails { sdk.Error } {
+    if i.question.trim() == "" { fail sdk.invalid("Ask a question") }
+    call("ask_wiki_question", sdk.json(Asking { repo: checked(i.repo)?, question: i.question.clone() }))?
+}
+pub fn topics(i: RepoInput) -> str needs { sdk.Send } fails { sdk.Error } { call("read_wiki_structure", sdk.json(Naming { repo: checked(i.repo)? }))? }
+
+/// Also takes the address of a repository's page.
+pub fn checked(repo: str) -> str fails { sdk.Error } {
+    let name = repo.trim().replace("https://github.com/", "").clone()
+    let parts = name.split("/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" { fail sdk.invalid("`repo` must be an owner and a name, such as facebook/react") }
+    name
+}
+priv fn call(tool: str, input: sdk.Json) -> str needs { sdk.Send } fails { sdk.Error } {
+    // `result` turns a failure that the server reports inside a normal answer into an error.
+    let r = sdk.mcp.result(sdk.mcp.call(SERVER, tool, input)?)?
+    let text = r.get("result")
+    if text.is_null() { text = r.get("structuredContent").get("result") }
+    if text.is_null() { text = r.get("content").at(0).get("text") }
+    text.as_str()?
+}

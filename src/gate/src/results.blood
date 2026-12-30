@@ -1,0 +1,208 @@
+/// What an agent reads about runs that ended, wait or go on.
+namespace gate
+
+/// What a tool answers: MCP content blocks as JSON, and the same object as `structuredContent`. `asks` has the fields of an
+/// `input_required` result instead.
+priv struct Reply { content: Vec<str>, structured: str = "", failed: bool = false, asks: str = "" }
+@derive(std.Json)
+priv struct TextBlock { @std.Json(rename: "type") kind: str = "text", text: str }
+/// Text for reading.
+priv fn reply(text: str) -> Reply { Reply { content: [std.json.encode(TextBlock { text: text.clone() })] } }
+/// A JSON object.
+priv fn reply_json(json: str) -> Reply { Reply { structured: json.clone(), ..reply(json) } }
+priv fn refusal(code: str, message: str) -> Reply { Reply { failed: true, ..reply_json(std.json.encode(ErrorBody { error: core.fault(code, message) })) } }
+
+/// The largest part of a result that goes out at once, and what clients are told about it, so that they don't cut it.
+priv const PAGE: u64 = 500000
+priv const RESULT_META: str = "{\"anthropic/maxResultSizeChars\":500000}"
+/// The same for texts that are read page by page: skills and source files.
+priv const TEXT_PAGE: u64 = 100000
+
+@derive(std.Json)
+priv struct NextPage { run: str, offset: u64 }
+@derive(std.Json)
+priv struct Request {
+    id: str, message: str, @std.Json(raw, omit_empty) schema: str, link: str
+}
+@derive(std.Json)
+priv struct CallNote { name: str, outcome: str }
+/// `ok` is set once the run ends. `value` is the result, or `text` holds one page of it when it's large. `toolCalls` and `logs`
+/// are a program's.
+@derive(std.Json)
+priv struct Outcome {
+    @std.Json(omit_empty) path: str = "", @std.Json(omit_empty) run: str = "", status: str, @std.Json(omit_empty) ok: Option<bool> = .None,
+    @std.Json(raw, omit_empty) value: str = "", @std.Json(omit_empty) text: str = "", @std.Json(omit_empty) bytes: Option<u64> = .None,
+    @std.Json(omit_empty) next: Option<NextPage> = .None, @std.Json(omit_empty) error: Option<core.Fault> = .None,
+    @std.Json(omit_empty) request: Option<Request> = .None, @std.Json(omit_empty) wake: str = "", @std.Json(omit_empty) instructions: str = "",
+    @std.Json(rename: "toolCalls", omit_empty) calls: Vec<CallNote> = [], @std.Json(omit_empty) logs: Vec<str> = []
+}
+@derive(std.Json)
+priv struct Outcomes { results: Vec<Outcome> }
+
+priv fn render(t: Turn, j: Job) -> Reply needs { core.Host } {
+    let media: Vec<str> = []
+    let out: Vec<Outcome> = []
+    let failed: u64 = 0
+    for s in j.slots {
+        let o = outcome(t.who, s, PAGE / std.num.max(j.slots.len(), 1), j.offset, mut media)
+        if o.ok is .Some(ok) && !ok { failed += 1 }
+        out.push(o)
+    }
+    let r = reply_json(if j.many { std.json.encode(Outcomes { results: out }) } else { std.json.encode(out[0]) })
+    r.failed = failed == j.slots.len()
+    if j.offset == 0 { for m in media { r.content.push(m.clone()) } }
+    r
+}
+
+priv fn outcome(who: core.Caller, s: Slot, room: u64, offset: u64, mut media: Vec<str>) -> Outcome needs { core.Host } {
+    if s.fault is .Some(f) { return Outcome { path: s.path.clone(), status: "failed", ok: .Some(false), error: .Some(f.clone()) } }
+    let .Some(r) = s.run.clone() else { return Outcome { path: s.path.clone(), status: "failed", ok: .Some(false) } }
+    let o = Outcome { path: s.path.clone(), run: r.id.clone(), status: r.status.clone() }
+    if r.kind == "execute" && offset == 0 { program_notes(r.id, mut o) }
+    match r.status {
+        "done" => {
+            o.ok = .Some(true)
+            let value = lift(if r.result == "" { "null" } else { r.result }, mut media)
+            if offset == 0 && value.len() <= room {
+                o.value = value
+            } else {
+                let p = page(value, offset, room)
+                o.text = p.text
+                o.bytes = .Some(value.len())
+                if p.next > 0 {
+                    o.next = .Some(NextPage { run: r.id.clone(), offset: p.next })
+                    o.instructions = "text is part of the result's JSON. Call resume with next for the following part. Don't run it again."
+                }
+            }
+        }
+        "waiting" => {
+            let a = core.Host.approval(r.approval) ?? core.Approval { id: r.approval.clone(), run: r.id.clone() }
+            o.status = if a.kind == "input" { "input-required" } else { "approval-required" }
+            let q = Request { id: a.id.clone(), message: request_text(a, 4000), schema: if a.kind == "input" { a.schema.clone() } else { "" }, link: link_to(a) }
+            o.request = .Some(q)
+            o.instructions = how_to_answer(who, a)
+        }
+        "queued" | "running" => { o.instructions = "It is still running. Call resume with this run to keep waiting, or stop it with the runs tool. Don't start it again." }
+        "sleeping" => {
+            o.wake = r.wake.clone()
+            o.instructions = "It continues by itself at wake. Call resume with this run after that."
+        }
+        _ => {
+            o.ok = .Some(false)
+            let code = if r.status == "unknown" { "outcome_unknown" } else if r.status == "denied" { "denied" } else if !r.code.is_empty() { r.code.clone() } else { "failed" }
+            o.error = .Some(core.fault(code, core.cut(r.error, 4000)))
+            if r.status == "unknown" { o.instructions = "The change may have gone through. Check the current state before trying again." }
+        }
+    }
+    o
+}
+/// Whether the agent may pass on the person's answer.
+priv fn through_agent(who: core.Caller, a: core.Approval) -> bool { who.approvals == "model" || who.approvals == "automatic" }
+priv fn how_to_answer(who: core.Caller, a: core.Approval) -> str {
+    let never = "Never repeat the call or run the program again to continue it."
+    if through_agent(who, a) {
+        let content = if a.kind == "input" { ", content: {...}} with the fields that schema describes," } else { "}," }
+        return "Show message to the user and get their answer. Then call resume with run, request (its id) and response: {action: \"accept\"$content {action: \"decline\"} or {action: \"cancel\"}. Never answer on the user's behalf. $never"
+    }
+    let why = "Only the answer given at link counts."
+    "Show the user link. $why Then call resume with this run. It waits briefly, so call it again while the request is still pending. $never"
+}
+
+/// The tools that a program called, how each call ended, and what it logged. Also after a failure.
+priv fn program_notes(run: str, mut o: Outcome) needs { core.Host } {
+    let room: u64 = 100000
+    for s in core.Host.run_steps(run) ?? [] {
+        if s.op == "tools.call" && o.calls.len() < 500 {
+            o.calls.push(CallNote { name: s.detail.clone(), outcome: match s.status { "done" => "success", "failed" => "failure", "child" => if o.status == "waiting" { "awaiting-approval" } else { "interrupted" }, _ => "interrupted" } })
+        }
+        if s.op == "log" && room > 0 {
+            let line = core.cut(s.detail, room)
+            room -= std.num.min(room, line.len() + 1)
+            o.logs.push(line)
+        }
+    }
+}
+
+pub struct Page { text: str, next: u64 }
+/// Up to `size` bytes from `offset`, cut at character boundaries. `next` is 0 on the last page.
+pub fn page(text: str, offset: u64, size: u64) -> Page {
+    if offset >= text.len() { return Page { text: "", next: 0 } }
+    let from = text.floor_char_boundary(offset)
+    let end = if text.len() - from <= size { text.len() } else { text.floor_char_boundary(from + size) }
+    Page { text: text[from..end].clone(), next: if end == text.len() { 0 } else { end } }
+}
+
+// ---- Pictures, sounds and files ----
+
+/// Moves everything that isn't text for reading out of a result and into content blocks of its own, leaving `contentIndex` in
+/// its place: MCP's image, audio, resource and resource link blocks, and what this host's own steps return, such as a
+/// screenshot's `{mimeType, base64}` or a download's `{name, type, base64}`.
+priv fn lift(json: str, mut media: Vec<str>) -> str {
+    let marked = false
+    for m in ["\"image\"", "\"audio\"", "\"resource\"", "\"resource_link\"", "\"base64\""] { if json.contains(m) { marked = true } }
+    if !marked { return json.clone() }
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return json.clone() }
+    let before = media.len()
+    let out = lifted(v, mut media, 0)
+    if media.len() == before { json.clone() } else { out }
+}
+priv const MAX_MEDIA: u64 = 50
+priv fn lifted(v: std.json.Value, mut media: Vec<str>, depth: u64) -> str {
+    if depth > 60 { return v.encode() }
+    if v.is_array() { return "[${std.text.join([if v.at_view(i) is .Some(x) { lifted(x, mut media, depth + 1) } else { "null" } for i in 0..v.len()], ",")}]" }
+    let .Object { keys, values } = v else { return v.encode() }
+    if block_of(v) is .Some((block, left)) {
+        let at = media.find_index({ m => m == block })
+        if at is .None && media.len() >= MAX_MEDIA { return v.encode() }
+        if at is .None { media.push(block) }
+        return "{$left\"contentIndex\":${(at ?? media.len() - 1) + 1}}"
+    }
+    "{${std.text.join(["${core.quote(keys.get(i))}:${lifted(values.get(i), mut media, depth + 1)}" for i in 0..keys.len()], ",")}}"
+}
+/// The content block for an object, and the members that stay in its place, each followed by a comma.
+priv fn block_of(v: std.json.Value) -> Option<(str, str)> {
+    let kind = text_member(v, "type")
+    let mime = text_member(v, "mimeType")
+    if (kind == "image" || kind == "audio") && mime != "" && text_member(v, "data") != "" {
+        return .Some((media_block(kind, mime, text_member(v, "data")), "\"type\":${core.quote(kind)},\"mimeType\":${core.quote(mime)},"))
+    }
+    if kind == "resource_link" && text_member(v, "uri") != "" && text_member(v, "name") != "" {
+        return .Some((v.encode(), "\"type\":\"resource_link\",\"uri\":${core.quote(text_member(v, "uri"))},\"name\":${core.quote(text_member(v, "name"))},"))
+    }
+    if kind == "resource" && v.get_view("resource") is .Some(r) && text_member(r, "uri") != "" {
+        let blob = text_member(r, "blob")
+        if blob != "" { return .Some(file_block(text_member(r, "uri"), text_member(r, "mimeType"), blob)) }
+        if r.get_view("text").is_some() { return .Some((v.encode(), left_of_file(text_member(r, "uri"), text_member(r, "mimeType")))) }
+    }
+    let bytes = text_member(v, "base64")
+    if bytes == "" { return .None }
+    if mime.starts_with("image/") || mime.starts_with("audio/") {
+        let what = if mime.starts_with("image/") { "image" } else { "audio" }
+        return .Some((media_block(what, mime, bytes), "\"type\":\"$what\",${without_bytes(v)}"))
+    }
+    let name = text_member(v, "name")
+    if name == "" { return .None }
+    .Some(file_block("file:///${escaped(name)}", if mime != "" { mime } else { kind }, bytes))
+}
+priv fn without_bytes(v: std.json.Value) -> str {
+    let out = ""
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "base64" && keys.get(i) != "type" { out.push("${core.quote(keys.get(i))}:${values.get(i).encode()},") } } }
+    out
+}
+priv fn media_block(kind: str, mime: str, data: str) -> str { "{\"type\":${core.quote(kind)},\"mimeType\":${core.quote(mime)},\"data\":${core.quote(plain_base64(data))}}" }
+priv fn file_block(uri: str, mime: str, bytes: str) -> (str, str) {
+    let kind = if mime == "" { "" } else { ",\"mimeType\":${core.quote(mime)}" }
+    ("{\"type\":\"resource\",\"resource\":{\"uri\":${core.quote(uri)}$kind,\"blob\":${core.quote(plain_base64(bytes))}}}", left_of_file(uri, mime))
+}
+priv fn left_of_file(uri: str, mime: str) -> str { "\"type\":\"resource\",\"resource\":{\"uri\":${core.quote(uri)}${if mime == "" { "" } else { ",\"mimeType\":${core.quote(mime)}" }}}," }
+/// Clients expect the standard alphabet with padding.
+priv fn plain_base64(s: str) -> str {
+    let out = s.replace("\n", "").replace("\r", "").replace(" ", "").replace("-", "+").replace("_", "/")
+    while out.len() % 4 != 0 { out.push("=") }
+    out
+}
+priv fn escaped(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}

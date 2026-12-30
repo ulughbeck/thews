@@ -1,0 +1,26 @@
+namespace dash
+
+priv fn sketch(old: str, new: str) -> str {
+    let out = ""
+    for r in diff_rows(old, new) { out.push("${match r.op { "add" => "+", "del" => "-", _ => " " }}${r.text}|") }
+    out
+}
+test "diffs" {
+    assert sketch("a\nb\nc\n", "a\nx\nc\nd\n") == " a|-b|+x| c|+d|"
+    assert sketch("", "a\n") == "+a|"
+    assert sketch("a\n", "") == "-a|"
+    assert sketch("a\na\n", "a\n") == " a|-a|"
+    assert sketch("1\n2\n3\n4\n5", "2\n3\n9\n5") == "-1| 2| 3|-4|+9| 5|"
+    let rows = diff_rows("a\nb\nc", "a\nc")
+    assert rows[1].left == 2 && rows[1].right == 0 && rows[2].left == 3 && rows[2].right == 2
+}
+test "diff pages hide far lines and escape the rest" {
+    let old = std.text.join(["line $i" for i in 0u64..40], "\n")
+    let html = diff_table(diff_rows(old, old.replace("line 20", "<script>"))).text()
+    assert html.contains("17 unchanged lines")
+    assert html.contains("+ &lt;script&gt;")
+    assert !html.contains("line 3<")
+    let one: Vec<core.SourceFile> = [core.SourceFile { path: "a", text: "x" }]
+    assert diff_files(one, one).text().contains("No files changed")
+    assert diff_files(one, []).text().contains("Removed")
+}

@@ -1,0 +1,197 @@
+/// Packs: how objects travel. Whoever pushes can send anything here, so every size is checked before it's believed.
+namespace git
+
+/// An object as it's stored and sent: the size of its data, and the data compressed with zlib.
+pub struct Packed { kind: Kind, size: u64, data: Vec<u8> }
+pub fn Object.packed(o: Object) -> Packed { Packed { kind: o.kind, size: o.data.len(), data: std.compress.deflate.deflate_zlib(o.data) } }
+/// Fails when what was stored isn't the object `id` any more.
+pub fn Packed.object(p: Packed, id: str) -> Object fails { core.Fault } {
+    let bad = core.fault("internal", "a stored commit is damaged")
+    let data = std.compress.deflate.inflate_zlib(p.data, bounded(p.size)) catch { e => fail bad }
+    let o = object(p.kind, move data)
+    if o.id != id { fail bad }
+    o
+}
+
+priv fn bounded(size: u64) -> std.compress.deflate.Options { std.compress.deflate.Options { max_out: size, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: size } }
+
+pub fn pack(objects: Vec<Packed>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PACK")
+    out.push_u32_be(2)
+    out.push_u32_be(objects.len().to_u32())
+    for o in objects {
+        let rest = o.size >> 4
+        let first = (kind_code(o.kind) << 4) | (o.size & 15)
+        out.push_byte((if rest > 0 { first | 128 } else { first }).to_u8())
+        while rest > 0 {
+            let b = rest & 127
+            rest = rest >> 7
+            out.push_byte((if rest > 0 { b | 128 } else { b }).to_u8())
+        }
+        out.push_bytes(o.data)
+    }
+    let sum = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    out.into_vec()
+}
+
+/// `total_bytes` counts everything unpacked, so a small pack can't fill the memory.
+@derive(Copy)
+pub struct Limits { objects: u64 = 20000, object_bytes: u64 = 2097152, total_bytes: u64 = 67108864 }
+
+/// What an entry of a pack says about itself. The last two are changes to another object.
+priv enum Form { Whole(Kind), After(u64), Named(str) }
+priv struct Raw { at: u64, form: Form, data: Vec<u8> }
+/// An entry that needs the object `base` first.
+priv struct Waiting { base: str, entry: u64 }
+
+/// The objects of a pack that stands on its own. The server asks for one of those with `no-thin`.
+pub fn unpack(src: [u8], lim: Limits) -> Vec<Object> fails { core.Fault } {
+    if src.len() < 32 || std.text.from_utf8_lossy(src[0..4]) != "PACK" { fail damaged("this isn't a pack") }
+    let end = src.len() - 20
+    let sum = std.crypto.sha1(src[0..end])
+    if std.enc.hex_str(sum) != std.enc.hex_str(src[end..]) { fail damaged("its checksum is wrong") }
+    let r = std.bytes.Reader.new(src[4..12])
+    let version = r.u32_be() ?? 0
+    let count = (r.u32_be() ?? 0).to_u64()
+    if version != 2 { fail damaged("it has an unknown version") }
+    if count > lim.objects { fail core.fault("limit", "the push has more than ${lim.objects} objects") }
+
+    let raws: Vec<Raw> = []
+    let left = lim.total_bytes
+    let at: u64 = 12
+    for _ in 0..count { raws.push(read_raw(src[0..end], mut at, mut left, lim)?) }
+    if at != end { fail damaged("there's something after its last object") }
+
+    // Which entries become readable once another one is.
+    let after: Vec<Vec<u64>> = [[] for _ in 0..count]
+    let named: Vec<Waiting> = []
+    let ready: Vec<(u64, Object)> = []
+    for i in 0..count {
+        match raws[i].form {
+            .Whole(k) => ready.push((i, object(k, raws[i].data.clone())))
+            .After(from) => {
+                let base = std.slice.binary_search_by(raws.view_of(), { x => x.at.cmp(from) }) catch { std.NotFound { .. } => fail damaged("a change has no base") }
+                after[base].push(i)
+            }
+            .Named(id) => named.push(Waiting { base: id.clone(), entry: i })
+        }
+    }
+    named.sort_by { a, b => std.text.cmp(a.base, b.base) }
+    let out: Vec<Object> = []
+    while !ready.is_empty() {
+        let (i, o) = ready.pop() catch { std.NotFound { .. } => break }
+        for next in after[i] { ready.push((next, object(o.kind, changed(o.data, raws[next].data, mut left, lim)?))) }
+        after[i].clear()
+        let from = std.slice.partition_point(named.view_of(), { w => std.text.cmp(w.base, o.id) == .Less })
+        while from < named.len() && named[from].base == o.id {
+            let next = named[from].entry
+            // Only the first of equal objects gets here, or its changes would count twice.
+            if !raws[next].data.is_empty() {
+                ready.push((next, object(o.kind, changed(o.data, raws[next].data, mut left, lim)?)))
+                raws[next].data.clear()
+            }
+            from += 1
+        }
+        out.push(o)
+    }
+    if out.len() != count { fail damaged("a change has no base") }
+    out
+}
+
+/// Reads one entry and moves `at` behind it. `left` is how much may still be unpacked.
+priv fn read_raw(src: [u8], mut at: u64, mut left: u64, lim: Limits) -> Raw fails { core.Fault } {
+    let start = at
+    let cut = damaged("it's cut off")
+    let first = byte_at(src, mut at) ?? fail cut
+    let code = (first >> 4) & 7
+    let size = first & 15
+    let shift: u64 = 4
+    let more = first >= 128
+    while more {
+        let b = byte_at(src, mut at) ?? fail cut
+        if shift > 40 { fail damaged("an object has an impossible size") }
+        size = size | ((b & 127) << shift)
+        shift += 7
+        more = b >= 128
+    }
+    let form: Form = match code {
+        6 => {
+            let b = byte_at(src, mut at) ?? fail cut
+            let back = b & 127
+            while b >= 128 {
+                b = byte_at(src, mut at) ?? fail cut
+                if back > start { fail damaged("a change has no base") }
+                back = ((back + 1) << 7) | (b & 127)
+            }
+            if back == 0 || back > start { fail damaged("a change has no base") }
+            .After(start - back)
+        }
+        7 => {
+            if at + 20 > src.len() { fail cut }
+            let id = std.enc.hex_str(src[at..at + 20])
+            at += 20
+            .Named(id)
+        }
+        _ => .Whole(kind_from(code) ?? fail damaged("an object has an unknown kind"))
+    }
+    if size > lim.object_bytes { fail core.fault("limit", "the push has a file over ${lim.object_bytes / 1048576} MB") }
+    spend(mut left, size)?
+    let data: Vec<u8> = []
+    let got = std.compress.deflate.inflate_zlib_consumed_into(src[at..], bounded(size), mut data) catch { e => fail damaged("an object doesn't unpack") }
+    if got.written != size { fail damaged("an object has the wrong size") }
+    at += got.consumed
+    Raw { at: start, form, data }
+}
+priv fn byte_at(src: [u8], mut at: u64) -> Option<u64> {
+    if at >= src.len() { return .None }
+    at += 1
+    .Some(src[at - 1].to_u64())
+}
+priv fn spend(mut left: u64, n: u64) fails { core.Fault } {
+    if n > left { fail core.fault("limit", "the push is too large once it's unpacked") }
+    left -= n
+}
+
+/// Applies a change: copies from `base` and new bytes, in turn.
+priv fn changed(base: [u8], delta: [u8], mut left: u64, lim: Limits) -> Vec<u8> fails { core.Fault } {
+    let bad = damaged("a change doesn't fit its base")
+    let at: u64 = 0
+    if (length(delta, mut at) ?? fail bad) != base.len() { fail bad }
+    let size = length(delta, mut at) ?? fail bad
+    if size > lim.object_bytes { fail core.fault("limit", "the push has a file over ${lim.object_bytes / 1048576} MB") }
+    spend(mut left, size)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    while at < delta.len() {
+        let op = byte_at(delta, mut at) ?? fail bad
+        if op == 0 { fail bad }
+        if op < 128 {
+            if at + op > delta.len() || out.len() + op > size { fail bad }
+            out.push_bytes(delta[at..at + op])
+            at += op
+            continue
+        }
+        let from: u64 = 0
+        let n: u64 = 0
+        for i in 0u64..4 { if op & (1 << i) != 0 { from = from | ((byte_at(delta, mut at) ?? fail bad) << (8 * i)) } }
+        for i in 0u64..3 { if op & (16 << i) != 0 { n = n | ((byte_at(delta, mut at) ?? fail bad) << (8 * i)) } }
+        if n == 0 { n = 65536 }
+        if from + n > base.len() || out.len() + n > size { fail bad }
+        out.push_bytes(base[from..from + n])
+    }
+    if out.len() != size { fail bad }
+    out.into_vec()
+}
+/// A length in a change, seven bits to a byte.
+priv fn length(src: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let .Some(b) = byte_at(src, mut at) else { return .None }
+        if shift > 40 { return .None }
+        n = n | ((b & 127) << shift)
+        shift += 7
+        if b < 128 { return .Some(n) }
+    }
+}

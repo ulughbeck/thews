@@ -1,0 +1,5 @@
+/// Local site, JSON API, OAuth provider and MCP server for end-to-end tests. All credentials in it are fake.
+Package {
+    name: "fixture"
+    entry: "fixture.main"
+}

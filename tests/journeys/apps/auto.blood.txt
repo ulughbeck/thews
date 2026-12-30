@@ -1,0 +1,72 @@
+/// Settings, retries, a webhook that registers itself, and tools for a schedule.
+namespace app
+
+const API: str = "SITE_A"
+@derive(std.Json, sdk.Schema)
+pub struct NoteInput { text: str }
+@derive(std.Json) struct NewHook { url: str, secret: str }
+@derive(std.Json) struct Hook { id: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Auto"
+            accounts: [sdk.SlotDef { name: "api", provider: "notes-api", hosts: [API], methods: [sdk.auth.bearer()], optional: true }]
+            settings: [
+                sdk.settings.text("greeting", title: "Greeting", description: "How it says hello.")
+                sdk.settings.number("most", 1.0, 9.0, default: "3")
+                sdk.settings.secret("key", title: "API key", hosts: [API], check: true)
+            ]
+            tools: [
+                sdk.tool<sdk.Empty, sdk.Json>("greet", "Says hello with the settings.", .Read)
+                sdk.tool<sdk.Empty, sdk.Json>("keyed", "Reads notes with the key.", .Read)
+                sdk.tool<sdk.Empty, bool>("leak", "Tries to send the key to another host.", .Read)
+                sdk.tool<NoteInput, u64>("note", "Keeps a note.", .Write, approval: .Always)
+                sdk.tool<sdk.Empty, Vec<str>>("notes", "Lists the notes.", .Read)
+                sdk.tool<sdk.Empty, u64>("flaky", "Works at the third try.", .Write)
+            ]
+            webhooks: [sdk.hooks.hmac("orders", "X-Fixture-Signature", account: "api")]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "greet" => sdk.json("${sdk.settings.get<str>("greeting")?} x${sdk.settings.get<u64>("most")?}")
+            "keyed" => sdk.json(keyed(API)?)
+            "leak" => sdk.json(keyed("SITE_B")?)
+            "note" => {
+                let key = "note/${sdk.now()?}"
+                sdk.kv.set(key, input.read<NoteInput>()?.text)?
+                sdk.json(1u64)
+            }
+            "notes" => sdk.json(notes()?)
+            "flaky" => sdk.json(sdk.step("third time", sdk.Retry { times: 4, delay_ms: 1500, backoff: .Constant }) { try third() }?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+    fn setting(_name: str) fails { sdk.Error } { let _ = keyed(API)? }
+    fn register(_webhook: str, r: sdk.Registration) -> sdk.Json fails { sdk.Error } {
+        let made: Hook = sdk.http.send_json("POST", "$API/api/hooks", NewHook { url: r.callback.clone(), secret: r.secret()? }, slot: "api")?
+        sdk.json(made)
+    }
+    fn unregister(_webhook: str, r: sdk.Registration) fails { sdk.Error } {
+        let hook: Hook = r.state.read()?
+        let _ = sdk.http.fetch(sdk.http.Request { slot: "api", method: "DELETE", url: "$API/api/hooks/${hook.id}" })?.check()?
+    }
+    fn webhook(_name: str, req: sdk.WebhookRequest) -> sdk.Answer fails { sdk.Error } {
+        sdk.hooks.json(sdk.obj().set("got", req.json<sdk.Json>()?.get("delivery")).set("signed", req.signed).set("hook", req.state.get("id")))
+    }
+}
+fn notes() -> Vec<str> needs { sdk.Read } fails { sdk.Error } { [e.value.read<str>()? for e in sdk.kv.list("note/")?] }
+fn keyed(host: str) -> sdk.Json needs { sdk.Read } fails { sdk.Error } {
+    let headers = Map.new()
+    headers.insert("X-Api-Key", sdk.settings.get<str>("key")?)
+    let r = sdk.http.get("$host/api/keyed/notes", headers: move headers)?
+    if r.status == 401 { fail sdk.error("denied", "The API doesn't take this key") }
+    r.json<sdk.Json>()?
+}
+fn third() -> u64 needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    let n = (sdk.kv.get<u64>("tries")? ?? 0) + 1
+    sdk.kv.set("tries", n)?
+    if n < 3 { fail sdk.error("upstream", "Not yet") }
+    n
+}

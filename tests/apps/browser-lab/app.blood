@@ -1,0 +1,19 @@
+/// Lets an agent look at websites the way you see them: what is on a page, what it requests and which tools it offers. That's how to find
+/// out what an app for a site needs. `sdk.explore` has the same tools for an app of your own.
+namespace app
+
+const SLOT: str = "web"
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Browser lab", description: "Opens public websites in a browser profile that you signed in with, for an agent to explore.",
+            accounts: [
+                // Every public site, so one profile can be signed in to several. An app that you keep should name its hosts.
+                sdk.SlotDef { name: SLOT, title: "Browser profile", provider: "web", hosts: ["https://*"], methods: [sdk.auth.browser()], many: true }
+            ],
+            tools: sdk.explore.tools()
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { sdk.explore.call(SLOT, name, input)? }
+}

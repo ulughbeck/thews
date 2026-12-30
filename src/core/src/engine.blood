@@ -1,0 +1,75 @@
+namespace core
+
+/// `state`: none (turned off), missing (the server fetches it when it starts, and tries again when something needs it), fetching, ready or broken. `got` and `size`
+/// count bytes while it's fetched. `problem` says what is wrong and how to fix it. `agent` is how it introduces itself to sites.
+@derive(std.Json)
+pub struct BrowserStatus { state: str, name: str = "", version: str = "", path: str = "", got: u64 = 0, size: u64 = 0, problem: str = "", agent: str = "" }
+
+/// A profile whose page should open. `cookies` are those of its saved session, for when its browser has to start: a JSON array as
+/// `Engine.cookies` returns it. `hosts` are all that the profile reaches, and pages may only show the site `home` and what belongs to
+/// it, or any host when that's empty. `watch` has what to look for, as JSON. `by` is what a person who looks at the page calls
+/// whoever works there.
+pub struct ProfilePage {
+    profile: str, url: str, hosts: Vec<str>, home: str = "", cookies: str = "[]", owner: str = "", fresh: bool = false, network: bool = false, watch: str = "", by: str = ""
+}
+/// The profile in which agents look at the pages of apps. Those keep nothing in the browser, so one is enough for all of them.
+pub const LOOKS: str = "looks"
+/// How the person sees a page. `width` and `height` are in CSS pixels, and `scale` is how many pixels their screen has for each.
+/// `video` names the kinds of video that their browser can show, best first and with commas between.
+@derive(std.Json, Eq)
+pub struct ViewSize { width: u64 = 1280, height: u64 = 800, scale: f64 = 1.0, touch: bool = false, video: str = "" }
+/// What changed on the page since the last look. `about` is JSON, or empty when only the picture changed. `picture` is a JPEG or
+/// WebP, or empty. `film` has pieces of video and sound in the form that the live view's script takes, in order and without gaps. `mark` goes into the next look.
+pub struct Sight { mark: u64, about: str = "", picture: Vec<u8> = [], film: Vec<Vec<u8>> = [], ended: str = "" }
+
+/// Pages that need a browser. Each profile has a browser of its own, with its own cookies, storage and cache, and reaches only its
+/// hosts. Nothing is ever shown on the computer that it runs on. The things that `act` can do are in `steps.blood` of `engine`.
+pub shareable service Engine {
+    fn status() -> BrowserStatus
+    /// Starts to fetch the browser, if it isn't there. `status` says how far it is.
+    fn fetch() fails { Fault }
+    fn capabilities() -> Vec<Capability>
+
+    /// Opens a page for `owner`, which is a run or a watcher, or goes on with one that an earlier run left at the same address.
+    fn open(p: ProfilePage) -> str fails { Fault }
+    /// Does one thing in a page of this owner's. `args` and the result are JSON.
+    fn act(owner: str, page: str, op: str, args: str) -> str fails { Fault }
+    /// What a watched page noticed since the last call: `{"events":[{"id","source","at"}],"gap"}`.
+    fn signals(page: str) -> str fails { Fault }
+    /// The owner is done. Its pages stay open for a while, for the next run. Returns the profiles that it used.
+    fn leave(owner: str) -> Vec<str>
+    fn close(owner: str, page: str)
+    /// Everyone who has a page open.
+    fn owners() -> Vec<str>
+    /// The profiles in which this owner has a page open.
+    fn profiles(owner: str) -> Vec<str>
+
+    /// Opens a page for a person, who may go to any public site. Runs go on in pages of their own. The person can look at those, and a run
+    /// waits while they use one.
+    fn person_open(p: ProfilePage, size: ViewSize) fails { Fault }
+    /// The person is done. Their pages close, and the browser stays for runs and again reaches only what their apps name. Does nothing
+    /// without one.
+    fn person_leave(profile: str) fails { Fault }
+    /// Waits up to `wait_ms` for something newer than `mark`.
+    fn person_look(profile: str, mark: u64, wait_ms: u64) -> Sight fails { Fault }
+    /// One thing that the person did. `args` can hold a password, so it's never recorded, logged or repeated.
+    fn person_hand(profile: str, op: str, args: str) fails { Fault }
+    /// A file that the person chose, for the page that asked for one, in parts. The last one has `done`.
+    fn person_file(profile: str, name: str, data: Vec<u8>, done: bool) fails { Fault }
+    /// The path and the name of a finished download.
+    fn person_download(profile: str, id: str) -> (str, str) fails { Fault }
+
+    /// The profile's cookies as a JSON array, or `.None` when its browser isn't running.
+    fn cookies(profile: str) -> Option<str> fails { Fault }
+    /// Adds or replaces cookies of a running browser. Does nothing otherwise.
+    fn set_cookies(profile: str, cookies: str) fails { Fault }
+    /// `localStorage` of the sites that were open, by origin, as a JSON object of objects.
+    fn storage(profile: str) -> str fails { Fault }
+    /// Profiles that nobody has used for a while, and those that must make room. Save what you need of them, then `quit` them.
+    fn idle() -> Vec<str>
+    fn running() -> Vec<str>
+    /// Closes the profile's browser. With `keep`, what sites stored is kept, encrypted, until the profile opens again.
+    fn quit(profile: str, keep: bool) fails { Fault }
+    /// Removes everything that is kept of a profile.
+    fn forget(profile: str) fails { Fault }
+}

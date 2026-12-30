@@ -1,0 +1,237 @@
+/// The product behind the dashboard, API and MCP. Open the data directory, provide `Live`, start a few `work` tasks
+/// and call `tick` once a second.
+namespace host
+
+/// Opens the data directory for this process alone and sorts out what the last one left.
+pub fn open(opt: Options) -> Core needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let dir = opt.data_dir.clone()
+    let lock = lock_dir(dir)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let db = open_db("$dir/thews.db")?
+    errdefer bsqlite.Database.close(move db)
+    migrate(mut db)?
+    check_accounts(mut db)?
+    let c = Core {
+        db: std.sync.Shared.new_mutex(move db)
+        live: std.sync.Shared.new_mutex(Memory { handles: Map.new(), leases: Map.new(), signins: Map.new() })
+        work: std.sync.Channel.new(64)
+        lock: std.sync.Shared.new_mutex(move lock)
+        opt: opt.clone()
+    }
+    let _ = try recover(c)
+    let _ = try note_origins(c)
+    // Leftovers cost only space, so they don't stop the server from starting.
+    let _ = try sweep_replies(c)
+    let _ = try sweep_files(c)
+    c
+}
+/// Asks workers and guests to stop. Work that was under way is sorted out at the next `open`.
+pub fn stop(c: Core) needs { core.Runner, core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let (handles, signins) = with_live(c) { l =>
+        l.closing = true
+        (l.handles.values(), l.signins.keys())
+    }
+    for h in handles { core.Runner.stop(h) }
+    for id in signins { end_signin(c, id, true) }
+    for id in core.Engine.running() { let _ = put_away(c, id) }
+    nudge(c)
+}
+/// Call after `stop`, once every `work` task has returned.
+pub fn close(move c: Core) needs { std.sys.Fs } {
+    let Core { db, live, work, lock, opt } = move c
+    std.sync.Shared.release_mutex_with(move db) { move d => bsqlite.Database.close(move d) }
+    std.sync.Shared.release_mutex(move live)
+    std.sync.Channel.release(move work)
+    std.sync.Shared.release_mutex_with(move lock) { move f => std.sys.Fs.close_quiet(move f) }
+}
+
+priv fn lock_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { core.Fault } {
+    let bad = core.fault("internal", "can't use the data directory $dir")
+    if !(std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => fail bad }) {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail bad }
+    }
+    let st = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => fail bad }
+    if !(st.kind is .Dir) { fail bad }
+    if st.mode & 0o077 != 0 { fail core.fault("denied", "other users can open the data directory $dir. Run: chmod 700 $dir") }
+    std.sys.Fs.make_dir_all("$dir/apps") catch { std.sys.IoError { .. } => fail bad }
+    let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreate) catch { std.sys.IoError { .. } => fail bad }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => fail core.fault("busy", "another server is using the data directory $dir") }
+    fd
+}
+/// Marks accounts whose credential no longer opens, for example after the key file was replaced.
+priv fn check_accounts(mut db: bsqlite.Database) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    for r in all(mut db, "SELECT $ACCOUNT_COLS FROM accounts a", [])? {
+        let a = account_of(r)?
+        let _ = creds_of(a) catch { core.Fault { .. } => {
+            let _ = run(mut db, "UPDATE accounts SET state='error' WHERE id=?", [txt(a.id)])?
+            continue
+        } }
+    }
+}
+
+priv fn status(c: Core) -> core.Status needs { core.Engine, std.sys.Fs } {
+    let apps = row(c, "SELECT count(*) FROM apps", []) catch { core.Fault { .. } => .None }
+    let pending = row(c, "SELECT count(*) FROM approvals WHERE status='pending'", []) catch { core.Fault { .. } => .None }
+    core.Status {
+        version: c.opt.version.clone(), address: c.opt.address.clone(), data_dir: c.opt.data_dir.clone(), engine: core.Engine.status().state, capabilities: capabilities(c)
+        apps: if apps is .Some(r) { r.i(0).to_u64() } else { 0 }, pending: if pending is .Some(r) { r.i(0).to_u64() } else { 0 }
+    }
+}
+/// The product. Operations that can't report a failure answer with an empty list when storage fails.
+pub layer Live(c: Core): core.Host needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn status() -> core.Status { status(c) }
+    fn apps() -> Vec<core.App> { list_apps(c) ?? [] }
+    fn app(slug: str) -> core.App fails { core.Fault } { show_app(c, app_row(c, slug)?)? }
+    fn create_app(who: core.Caller, slug: str, title: str, files: Vec<core.SourceFile>) -> core.App fails { core.Fault } {
+        may_change(who, slug)?
+        create_app(c, slug, title, files, author(who))?
+    }
+    fn import_app(who: core.Caller, slug: str, title: str, kind: str, url: str) -> core.App fails { core.Fault } {
+        may_change(who, slug)?
+        import_app(c, who, slug, title, kind, url)?
+    }
+    fn catalog() -> core.Catalog { catalog(c) }
+    fn add_from_catalog(who: core.Caller, entry: str, slug: str, title: str) -> core.Imported fails { core.Fault } {
+        let e = entry_of(c, entry)?
+        may_change(who, if slug.is_empty() { e.slug } else { slug })?
+        add_from_catalog(c, who, e, slug, title)?
+    }
+    fn copy_app(slug: str, new_slug: str) -> core.App fails { core.Fault } { not_own(slug)?; copy_app(c, slug, new_slug)? }
+    fn update_app(slug: str, title: str, policy: str) -> core.App fails { core.Fault } { update_app(c, slug, title, policy)? }
+    fn ask_before(slug: str, tools: Vec<str>) -> core.App fails { core.Fault } { ask_before(c, slug, tools)? }
+    fn delete_app(slug: str) fails { core.Fault } { not_own(slug)?; delete_app(c, slug)? }
+    fn source(slug: str, revision: str) -> Vec<core.SourceFile> fails { core.Fault } { source_of(c, app_row(c, slug)?, revision)? }
+    fn save_source(who: core.Caller, slug: str, files: Vec<core.SourceFile>, note: str, base: str) -> core.Revision fails { core.Fault } {
+        may_change(who, slug)?
+        not_own(slug)?
+        save_source(c, slug, files, note, base, author(who))?
+    }
+    fn revisions(slug: str) -> Vec<core.Revision> fails { core.Fault } { revisions(c, slug)? }
+    fn known_revisions(slug: str, ids: Vec<str>) -> Vec<str> fails { core.Fault } { known_revisions(c, slug, ids)? }
+    fn git_pack(slug: str, wants: Vec<str>, haves: Vec<str>) -> Vec<u8> fails { core.Fault } { git_pack(c, slug, wants, haves)? }
+    fn git_push(who: core.Caller, slug: str, from: str, to: str, pack: Vec<u8>) -> Vec<core.Revision> fails { core.Fault } {
+        may_change(who, slug)?
+        not_own(slug)?
+        git_push(c, who, slug, from, to, pack)?
+    }
+    fn deploy(who: core.Caller, slug: str, revision: str) -> core.Built fails { core.Fault } {
+        may_change(who, slug)?
+        not_own(slug)?
+        deploy(c, who, slug, revision)?
+    }
+    fn versions(slug: str) -> Vec<core.Version> fails { core.Fault } { versions(c, slug)? }
+    fn activate(who: core.Caller, slug: str, version: str) fails { core.Fault } {
+        may_change(who, slug)?
+        not_own(slug)?
+        activate(c, who, slug, version)?
+    }
+    fn undo_version(slug: str, version: str) fails { core.Fault } { undo_version(c, slug, version)? }
+
+    fn accounts() -> Vec<core.Account> { accounts(c) ?? [] }
+    fn add_account(app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account fails { core.Fault } { add_account(c, app, slot, method, label, fields)? }
+    fn rename_account(id: str, label: str) fails { core.Fault } { rename_account(c, id, label)? }
+    fn delete_account(id: str) fails { core.Fault } { delete_account(c, id)? }
+    fn links(app: str) -> Vec<core.Link> fails { core.Fault } { links(c, app)? }
+    fn link(app: str, slot: str, account: str) fails { core.Fault } { link(c, app, slot, account)?; changed_outside(c, app)? }
+    fn unlink(app: str, slot: str, account: str) fails { core.Fault } { unlink(c, app, slot, account)?; changed_outside(c, app)? }
+    fn oauth_start(app: str, slot: str, method: str, label: str, client_id: str, client_secret: str) -> str fails { core.Fault } {
+        connect(c, core.ConnectForm { app: app.clone(), slot: slot.clone(), method: method.clone(), label: label.clone(), client_id: client_id.clone(), client_secret: client_secret.clone() })?.go.clone()
+    }
+    fn oauth_again(account: str) -> str fails { core.Fault } { connect(c, core.ConnectForm { account: account.clone() })?.go.clone() }
+    fn oauth_return(answer: Vec<core.Field>) -> core.Connected fails { core.Fault } { oauth_return(c, answer)? }
+    fn oauth_setup(link: str, app: str, slot: str, method: str) -> core.OAuthSetup fails { core.Fault } {
+        let p = place_of(c, core.ConnectForm { link: link.clone(), app: app.clone(), slot: slot.clone() })?
+        setup_of(c, method_in(p.slot, method)?)?
+    }
+    fn oauth_clients() -> Vec<core.OAuthClient> { oauth_clients(c) ?? [] }
+    fn delete_oauth_client(id: str) fails { core.Fault } { delete_oauth_client(c, id)? }
+    fn connect_link(who: core.Caller, app: str, slot: str, account: str) -> str fails { core.Fault } { connect_link(c, who, app, slot, account)? }
+    fn connect_state(who: core.Caller, link: str) -> core.ConnectState fails { core.Fault } { connect_state(c, who, link)? }
+    fn connect_page(link: str) -> core.ConnectPage fails { core.Fault } { connect_page(c, link)? }
+    fn connect_cancel(link: str) fails { core.Fault } { connect_cancel(c, link)? }
+    fn connect(form: core.ConnectForm) -> core.Connected fails { core.Fault } { connect(c, form)? }
+    fn check_account(id: str) -> core.Account fails { core.Fault } { check_account(c, id)? }
+    fn begin_import(who: core.Caller, slug: str, title: str, kind: str, url: str, only: str) -> core.Imported fails { core.Fault } { begin_import(c, who, slug, title, kind, url, only)? }
+    fn refresh_tools(who: core.Caller, slug: str) -> core.Refreshed fails { core.Fault } { refresh_tools(c, who, slug)? }
+    fn signin_start(account: str) fails { core.Fault } { signin_start(c, account)? }
+    fn signin_look(account: str, mark: u64, wait_ms: u64) -> core.Sight fails { core.Fault } { signin_look(c, account, mark, wait_ms)? }
+    fn signin_hand(account: str, op: str, args: str) fails { core.Fault } { signin_hand(c, account, op, args)? }
+    fn signin_file(account: str, name: str, data: Vec<u8>, done: bool) fails { core.Fault } { signin_file(c, account, name, data, done)? }
+    fn signin_download(account: str, file: str) -> (str, Vec<u8>) fails { core.Fault } { signin_download(c, account, file)? }
+    fn signin_cancel(account: str) { end_signin(c, account, false) }
+    fn open_profiles(run: str) -> Vec<str> { core.Engine.profiles(run) }
+    fn signin_leave(account: str) { signin_leave(c, account) }
+    fn signin_finish(account: str) -> core.Account fails { core.Fault } { signin_finish(c, account)? }
+
+    fn search(who: core.Caller, query: str, limit: u64) -> Vec<core.ToolInfo> { search(c, Reach { who: who.clone() }, query, limit) ?? [] }
+    fn describe(who: core.Caller, path: str) -> core.ToolInfo fails { core.Fault } { describe(c, Reach { who: who.clone() }, path)? }
+    fn call(who: core.Caller, path: str, input: str, wait_ms: u64) -> core.Run fails { core.Fault } { call(c, who, path, input, wait_ms)? }
+    fn execute(who: core.Caller, source: str, wait_ms: u64) -> core.Run fails { core.Fault } { execute(c, who, source, wait_ms)? }
+    fn wait(who: core.Caller, run: str, wait_ms: u64) -> core.Run fails { core.Fault } { wait(c, who, run, wait_ms)? }
+    fn cancel(who: core.Caller, run: str) fails { core.Fault } { cancel(c, who, run)? }
+    fn skills(who: core.Caller) -> Vec<core.AppSkill> { skills(c, who) ?? [] }
+
+    fn offers(who: core.Caller, kind: str) -> Vec<core.Offer> { offers(c, who, kind) ?? [] }
+    fn ask_server(who: core.Caller, app: str, method: str, params: str) -> str fails { core.Fault } { ask_upstream(c, who, app, method, params)? }
+
+    fn app_events(who: core.Caller) -> Vec<core.AppEvent> { app_events(c, who) ?? [] }
+    fn subscribe(who: core.Caller, x: core.Subscribe) -> core.Subscribed fails { core.Fault } { subscribe(c, who, x)? }
+    fn unsubscribe(who: core.Caller, x: core.Subscribe) fails { core.Fault } { unsubscribe(c, who, x)? }
+    fn feeds(connection: str) -> Vec<core.Feed> { feeds(c, connection) ?? [] }
+    fn tools_mark(who: core.Caller) -> str { tools_mark(c, who) ?? "" }
+
+    fn runs(f: core.RunFilter) -> Vec<core.Run> { runs(c, f) ?? [] }
+    fn run(id: str) -> core.Run fails { core.Fault } { show_run(run_row(c, id)?) }
+    fn run_steps(id: str) -> Vec<core.RunStep> fails { core.Fault } { run_steps(c, id)? }
+    fn trace(id: str, limit: u64) -> core.Trace fails { core.Fault } { trace_of(c, id, limit)? }
+    fn approvals(status: str) -> Vec<core.Approval> { approvals(c, status) ?? [] }
+    fn approval(id: str) -> core.Approval fails { core.Fault } { approval(c, id)? }
+    fn answer(who: core.Caller, id: str, answer: str) -> core.Run fails { core.Fault } { answer_request(c, who, id, answer)? }
+
+    fn schedules(app: str) -> Vec<core.Schedule> fails { core.Fault } { schedules(c, app)? }
+    fn set_schedule(app: str, name: str, enabled: bool) fails { core.Fault } { set_schedule(c, app, name, enabled)? }
+    fn run_schedule(app: str, name: str) -> core.Run fails { core.Fault } { run_schedule(c, app, name)? }
+    fn start_workflow(who: core.Caller, app: str, name: str, input: str) -> core.Run fails { core.Fault } { start_workflow(c, who, app, name, input)? }
+    fn webhooks(app: str) -> Vec<core.Webhook> fails { core.Fault } { webhooks(c, app)? }
+    fn set_webhook(app: str, name: str, enabled: bool, secret: str) fails { core.Fault } { set_webhook(c, app, name, enabled, secret)? }
+    fn deliver(key: str, req: core.Req) -> core.Res fails { core.Fault } { deliver(c, key, req)? }
+    fn save_schedule(app: str, e: core.ScheduleEdit) -> core.Schedule fails { core.Fault } { save_schedule(c, app, e)? }
+    fn drop_schedule(app: str, name: str) fails { core.Fault } { drop_schedule(c, app, name)? }
+    fn time_zone() -> str { local_zone() }
+    fn webhook_secret(app: str, name: str) -> str fails { core.Fault } { webhook_secret(c, app, name)? }
+    fn retry_webhook(app: str, name: str, account: str) fails { core.Fault } { retry_webhook(c, app, name, account)? }
+    fn watches(app: str) -> Vec<core.Watch> fails { core.Fault } { watches(c, app)? }
+    fn set_watch(app: str, watcher: str, account: str, on: bool) fails { core.Fault } { set_watch(c, app, watcher, account, on)? }
+    fn settings(app: str) -> Vec<core.Setting> fails { core.Fault } { settings(c, app)? }
+    fn set_setting(app: str, name: str, value: Option<str>) fails { core.Fault } { set_setting(c, app, name, value)?; changed_outside(c, app)? }
+    fn reveal_setting(app: str, name: str) -> str fails { core.Fault } { reveal_setting(c, app, name)? }
+    fn check_setting(app: str, name: str) -> core.Run fails { core.Fault } { check_setting(c, app, name)? }
+    fn app_programs(app: str) -> Vec<core.AppProgram> { app_programs(c, app) ?? [] }
+    fn stop_app_program(app: str, id: str) fails { core.Fault } { stop_app_program(c, app, id)? }
+
+    fn connections() -> Vec<core.Connection> { connections(c) ?? [] }
+    fn add_connection(x: core.Connection) -> core.NewConnection fails { core.Fault } { add_connection(c, x)? }
+    fn update_connection(x: core.Connection) -> core.Connection fails { core.Fault } { update_connection(c, x)? }
+    fn renew_connection(id: str) -> core.NewConnection fails { core.Fault } { renew_connection(c, id)? }
+    fn delete_connection(id: str) fails { core.Fault } { delete_connection(c, id)? }
+    fn authenticate(token: str) -> core.Caller fails { core.Fault } { somebody(c); authenticate(c, token)? }
+    fn register_client(name: str, redirects: Vec<str>) -> core.Client fails { core.Fault } { register_client(c, name, redirects)? }
+    fn client(id: str, redirect: str) -> core.Client fails { core.Fault } { client(c, id, redirect)? }
+    fn allow_client(x: core.Consent) -> str fails { core.Fault } { allow_client(c, x)? }
+    fn redeem_code(client: str, code: str, redirect: str, verifier: str, resource: str) -> core.Tokens fails { core.Fault } { redeem_code(c, client, code, redirect, verifier, resource)? }
+    fn renew_tokens(client: str, refresh: str, resource: str) -> core.Tokens fails { core.Fault } { renew_tokens(c, client, refresh, resource)? }
+    fn forget_token(token: str) { let _ = try forget_token(c, token) }
+    fn signed_in(token: str) -> core.Caller fails { core.Fault } { somebody(c); signed_in(c, token)? }
+    fn pair(code: str) -> str fails { core.Fault } { pair(c, code)? }
+    fn session(token: str) -> bool { let ok = session(c, token) ?? false; if ok { somebody(c) }; ok }
+    fn end_session(token: str) { let _ = try end_session(c, token) }
+    fn new_pair_code() -> str { new_pair_code(c) ?? "" }
+
+    fn page_token(app: str, session: str) -> str fails { core.Fault } { page_token(c, app, session)? }
+    fn page(token: str) -> (str, core.PageFiles) fails { core.Fault } { page(c, token)? }
+    fn app_page(who: core.Caller, slug: str) -> core.PageFiles fails { core.Fault } { app_page(c, who, slug)? }
+    fn app_file(app: str, name: str) -> (str, Vec<u8>) fails { core.Fault } { owned_file(c, app, name)? }
+    fn page_file(token: str, name: str) -> (str, Vec<u8>) fails { core.Fault } { page_file(c, token, name)? }
+    fn page_ask(token: str, what: str, body: str) -> str fails { core.Fault } { page_ask(c, token, what, body)? }
+}

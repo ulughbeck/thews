@@ -1,0 +1,36 @@
+/// Checks its accounts by itself, and puts a key where only it says.
+namespace app
+
+const API: str = "SITE_A"
+
+@derive(std.Json) struct Notes { user: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Checked"
+            accounts: [
+                sdk.SlotDef { name: "api", title: "Notes", provider: "checked", hosts: [API], methods: [sdk.auth.bearer()], check: sdk.own_check() }
+                sdk.SlotDef {
+                    name: "keyed", title: "Keyed notes", provider: "keyed", hosts: [API], check: sdk.check("$API/api/keyed/notes", "user")
+                    methods: [sdk.auth.custom([sdk.FieldDef { name: "key", title: "Key" }], [
+                        sdk.auth.in_header("X-Api-Key", "{key}"), sdk.auth.in_header("X-Signature", "{hmac_sha256({key}, {@method}{@path})}")
+                    ])]
+                }
+            ]
+            tools: [sdk.tool<sdk.Empty, str>("who", "Says whose notes these are.", .Read), sdk.tool<sdk.Empty, sdk.Json>("keyed", "Lists the keyed notes.", .Read)]
+        }
+    }
+    fn tool(name: str, _input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "who" => sdk.json(who("")?)
+            "keyed" => sdk.http.get_json("$API/api/keyed/notes", slot: "keyed")?
+            _ => fail sdk.no("tool", name)
+        }
+    }
+    fn check(slot: str, account: str) -> str fails { sdk.Error } { if slot == "api" { who(account)? } else { fail sdk.no("check", slot) } }
+}
+fn who(account: str) -> str needs { sdk.Read } fails { sdk.Error } {
+    let n: Notes = sdk.http.get_json("$API/api/notes", slot: "api", account: account.clone())?
+    n.user.clone()
+}

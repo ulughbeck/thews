@@ -1,0 +1,290 @@
+namespace server
+
+/// Limits on one connection and on how many there are.
+@derive(Copy)
+pub struct Limits {
+    max_head: u64 = 16384, max_headers: u64 = 64, max_body: u64 = 8388608, head_ms: u64 = 10000, body_ms: u64 = 30000,
+    idle_ms: u64 = 30000, write_ms: u64 = 30000, max_conns: u64 = 384, max_streams: u64 = 256
+}
+
+priv enum Got { Bytes, Closed, Late }
+/// `.Refused` answers with that status and closes. `.Done` just closes.
+priv enum Next { Request { req: core.Req, keep: bool, head: bool }, Refused { status: u16, why: str }, Done }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Takes one accepted socket and serves its requests until it closes, breaks a limit or the server stops.
+/// `streams` counts the ones that stay open for long.
+priv fn connection(accepted: std.sync.Channel<std.os.Fd>, site: Site, lim: Limits, stop: std.sync.Atomic<bool>, streams: std.sync.Atomic<u64>) needs { core.Host, gate.Skills, gate.Marks, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Ok(fd) = (try accepted.recv()) else { return }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move fd)
+        return
+    } }
+    let rx = std.bytes.Bytes.new()
+    let ready = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } is .Ok(_)
+    while ready {
+        match next_request(fd, mut poll, mut rx, lim, stop) {
+            .Done => break
+            .Refused { status, why } => {
+                let res = core.Res { status: status, content_type: "text/plain; charset=utf-8", body: "$why\n" }
+                let _ = write_all(fd, mut poll, render(res, false, false), lim)
+                linger(fd, mut poll)
+                break
+            }
+            .Request { req, .. } if is_live(req) => {
+                go_live(fd, mut poll, std.mem.take(mut rx), req, site, lim, stop, streams)
+                break
+            }
+            .Request { req, keep, head } => {
+                let flow = std.sync.Shared.new_mutex(Flow { spill: std.bytes.Bytes.new() })
+                let res = provide { Socket(fd, flow, lim, stop, streams) } { route(req, site) }
+                if res.note != "" { std.sys.Stdio.eprintln("thews: ${std.time.format_rfc3339(std.sys.Clock.wall())} ${req.method} ${public_path(req.path)} failed: ${safe(core.cut(res.note, 1000)).replace("\n", " ")}") }
+                let (started, stays, spill) = std.sync.Shared.with_mutex(flow) { mut f => (f.started, f.stays, std.mem.take(mut f.spill)) }
+                std.sync.Shared.release_mutex(move flow)
+                if stays { let _ = streams.fetch_sub(1, .SeqCst) }
+                // Everything went out as events, and the end of the connection ends them.
+                if started { break }
+                rx.push_bytes(spill)
+                let more = keep && !stop.load(.SeqCst)
+                if !write_all(fd, mut poll, render(res, more, head), lim) || !more { break }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Some addresses are secrets in themselves.
+priv fn public_path(path: str) -> str {
+    for start in ["/ui/", "/hooks/", "/connect/", "/pair"] { if path.starts_with(start) { return "$start…" } }
+    core.cut(path, 200)
+}
+
+/// An answer that goes out as server-sent events. `spill` has what the client sent in the meantime.
+priv struct Flow { started: bool = false, lost: bool = false, stays: bool = false, spill: std.bytes.Bytes }
+priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+priv layer Socket(fd: std.os.Fd, flow: std.sync.Shared<std.sync.Mutex<Flow>>, lim: Limits, stop: std.sync.Atomic<bool>, streams: std.sync.Atomic<u64>): gate.Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // A line break in valid JSON is only spacing.
+    fn event(data: str) -> bool { push(fd, flow, "event: message\ndata: ${data.replace("\r", " ").replace("\n", " ")}\n\n", lim) }
+    fn beat() -> bool { push(fd, flow, ": \n\n", lim) }
+    fn open() -> bool { std.sync.Shared.with_mutex(flow) { mut f => f.started } }
+    fn gone() -> bool { stop.load(.SeqCst) || hung_up(fd, flow) }
+    fn stay() -> bool {
+        if streams.fetch_add(1, .SeqCst) >= lim.max_streams {
+            let _ = streams.fetch_sub(1, .SeqCst)
+            return false
+        }
+        std.sync.Shared.with_mutex(flow) { mut f => f.stays = true }
+        true
+    }
+}
+priv fn push(fd: std.os.Fd, flow: std.sync.Shared<std.sync.Mutex<Flow>>, text: str, lim: Limits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (first, lost) = std.sync.Shared.with_mutex(flow) { mut f =>
+        let was = f.started
+        f.started = true
+        (!was, f.lost)
+    }
+    if lost { return false }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    let ready = try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))? } is .Ok(_)
+    let ok = ready && write_all(fd, mut poll, std.bytes.Bytes.from_vec(std.bytes.of_str(if first { "$STREAM_HEAD$text" } else { text })), lim)
+    std.sys.Poll.close(mut poll) ?? ()
+    if !ok { std.sync.Shared.with_mutex(flow) { mut f => f.lost = true } }
+    ok
+}
+priv fn hung_up(fd: std.os.Fd, flow: std.sync.Shared<std.sync.Mutex<Flow>>) -> bool needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(flow) { mut f =>
+        if !f.lost && f.spill.len() < 65536 {
+            match try std.sys.Net.recv_upto(fd, mut f.spill, 65536) {
+                .Ok(n) => { if n == 0 { f.lost = true } }
+                .Err(e) => { if !(e.kind is .WouldBlock) { f.lost = true } }
+            }
+        }
+        f.lost
+    }
+}
+
+/// Waits until the socket is ready or the time passes.
+priv fn wait_for(mut poll: std.sys.Poller, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = now_ms()
+        if now >= until { return false }
+        // A signal can end the wait early.
+        if (std.sys.Poll.wait(mut poll, mut events, .Some((until - now) * 1000000)) catch { std.sys.IoError { .. } => return false }) > 0 { return true }
+    }
+}
+priv fn read_more(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.Bytes, until: u64) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) => return if n == 0 { .Closed } else { .Bytes }
+            .Err(e) => { if !(e.kind is .WouldBlock) { return .Closed } }
+        }
+        if !wait_for(mut poll, until) && now_ms() >= until { return .Late }
+    }
+}
+
+priv fn next_request(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.Bytes, lim: Limits, stop: std.sync.Atomic<bool>) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle_until = now_ms() + lim.idle_ms
+    while rx.is_empty() {
+        if stop.load(.SeqCst) || now_ms() >= idle_until { return .Done }
+        if read_more(fd, mut poll, mut rx, now_ms() + 250) is .Closed { return .Done }
+    }
+    let head_until = now_ms() + lim.head_ms
+    let limits = http.ConnLimits { max_head: lim.max_head, max_headers: lim.max_headers, max_body: lim.max_body }
+    let scan: u64 = 0
+    let head_end: u64 = 0
+    let found: Option<http.RequestHead> = .None
+    while found.is_none() {
+        match http.next_head(rx.view_of(), mut scan, limits) {
+            .Whole { head, end } => {
+                found = .Some(head)
+                head_end = end
+            }
+            .Refused { status, .. } => return .Refused { status: status, why: http.reason(status) }
+            .More => {
+                if rx.len() > lim.max_head { return .Refused { status: 431, why: "The request head is too large." } }
+                match read_more(fd, mut poll, mut rx, head_until) {
+                    .Closed => return .Done
+                    .Late => return .Refused { status: 408, why: "The request took too long." }
+                    .Bytes => {}
+                }
+            }
+        }
+    }
+    let .Some(head) = found else { return .Done }
+    let target = http.target(rx.view_of(), head)
+    if !target.starts_with("/") { return .Refused { status: 400, why: "The request target must be a path." } }
+    let req = core.Req {
+        method: method_name(head.method), path: http.path(rx.view_of(), head), query: http.query_text(rx.view_of(), head),
+        headers: fields(rx.view_of(), head), peer: "127.0.0.1"
+    }
+    if !head.chunked && head.content_length > lim.max_body { return .Refused { status: 413, why: "The body is larger than 8 MB." } }
+    if head.expect_continue && (head.chunked || head.content_length > 0) {
+        if !write_all(fd, mut poll, std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")), lim) { return .Done }
+    }
+    rx.consume(head_end)
+    let body_until = now_ms() + lim.body_ms
+    let body = std.bytes.Bytes.new()
+    if head.chunked {
+        let d = http.ChunkedDecoder.new()
+        loop {
+            let used = try { d.feed_bounded(rx.view_of(), mut body, lim.max_body)? } catch {
+                http.BadReply { .. } => return .Refused { status: 400, why: "The chunked body is malformed." }
+                http.BodyTooLarge { .. } => return .Refused { status: 413, why: "The body is larger than 8 MB." }
+            }
+            rx.consume(used)
+            if d.is_done() { break }
+            match read_more(fd, mut poll, mut rx, body_until) {
+                .Closed => return .Done
+                .Late => return .Refused { status: 408, why: "The request took too long." }
+                .Bytes => {}
+            }
+        }
+    } else {
+        while rx.len() < head.content_length {
+            match read_more(fd, mut poll, mut rx, body_until) {
+                .Closed => return .Done
+                .Late => return .Refused { status: 408, why: "The request took too long." }
+                .Bytes => {}
+            }
+        }
+        body.push_bytes(rx.view_of()[0..head.content_length])
+        rx.consume(head.content_length)
+    }
+    // Git packs aren't text, and the signature of a webhook covers its exact bytes.
+    if req.path.starts_with("/git/") || req.path.starts_with("/hooks/") { req.bytes = body.into_vec() } else { req.body = body.to_str() catch { std.Malformed { .. } => return .Refused { status: 400, why: "The body must be UTF-8 text." } } }
+    let is_head = req.method == "HEAD"
+    if is_head { req.method = "GET" }
+    .Request { req: req, keep: head.keep_alive, head: is_head }
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+priv fn fields(rx: [u8], head: http.RequestHead) -> Vec<core.Field> {
+    let out: Vec<core.Field> = []
+    let from = head.headers.off.to_u64()
+    let text = std.text.from_utf8_lossy(rx[from..from + head.headers.len.to_u64()])
+    for line in text.split("\r\n") {
+        let at = line.find(":") ?? continue
+        out.push(core.Field { name: line[0..at].clone(), value: line[at + 1..].trim() })
+    }
+    out
+}
+
+/// The whole response. A header with a line break or no name is dropped.
+priv fn render(res: core.Res, keep: bool, head: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\n")
+    let size = if res.bytes.is_empty() { res.body.len() } else { res.bytes.len() }
+    let bare = res.status == 204 || res.status == 304
+    if !bare { out.push_str("Content-Length: $size\r\n") }
+    if size > 0 && clean(res.content_type) { out.push_str("Content-Type: ${res.content_type}\r\n") }
+    out.push_str("X-Content-Type-Options: nosniff\r\nConnection: ${if keep { "keep-alive" } else { "close" }}\r\n")
+    if core.header(res.headers, "cache-control").is_none() { out.push_str("Cache-Control: no-store\r\n") }
+    for h in res.headers {
+        let n = core.lower(h.name)
+        if n == "" || n == "content-length" || n == "connection" || n == "transfer-encoding" { continue }
+        if clean(h.name) && clean(h.value) && !h.name.contains(":") { out.push_str("${h.name}: ${h.value}\r\n") }
+    }
+    out.push_str("\r\n")
+    if !head && !bare { if res.bytes.is_empty() { out.push_str(res.body) } else { out.push_bytes(res.bytes) } }
+    out
+}
+priv fn clean(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 && s.byte(i) != '\t' || s.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn write_all(fd: std.os.Fd, mut poll: std.sys.Poller, tx: std.bytes.Bytes, lim: Limits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = now_ms() + lim.write_ms
+    let at: u64 = 0
+    let watching = false
+    let ok = true
+    while at < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, at) {
+            .Ok(n) => { at += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    ok = false
+                    break
+                }
+                if !watching {
+                    std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? ()
+                    watching = true
+                }
+                if !wait_for(mut poll, until) && now_ms() >= until {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    if watching { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? () }
+    ok
+}
+
+/// Reads and drops what the client is still sending for a moment, so closing doesn't discard the refusal it was sent.
+priv fn linger(fd: std.os.Fd, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let until = now_ms() + 500
+    let sink = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while total < 16777216 && read_more(fd, mut poll, mut sink, until) is .Bytes {
+        total += sink.len()
+        sink.clear()
+    }
+}

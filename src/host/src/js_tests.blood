@@ -1,0 +1,59 @@
+namespace host
+
+priv fn accepts(schema: str, value: str) -> bool {
+    let s = std.json.Value.parse(schema) catch { e => return false }
+    let v = std.json.Value.parse(value) catch { e => return false }
+    try { check_schema(s, v, "input")?
+        true } catch { core.Fault { .. } => false }
+}
+test "schema subset" {
+    let s = """
+        {"type":"object","required":["a"],"additionalProperties":false,"properties":{"a":{"type":"integer","minimum":1,"maximum":9},
+        "b":{"type":["string","null"],"minLength":2,"maxLength":3},"c":{"enum":["x",2]},"d":{"type":"array","items":{"type":"boolean"},"maxItems":2}}}
+        """
+    assert accepts(s, "{\"a\":3}")
+    assert accepts(s, "{\"a\":3.0,\"b\":\"éé\",\"c\":2,\"d\":[true,false]}")
+    assert accepts(s, "{\"a\":3,\"b\":null}")
+    for bad in ["{}", "[]", "3", "{\"a\":\"3\"}", "{\"a\":3.5}", "{\"a\":0}", "{\"a\":10}", "{\"a\":3,\"z\":1}", "{\"a\":3,\"b\":\"x\"}", "{\"a\":3,\"b\":\"xxxx\"}", "{\"a\":3,\"c\":3}", "{\"a\":3,\"d\":[1]}", "{\"a\":3,\"d\":[true,true,true]}"] {
+        assert !accepts(s, bad)
+    }
+    let odd = std.json.Value.parse("{\"type\":\"string\",\"pattern\":\"x\",\"properties\":{\"a\":{\"format\":\"date\"},\"b\":{\"pattern\":\"(a)\\\\1\"},\"c\":{\"$$ref\":\"https://a.test/x\"}}}")?
+    assert std.text.join(unenforced(odd), ",") == "format,pattern,$$ref"
+}
+test "choices, references, patterns and limits" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"required\":[\"a\"]}]}", ["\"x\"", "{\"a\":1}"], ["1", "{}"])
+        ("{\"oneOf\":[{\"type\":\"integer\"},{\"minimum\":10}]}", ["3", "10.5"], ["12", "2.5"])
+        ("{\"allOf\":[{\"minimum\":1},{\"maximum\":5}],\"not\":{\"const\":3}}", ["2"], ["0", "6", "3"])
+        ("{\"exclusiveMinimum\":0,\"exclusiveMaximum\":1}", ["0.5"], ["0", "1"])
+        ("{\"type\":\"string\",\"pattern\":\"^[a-z]+-\\\\d{2}$$\"}", ["\"ab-12\""], ["\"ab-123\"", "\"AB-12\""])
+        ("{\"$$ref\":\"#/$$defs/node\",\"$$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$$ref\":\"#/$$defs/node\"},\"n\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}",
+            ["{\"n\":1,\"next\":{\"next\":{\"n\":2}}}"], ["{\"next\":{\"next\":{\"n\":\"x\"}}}", "{\"nope\":1}"])
+        ("{\"properties\":{\"a/b\":{\"$$ref\":\"#/definitions/x~1y\"}},\"definitions\":{\"x/y\":{\"type\":\"boolean\"}}}", ["{\"a/b\":true}"], ["{\"a/b\":1}"])
+    ]
+    for (schema, good, bad) in cases {
+        for v in good { if !accepts(schema, v) { std.test.fail_msg("$schema refuses $v") } }
+        for v in bad { if accepts(schema, v) { std.test.fail_msg("$schema takes $v") } }
+    }
+    // A schema that only refers to itself ends, and one that multiplies its choices too.
+    assert !accepts("{\"$$ref\":\"#\"}", "1")
+    let twice = "{\"type\":\"string\"}"
+    for i in 0u64..40 { twice = "{\"anyOf\":[{\"$$ref\":\"#/$$defs/no\"},$twice]}" }
+    assert !accepts("{\"$$defs\":{\"no\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/no\"},{\"$$ref\":\"#/$$defs/no\"}]}},\"allOf\":[$twice]}", "1")
+    // A pattern that makes other engines try every way to split the text.
+    assert !accepts("{\"pattern\":\"^(a+)+$$\"}", "\"${std.text.repeat("a", 50000)}b\"")
+}
+test "redaction covers encoded forms" {
+    let f = forms(["p&ss w\"rd+1", "abc"])
+    let b64 = std.enc.base64_str("p&ss w\"rd+1", .Standard)
+    for shown in ["p&ss w\"rd+1", "p%26ss%20w%22rd%2B1", "p%26ss%20w%22rd%2b1", "p%26ss+w%22rd%2B1", "p&amp;ss w&quot;rd+1", b64] {
+        let out = redact("<$shown>", f)
+        assert out.contains(HIDDEN)
+        assert !out.contains("ss")
+    }
+    assert redact("abc", f) == "abc"
+    let j = redact_json("{\"a\":[\"x p&ss w\\\"rd+1\"],\"b\":true}", f)
+    assert j == "{\"a\":[\"x [redacted]\"],\"b\":true}"
+    assert redact_json("{\"n\":123456}", forms(["123456"])) == "{\"n\":\"[redacted]\"}"
+    assert redact_body("{\"a\":\"\\u0070&ss w\\\"rd+1\"}", f) == "{\"a\":\"[redacted]\"}"
+}

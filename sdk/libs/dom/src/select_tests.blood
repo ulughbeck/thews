@@ -1,0 +1,64 @@
+namespace dom
+
+const SHOP: str = """
+    <h1>Shop</h1>
+    <table id=prices class="wide data">
+      <thead><tr><th>Name<th>Price</tr></thead>
+      <tr data-url="/a?x=1"><td><a href="/a" title="A &amp; B">Apple</a><td> 1,20&nbsp;€
+      <tr data-url="/b"><td>Pear <b>green</b><script>x()</script><td>2<table><tr><td>inner</table>
+    </table>
+    <ul><li class=on>one<li>two<li class="on last">three</ul><p>end</p>
+    """
+priv fn found(d: Doc, selector: str) -> str { (try d.all(selector)).ok().map({ move list => std.text.join([d.text(i) for i in list], "|") }) ?? "bad" }
+
+test "selectors find what a browser would" {
+    let d = parse(SHOP)
+    let cases = [
+        ("h1", "Shop"), ("#prices thead th", "Name|Price"), ("table.data > tbody > tr > td:first-child", "Apple|Pear green"), (".wide.data a[href]", "Apple")
+        ("a[title='A & B']", "Apple"), ("tr[data-url^='/a'] td:nth-child(2)", "1,20 €"), ("[data-url$=\"/b\"] > td", "Pear green|2 inner"), ("[data-url*=x] a, h1", "Shop|Apple")
+        ("li.on", "one|three"), ("li:not(.on)", "two"), ("li + li", "two|three"), ("li.on ~ li", "two|three"), ("li:last-child", "three"), ("ul+p", "end"), ("[class~=last]", "three")
+        ("LI.on:first-child", "one"), ("li:not(:first-child):not(.last)", "two"), ("h2", ""), ("[class*='']", ""), ("table table td", "inner"), ("p ~ ul", "")
+    ]
+    for (selector, wanted) in cases {
+        if found(d, selector) != wanted { dbg("$selector: ${found(d, selector)}") }
+        assert found(d, selector) == wanted
+    }
+    for bad in ["", " ", ",", "a,", "> a", "a >", "a > > b", "a > , b", "a[", "a[x", "a[x=", "a[x='y]", "a[x!=y]", ".", "a..b", ":hover", "a:nth-child(2n)", ":not(a", ":not()", "a)", "a[x=y]z", "a".repeat(3000)] { assert found(d, bad) == "bad" }
+}
+test "a table becomes rows, and nodes can be asked again" {
+    let d = parse(SHOP)
+    let table = d.first("#prices")? ?? 0
+    assert d.rows(table) == [["Name", "Price"], ["Apple", "1,20 €"], ["Pear green", "2 inner"]]
+    let rows = d.within(table, "tr[data-url]")?
+    assert [d.attr(i, "data-url") for i in rows] == ["/a?x=1", "/b"]
+    assert d.within(rows[0], "a")?.len() == 1 && d.within(rows[1], "a")?.is_empty()
+    // A row isn't inside itself.
+    assert d.within(rows[0], "tr")?.is_empty() && d.first("nav")?.is_none()
+    assert d.text(99_999) == "" && d.attr(99_999, "x") == "" && d.rows(99_999).is_empty() && d.within(99_999, "a")?.is_empty()
+}
+priv fn ids(d: Doc, selector: str) -> Vec<str> { [d.attr(i, "id") for i in d.all(selector) ?? []] }
+/// A tree of divs with a number each, and its nodes as (number, parent's number, place among its siblings).
+priv fn grow(mut t: std.Tape, mut out: str, mut all: Vec<(u64, u64, u64)>, up: u64, depth: u64) {
+    let n = if depth == 0 { 0 } else { t.pick(4) }
+    for k in 0..n {
+        let id = all.len() + 1
+        all.push((id, up, k + 1))
+        out.push("<div id=n$id class='${if id % 2 == 0 { "even" } else { "odd" }}'>t$id")
+        grow(mut t, mut out, mut all, id, depth - 1)
+        out.push("</div>")
+    }
+}
+test "written trees are found again" {
+    verify.property(seed: 51, trials: 200) { mut t =>
+        let source = ""
+        let all: Vec<(u64, u64, u64)> = []
+        grow(mut t, mut source, mut all, 0, 4)
+        let d = parse(source)
+        let ok = ids(d, "div") == ["n${x.0}" for x in all] && ids(d, ".even") == ["n${x.0}" for x in all if x.0 % 2 == 0] && ids(d, "div:nth-child(2)") == ["n${x.0}" for x in all if x.2 == 2]
+        for x in all {
+            if ids(d, "#n${x.0} > div") != ["n${y.0}" for y in all if y.1 == x.0] { ok = false }
+            if x.1 > 0 && ids(d, "#n${x.1} #n${x.0}") != ["n${x.0}"] { ok = false }
+        }
+        ok
+    }
+}

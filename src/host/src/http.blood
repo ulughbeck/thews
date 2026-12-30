@@ -1,0 +1,184 @@
+namespace host
+
+const MAX_HOPS: u64 = 10
+/// Of a body that passes through an app. A stored file can be larger.
+const MAX_BODY: u64 = MAX_PART
+/// Long enough for a slow model's answer.
+const FETCH_MS: u64 = 300_000
+
+/// Who a request is for and what it may carry. `home` is the site of a browser profile, and `got` the cookies that came back for it. With no slot, `hosts` is empty and any origin that `Outbound` lets through is
+/// allowed. `private` lists the guarded origins it may reach, which are those that the slot names. `used` collects the
+/// secrets that went out, for hiding them in the answer. `bound` has the hosts of settings in the request, and every address on the way
+/// must be among all of them.
+priv struct Sender { hosts: Vec<str>, private: Vec<str> = [], account: Option<AccountRow>, creds: host.vault.Creds, jar: web.Jar, use_jar: bool, used: Vec<host.vault.Plain> = [], home: str = "", agent: str = "", got: Vec<(str, Vec<core.Field>)> = [], bound: Vec<Vec<str>> = [], stay: bool = false, wait_ms: u64 = FETCH_MS, most: u64 = MAX_BODY }
+priv fn open_sender(private: Vec<str>) -> Sender { Sender { hosts: [], private: private.clone(), account: .None, creds: host.vault.Creds {}, jar: web.Jar.new(), use_jar: false } }
+priv fn sender_forms(s: Sender) -> Vec<str> {
+    let all = s.used.clone()
+    for x in jar_secrets(s.jar) { all.push(x.clone()) }
+    hidden_forms(all)
+}
+
+/// A slot for any site means public ones. With the profile of one site it reaches that too, which can be in the person's own network.
+priv fn slot_reach(s: core.SlotDef, site: str) -> Vec<str> {
+    let out = s.hosts.clone()
+    if out.contains(core.ANYWHERE) && !site.is_empty() && !out.contains(site) { out.push(site.clone()) }
+    out
+}
+priv fn sender_for(c: Core, ctx: Ctx, slot: str, account: str) -> Sender needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if slot.is_empty() { return open_sender([]) }
+    let s = slot_of(ctx.manifest, slot)?
+    let a = linked(c, ctx, s, account)?
+    let creds = if a is .Some(x) { creds_of(x)? } else { host.vault.Creds {} }
+    let used = if a is .Some(x) { cred_secrets(x.method, creds) } else { [] }
+    let hosts = slot_reach(s, if a is .Some(x) { x.site.clone() } else { "" })
+    Sender { hosts: hosts.clone(), private: [o.clone() for o in c.opt.out.listed if net.allowed(o, hosts)], account: a, creds, jar: web.Jar.new(), use_jar: false, used }
+}
+
+priv fn dropped_header(name: str) -> bool {
+    among(name, ["host", "content-length", "connection", "transfer-encoding", "te", "trailer", "upgrade", "keep-alive", "expect", "proxy-authorization", "proxy-connection"])
+}
+/// Reads headers from an object, or from a list of names and values.
+priv fn read_headers(args: std.json.Value) -> Vec<core.Field> fails { core.Fault } {
+    let out: Vec<core.Field> = []
+    let .Some(v) = args.get_view("headers") else { return out }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(core.Field { name: keys.get(i).clone(), value: values.get(i).as_str() ?? values.get(i).encode() }) }
+    }
+    if v.is_array() { out = std.json.decode<Vec<core.Field>>(v.encode()) catch { e => fail core.fault("invalid", "headers must be an object of names and values") } }
+    if out.len() > 100 { fail core.fault("limit", "a request can have up to 100 headers") }
+    let kept: Vec<core.Field> = []
+    for h in out {
+        if !header_name_ok(h.name) { fail core.fault("invalid", "bad header name ${core.cut(h.name, 60)}") }
+        for i in 0..h.value.len() { if (h.value.byte(i) < 32 && h.value.byte(i) != '\t') || h.value.byte(i) == 127 { fail core.fault("invalid", "header ${h.name} has a line break or control character") } }
+        if !dropped_header(core.lower(h.name)) { kept.push(h.clone()) }
+    }
+    kept
+}
+priv fn without(headers: Vec<core.Field>, names: Vec<str>) -> Vec<core.Field> { [h.clone() for h in headers if !names.contains(core.lower(h.name))] }
+
+priv fn renew_sender(c: Core, mut s: Sender, a: AccountRow) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    s.creds = refresh(c, a, s.creds.access)?
+    for x in cred_secrets(a.method, s.creds) { s.used.push(x.clone()) }
+}
+/// A 401 for a request with a credential means that the service no longer takes it. That shows on the account until a request
+/// goes through again.
+priv fn note_answer(c: Core, mut s: Sender, status: u16) needs { std.sys.Fs } fails { core.Fault } {
+    let a = s.account.clone() ?? return
+    if a.kind == .Browser { return }
+    let next = if status == 401 && a.state == "ready" { "refused" } else if status < 400 && a.state == "refused" { "ready" } else { return }
+    mark_account(c, a.id, next, if next == "refused" { "The service answered 401 to a request with it." } else { "" })?
+    s.account = .Some(AccountRow { state: next, ..a })
+}
+/// Whether a profile's cookies may go there. It can also be signed in elsewhere, such as at the provider that the person signed in
+/// with, and an app doesn't get to use that by naming its host.
+priv fn at_home(s: Sender, url: net.Url) -> bool { s.home.is_empty() || core.same_site((net.parse(s.home) ?? url).host, url.host) }
+/// What has to be true before anything goes out to `url`. It renews a token that is about to end, and says whether it did.
+priv fn set_out(c: Core, mut s: Sender, url: net.Url) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if !s.hosts.is_empty() && !in_slot(url, s.hosts) { fail core.fault("denied", "${url.origin()} isn't one of the slot's hosts") }
+    let a = s.account.clone() ?? return false
+    if a.state == "expired" || a.state == "error" { fail needs_signin(a) }
+    if a.kind != .OAuth || s.creds.expires <= 0 || s.creds.expires >= now_ms() + 30_000 { return false }
+    renew_sender(c, mut s, a)?
+    true
+}
+/// Where the network may go for `url`, unless this server or a secret setting forbids it. `inside` means that the slot covers it.
+priv fn pass_for(c: Core, s: Sender, url: net.Url, inside: bool) -> core.NetPolicy fails { core.Fault } {
+    let trusted = c.opt.out.any || is_allowed(url, s.private)
+    for hosts in s.bound { if !is_allowed(url, hosts) { fail core.fault("denied", "the request has a secret setting that may not go to ${url.origin()}") } }
+    if c.opt.out.guards(url) && !trusted { fail core.fault("denied", "${url.origin()} is a private address. Only an account slot that names it in `hosts` can reach it") }
+    core.NetPolicy { account: if s.account is .Some(a) { a.id.clone() } else { "" }, hosts: if inside && !s.hosts.contains(core.ANYWHERE) { s.hosts.clone() } else { [url.origin()] }, private: if trusted { [url.origin()] } else { [] }, plain: true, max_bytes: s.most, timeout_ms: s.wait_ms }
+}
+/// Sends a request and follows redirects, checking every address on the way. A credential goes only to the slot's hosts.
+/// Once a redirect has left them it never comes back in the same chain.
+priv fn send(c: Core, mut s: Sender, first: core.HttpReq) -> core.HttpRes needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let method = std.text.ascii_upper_str(if first.method.is_empty() { "GET" } else { first.method })
+    if !among(method, ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) { fail core.fault("invalid", "unknown HTTP method ${core.cut(first.method, 20)}") }
+    if first.body.len() > MAX_BODY || first.bytes.len() > MAX_BODY { fail core.fault("limit", "the request body is over 24 MB. Store it as a file and send that") }
+    let req = core.HttpReq { method, ..first.clone() }
+    let url = net.parse(req.url)?
+    if s.use_jar && core.header(req.headers, "cookie").is_some() { fail core.fault("invalid", "the profile's cookies go along by themselves, so a request with a profile can't have a Cookie header of its own") }
+    let slotted = !s.hosts.is_empty()
+    let inside = slotted
+    let refreshed = set_out(c, mut s, url)?
+    let hops = 0u64
+    loop {
+        let policy = pass_for(c, s, url, inside)?
+        let out = core.HttpReq { url: url.text(), ..req.clone() }
+        // Some sites end a session that goes on in what looks like another browser.
+        if !s.agent.is_empty() && (core.header(out.headers, "user-agent") ?? AGENT) == AGENT {
+            out.headers = without(out.headers, ["user-agent"])
+            out.headers.push(core.Field { name: "User-Agent", value: s.agent.clone() })
+        }
+        if inside {
+            if s.account is .Some(a) { sign(a, s.creds, now_ms(), mut out)? }
+            if s.use_jar && at_home(s, url) {
+                let cookies = s.jar.header(url.text(), now_ms() / 1000)
+                if !cookies.is_empty() { out.headers.push(core.Field { name: "Cookie", value: cookies }) }
+            }
+        }
+        let res = core.Net.fetch(out, policy) catch { core.Fault { code, message } => {
+            if code == "limit" && !is_read_method(req.method) { fail core.fault("outcome_unknown", "$message. The change may have gone through") }
+            fail core.Fault { code, message }
+        } }
+        if inside && s.use_jar && at_home(s, url) {
+            s.jar.receive(url.text(), res.headers, now_ms() / 1000)
+            let set = [h.clone() for h in res.headers if core.lower(h.name) == "set-cookie"]
+            if !set.is_empty() { s.got.push((url.text(), set)) }
+        }
+        // A 401 means the server didn't act on the request, so sending it once more is safe.
+        if res.status == 401 && inside && !refreshed && s.account is .Some(a) && a.kind == .OAuth && renewable(a.method, s.creds) {
+            renew_sender(c, mut s, a)?
+            refreshed = true
+            continue
+        }
+        if inside { note_answer(c, mut s, res.status)? }
+        res.url = url.text()
+        let location = core.header(res.headers, "location") ?? ""
+        let moves = res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308
+        if !moves || location.is_empty() || s.stay { return res }
+        hops += 1
+        if hops > MAX_HOPS { fail core.fault("upstream", "the site redirected too many times") }
+        let next = net.parse(net.resolve(url.text(), location)?) catch { core.Fault { code, message } => fail core.fault("upstream", "the site redirected to a bad address: $message") }
+        if (res.status == 303 && req.method != "HEAD") || (res.status < 303 && req.method == "POST") {
+            req.method = "GET"
+            req.body = ""
+            req.bytes = []
+            req.file = ""
+            req.headers = without(req.headers, ["content-type", "content-encoding", "content-language", "origin"])
+        }
+        if next.origin() != url.origin() { req.headers = without(req.headers, ["authorization", "cookie", "referer", "origin"]) }
+        if slotted && !in_slot(next, s.hosts) {
+            inside = false
+            if redact(next.text(), sender_forms(s)) != next.text() { fail core.fault("denied", "the site redirected to ${next.origin()} with a credential in the address") }
+        } else if slotted && s.use_jar { inside = true }
+        url = next
+    }
+}
+
+priv fn http_fetch(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
+    if s.account is .Some(a) {
+        if a.kind == .Browser { fail core.fault("invalid", "this slot holds a site profile. Use site.fetch") }
+        uses(c, ctx, a)?
+    }
+    fetch_with(c, ctx, mut s, args)?
+}
+/// Sends a request as the app described it. The answer has none of the sender's secrets in it.
+priv fn fetch_with(c: Core, ctx: Ctx, mut s: Sender, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let req = core.HttpReq { method: gets(args, "method"), url: gets(args, "url"), headers: read_headers(args)? }
+    s.stay = if args.get_view("stay") is .Some(v) { v.as_bool() ?? false } else { false }
+    let k = load(c, ctx, mut s, mut req, args)?
+    if ctx.until > 0 { s.wait_ms = std.num.clamp(ctx.until - now_ms(), 1, s.wait_ms.to_i64()).to_u64() }
+    let r = try send(c, mut s, req)
+    let out = unload(c, move k, args, r, s.account.is_none(), sender_forms(s))?
+    if s.account is .Some(a) && a.state == "refused" {
+        let why = with_link(c, ctx, args, "reconnect_required", "the service no longer takes ${a.label}, so the owner has to connect it again", "")
+        return "{\"refused\":${core.quote(why)},${out[1..out.len()]}"
+    }
+    out
+}
+/// Records use at most once a minute.
+priv fn touch(c: Core, a: AccountRow) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let at = now_ms()
+    if at - a.used > 60_000 { let _ = exec(c, "UPDATE accounts SET used=? WHERE id=?", [int(at), txt(a.id)])? }
+}

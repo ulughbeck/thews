@@ -1,0 +1,228 @@
+/// Finds out how to sign in to a service from its own documents: RFC 9728 for what a resource such as an MCP server wants, RFC 8414
+/// or OpenID Connect Discovery for the server that signs people in, and RFC 7591 to register a client there. All of it comes from
+/// outside, so every address is checked before it's used.
+namespace host
+
+const DISCOVER_MS: u64 = 15_000
+
+/// `register` is where a client can register itself, or empty. `auth_methods` is what the token address takes, and empty when the
+/// server doesn't say.
+priv struct Service { server: host.vault.Server, register: str = "", auth_methods: Vec<str> = [], refresh: bool = true }
+
+/// What a resource says when it's asked without a credential. `metadata` and `scope` are from its Bearer challenge.
+priv struct Challenge { status: u16, metadata: str = "", scope: str = "", bearer: bool = false }
+
+/// Reads `WWW-Authenticate`. Several challenges can share one line, and quoted values can have commas.
+priv fn read_challenge(status: u16, header: str) -> Challenge {
+    let out = Challenge { status }
+    let scheme = ""
+    for part in split_quoted(header) {
+        let eq = part.find("=") ?? part.len()
+        let gap = part.find(" ") ?? part.len()
+        let rest = part.clone()
+        // A new scheme comes before the first parameter: `Bearer realm="x"`.
+        if gap < eq || eq == part.len() {
+            scheme = core.lower(part[0..gap])
+            rest = part[std.num.min(gap + 1, part.len())..].trim()
+            if scheme == "bearer" { out.bearer = true }
+        }
+        if scheme != "bearer" || !rest.contains("=") { continue }
+        let at = rest.find("=") ?? 0
+        let value = rest[at + 1..].trim()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            let bare = value[1..value.len() - 1].clone()
+            value = bare.replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+        match core.lower(rest[0..at].trim()) {
+            "resource_metadata" => out.metadata = value
+            "scope" => out.scope = value
+            _ => {}
+        }
+    }
+    out
+}
+priv fn split_quoted(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    let quoted = false
+    let escaped = false
+    for c in s.chars() {
+        if c == ',' && !quoted {
+            if !part.trim().is_empty() { out.push(part.trim()) }
+            part = ""
+            continue
+        }
+        if c == '"' && !escaped { quoted = !quoted }
+        escaped = c == '\\' && !escaped
+        std.text.push_scalar(mut part, c)
+    }
+    if !part.trim().is_empty() { out.push(part.trim()) }
+    out
+}
+
+/// A GET of a public document, without following redirects. `.None` when there's nothing at the address.
+priv fn read_document(c: Core, url: str) -> Option<std.json.Value> needs { core.Net } fails { core.Fault } {
+    let u = net.parse(url)?
+    need_secure(u, c.opt.out)?
+    let res = core.Net.fetch(core.HttpReq { url: u.text(), headers: [core.Field { name: "Accept", value: "application/json" }] }, document_policy(c, u))?
+    if res.status == 429 || res.status >= 500 { fail core.fault("upstream", "${u.host} answered ${res.status} when asked how to sign in. Try again later") }
+    if res.status != 200 { return .None }
+    let v = std.json.Value.parse(res.body) catch { std.json.Bad { .. } => return .None }
+    if v.is_object() { .Some(v) } else { .None }
+}
+priv fn document_policy(c: Core, u: net.Url) -> core.NetPolicy {
+    core.NetPolicy { hosts: [u.origin()], private: if c.opt.out.trusts(u) { [u.origin()] } else { [] }, max_bytes: 1_048_576, timeout_ms: DISCOVER_MS }
+}
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+
+/// What an RFC 9728 document says.
+priv struct Resource { resource: str, issuer: str, scopes: Vec<str> }
+/// The document that a challenge names, or the well-known places: first with the resource's path, then without.
+priv fn read_resource(c: Core, at: net.Url, named: str) -> Option<Resource> needs { core.Net } fails { core.Fault } {
+    let places: Vec<str> = []
+    if !named.is_empty() { places.push(net.resolve(at.text(), named)?) } else {
+        let path = std.text.strip_suffix(at.path, "/") ?? at.path.clone()
+        if !path.is_empty() { places.push("${at.origin()}/.well-known/oauth-protected-resource$path") }
+        places.push("${at.origin()}/.well-known/oauth-protected-resource")
+    }
+    for p in places {
+        let .Some(v) = read_document(c, p)? else { continue }
+        let about = gets(v, "resource")
+        // The document speaks only for itself and what's below it. Otherwise one server could ask for tokens for another.
+        // At the server's own place it may be about one part of it, such as `/mcp`. That says nothing about the rest.
+        if named.is_empty() && !covers(about, at) && same_server(about, at) { continue }
+        if !covers(about, at) { fail core.fault("upstream", "${at.host} describes a sign-in for another address, ${core.cut(about, 200)}") }
+        let servers = texts(v, "authorization_servers")
+        let scopes = texts(v, "scopes_supported")
+        if scopes.is_empty() { scopes = texts(v, "scopes_provided") }
+        return .Some(Resource { resource: about, issuer: servers.get_cloned(0) ?? "", scopes })
+    }
+    .None
+}
+priv fn same_server(resource: str, at: net.Url) -> bool {
+    let r = net.parse(resource) catch { core.Fault { .. } => return false }
+    r.origin() == at.origin()
+}
+priv fn covers(resource: str, at: net.Url) -> bool {
+    let r = net.parse(resource) catch { core.Fault { .. } => return false }
+    let prefix = if r.path.ends_with("/") { r.path.clone() } else { "${r.path}/" }
+    r.origin() == at.origin() && (r.path == at.path || at.path.starts_with(prefix))
+}
+
+/// The places where an issuer's document can be, in the order MCP clients try them.
+priv fn issuer_places(u: net.Url) -> Vec<str> {
+    let path = std.text.strip_suffix(u.path, "/") ?? u.path.clone()
+    let out: Vec<str> = ["${u.origin()}/.well-known/oauth-authorization-server$path", "${u.origin()}/.well-known/openid-configuration$path"]
+    if !path.is_empty() { out.push("${u.origin()}$path/.well-known/openid-configuration") }
+    out
+}
+priv fn read_issuer(c: Core, issuer: str) -> Option<Service> needs { core.Net } fails { core.Fault } {
+    let u = net.parse(issuer)?
+    for p in issuer_places(u) {
+        let .Some(v) = read_document(c, p)? else { continue }
+        let named = gets(v, "issuer")
+        // Microsoft's shared endpoints publish a template instead of a name.
+        if !same_issuer(named, issuer) && !named.contains("{tenantid}") { fail core.fault("upstream", "${u.host} describes itself as another sign-in server, ${core.cut(named, 200)}") }
+        let s = host.vault.Server {
+            issuer: if named.contains("{") { "" } else { named }, authorize_url: gets(v, "authorization_endpoint"), token_url: gets(v, "token_endpoint")
+            revoke_url: gets(v, "revocation_endpoint"), iss: is_true(v, "authorization_response_iss_parameter_supported")
+        }
+        for url in [s.authorize_url.clone(), s.token_url.clone()] { need_secure(net.parse(url)?, c.opt.out)? }
+        let grants = texts(v, "grant_types_supported")
+        let pkce = texts(v, "code_challenge_methods_supported")
+        if !pkce.is_empty() && !pkce.contains("S256") { fail core.fault("unsupported", "${u.host} doesn't take PKCE with S256") }
+        return .Some(Service {
+            server: s, register: gets(v, "registration_endpoint"), auth_methods: texts(v, "token_endpoint_auth_methods_supported")
+            refresh: grants.is_empty() || grants.contains("refresh_token")
+        })
+    }
+    .None
+}
+priv fn same_issuer(a: str, b: str) -> bool { !a.is_empty() && (std.text.strip_suffix(a, "/") ?? a) == (std.text.strip_suffix(b, "/") ?? b) }
+
+/// Everything needed to sign in with a method, from the method itself or from the documents that it points to.
+priv fn find_service(c: Core, m: core.AuthMethod) -> Service needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let o = m.oauth.clone()
+    if o.discover.is_empty() {
+        let s = host.vault.Server {
+            issuer: o.issuer.clone(), authorize_url: m.authorize_url.clone(), token_url: m.token_url.clone(), revoke_url: o.revoke_url.clone()
+            resource: if o.resource == "-" { "" } else { o.resource.clone() }, scopes: m.scopes.clone()
+        }
+        return Service { server: s }
+    }
+    let at = net.parse(o.discover)?
+    let ask = challenge_of(c, at)?
+    let found = read_resource(c, at, ask.metadata)?
+    let service = if found is .Some(r) {
+        if r.issuer.is_empty() { fail core.fault("upstream", "${at.host} doesn't name the server that signs people in") }
+        read_issuer(c, r.issuer)?
+    } else {
+        // Without such a document, the address is the issuer itself, or its server is.
+        let own = read_issuer(c, at.text())?
+        if own.is_none() && at.path != "/" { read_issuer(c, at.origin())? } else { own }
+    }
+    let .Some(s) = service else { fail core.fault("unsupported", "${at.host} doesn't publish how to sign in") }
+    s.server.scopes = if !m.scopes.is_empty() { m.scopes.clone() } else if !ask.scope.is_empty() { ask.scope.clone() } else if found is .Some(r) { std.text.join(r.scopes, " ") } else { "" }
+    s.server.resource = if o.resource == "-" { "" } else if !o.resource.is_empty() { o.resource.clone() } else if found is .Some(r) { r.resource.clone() } else { "" }
+    s
+}
+/// Asks an address without a credential, first plainly and then as an MCP client would.
+priv fn challenge_of(c: Core, u: net.Url) -> Challenge needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    need_secure(u, c.opt.out)?
+    let accept = core.Field { name: "Accept", value: "application/json, text/event-stream" }
+    let first = core.Net.fetch(core.HttpReq { url: u.text(), headers: [accept.clone()] }, document_policy(c, u)) catch { core.Fault { .. } => core.HttpRes { status: 405 } }
+    let x = read_challenge(first.status, core.header(first.headers, "www-authenticate") ?? "")
+    if !x.metadata.is_empty() || !x.scope.is_empty() || (first.status != 401 && first.status != 403 && first.status != 405) { return x }
+    let s = open_sender(if c.opt.out.guards(u) { [u.origin()] } else { [] })
+    let res = mcp_post(c, mut s, Remote { url: u.text() }, hello_message(c)) catch { core.Fault { .. } => return x }
+    read_challenge(res.status, core.header(res.headers, "www-authenticate") ?? "")
+}
+
+/// A client that a server gave us.
+priv struct Registered { id: str, secret: host.vault.ClientSecret }
+/// Registers this server as a client. The provider can change what was asked for, and what it answers counts.
+priv fn register_at(c: Core, s: Service, wanted: str, redirect: str) -> Registered needs { core.Net } fails { core.Fault } {
+    let u = net.parse(s.register)?
+    need_secure(u, c.opt.out)?
+    let auth = if !wanted.is_empty() { wanted.clone() }
+        else if s.auth_methods.is_empty() || s.auth_methods.contains("none") { "none" }
+        else if s.auth_methods.contains("client_secret_post") { "post" } else { "basic" }
+    let o = std.json.object()
+    o.push("client_name", jstr("Thews"))
+    o.push("redirect_uris", json_list([redirect.clone()]))
+    o.push("application_type", jstr(if redirect.starts_with("http://") { "native" } else { "web" }))
+    o.push("token_endpoint_auth_method", jstr(wire_auth(auth)))
+    o.push("grant_types", json_list(if s.refresh { ["authorization_code", "refresh_token"] } else { ["authorization_code"] }))
+    o.push("response_types", json_list(["code"]))
+    if !s.server.scopes.is_empty() { o.push("scope", jstr(s.server.scopes)) }
+    let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }, core.Field { name: "Accept", value: "application/json" }]
+    let res = core.Net.fetch(core.HttpReq { method: "POST", url: u.text(), headers, body: std.json.ObjectBuilder.finish(move o).encode() }, document_policy(c, u))?
+    let v = std.json.Value.parse(res.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let id = gets(v, "client_id")
+    if res.status >= 300 || id.is_empty() {
+        let why = oauth_said(v)
+        fail core.fault("upstream", "${u.host} didn't let Thews register itself (${res.status}${if why.is_empty() { "" } else { ", $why" }})")
+    }
+    let secret = gets(v, "client_secret")
+    let issued = own_auth(gets(v, "token_endpoint_auth_method"))
+    let used = if secret.is_empty() { "none" } else if issued.is_empty() || issued == "none" { if auth == "none" { "post" } else { auth } } else { issued }
+    .{ id, secret: host.vault.ClientSecret { secret: host.vault.plain(secret), auth: used, manage_url: gets(v, "registration_client_uri"), manage_token: host.vault.plain(gets(v, "registration_access_token")) } }
+}
+priv fn json_list(xs: Vec<str>) -> std.json.Value { std.json.Value.parse(enc(xs)) ?? std.json.Value.Null }
+priv fn wire_auth(a: str) -> str { match a { "post" => "client_secret_post", "basic" | "basic_raw" => "client_secret_basic", _ => "none" } }
+priv fn own_auth(a: str) -> str { match a { "client_secret_post" => "post", "client_secret_basic" => "basic", "none" => "none", _ => "" } }
+/// An OAuth error reply in a few words. The code is the provider's own text, so it's cut and has one line.
+priv fn oauth_said(v: std.json.Value) -> str {
+    let code = tidy(gets(v, "error"), 60)
+    let more = tidy(gets(v, "error_description"), 200)
+    if more.is_empty() { code } else if code.is_empty() { more } else { "$code: $more" }
+}
+priv fn tidy(s: str, max: u64) -> str {
+    let out = ""
+    for ch in s.chars() { if ch < ' ' || (ch >= '\u{7f}' && ch <= '\u{9f}') || (ch >= '\u{2028}' && ch <= '\u{202e}') || (ch >= '\u{2060}' && ch <= '\u{206f}') { out.push(" ") } else { out.push_char(ch) } }
+    core.cut(out.trim(), max)
+}

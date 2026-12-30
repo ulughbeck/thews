@@ -1,0 +1,493 @@
+/// Webhooks: addresses where other services report something. The host checks the signature, drops repeats, answers a service's own
+/// checks of the address, and gives the app the request as it came. The app's answer goes back to the sender.
+namespace host
+
+/// How long a sender waits for the app's own answer. Most give up after 5 to 10 seconds. After this it hears that the delivery
+/// arrived, and the run goes on.
+const ANSWER_MS: u64 = 8_000
+const MAX_DELIVERY: u64 = 1_048_576
+
+/// Where a delivery goes. `account` is set for an address that belongs to one linked account.
+priv struct Address { hook: str, slug: str, name: str, secret: host.vault.Sealed, account: str = "", state: str = "null" }
+
+priv fn webhook_def(m: core.Manifest, name: str) -> core.WebhookDef fails { core.Fault } {
+    for w in m.webhooks { if w.name == name { return w.clone() } }
+    fail core.fault("not_found", "the app has no webhook called ${core.cut(name, 60)}")
+}
+
+// ---- Declarations ----
+
+priv fn webhook_problems(mut out: Vec<str>, m: core.Manifest) {
+    let names: Vec<str> = []
+    for w in m.webhooks {
+        name_problem(mut out, mut names, "webhook", w.name)
+        let at = "webhook ${w.name}"
+        if !among(w.verify, ["none", "token", "hmac-sha1", "hmac-sha256", "hmac-sha512"]) { out.push("$at: verify must be none, token, hmac-sha1, hmac-sha256 or hmac-sha512") }
+        if w.verify != "none" && !header_name_ok(located(w.header).0) { out.push("$at: header is missing") }
+        if !among(w.encoding, ["hex", "base64"]) { out.push("$at: encoding must be hex or base64") }
+        if !among(w.key, ["text", "base64"]) { out.push("$at: key must be text or base64") }
+        if !among(w.answers, ["", "slack", "x"]) { out.push("$at: answers must be slack or x") }
+        if w.answers != "" && w.verify == "none" { out.push("$at: the host can only answer for a webhook that is signed") }
+        if w.signed.split("{body}").len() != 2 { out.push("$at: signed must contain {body} once") }
+        if w.signed.contains("{time}") && w.time.is_empty() { out.push("$at: time must say where the time is") }
+        if !w.time.is_empty() && !w.signed.contains("{time}") { out.push("$at: a time that isn't signed proves nothing. Put {time} in signed") }
+        if w.signed.contains("{id}") && w.id.is_empty() { out.push("$at: id must say where the ID is") }
+        if w.tolerance < 10 || w.tolerance > 86_400 { out.push("$at: tolerance must be from 10 seconds to a day") }
+        if !w.secret.is_empty() {
+            let known = false
+            for d in m.settings { if d.name == w.secret && is_secret(d) { known = true } }
+            if !known { out.push("$at: secret must name a secret setting") }
+        }
+        if !w.account.is_empty() {
+            let known = false
+            for s in m.accounts { if s.name == w.account { known = true } }
+            if !known { out.push("$at: account must name an account slot") }
+        }
+    }
+}
+/// The header and the part of it that something is in: `Stripe-Signature#v1` is the `v1` of `t=1,v1=..`.
+priv fn located(place: str) -> (str, str) {
+    let at = place.find("#") ?? return (place.clone(), "")
+    (place[0..at].clone(), place[at + 1..place.len()].clone())
+}
+priv fn found_at(headers: Vec<core.Field>, place: str) -> Vec<str> {
+    let (name, part) = located(place)
+    let value = (core.header(headers, name) ?? "").trim()
+    if part.is_empty() { return [x.clone() for x in value.split(" ") if !x.is_empty()] }
+    let out: Vec<str> = []
+    for x in value.split(",") { if x.trim().starts_with("$part=") { out.push(x.trim()[part.len() + 1..].clone()) } }
+    out
+}
+
+// ---- Signatures ----
+
+priv fn key_bytes(secret: str, kind: str) -> Vec<u8> fails { core.Fault } {
+    if kind != "base64" { return std.bytes.of_str(secret) }
+    // The Standard Webhooks format puts this in front.
+    let raw: str = if secret.starts_with("whsec_") { secret[6..secret.len()].clone() } else { secret.clone() }
+    std.enc.base64_decode_vec(raw.trim(), .Standard) catch { std.Malformed { .. } => fail core.fault("invalid", "the signing secret isn't Base64") }
+}
+priv fn mac_of(algorithm: str, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> needs { core.Vault } fails { core.Fault } {
+    match algorithm {
+        "hmac-sha1" => core.Vault.sign(.HmacSha1, key, data)?
+        "hmac-sha256" => core.Vault.sign(.HmacSha256, key, data)?
+        "hmac-sha512" => core.Vault.sign(.HmacSha512, key, data)?
+        _ => fail core.fault("invalid", "algorithm must be hmac-sha1, hmac-sha256 or hmac-sha512")
+    }
+}
+priv fn write_mac(mac: Vec<u8>, encoding: str) -> str fails { core.Fault } {
+    match encoding {
+        "hex" => std.enc.hex_str(mac)
+        "base64" => std.enc.base64_str(mac, .Standard)
+        "base64url" => std.enc.base64_str(mac, .UrlNoPad)
+        _ => fail core.fault("invalid", "encoding must be hex, base64 or base64url")
+    }
+}
+priv fn same_mac(sent: str, mac: Vec<u8>, encoding: str) -> bool needs { core.Vault } {
+    let raw = if encoding == "hex" { std.enc.hex_decode_vec(sent) catch { e => return false } } else { std.enc.base64_decode_vec(sent, .Standard) catch { e => return false } }
+    core.Vault.same(raw, mac)
+}
+priv fn with_marks(text: str, time: str, id: str) -> str {
+    let out = text.clone()
+    out = out.replace("{time}", time)
+    out.replace("{id}", id)
+}
+/// Fails unless the sender knows the secret and signed this just now. Returns what identifies the signature.
+priv fn check_signature(w: core.WebhookDef, secret: host.vault.Plain, headers: Vec<core.Field>, body: Vec<u8>, now: i64) -> str needs { core.Vault } fails { core.Fault } {
+    let wrong = core.fault("denied", "the signature doesn't match")
+    if secret.is_empty() { fail wrong }
+    // Without a prefix in the manifest, the usual one is fine too.
+    let prefix: str = if w.prefix.is_empty() && w.verify == "hmac-sha256" { "sha256=" } else { w.prefix.clone() }
+    let sent: Vec<str> = []
+    for x in found_at(headers, w.header) {
+        if !prefix.is_empty() && x.starts_with(prefix) { sent.push(x[prefix.len()..x.len()].clone()) } else if w.prefix.is_empty() { sent.push(x.clone()) }
+    }
+    if w.verify == "token" {
+        for x in sent { if core.Vault.same(x, secret.reveal()) { return "" } }
+        fail wrong
+    }
+    let time = ""
+    if !w.time.is_empty() {
+        time = found_at(headers, w.time).get_cloned(0) ?? fail wrong
+        let at = std.num.parse_i64(time) catch { e => fail wrong }
+        let seconds = if at > 100_000_000_000 { at / 1000 } else { at }
+        let off = now / 1000 - seconds
+        if off > w.tolerance.to_i64() || off < -w.tolerance.to_i64() { fail core.fault("denied", "the delivery was signed too long ago") }
+    }
+    let id = if w.id.is_empty() { "" } else { found_at(headers, w.id).get_cloned(0) ?? "" }
+    let cut = w.signed.find("{body}") ?? 0
+    let data = std.bytes.of_str(with_marks(w.signed[0..cut].clone(), time, id))
+    for b in body { data.push(b) }
+    for b in std.bytes.of_str(with_marks(w.signed[cut + 6..w.signed.len()].clone(), time, id)) { data.push(b) }
+    let mac = mac_of(w.verify, key_bytes(secret.reveal(), w.key)?, data)?
+    for i in 0..std.num.min(sent.len(), 10) { if same_mac(sent[i], mac, w.encoding) { return core.Vault.sha256("${std.enc.hex_str(mac)}\n${std.enc.base64_str(body, .Standard)}") } }
+    fail wrong
+}
+
+// ---- Deliveries ----
+
+priv fn address_of(c: Core, key: str) -> Option<Address> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let hash = core.Vault.sha256(key)
+    if row(c, "SELECT a.slug,w.name,w.secret,w.app FROM webhooks w JOIN apps a ON a.uid=w.app WHERE w.hash=? AND w.enabled=1", [txt(hash)])? is .Some(r) {
+        return .Some(Address { hook: "${r.s(3)}/${r.s(1)}", slug: r.s(0), name: r.s(1), secret: host.vault.stored(r.s(2)) })
+    }
+    let .Some(r) = row(c, "SELECT a.slug,l.name,l.secret,l.app,l.account,l.state FROM hook_links l JOIN apps a ON a.uid=l.app WHERE l.hash=? AND l.status IN ('registering','active','failed')", [txt(hash)])? else { return .None }
+    .Some(Address { hook: "${r.s(3)}/${r.s(1)}/${r.s(4)}", slug: r.s(0), name: r.s(1), secret: host.vault.stored(r.s(2)), account: r.s(4), state: if r.s(5).is_empty() { "null" } else { r.s(5) } })
+}
+priv fn signing_secret(c: Core, a: AppRow, m: core.Manifest, w: core.WebhookDef, x: Address) -> host.vault.Plain needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    if !w.secret.is_empty() { return secret_value(c, a.uid, setting_def(m, w.secret)?)? ?? host.vault.plain("") }
+    if x.secret.is_empty() { host.vault.plain("") } else { x.secret.open("webhook:${x.hook}")? }
+}
+/// Headers that senders use to number deliveries. A repeat of one, or of a signed body, gets the first delivery's run.
+priv fn delivery_id(w: core.WebhookDef, headers: Vec<core.Field>, body: Vec<u8>) -> str {
+    if !w.id_field.is_empty() {
+        let at = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { e => std.json.Value.Null }
+        for part in w.id_field.split(".") { at = if at.get_view(part) is .Some(x) { x.to_owned() } else { .Null } }
+        if !at.is_null() { return "${w.id_field}:${core.cut(at.as_str() ?? at.encode(), 200)}" }
+    }
+    let names: Vec<str> = if w.id.is_empty() { [] } else { [w.id.clone()] }
+    for n in ["webhook-id", "x-github-delivery", "svix-id", "x-shopify-webhook-id", "x-gitlab-event-uuid", "idempotency-key", "x-delivery-id", "x-event-id"] { names.push(n.clone()) }
+    for n in names { if found_at(headers, n).get_cloned(0) is .Some(v) { return "${core.lower(n)}:${core.cut(v, 200)}" } }
+    ""
+}
+/// The parameters of a query, by name. The last value of a repeated one wins.
+priv fn query_param(query: str, name: str) -> str { gets(std.json.Value.parse(form_object(query)) ?? .Null, name) }
+priv fn json_answer(text: str) -> core.Res { core.Res { status: 200, content_type: "application/json", body: text.clone() } }
+/// Some services check an address before they use it. Their checks need the secret, so the host answers them.
+priv fn host_answers(w: core.WebhookDef, secret: host.vault.Plain, req: core.Req, body: Vec<u8>) -> Option<core.Res> needs { core.Vault } fails { core.Fault } {
+    if w.answers == "x" && req.method == "GET" {
+        let token = query_param(req.query, "crc_token")
+        if token.is_empty() || token.len() > 1000 || secret.is_empty() { return .None }
+        return .Some(json_answer("{\"response_token\":${core.quote("sha256=${write_mac(mac_of("hmac-sha256", std.bytes.of_str(secret.reveal()), std.bytes.of_str(token))?, "base64")?}")}}"))
+    }
+    if w.answers == "slack" && req.method == "POST" {
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { e => return .None }
+        if gets(v, "type") == "url_verification" { return .Some(json_answer("{\"challenge\":${core.quote(gets(v, "challenge"))}}")) }
+    }
+    .None
+}
+/// Takes one request. It answers only once the app has, or when that takes too long.
+priv fn deliver(c: Core, key: str, req: core.Req) -> core.Res needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    match accept(c, key, req)? {
+        .Answered(r) => r.clone()
+        .Ran(id) => hook_answer(wait_run(c, id, ANSWER_MS, .None)?)
+    }
+}
+/// `Answered` by the host itself, or by the run with this ID, which can be that of an earlier delivery.
+priv enum Accepted { Answered(core.Res), Ran(str) }
+priv fn accept(c: Core, key: str, req: core.Req) -> Accepted needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let missing = core.fault("not_found", "there is no such webhook")
+    let .Some(x) = address_of(c, key)? else { fail missing }
+    let body = if req.bytes.is_empty() { std.bytes.of_str(req.body) } else { req.bytes.clone() }
+    if body.len() > MAX_DELIVERY { fail core.fault("limit", "the body is over 1 MB") }
+    let a = app_row(c, x.slug)?
+    let m = active_manifest(c, a)?
+    let w = webhook_def(m, x.name) catch { core.Fault { .. } => fail missing }
+    let secret = signing_secret(c, a, m, w, x)?
+    let get = req.method == "GET"
+    if get && host_answers(w, secret, req, body)? is .Some(r) { return .Answered(r) }
+    let signed = w.verify != "none"
+    let open = get && w.open_get
+    let signature = if signed && !open { check_signature(w, secret, req.headers, body, now_ms())? } else { "" }
+    if !get && host_answers(w, secret, req, body)? is .Some(r) { return .Answered(r) }
+
+    let id = core.uid("run")
+    let input = delivery_input(w, x, req, body, signed && !open)
+    if input.len() > 2 * MAX_DELIVERY { fail core.fault("limit", "the request is too large") }
+    let draft = entry_draft(c, a, .Webhook, w.name, input, "webhook", system())?
+    // The signature may cover only the body, so a captured delivery could come back under another ID. Both are remembered.
+    let marks: Vec<str> = []
+    if !get && !delivery_id(w, req.headers, body).is_empty() { marks.push(delivery_id(w, req.headers, body)) }
+    if !signature.is_empty() { marks.push("signed:$signature") }
+    let at = now_ms()
+    let ran = id.clone()
+    atomically(c) { d => try {
+        for mark in marks {
+            let .Some(old) = one(mut d, "SELECT d.run,r.status FROM deliveries d LEFT JOIN runs r ON r.id=d.run WHERE hook=? AND delivery=?", [txt(x.hook), txt(mark)])? else { continue }
+            // One that failed gets another try, which is why the sender repeats it.
+            if among(old.s(1), ["failed", "denied"]) { continue }
+            ran = old.s(0)
+            return .Ok(())
+        }
+        for mark in marks { let _ = run(mut d, "INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?)", [txt(x.hook), txt(mark), txt(id), int(at)])? }
+        insert_run(mut d, id, draft, at)?
+        let _ = run(mut d, "UPDATE webhooks SET last=? WHERE app=? AND name=?", [txt(id), txt(a.uid), txt(w.name)])?
+    } }?
+    nudge(c)
+    // The first delivery's run may have aged out of history by now.
+    if row(c, "SELECT 1 FROM runs WHERE id=?", [txt(ran)])?.is_none() { return .Answered(core.Res { status: 200, content_type: "text/plain" }) }
+    .Ran(ran)
+}
+/// What a made-up delivery led to. `answer` is what the sender would hear.
+@derive(std.Json)
+priv struct Tried { run: str, status: str, answer: u64, @std.Json(omit_empty) body: str, @std.Json(omit_empty) error: str }
+/// Starts the webhook's entry with a delivery that nobody sent, as if its signature had been right. It also works while the webhook is off, and
+/// the app can't tell the difference.
+priv fn try_webhook(c: Core, app: str, x: Changing) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let w = webhook_def(active_manifest(c, a)?, x.name)?
+    if x.body.len() > MAX_DELIVERY { fail core.fault("limit", "the body is over 1 MB") }
+    let headers = [core.Field { name: k.clone(), value: x.headers.get(k) ?? "" } for k in x.headers.keys_view()]
+    if headers.find_index({ h => core.lower(h.name) == "content-type" }).is_none() { headers.push(core.Field { name: "Content-Type", value: "application/json" }) }
+    let query = ""
+    for k in x.query.keys_view() { add_query(mut query, k, x.query.get(k) ?? "") }
+    let req = core.Req { method: "POST", path: "/", query: std.text.strip_prefix(query, "?") ?? query, headers, body: x.body.clone() }
+    let to = Address { hook: "", slug: app.clone(), name: w.name.clone(), secret: host.vault.stored(""), account: x.account.clone() }
+    let id = core.uid("run")
+    let draft = entry_draft(c, a, .Webhook, w.name, delivery_input(w, to, req, std.bytes.of_str(x.body), w.verify != "none"), "webhook", system())?
+    atomically(c) { d => try insert_run(mut d, id, draft, now_ms()) }?
+    nudge(c)
+    let r = wait_run(c, id, ANSWER_MS, .None)?
+    let said = hook_answer(r)
+    enc(Tried { run: id, status: r.status.clone(), answer: said.status.to_u64(), body: core.cut(said.body, 4000), error: r.error.clone() })
+}
+@derive(std.Json)
+priv struct Delivered { method: str, query: std.json.Value, headers: Map<str, str>, body: str, base64: str, signed: bool, account: str, state: std.json.Value }
+priv fn delivery_input(w: core.WebhookDef, x: Address, req: core.Req, body: Vec<u8>, signed: bool) -> str {
+    let headers: Map<str, str> = Map.new()
+    for h in without(req.headers, ["authorization", "cookie", "proxy-authorization", core.lower(located(w.header).0)]) {
+        let name = core.lower(h.name)
+        let value = if headers.lookup(name) is .Some(first) { "$first, ${h.value}" } else { h.value.clone() }
+        headers.insert(name, value)
+    }
+    let text = (try std.text.from_utf8_slice(body.view_of())).ok()
+    enc(Delivered {
+        method: req.method.clone(), query: std.json.Value.parse(form_object(req.query)) ?? .Null, headers, signed, account: x.account.clone(), state: std.json.Value.parse(x.state) ?? .Null
+        base64: if text.is_some() { "" } else { std.enc.base64_str(body, .Standard) }, body: text ?? ""
+    })
+}
+/// Headers that a sender may need to see. Everything else in the app's answer stays here.
+priv const HOOK_HEADERS: [str; 5] = ["webhook-allowed-origin", "webhook-allowed-rate", "retry-after", "allow", "x-hook-secret"]
+priv fn hook_answer(r: core.Run) -> core.Res {
+    let quiet = core.Res { status: 202, content_type: "text/plain; charset=utf-8" }
+    quiet.headers = [
+        core.Field { name: "Content-Security-Policy", value: "sandbox; default-src 'none'; frame-ancestors 'none'" }, core.Field { name: "Referrer-Policy", value: "no-referrer" }
+    ]
+    match state_from(r.status) ?? .Unknown {
+        .Done => {}
+        // The sender's retry gets a new run.
+        .Failed | .Denied => {
+            quiet.status = match r.code { "invalid" => 400, "denied" => 403, "not_found" => 404, _ => 500 }
+            return quiet
+        }
+        // It's still going, waits for the person, or may have gone through. Sending it again wouldn't help.
+        .Queued | .Running | .Waiting | .Sleeping | .Unknown => return quiet
+    }
+    let v = std.json.Value.parse(r.result) catch { e => std.json.Value.Null }
+    let status = getn(v, "status", 204)
+    quiet.status = if status < 200 || status > 599 { 500 } else { status.to_u16() }
+    if v.get_view("headers") is .Some(h) && h is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = core.lower(keys.get(i))
+            let value = values.get(i).as_str() ?? ""
+            if name == "content-type" { quiet.content_type = core.cut(value, 200) }
+            if HOOK_HEADERS.to_vec().contains(name) { quiet.headers.push(core.Field { name, value: core.cut(value, 1000) }) }
+        }
+    }
+    let raw = gets(v, "base64")
+    if raw.is_empty() { quiet.body = gets(v, "body") } else { quiet.bytes = std.enc.base64_decode_vec(raw, .Standard) ?? [] }
+    quiet
+}
+
+// ---- What the person sees and does ----
+
+priv fn hook_url(c: Core, sealed: str) -> str needs { core.Vault } fails { core.Fault } { "${c.opt.address}/hooks/${host.vault.stored(sealed).open("webhook-key")?.reveal()}" }
+priv fn webhooks(c: Core, app: str) -> Vec<core.Webhook> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.Webhook> = []
+    let apps: Vec<AppRow> = if app.is_empty() { app_rows(c)? } else { [app_row(c, app)?] }
+    for a in apps {
+        let m = manifest_of(c, a.active)? ?? continue
+        for w in m.webhooks {
+            let r = row(c, "SELECT key,secret,enabled,last FROM webhooks WHERE app=? AND name=?", [txt(a.uid), txt(w.name)])? ?? continue
+            let ready = if w.secret.is_empty() { !r.s(1).is_empty() || w.made } else { !is_missing(c, a.uid, setting_def(m, w.secret)?)? }
+            out.push(core.Webhook {
+                app: a.slug.clone(), name: w.name.clone(), title: w.title.clone(), url: if w.account.is_empty() { hook_url(c, r.s(0))? } else { "" }, verify: w.verify.clone(), has_secret: ready
+                enabled: r.i(2) == 1, guide: w.guide.clone(), secret: w.secret.clone(), made: w.made, account: w.account.clone(), links: hook_links(c, a, w.name)?, last: r.s(3)
+            })
+        }
+    }
+    out
+}
+priv fn set_webhook(c: Core, app: str, name: str, enabled: bool, secret: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let m = active_manifest(c, a)?
+    let w = webhook_def(m, name)?
+    if !secret.is_empty() && (w.made || !w.secret.is_empty() || !w.account.is_empty()) { fail core.fault("invalid", "this webhook's secret isn't typed here") }
+    if !secret.is_empty() { let _ = key_bytes(secret, w.key)? }
+    let old = host.vault.stored(if row(c, "SELECT secret FROM webhooks WHERE app=? AND name=?", [txt(a.uid), txt(name)])? is .Some(r) { r.s(0) } else { "" })
+    let sealed = if secret.is_empty() { old } else { host.vault.plain(secret).seal("webhook:${a.uid}/$name")? }
+    if w.made && w.secret.is_empty() && sealed.is_empty() { sealed = host.vault.plain(made_secret(w)?).seal("webhook:${a.uid}/$name")? }
+    if enabled && w.verify != "none" && w.account.is_empty() {
+        if w.secret.is_empty() && sealed.is_empty() { fail core.fault("invalid", "enter the signing secret before turning this webhook on") }
+        if !w.secret.is_empty() && is_missing(c, a.uid, setting_def(m, w.secret)?)? { fail core.fault("invalid", "enter '${setting_title(setting_def(m, w.secret)?)}' under Settings before turning this webhook on") }
+    }
+    atomically(c) { d => try {
+        let _ = run(mut d, "UPDATE webhooks SET enabled=?, secret=? WHERE app=? AND name=?", [flag(enabled), sealed.value(), txt(a.uid), txt(name)])?
+    } }?
+    due_by(c, 0)
+}
+/// A new secret in the form that the sender expects.
+priv fn made_secret(w: core.WebhookDef) -> str needs { core.Vault } fails { core.Fault } {
+    let key = core.Vault.new_key()?
+    if w.key == "base64" { "whsec_${std.enc.base64_str(key, .Standard)}" } else { std.enc.hex_str(key) }
+}
+priv fn webhook_secret(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let w = webhook_def(active_manifest(c, a)?, name)?
+    if !w.secret.is_empty() { return reveal_setting(c, app, w.secret)? }
+    if !w.made { fail core.fault("denied", "only a secret that Thews made can be shown") }
+    let at = "webhook:${a.uid}/$name"
+    if row(c, "SELECT 1 FROM webhooks WHERE app=? AND name=? AND secret=''", [txt(a.uid), txt(name)])?.is_some() {
+        let _ = exec(c, "UPDATE webhooks SET secret=? WHERE app=? AND name=? AND secret=''", [host.vault.plain(made_secret(w)?).seal(at)?.value(), txt(a.uid), txt(name)])?
+    }
+    let .Some(r) = row(c, "SELECT secret FROM webhooks WHERE app=? AND name=?", [txt(a.uid), txt(name)])? else { fail core.fault("not_found", "there is no such webhook") }
+    host.vault.stored(r.s(0)).open(at)?.reveal()
+}
+
+// ---- Webhooks that register themselves ----
+
+/// Where a registration stands. `Left` is one that couldn't be removed at the service.
+@derive(Copy, Eq, Show)
+priv enum LinkState { Registering, Active, Failed, Removing, Left }
+priv fn link_state(s: str) -> LinkState { match s { "active" => .Active, "failed" => .Failed, "removing" => .Removing, "left" => .Left, _ => .Registering } }
+
+priv fn hook_links(c: Core, a: AppRow, name: str) -> Vec<core.HookLink> needs { std.sys.Fs } fails { core.Fault } {
+    [core.HookLink { account: r.s(0), label: r.s(1), state: r.s(2), error: r.s(3), run: r.s(4) } for r in rows(c, "SELECT l.account,coalesce(a.label,l.account),l.status,l.error,l.run FROM hook_links l LEFT JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.name=? ORDER BY l.rowid", [txt(a.uid), txt(name)])?]
+}
+/// Brings registrations in line with the linked accounts. It runs on the clock, so it also catches up after a restart, and whatever
+/// changes accounts or versions only has to say that something is due.
+priv fn sync_hooks(c: Core) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    for r in rows(c, "SELECT l.app,l.name,l.account,l.status,r.status,r.result,r.error FROM hook_links l JOIN runs r ON r.id=l.run WHERE l.status IN ('registering','removing')", [])? {
+        let end = state_from(r.s(4))?
+        if !is_final(end) { continue }
+        let done = end == .Done
+        let keys: Vec<bsqlite.OwnedVal> = [txt(r.s(0)), txt(r.s(1)), txt(r.s(2))]
+        if link_state(r.s(3)) == .Removing && done { let _ = exec(c, "DELETE FROM hook_links WHERE app=? AND name=? AND account=?", keys)? } else {
+            let next = if link_state(r.s(3)) == .Removing { "left" } else if done { "active" } else { "failed" }
+            let _ = exec(c, "UPDATE hook_links SET status=?, error=?, state=CASE WHEN ?='active' THEN ? ELSE state END WHERE app=? AND name=? AND account=?", [txt(next), txt(if done { "" } else { r.s(6) }), txt(next), txt(r.s(5)), txt(r.s(0)), txt(r.s(1)), txt(r.s(2))])?
+        }
+    }
+    for a in app_rows(c)? {
+        let m = manifest_of(c, a.active)? ?? continue
+        let wanted: Vec<str> = []
+        for w in m.webhooks {
+            if w.account.is_empty() || row(c, "SELECT 1 FROM webhooks WHERE app=? AND name=? AND enabled=1", [txt(a.uid), txt(w.name)])?.is_none() { continue }
+            let s = slot_of(m, w.account) catch { core.Fault { .. } => continue }
+            for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? AND a.state='ready'", [txt(a.uid), txt(s.name)])? {
+                let x = account_of(r)?
+                if !mismatch(s, x).is_empty() { continue }
+                wanted.push("${w.name}/${x.id}")
+                if row(c, "SELECT 1 FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(w.name), txt(x.id)])?.is_none() { register_hook(c, a, w, x.id)? }
+            }
+        }
+        for r in rows(c, "SELECT l.name,l.account,l.status,a.state FROM hook_links l LEFT JOIN accounts a ON a.id=l.account WHERE l.app=?", [txt(a.uid)])? {
+            if wanted.contains("${r.s(0)}/${r.s(1)}") { continue }
+            // An account that has to sign in again keeps its registration.
+            if !r.s(3).is_empty() && r.s(3) != "ready" && still_linked(c, a, m, r.s(0), r.s(1))? { continue }
+            match link_state(r.s(2)) {
+                .Active => unregister_hook(c, a, r.s(0), r.s(1))?
+                .Failed => { let _ = exec(c, "DELETE FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(r.s(0)), txt(r.s(1))])? }
+                // The first one is sorted out when it ends, and the others wait for the service or the person.
+                .Registering | .Removing | .Left => {}
+            }
+        }
+    }
+}
+priv fn still_linked(c: Core, a: AppRow, m: core.Manifest, name: str, account: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    let w = webhook_def(m, name) catch { core.Fault { .. } => return false }
+    row(c, "SELECT 1 FROM links WHERE app=? AND slot=? AND account=?", [txt(a.uid), txt(w.account), txt(account)])?.is_some()
+}
+priv fn hook_input(c: Core, name: str, account: str, key: str, state: str) -> str needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let label = if row(c, "SELECT label FROM accounts WHERE id=?", [txt(account)])? is .Some(r) { r.s(0) } else { "" }
+    "{\"webhook\":${core.quote(name)},\"account\":{\"id\":${core.quote(account)},\"label\":${core.quote(label)}},\"callback\":${core.quote(hook_url(c, key)?)},\"state\":${if state.is_empty() { "null" } else { state }}}"
+}
+priv fn register_hook(c: Core, a: AppRow, w: core.WebhookDef, account: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let key = secret_token("")
+    let sealed = host.vault.plain(key).seal("webhook-key")?
+    let secret = host.vault.plain(made_secret(w)?).seal("webhook:${a.uid}/${w.name}/$account")?
+    // The address and its secret stay the same when a registration is tried again.
+    let _ = exec(c, "INSERT OR IGNORE INTO hook_links(app,name,account,slot,hash,key,secret,state,status,error,run,version) VALUES(?,?,?,?,?,?,?,'','registering','','',?)", [txt(a.uid), txt(w.name), txt(account), txt(w.account), txt(core.Vault.sha256(key)), sealed.value(), secret.value(), txt(a.active)])?
+    start_hook(c, a, .Register, w.name, account, a.active, "registering")?
+}
+/// It runs the version that registered it, which knows how to undo that.
+priv fn unregister_hook(c: Core, a: AppRow, name: str, account: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let gone = row(c, "SELECT 1 FROM accounts WHERE id=?", [txt(account)])?.is_none()
+    let .Some(r) = row(c, "SELECT version FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(name), txt(account)])? else { return }
+    if gone {
+        let _ = exec(c, "UPDATE hook_links SET status='left', error='The account was deleted, so Thews can''t remove the webhook there. Remove it at the service.' WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(name), txt(account)])?
+        return
+    }
+    start_hook(c, a, .Unregister, name, account, r.s(0), "removing")?
+}
+priv fn start_hook(c: Core, a: AppRow, kind: Kind, name: str, account: str, version: str, status: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT key,state FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(name), txt(account)])? else { return }
+    let id = core.uid("run")
+    let x = entry_draft(c, a, kind, name, hook_input(c, name, account, r.s(0), r.s(1))?, "webhook", system())?
+    x.version = version.clone()
+    x.module = module_of(c, version)?
+    let at = now_ms()
+    atomically(c) { d => try {
+        insert_run(mut d, id, x, at)?
+        let _ = run(mut d, "UPDATE hook_links SET status=?, run=?, error='', version=? WHERE app=? AND name=? AND account=?", [txt(status), txt(id), txt(version), txt(a.uid), txt(name), txt(account)])?
+    } }?
+    nudge(c)
+}
+/// Unlinks an app's accounts, so that `sync_hooks` removes its webhooks at their services. False when it has none there.
+priv fn unlink_hooks(c: Core, a: AppRow) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    if row(c, "SELECT 1 FROM hook_links h JOIN accounts x ON x.id=h.account WHERE h.app=? AND h.status='active'", [txt(a.uid)])?.is_none() { return false }
+    let _ = exec(c, "DELETE FROM links WHERE app=?", [txt(a.uid)])?
+    due_by(c, 0)
+    true
+}
+/// Before an app is deleted, since only its own code can remove its webhooks at a service. When a service refuses or doesn't answer,
+/// this fails once and says so. The next try goes ahead.
+priv fn take_hooks_back(c: Core, a: AppRow) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if !unlink_hooks(c, a)? { return }
+    for _ in 0u64..80 {
+        if row(c, "SELECT 1 FROM hook_links WHERE app=? AND status IN ('active','removing')", [txt(a.uid)])?.is_none() { break }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    let left = rows(c, "SELECT name,error FROM hook_links WHERE app=? AND status IN ('active','removing','left')", [txt(a.uid)])?
+    if left.is_empty() { return }
+    let _ = exec(c, "UPDATE hook_links SET status='left' WHERE app=?", [txt(a.uid)])?
+    let why = if left[0].s(1).is_empty() { "the service didn't answer in time" } else { left[0].s(1) }
+    fail core.fault("conflict", "the webhook ${left[0].s(0)} couldn't be removed at its service: $why. The app's accounts are unlinked. Delete the app again to go ahead anyway, and remove the webhook at the service yourself")
+}
+priv fn retry_webhook(c: Core, app: str, name: str, account: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let .Some(r) = row(c, "SELECT status FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(name), txt(account)])? else { fail core.fault("not_found", "this webhook isn't registered for that account") }
+    match link_state(r.s(0)) {
+        .Failed => {
+            let w = webhook_def(active_manifest(c, a)?, name)?
+            start_hook(c, a, .Register, w.name, account, a.active, "registering")?
+        }
+        .Left => if row(c, "SELECT 1 FROM accounts WHERE id=?", [txt(account)])?.is_none() {
+            // The person says that they removed it themselves.
+            let _ = exec(c, "DELETE FROM hook_links WHERE app=? AND name=? AND account=?", [txt(a.uid), txt(name), txt(account)])?
+        } else { unregister_hook(c, a, name, account)? }
+        .Registering | .Active | .Removing => fail core.fault("conflict", "there's nothing to try again")
+    }
+}
+
+/// The account that a run of a webhook or a watcher is about. It may use that one even after it was unlinked, to remove the registration.
+priv fn hook_account(ctx: Ctx, slot: str) -> str {
+    if ctx.run.kind == .Watcher {
+        for w in ctx.manifest.watchers { if w.name == ctx.run.name && w.account == slot { return gets(std.json.Value.parse(ctx.run.input) ?? .Null, "account") } }
+        return ""
+    }
+    if !(ctx.run.kind is .Register | .Unregister | .Webhook) { return "" }
+    let w = webhook_def(ctx.manifest, ctx.run.name) catch { core.Fault { .. } => return "" }
+    if w.account != slot { return "" }
+    let v = std.json.Value.parse(ctx.run.input) catch { e => return "" }
+    if v.get_view("account") is .Some(x) { x.as_str() ?? gets(x.to_owned(), "id") } else { "" }
+}
+/// The signing secret for a registration under way, and where it may go: to the service that the account belongs to.
+priv fn hook_secret(c: Core, ctx: Ctx) -> (host.vault.Plain, Vec<str>) needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let w = webhook_def(ctx.manifest, ctx.run.name)?
+    let account = hook_account(ctx, w.account)
+    let hosts = slot_of(ctx.manifest, w.account)?.hosts
+    if !w.secret.is_empty() { return (need_secret(c, ctx, w.secret)?, hosts) }
+    let at = "${ctx.run.app}/${w.name}/$account"
+    let .Some(r) = row(c, "SELECT secret FROM hook_links WHERE app=? AND name=? AND account=?", [txt(ctx.run.app), txt(w.name), txt(account)])? else { fail core.fault("not_found", "this webhook isn't being registered") }
+    (host.vault.stored(r.s(0)).open("webhook:$at")?, hosts)
+}

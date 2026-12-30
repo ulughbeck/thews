@@ -1,0 +1,349 @@
+/// One approved write, modelled with `verify` and then replayed against the implementation: answers, workers, crashes and
+/// cancelling in every order.
+namespace host
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answered { Pending, Yes, No, Gone }
+/// What the step's journal entry says.
+@derive(Copy, Eq, Hash, Show)
+priv enum Noted { Nothing, Started, Done }
+/// How far a worker has come with the run it holds.
+@derive(Copy, Eq, Hash, Show)
+priv enum Hand { Idle, Holding, Began, Did, Wrote }
+/// `answers` counts the ones that were accepted.
+@derive(Copy, Eq, Hash, Show)
+priv struct Life { run: State, answer: Answered, answers: u8 = 0, noted: Noted, hand: Hand, changes: u8, crashes: u8 }
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Approve, Deny, Claim, Begin, Change, Write, Finish, Crash, Cancel }
+const ACTS: [Act; 9] = [Act.Approve, Act.Deny, Act.Claim, Act.Begin, Act.Change, Act.Write, Act.Finish, Act.Crash, Act.Cancel]
+
+/// `bug` plants a mistake, to show that the invariants would notice it.
+@derive(Copy, Eq)
+priv enum Bug { None, RetryStarted, AnswerTwice, ChangeFirst, ForgetStarted }
+@derive(Copy)
+priv struct RunModel { bug: Bug }
+
+priv fn first_life() -> Life { Life { run: .Waiting, answer: .Pending, noted: .Nothing, hand: .Idle, changes: 0, crashes: 0 } }
+priv fn next_life(bug: Bug, s: Life, a: Act) -> Option<Life> {
+    match a {
+        .Approve => if s.answer == .Pending || (bug == .AnswerTwice && s.answer == .No) { .Some(Life { answer: .Yes, answers: s.answers + 1, run: .Queued, ..s }) } else { .None }
+        .Deny => if s.answer == .Pending { .Some(Life { answer: .No, answers: s.answers + 1, run: .Denied, ..s }) } else { .None }
+        .Claim => if s.run == .Queued && s.hand == .Idle { .Some(Life { run: .Running, hand: if s.noted == .Done { .Wrote } else { .Holding }, ..s }) } else { .None }
+        .Begin => if s.hand == .Holding && s.run == .Running { .Some(Life { noted: if bug == .ChangeFirst { s.noted } else { .Started }, hand: .Began, ..s }) } else { .None }
+        .Change => if s.hand == .Began { .Some(Life { changes: s.changes + 1, hand: .Did, ..s }) } else { .None }
+        .Write => if s.hand == .Did { .Some(Life { noted: .Done, hand: .Wrote, ..s }) } else { .None }
+        .Finish => if s.hand == .Wrote || (s.hand == .Holding && s.run != .Running) { .Some(Life { run: if s.run == .Running { .Done } else { s.run }, hand: .Idle, ..s }) } else { .None }
+        .Crash => {
+            if s.crashes >= 2 { return .None }
+            let run = if s.run != .Running { s.run } else if s.noted == .Started && bug != .RetryStarted { if bug == .ForgetStarted { State.Failed } else { State.Unknown } } else { State.Queued }
+            .Some(Life { run, hand: .Idle, crashes: s.crashes + 1, ..s })
+        }
+        .Cancel => {
+            if is_final(s.run) { return .None }
+            .Some(Life { run: if s.noted == .Started { .Unknown } else { .Failed }, answer: if s.answer == .Pending { .Gone } else { s.answer }, ..s })
+        }
+    }
+}
+priv fn broken_rules(s: Life) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.answers > 1 { out.push("two answers won") }
+    if s.changes > 1 { out.push("a change ran twice") }
+    if s.changes > 0 && s.answer != .Yes { out.push("a change ran without a yes") }
+    if s.run == .Denied && s.changes > 0 { out.push("a denied run changed something") }
+    if s.run == .Done && (s.changes != 1 || s.noted != .Done) { out.push("a done run didn't change exactly once") }
+    if s.hand == .Idle && s.run == .Running { out.push("a run is stuck") }
+    if s.hand == .Idle && s.changes == 1 && s.noted != .Done && s.run != .Unknown { out.push("an uncertain change isn't reported") }
+    out
+}
+impl verify.Model<Life, Act> for RunModel {
+    fn init(m: Self, mut out: Vec<Life>) { out.push(first_life()) }
+    fn actions(m: Self, s: Life, mut out: Vec<Act>) { for a in ACTS { if next_life(m.bug, s, a).is_some() { out.push(a) } } }
+    fn step(m: Self, s: Life, a: Act) -> Option<Life> { next_life(m.bug, s, a) }
+    fn check(m: Self, s: Life, mut broken: Vec<verify.FailureId>) { for r in broken_rules(s) { broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom(r.clone()))) } }
+}
+impl verify.Named<Act> for RunModel { fn action_name(m: Self, a: Act) -> str { "$a" } }
+
+test "every order of answers, work, crashes and cancelling keeps the rules" {
+    let sound = verify.spec<RunModel, Life, Act>(RunModel { bug: .None }).try_explore(.{ name: "run" })
+    sound.verdict.assert_proved()
+    assert sound.space.states_len() > 30
+    for bug in [Bug.RetryStarted, Bug.AnswerTwice, Bug.ChangeFirst, Bug.ForgetStarted] {
+        verify.spec<RunModel, Life, Act>(RunModel { bug }).try_explore(.{ name: "run" }).verdict.assert_violated()
+    }
+}
+
+/// What the test keeps outside the host: the world a change touches, and the worker's place.
+priv struct World { id: str = "", hand: Hand = .Idle, changes: u8 = 0, answers: u8 = 0 }
+priv fn forget_entry(move e: Entry) { let Entry { run, step } = move e }
+/// Does one act on the real host. False when the host refused it.
+priv fn do_act(c: Core, mut w: World, a: Act) -> bool needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = Step { seq: 0, op: "kv.set", hash: "h", detail: "" }
+    match a {
+        .Approve | .Deny => {
+            let r = row(c, "SELECT id FROM approvals WHERE run=?", [txt(w.id)])? ?? return false
+            let won = (try answer_request(c, core.owner(), r.s(0), if a == .Approve { "approve" } else { "deny" })).is_ok()
+            if won { w.answers += 1 }
+            return won
+        }
+        .Claim => {
+            if claim(c)?.is_none() { return false }
+            w.hand = if noted_in(c, w.id)? == .Done { .Wrote } else { .Holding }
+        }
+        .Begin => {
+            let e = open_entry(c, w.id, s, true) catch { core.Fault { .. } => return false }
+            forget_entry(move e)
+            w.hand = .Began
+        }
+        .Change => {
+            w.changes += 1
+            w.hand = .Did
+        }
+        .Write => {
+            journal_end(c, w.id, s, Note { status: .Done, reply: ok_reply("null") })?
+            w.hand = .Wrote
+        }
+        .Finish => {
+            settle(c, w.id, .Done("null"))?
+            w.hand = .Idle
+        }
+        .Cancel => return (try cancel(c, core.owner(), w.id)).is_ok()
+        .Crash => {}
+    }
+    true
+}
+priv fn noted_in(c: Core, id: str) -> Noted needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT status FROM steps WHERE run=?", [txt(id)])? else { return .Nothing }
+    if step_from(r.s(0))? == .Done { .Done } else { .Started }
+}
+priv fn seen_life(c: Core, w: World, crashes: u8) -> Life needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT status FROM approvals WHERE run=?", [txt(w.id)])? else { fail core.fault("internal", "no approval") }
+    let answer = match r.s(0) {
+        "pending" => Answered.Pending
+        "approved" => Answered.Yes
+        "denied" => Answered.No
+        _ => Answered.Gone
+    }
+    Life { run: run_row(c, w.id)?.status, answer, answers: w.answers, noted: noted_in(c, w.id)?, hand: w.hand, changes: w.changes, crashes }
+}
+/// Plays a path on a fresh host, reopening it at every crash. Returns whether the last act was accepted and what is left.
+priv fn play(path: Vec<Act>) -> (bool, Life) needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let w = World {}
+    let at = 0u64
+    let crashes: u8 = 0
+    let accepted = true
+    loop {
+        let c = open(Options { data_dir: "/${path.len()}" })?
+        defer close(move c)
+        if w.id.is_empty() {
+            w.id = core.uid("run")
+            start_run(c, w.id, Draft { kind: .Tool, via: "x", caller: core.owner(), ask: true })?
+        }
+        while at < path.len() && path[at] != .Crash {
+            accepted = do_act(c, mut w, path[at])?
+            at += 1
+        }
+        if at >= path.len() { return (accepted, seen_life(c, w, crashes)?) }
+        at += 1
+        crashes += 1
+        w.hand = .Idle
+        accepted = true
+        if at >= path.len() { continue }
+    }
+}
+/// Acts the host decides about. The rest are the worker's own steps, which only make sense in order.
+priv fn hosts_choice(s: Life, a: Act) -> bool {
+    match a {
+        .Approve | .Deny | .Cancel => true
+        .Claim => s.hand == .Idle
+        .Begin => s.hand == .Holding
+        .Change | .Write | .Finish | .Crash => false
+    }
+}
+test "the host does what the model says, act by act" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let states: Vec<Life> = [first_life()]
+    let paths: Vec<Vec<Act>> = [[]]
+    let i = 0u64
+    let checked = 0u64
+    while i < states.len() {
+        let s = states[i]
+        let path = paths[i].clone()
+        i += 1
+        for a in ACTS {
+            // The model allows two crashes. One is enough here, because every crash reopens the host the same way.
+            if a == .Crash && s.crashes >= 1 { continue }
+            let want = next_life(.None, s, a)
+            if want.is_none() && !hosts_choice(s, a) { continue }
+            let longer = path.clone()
+            longer.push(a)
+            provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault } {
+                let (accepted, got) = play(longer)?
+                checked += 1
+                assert accepted == want.is_some()
+                assert "$got" == "${want ?? s}"
+            }
+            if want is .Some(next) && !states.contains(next) {
+                states.push(next)
+                paths.push(longer)
+            }
+        }
+    }
+    assert states.len() > 30
+    assert checked > 90
+}
+
+/// A disk that stops taking writes after `left` of them, as if the process had been killed there.
+priv layer Dying(left: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+priv fn spend(left: std.sync.Shared<std.sync.Atomic<i64>>) fails { std.sys.IoError } {
+    let had = std.sync.Shared.with(left) { a => a.fetch_sub(1, .SeqCst) }
+    if had <= 0 { fail std.sys.IoError { path: "/", kind: .NotFound } }
+}
+priv fn allow(left: std.sync.Shared<std.sync.Atomic<i64>>, n: i64) { std.sync.Shared.with(left) { a => a.store(n, .SeqCst) } }
+
+/// Runs what's queued and answers the run's question if it asks one.
+priv fn answered(c: Core, id: str) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    pump(c)?
+    let r = run_row(c, id)?
+    if r.status == .Waiting { let _ = answer_request(c, core.owner(), r.approval, "{\"n\":4}")? }
+    pump(c)?
+}
+/// Kills the run after `n` disk writes and reopens the host. Returns what the run looked like then, or empty when the run
+/// finished before the disk died.
+priv fn killed_after(n: i64) -> str needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let ops = ops_input([say("kv.set", "{\"key\":\"a\",\"value\":1}"), say("http.fetch", "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/echo\",\"body\":\"x\"}"), QUESTION, say("kv.get", "{\"key\":\"a\"}")])
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let left = std.sync.Shared.new_atomic<i64>(1_000_000)
+    defer std.sync.Shared.release_atomic(move left)
+    provide { std.sys.MemFs, Dying(left), std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let id = ""
+        {
+            let c = open(options())?
+            defer close(move c)
+            install(c, "ops", "ops", OPS_APP)?
+            id = call(c, core.owner(), "ops.write", ops, 0)?.id
+            allow(left, n)
+            let _ = try answered(c, id)
+        }
+        let finished = std.sync.Shared.with(left) { a => a.load(.SeqCst) } > 0
+        allow(left, 1_000_000)
+        let c = open(options())?
+        defer close(move c)
+        let before = run_row(c, id)?.status
+        assert before is .Queued | .Waiting | .Unknown | .Done
+        answered(c, id)?
+        let after = run_row(c, id)?
+        assert after.status is .Done | .Unknown
+        assert sent(f).len() <= 1
+        if after.status == .Done {
+            assert sent(f).len() == 1
+            assert after.result.ends_with(",1]")
+        }
+        if finished { "" } else { state_text(before) }
+    }
+}
+/// Tries every second write from `n` on, until the run gets through.
+priv fn sweep_kills(n: i64) -> Set<str> needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let seen: Set<str> = Set.new()
+    let at = n
+    while at < 400 {
+        let was = killed_after(at)?
+        if was.is_empty() { return seen }
+        let _ = seen.insert(was)
+        at += 2
+    }
+    fail core.fault("limit", "the run never finished")
+}
+test "a run killed at any disk write resumes or ends as unknown, and never repeats a change" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } { assert sweep_kills(0)?.len() >= 3 }
+}
+test "the same for the writes in between" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } { assert sweep_kills(1)?.len() >= 3 }
+}
+
+// ---- Power loss ----
+
+priv fn disk(op: std.sim.SimOp) -> std.sim.SimOut needs { std.sim.Disk } fails { core.Fault } {
+    std.sim.Disk.run(op) catch { std.sys.IoError { .. } => fail core.fault("internal", "the simulated disk refused") }
+}
+/// How many writes, flushes and renames the disk has seen since the count began, and whether the power went.
+priv fn disk_edges() -> (u64, bool) needs { std.sim.Disk } fails { core.Fault } {
+    if disk(.CutState)? is .Cut { edges, hit } { (edges, hit) } else { (0, false) }
+}
+/// A host with the app, as the disk has it once everything is flushed.
+priv fn prepared() -> Vec<(str, Vec<u8>)> needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let _ = disk(.Reset)?
+    provide { FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+    }
+    if disk(.Dump)? is .Files { files } { files } else { [] }
+}
+/// Cuts the power at one write of a run and starts the host again on what the disk kept: of what wasn't flushed, each part may be
+/// there, gone or torn, by `seed`. Returns how many writes a whole run makes, when `edge` is 0 and nothing is cut.
+priv fn power_cut(files: Vec<(str, Vec<u8>)>, edge: u64, before: bool, seed: u64) -> u64 needs { std.test.Asserts, std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let ops = ops_input([say("kv.set", "{\"key\":\"a\",\"value\":1}"), say("http.fetch", "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/echo\",\"body\":\"x\"}"), QUESTION, say("kv.get", "{\"key\":\"a\"}")])
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let _ = disk(.Reset)?
+    for x in files {
+        let _ = disk(.MakeDirAll { path: std.path.parent(x.0) ?? "/" })?
+        let _ = disk(.Write { path: x.0.clone(), bytes: x.1.clone() })?
+    }
+    provide { FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let id = ""
+        {
+            let c = open(options())?
+            defer close(move c)
+            id = call(c, core.owner(), "ops.write", ops, 0)?.id
+            let _ = disk(.Cut { at: edge, before })?
+            let _ = try answered(c, id)
+            if edge == 0 { assert run_row(c, id)?.status == .Done }
+        }
+        let (edges, hit) = disk_edges()?
+        if edge == 0 { return edges }
+        assert hit
+        let _ = disk(.CutCrash { seed })?
+        let c = open(options())?
+        defer close(move c)
+        let was = run_row(c, id)?.status
+        assert was is .Queued | .Waiting | .Unknown | .Done
+        answered(c, id)?
+        let after = run_row(c, id)?
+        assert after.status is .Done | .Unknown
+        // The request left at most once, and a run that says it's done has made it.
+        assert sent(f).len() <= 1
+        if after.status == .Done {
+            assert sent(f).len() == 1
+            assert after.result.ends_with(",1]")
+        }
+        edges
+    }
+}
+test "a run resumes or ends as unknown when the power goes at any write, and never repeats a change" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let files = prepared()?
+        let edges = power_cut(files, 0, false, 0)?
+        assert edges > 100
+        // A different seed at each write, so that all the ways of losing what wasn't flushed come up.
+        for k in 1..edges + 1 { for before in [true, false] { let _ = power_cut(files, k, before, if before { k } else { k + 7 })? } }
+    }
+}

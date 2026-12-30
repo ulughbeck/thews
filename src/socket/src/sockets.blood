@@ -1,0 +1,213 @@
+/// The sockets that runs hold. An app looks at its own from time to time, while one task moves the bytes of all of them: it reads what
+/// comes, answers pings and sends what is waiting. So a socket costs no thread, whether its app is waiting or not.
+namespace socket
+
+/// Of one message, in either direction, so that it fits the protocol of apps.
+pub const MAX_MESSAGE: u64 = 8_388_608
+/// What may wait to be read. With more, nothing is taken from the connection until the app has read some, and the other side waits.
+const MAX_UNREAD: u64 = 8_388_608
+/// What a small message takes besides its text.
+const OVERHEAD: u64 = 64
+const MAX_PER_RUN: u64 = 16
+const MAX_OPEN: u64 = 256
+
+/// Give it back with `release`, after `work` has returned.
+pub struct Sockets {
+    priv table: std.sync.Shared<std.sync.Mutex<Table>>
+    /// Connections that have just been opened, on their way to `work`.
+    priv fresh: std.sync.Channel<Wire>
+}
+/// `bells` belong to calls that wait, and `waker` to `work` while it waits.
+pub linear struct Table { priv next: u64, priv lines: Vec<Line> = [], priv bells: Vec<Bell>, priv waker: Vec<std.sys.Waker>, priv stopping: bool = false }
+/// The app's end of a socket. Its connection is a `Wire`, which only one task touches.
+priv struct Line { id: u64, run: str, inbox: Vec<core.SocketMessage> = [], unread: u64 = 0, errand: Errand = .None, over: bool = false, deaf: bool = false }
+/// The message that the app is sending.
+priv enum Errand { None, Ready(core.SocketMessage), UnderWay, Done }
+priv linear struct Bell { line: u64, to: std.sync.Sink<u8> }
+
+pub fn open_sockets() -> Sockets needs { std.sys.Clock } {
+    // Numbers of an earlier server never mean a socket of this one.
+    let next = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    Sockets { table: std.sync.Shared.new_mutex(Table { next, bells: Vec.new_linear<Bell>(), waker: Vec.new_linear<std.sys.Waker>() }), fresh: std.sync.Channel.unbounded<Wire>() }
+}
+/// Ends every socket and lets no other open. `work` returns soon after.
+pub fn stop(s: Sockets) {
+    with(s) { t =>
+        t.stopping = true
+        t.lines = []
+        t.ring_all()
+    }
+}
+pub fn release(move s: Sockets) needs { net.Curl } {
+    let Sockets { table, fresh } = move s
+    std.sync.Channel.close_drain(move fresh) { move w => drop_wire(move w) }
+    std.sync.Shared.release_mutex_with(move table) { move t =>
+        let Table { bells, waker, .. } = move t
+        Vec.drain_with(move bells) { move b => drop_bell(move b) }
+        Vec.drain_with(move waker) { move w => std.sys.Waker.release(move w) }
+    }
+}
+priv fn drop_bell(move b: Bell) {
+    let Bell { to, .. } = move b
+    std.sync.Sink.release(move to)
+}
+
+/// `core.Net` with sockets: everything else goes to the one below it.
+pub layer Live(s: Sockets): core.Net needs { core.Net, net.Curl, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    fn fetch(req: core.HttpReq, policy: core.NetPolicy) -> core.HttpRes fails { core.Fault } { core.Net.fetch(req, policy)? }
+    fn open_socket(run: str, req: core.HttpReq, policy: core.NetPolicy) -> core.SocketOpened fails { core.Fault } { open(s, run, req, policy)? }
+    fn send_socket(run: str, id: u64, message: core.SocketMessage, wait_ms: u64) fails { core.Fault } {
+        if message is .Closed { code, reason } { hang_up(s, run, id, code, reason)? } else { send(s, run, id, message, wait_ms)? }
+    }
+    fn receive_socket(run: str, id: u64, wait_ms: u64) -> Option<core.SocketMessage> fails { core.Fault } { receive(s, run, id, wait_ms)? }
+    fn end_sockets(run: str) {
+        with(s) { t =>
+            for id in [l.id for l in t.lines if l.run == run] {
+                t.drop(id)
+                t.ring(id)
+            }
+        }
+    }
+    fn socket_runs() -> Vec<str> {
+        with(s) { t =>
+            let out: Vec<str> = []
+            for l in t.lines { if !out.contains(l.run) { out.push(l.run.clone()) } }
+            out
+        }
+    }
+}
+
+priv fn with<T: ?Discard>(s: Sockets, body: (mut Table) -> T from { body } fails E) -> T from body fails E { std.sync.Shared.with_mutex(s.table, body)? }
+fn Table.find(t: Table, id: u64) -> Option<u64> {
+    for i in 0..t.lines.len() { if t.lines[i].id == id { return .Some(i) } }
+    .None
+}
+/// Forgets the app's end, and then `work` drops the connection.
+fn Table.drop(mut t: Table, id: u64) {
+    t.lines.retain({ l => l.id != id })
+    t.wake()
+}
+/// A number counts only in the run that got it.
+fn Table.of(t: Table, run: str, id: u64) -> u64 fails { core.Fault } {
+    if t.find(id) is .Some(i) && t.lines[i].run == run { return i }
+    fail gone(id)
+}
+priv fn gone(id: u64) -> core.Fault { core.fault("not_found", "this run has no socket $id. A socket is gone once its end was read or it was closed. All end with their run, and when Thews restarts") }
+priv fn closed() -> core.Fault { core.fault("conflict", "the socket is closed. Receive what is left to see why") }
+fn Table.wake(t: Table) { for w in t.waker.view_linear() { w.wake() } }
+fn Table.ring(t: Table, id: u64) { for b in t.bells.view_linear() { if b.line == id { let _ = b.to.try_send(1) } } }
+fn Table.ring_all(t: Table) {
+    for b in t.bells.view_linear() { let _ = b.to.try_send(1) }
+    t.wake()
+}
+
+// ---- What an app does with its socket ----
+
+/// Looks again whenever something happens to the socket, until `look` finds an answer or the time is over.
+priv fn await_line<T>(s: Sockets, id: u64, wait_ms: u64, look: (mut Table) -> Option<T> from { look }) -> Option<T> needs { std.sys.Clock } {
+    let bell = std.sync.Channel.new<u8>(1)
+    with(s) { t => t.bells.push_linear(Bell { line: id, to: bell.sink() }) }
+    let until = std.sys.Clock.now() + std.num.min(wait_ms, 86_400_000) * 1_000_000
+    let found: Option<T> = .None
+    loop {
+        found = with(s) { t => look(mut t) }
+        let now = std.sys.Clock.now()
+        if found.is_some() || now >= until { break }
+        // Closed means that the caller's task was cancelled.
+        if bell.recv_timeout(until - now) is .Err(.Closed) { break }
+    }
+    // Every call has a channel of its own, so the closed one is this one's.
+    std.sync.Channel.close(bell)
+    let mine = with(s) { t => take_bell(mut t, id) }
+    Vec.drain_with(move mine) { move b => drop_bell(move b) }
+    std.sync.Channel.release(move bell)
+    found
+}
+/// A run does one thing at a time, so there's never more than one for a socket.
+priv fn take_bell(mut t: Table, id: u64) -> Vec<Bell> {
+    let out = Vec.new_linear<Bell>()
+    let i = 0u64
+    while i < t.bells.len() {
+        if t.bells.view_linear()[i].line != id {
+            i += 1
+            continue
+        }
+        match try t.bells.swap_remove(i) {
+            .Ok(b) => out.push_linear(move b)
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+priv enum Heard { Message(core.SocketMessage), Gone }
+priv fn receive(s: Sockets, run: str, id: u64, wait_ms: u64) -> Option<core.SocketMessage> needs { std.sys.Clock } fails { core.Fault } {
+    let _ = with(s) { t => t.of(run, id)? }?
+    let heard = await_line(s, id, wait_ms) { t =>
+        let .Some(i) = t.find(id) else { return .Some(Heard.Gone) }
+        if t.lines[i].inbox.is_empty() { return .None }
+        let m = t.lines[i].inbox.remove(0) catch { NotFound {} => return .None }
+        let full = t.lines[i].unread >= MAX_UNREAD
+        t.lines[i].unread -= weight(m)
+        if full { t.wake() }
+        if m is .Closed { .. } { t.drop(id) }
+        .Some(Heard.Message(m))
+    }
+    match heard {
+        .None => .None
+        .Some(.Message(m)) => .Some(m.clone())
+        .Some(.Gone) => fail gone(id)
+    }
+}
+priv fn weight(m: core.SocketMessage) -> u64 { OVERHEAD + match m { .Text(x) => x.len(), .Bytes(x) => x.len(), .Closed { .. } => 0 } }
+
+@derive(Copy, Eq)
+priv enum Sent { Yes, Never, Perhaps }
+priv fn send(s: Sockets, run: str, id: u64, message: core.SocketMessage, wait_ms: u64) needs { std.sys.Clock } fails { core.Fault } {
+    if weight(message) - OVERHEAD > MAX_MESSAGE { fail core.fault("limit", "a message can have up to ${MAX_MESSAGE / 1_048_576} MB") }
+    with(s) { t =>
+        let i = t.of(run, id)?
+        if t.lines[i].over { fail closed() }
+        t.lines[i].errand = .Ready(message.clone())
+        t.wake()
+    }?
+    let sent = await_line(s, id, wait_ms) { t =>
+        let .Some(i) = t.find(id) else { return .Some(Sent.Perhaps) }
+        match t.lines[i].errand {
+            .Done | .None => .Some(Sent.Yes)
+            .Ready(_) => if t.lines[i].over { .Some(Sent.Never) } else { .None }
+            .UnderWay => if t.lines[i].over { .Some(Sent.Perhaps) } else { .None }
+        }
+    }
+    if sent == .Some(.Yes) { return }
+    if sent == .Some(.Perhaps) { fail core.fault("outcome_unknown", "the connection ended while the message may have been on its way") }
+    if sent == .Some(.Never) { fail closed() }
+    // Half of a message can't be taken back, so nothing else could follow it.
+    let begun = with(s) { t =>
+        let .Some(i) = t.find(id) else { return true }
+        let begun = !(t.lines[i].errand is .Ready(_))
+        t.drop(id)
+        begun
+    }
+    let why = "the other side didn't take the message in time, so the socket was closed"
+    fail if begun { core.fault("outcome_unknown", "$why. A part of it may have arrived") } else { core.fault("limit", "$why. Nothing of it was sent") }
+}
+
+/// How long the other side has to say goodbye as well.
+const GOODBYE_MS: u64 = 3000
+/// Unread messages are lost. It's fine to close a socket that is gone already.
+priv fn hang_up(s: Sockets, run: str, id: u64, code: u16, reason: str) needs { std.sys.Clock } fails { core.Fault } {
+    let _ = http.WsClose.try_new(code, reason) catch { _ => fail core.fault("invalid", "a socket closes with 1000 or a code from 3000 to 4999, and a reason of up to 123 bytes") }
+    let open: Option<bool> = with(s) { t =>
+        let i = t.of(run, id) catch { core.Fault { .. } => return .None }
+        t.lines[i].errand = .Ready(core.SocketMessage.Closed { code, reason: reason.clone() })
+        t.lines[i].deaf = true
+        t.lines[i].inbox = []
+        t.lines[i].unread = 0
+        t.wake()
+        .Some(!t.lines[i].over)
+    }
+    let .Some(waits) = open else { return }
+    if waits { let _ = await_line(s, id, GOODBYE_MS) { t => if t.find(id) is .Some(i) && !t.lines[i].over { .None } else { .Some(true) } } }
+    with(s) { t => t.drop(id) }
+}

@@ -1,0 +1,11 @@
+/// An app's own database: which statements it may run, how, and its migrations. The host and `sdk.testing` share it, so a
+/// test behaves as the server does.
+Package {
+    name: "appdb"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Net, .Process, .Scheduler, .Tty]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

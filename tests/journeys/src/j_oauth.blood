@@ -1,0 +1,92 @@
+namespace journeys
+
+/// Thews renews a token 30 seconds before it expires, so these tokens are good for five.
+const TTL_S: u64 = 35
+const GOOD_MS: u64 = 6000
+
+/// Sign in at a provider with PKCE, use the account, and outlive the access token.
+priv fn oauth(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("remote", w.source("remote")?)?
+    let there = b.oauth_link("Bob at the provider")?
+    want(there.starts_with("${w.a}/oauth/authorize?"), "the provider's link is $there")?
+    same("the PKCE method", param(there, "code_challenge_method"), "S256")?
+    same("the PKCE challenge's length", "${param(there, "code_challenge").len()}", "43")?
+    lacks("the provider's link", there, "fixture-client-secret")?
+
+    // Saying no connects nothing.
+    let no = w.provider(b.oauth_link("Nobody")?, "deny", "bob")?
+    want(no.status == 400 && no.text().contains("didn't allow access"), "a denied sign-in led to ${no.status}: ${cut(no.text(), 300)}")?
+    same("accounts after a denied sign-in", w.api("GET", "/api/accounts")?.encode(), "[]")?
+
+    let back = w.provider_url(there, "approve", "bob")?
+    // Someone else's state isn't ours, and one from this server works once.
+    let forged = Browser { port: w.port }.open("/oauth/callback?code=${enc(param(back, "code"))}&state=${std.enc.hex_str(std.crypto.sha256("forged"))}")?
+    same("a forged state", "${forged.status}", "400")?
+    let done = Browser { port: w.port }.open(back)?
+    want(done.status == 200 && done.text().contains("Account connected"), "coming back from the provider gave ${done.status}: ${cut(done.text(), 300)}")?
+    let twice = Browser { port: w.port }.open(back)?
+    same("the same callback again", "${twice.status}", "400")?
+
+    has("notes read with the OAuth account", w.call("remote.list")?.encode(), "Welcome note for bob")?
+    same("token requests before expiry", "${w.count("POST", "/oauth/token")?}", "1")?
+    nap(GOOD_MS)
+    // Refresh tokens work once here, and a second use revokes the lot. So calls that race must share one refresh.
+    let got = std.tasks.for_n_bounded(4, 4) { _ => list_at_once(w.port, w.token) }
+    for g in got { has("a call right after expiry", g, "Welcome note for bob")? }
+    same("token requests after four calls at once", "${w.count("POST", "/oauth/token")?}", "2")?
+    let _ = w.halt(9)?
+    w.serve()?
+    nap(GOOD_MS)
+    has("notes after a restart and another expiry", w.call("remote.list")?.encode(), "Welcome note for bob")?
+    same("token requests after the second expiry", "${w.count("POST", "/oauth/token")?}", "3")?
+
+    let all: Vec<str> = ["fixture-access-", "fixture-refresh-", "fixture-client-secret", param(back, "code"), param(back, "state")]
+    nowhere(w, b, all)?
+    for s in all { w.not_on_disk(s)? }
+
+    // The provider forgets everything while the token still looks good: the account shows it, and signing in again helps.
+    w.forget_seen()?
+    let r = w.api("POST", "/api/call", "{\"path\":\"remote.list\",\"input\":{},\"wait_ms\":30000}")?
+    same("a call after the provider dropped the grant", text(r, "status"), "failed")?
+    same("the account's state", text(w.api("GET", "/api/accounts")?, "0.state"), "expired")?
+    has("the accounts page", std.text.lower(b.open("/accounts")?.main()), "needs sign-in")?
+    let id = text(w.api("GET", "/api/accounts")?, "0.id")
+    let page = b.submit(b.open("/accounts/$id")?, "/accounts/$id/renew")?
+    let to = links(page.body, "${w.a}/oauth/authorize")
+    want(!to.is_empty(), "renewing gave no link to the provider (${page.status}): ${cut(page.main(), 400)}")?
+    let again = w.provider(to[0], "approve", "bob")?
+    same("signing in again", "${again.status}", "200")?
+    same("the same account, renewed", text(w.api("GET", "/api/accounts")?, "0.id"), id)?
+    same("other accounts", text(w.api("GET", "/api/accounts")?, "1.id"), "")?
+    has("notes after signing in again", w.call("remote.list")?.encode(), "Welcome note for bob")?
+}
+priv fn list_at_once(port: u64, token: str) -> str needs { Outside } {
+    let r = send(Ask { port, method: "POST", path: "/api/call", headers: [head("Authorization", "Bearer $token"), head("Content-Type", "application/json")], body: "{\"path\":\"remote.list\",\"input\":{},\"wait_ms\":30000}" }) catch { Bad.Wrong(why) | Bad.Skipped(why) => return why }
+    r.body
+}
+/// Fills in the OAuth form and reads the provider's link off the next page.
+pub fn Browser.oauth_link(b: Browser, label: str) -> str needs { Outside } fails { Bad } {
+    let here = "/apps/remote/accounts/api"
+    let p = b.open("$here?method=oauth2")?
+    let next = b.submit(p, here, [head("label", label), head("client_id", "fixture-client"), head("client_secret", "fixture-client-secret")])?
+    let found = links(next.body, "http://127.0.0.1")
+    want(!found.is_empty(), "no link to the provider (${next.status}): ${cut(next.main(), 400)}")?
+    found[0].clone()
+}
+/// Answers at the provider and returns where it sends the browser: a path on the Thews server.
+pub fn World.provider_url(w: World, link: str, press: str, user: str) -> str needs { Outside } fails { Bad } {
+    let ask = send(Ask { port: w.a_port, path: link[w.a.len()..].clone() })?
+    let all = forms(ask.body)
+    want(!all.is_empty(), "the provider refused: ${ask.status} ${cut(readable_text(ask.body), 300)}")?
+    let r = send(Ask { port: w.a_port, method: "POST", path: "/oauth/approve", headers: [head("Content-Type", "application/x-www-form-urlencoded")], body: all[0].body([head("user", user)], press)? })?
+    let to = r.header("location")
+    let home = "http://127.0.0.1:${w.port}"
+    want(to.starts_with("$home/oauth/callback?"), "the provider sent the browser to '$to'")?
+    to[home.len()..].clone()
+}
+pub fn World.provider(w: World, link: str, press: str, user: str) -> Page needs { Outside } fails { Bad } {
+    // The browser comes from another site, so it doesn't send the session cookie.
+    Browser { port: w.port }.open(w.provider_url(link, press, user)?)?
+}

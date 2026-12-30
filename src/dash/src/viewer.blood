@@ -1,0 +1,303 @@
+/// The script of the live view of a sign-in. It shows the pictures and the video that come, plays the sound, and sends what the person
+/// does with their mouse, keyboard and fingers. It keeps nothing.
+namespace dash
+
+priv const SCREEN_SCRIPT: str = r#"(() => {
+  const $ = (id) => document.getElementById(id), base = $('main').dataset.at;
+  const room = $('live-room'), address = $('live-address'), wait = $('live-wait'), screen = $('live-screen'), keys = $('live-keys'), note = $('live-note'), box = $('live-ask'), menu = $('live-menu'), paint = screen.getContext('2d');
+  const mac = /Mac|iP(hone|ad)/.test(navigator.platform), pressed = new Map(), files = [];
+  let ws, about = {}, tries = 0, size = '', copies = 0, clicks = 0, down = { t: 0, x: 0, y: 0 }, later = null, asked = '', refused = '', noted, seen = false, video = '', runs = '', start = location.hash === '#agent';
+  const send = (op, args = {}) => { if (ws?.readyState === 1) ws.send(JSON.stringify([op, args])); };
+  const say = (text, ms) => { note.textContent = text.charAt(0).toUpperCase() + text.slice(1); note.hidden = !text; clearTimeout(noted); if (ms) noted = setTimeout(() => say(''), ms); };
+  // The card in the middle: what the person waits for, or why there is no page.
+  const card = (title, why, over, still = over) => { wait.hidden = !title; wait.querySelector('h1').textContent = title; $('live-why').textContent = why; $('live-again').hidden = !over; $('live-spin').hidden = still; };
+  const el = (tag, set = {}, ...inside) => { const e = Object.assign(document.createElement(tag), set); e.append(...inside); return e; };
+
+  // ---- Moves and wheel turns wait for the next frame, and go before anything that follows them ----
+  const flush = () => { if (later) { send(later[0], later[1]); later = null; } };
+  const soon = (op, args) => {
+    if (later?.[0] === 'wheel' && op === 'wheel') { args.dx += later[1].dx; args.dy += later[1].dy; } else if (later && later[0] !== op) flush();
+    if (!later) requestAnimationFrame(flush);
+    later = [op, args];
+  };
+  const now = (op, args) => { flush(); send(op, args); };
+  const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const at = (e) => { const r = screen.getBoundingClientRect(); return { x: (e.clientX - r.left) * about.width / r.width, y: (e.clientY - r.top) * about.height / r.height }; };
+  const clip = (p) => ({ x: Math.max(0, Math.min(about.width - 1, p.x)), y: Math.max(0, Math.min(about.height - 1, p.y)) });
+  const mouse = (e, k, more = {}) => ({ k, ...clip(at(e)), b: ['left', 'middle', 'right'][Math.max(0, e.button)] || 'left', h: e.buttons & 7, m: mods(e), mac, ...more });
+
+  screen.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') return;
+    e.preventDefault();
+    screen.setPointerCapture(e.pointerId);
+    clicks = e.timeStamp - down.t < 500 && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 6 ? clicks % 3 + 1 : 1;
+    down = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+    closeMenu();
+    now('mouse', mouse(e, 'down', { n: clicks }));
+    keys.focus({ preventScroll: true });
+  });
+  screen.addEventListener('pointermove', (e) => { if (e.pointerType !== 'touch') soon('mouse', mouse(e, 'move', { b: e.buttons & 1 ? 'left' : e.buttons & 2 ? 'right' : e.buttons & 4 ? 'middle' : '' })); });
+  for (const t of ['pointerup', 'pointercancel']) screen.addEventListener(t, (e) => { if (e.pointerType !== 'touch') now('mouse', mouse(e, 'up', { n: clicks })); });
+  screen.addEventListener('contextmenu', (e) => e.preventDefault());
+  screen.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.ctrlKey) return zoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+    const by = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? about.height : 1;
+    soon('wheel', { ...clip(at(e)), dx: e.deltaX * by, dy: e.deltaY * by, m: mods(e), mac });
+  }, { passive: false });
+  let tap = null;
+  const touch = (k) => (e) => {
+    e.preventDefault();
+    // A tap brings up a phone's keyboard, which only works right in this event.
+    if (k === 'start') tap = e.touches.length === 1 ? at(e.touches[0]) : null;
+    if (k === 'move' && tap) { const p = at(e.touches[0]); if (Math.hypot(p.x - tap.x, p.y - tap.y) > 8) tap = null; }
+    if (k === 'end' && tap) { tap = null; keys.focus({ preventScroll: true }); }
+    if (k === 'start') closeMenu();
+    const p = [...e.touches].map((t) => ({ ...clip(at(t)), id: t.identifier % 10 }));
+    const args = { k: k === 'end' && p.length ? 'move' : k, p };
+    if (k === 'move') soon('touch', args); else now('touch', args);
+  };
+  for (const k of ['start', 'move', 'end', 'cancel']) screen.addEventListener('touch' + k, touch(k), { passive: false });
+
+  // ---- Keyboard. What input methods and phones write arrives as text in a field that nobody sees ----
+  const blank = () => { keys.value = '.'; keys.setSelectionRange(1, 1); };
+  const zoom = (by) => now('zoom', { to: Math.max(0.25, Math.min(4, Math.round((about.zoom || 1) * by * 100) / 100)) });
+  keys.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || e.key === 'Dead' || e.key === 'Process') return;
+    if (e.key === 'F6') return keys.blur();
+    const main = mac ? e.metaKey : e.ctrlKey && !e.altKey, k = e.key.toLowerCase();
+    if (main && k === 'v') return;
+    e.preventDefault();
+    if (main && (k === '+' || k === '=' || k === '-' || k === '0')) return k === '0' ? now('zoom', { to: 1 }) : zoom(k === '-' ? 1 / 1.1 : 1.1);
+    if (e.key === 'F5' || (main && k === 'r')) return now('go', { to: 'reload' });
+    if (mac && e.metaKey && (k === '[' || k === ']')) { e.preventDefault(); return now('go', { to: k === '[' ? 'back' : 'forward' }); }
+    if (e.altKey && !mac && (k === 'arrowleft' || k === 'arrowright')) return now('go', { to: k === 'arrowleft' ? 'back' : 'forward' });
+    if (e.getModifierState('AltGraph') && e.key.length === 1) return now('text', { text: e.key });
+    now('key', { k: 'down', key: e.key, code: e.code, m: mods(e), mac, r: e.repeat });
+    // macOS reports no release for keys that go down together with Command.
+    if (e.metaKey && e.key !== 'Meta') send('key', { k: 'up', key: e.key, code: e.code, m: mods(e), mac }); else pressed.set(e.code, e.key);
+  });
+  const release = (code, m) => { const key = pressed.get(code); if (key) { pressed.delete(code); now('key', { k: 'up', key, code, m, mac }); } };
+  keys.addEventListener('keyup', (e) => release(e.code, mods(e)));
+  keys.addEventListener('blur', () => { for (const code of [...pressed.keys()]) release(code, 0); });
+  keys.addEventListener('input', (e) => {
+    if (e.isComposing) return now('compose', { text: keys.value.slice(1) });
+    if (!keys.value) for (const k of ['down', 'up']) now('key', { k, key: 'Backspace', code: 'Backspace', m: 0, mac });
+    else if (keys.value.length > 1) now('text', { text: keys.value.slice(1) });
+    blank();
+  });
+  keys.addEventListener('compositionend', (e) => { now('text', { text: e.data }); blank(); });
+  keys.addEventListener('paste', (e) => { e.preventDefault(); const text = e.clipboardData.getData('text/plain'); if (text) now('text', { text }); });
+
+  // ---- What the page asks for, shown with this browser's own controls ----
+  function closeMenu() { if (!menu.hidden) { menu.hidden = true; now('menu'); keys.focus({ preventScroll: true }); } }
+  const openMenu = (m) => {
+    const e = m.type ? el('input', { type: m.type, value: m.value, min: m.min, max: m.max, step: m.step }) : el('select', { size: Math.min(10, m.options.length + 1) });
+    if (!m.type) {
+      let into = e, group = '';
+      m.options.forEach((o, i) => {
+        if (o.group !== group) { group = o.group; into = group ? el('optgroup', { label: group }) : e; if (group) e.append(into); }
+        into.append(el('option', { value: i, disabled: o.off, selected: o.on }, o.label));
+      });
+    }
+    const done = (args) => { menu.hidden = true; now('menu', args); keys.focus({ preventScroll: true }); };
+    e.addEventListener(m.type ? 'change' : 'input', () => done(m.type ? { value: e.value } : { pick: Number(e.value) }));
+    e.addEventListener('keydown', (k) => { if (k.key === 'Escape') done({}); });
+    menu.replaceChildren(e);
+    const r = screen.getBoundingClientRect(), s = r.width / about.width;
+    Object.assign(menu.style, { position: 'absolute', left: r.left + scrollX + m.x * s + 'px', top: r.top + scrollY + m.y * s + 'px', minWidth: m.w * s + 'px' });
+    menu.hidden = false;
+    e.focus();
+    try { if (m.type || matchMedia('(pointer: coarse)').matches) e.showPicker(); } catch {}
+  };
+  const ask = (what) => {
+    const key = JSON.stringify(what);
+    if (key === asked) return;
+    asked = key;
+    if (!what) return box.open && box.close();
+    const buttons = el('div', { className: 'row' }), body = [];
+    const add = (text, act, quiet) => buttons.append(el('button', { type: 'button', className: quiet ? 'btn o' : 'btn', onclick: () => { act(); box.close(); keys.focus({ preventScroll: true }); } }, text));
+    if (what.kind === 'file') {
+      const pick = el('input', { type: 'file', multiple: what.many });
+      body.push(el('h2', {}, 'The page asks for a file'), pick);
+      add('Send', () => (pick.files.length ? upload([...pick.files]) : send('chooser')));
+      add('Cancel', () => send('chooser'), true);
+    } else {
+      const words = el('input', { type: 'text', value: what.usual });
+      body.push(el('h2', {}, about.origin + ' says'), el('p', {}, what.kind === 'beforeunload' ? 'Leave this page? What you entered may be lost.' : what.text));
+      if (what.kind === 'prompt') body.push(words);
+      add(what.kind === 'beforeunload' ? 'Leave' : 'OK', () => send('dialog', { accept: true, text: words.value }));
+      if (what.kind !== 'alert') add('Cancel', () => send('dialog', { accept: false }), true);
+    }
+    box.replaceChildren(...body, buttons);
+    if (!box.open) box.showModal();
+  };
+  box.addEventListener('cancel', (e) => { e.preventDefault(); });
+  const upload = async (list) => {
+    for (const [i, f] of list.entries()) for (let from = 0; from === 0 || from < f.size; from += 1048576) {
+      const end = from + 1048576 >= f.size;
+      while (ws.bufferedAmount > 4194304) await new Promise((r) => setTimeout(r, 50));
+      say('Sending ' + f.name);
+      send('file', { name: f.name, last: end && i + 1 === list.length });
+      ws.send(await f.slice(from, from + 1048576).arrayBuffer());
+    }
+    say('');
+  };
+
+  // ---- What comes ----
+  const fit = () => {
+    if (about.watching) { place(); point(); }
+    const view = window.visualViewport, width = room.clientWidth & ~1, height = Math.min(room.clientHeight, view ? view.height - room.offsetTop : innerHeight) & ~1;
+    const next = JSON.stringify({ width, height, scale: devicePixelRatio, touch: navigator.maxTouchPoints > 0, video });
+    if (next !== size) { size = next; send('size', JSON.parse(next)); }
+  };
+  // A run's page keeps its own size, so it's made smaller where it doesn't fit.
+  const place = () => {
+    const by = about.watching ? Math.min(1, room.clientWidth / about.width, room.clientHeight / about.height) : 1;
+    Object.assign(screen.style, { width: about.width * by + 'px', height: about.height * by + 'px', maxWidth: '100%', touchAction: 'none' });
+  };
+  // ---- Agents that use the same browser, each in a page of its own ----
+  const hand = $('live-hand');
+  let presses = 0;
+  // Everyone has a color of their own, the same each time.
+  const color = (name) => ['#2f7de1', '#c2410c', '#15803d', '#a21caf', '#b91c1c', '#0f766e'][[...name].reduce((n, c) => (n * 31 + c.codePointAt(0)) % 6, 7)];
+  const point = () => {
+    const h = about.hand, who = about.runs.find((r) => r.id === about.watching);
+    hand.hidden = !h || !who;
+    if (hand.hidden) return;
+    const by = screen.clientWidth / about.width;
+    hand.style.transform = `translate(${screen.offsetLeft + h.x * by}px, ${screen.offsetTop + h.y * by}px)`;
+    hand.querySelector('b').textContent = who.by || 'Agent';
+    if (h.clicks > presses) hand.querySelector('i').animate([{ opacity: 0.5, transform: 'scale(.2)' }, { opacity: 0, transform: 'scale(1)' }], { duration: 450, delay: 120 });
+    presses = h.clicks;
+  };
+  const share = (a) => {
+    if (start && a.runs.length) { start = false; send('tab', { id: a.runs[a.runs.length - 1].id }); }
+    const next = JSON.stringify([a.runs, a.watching, a.paused]);
+    if (next === runs) return;
+    const [old, watched, waited] = JSON.parse(runs || '[[],"",false]');
+    runs = next;
+    room.classList.toggle('agents', !!a.watching);
+    room.style.setProperty('--c', color(a.runs.find((r) => r.id === a.watching)?.by ?? ''));
+    room.classList.toggle('paused', a.paused);
+    const own = a.tabs[a.tabs.length - 1]?.id, list = [], names = a.runs.map((r) => r.by || 'agent');
+    const name = (i) => names[i] + (names.filter((n) => n === names[i]).length > 1 ? ' ' + (names.slice(0, i + 1).filter((n) => n === names[i]).length) : '');
+    const add = (text, op, args) => list.push(el('button', { type: 'button', className: 'btn o s', onclick: () => { now(op, args); keys.focus({ preventScroll: true }); } }, text));
+    const here = a.runs.findIndex((r) => r.id === a.watching), whom = here < 0 ? 'agent' : name(here);
+    if (a.watching || a.paused) add((a.paused ? 'Resume ' : 'Pause ') + whom, a.paused ? 'resume' : 'pause');
+    a.runs.forEach((r, i) => { if (i !== here) add('Watch ' + name(i), 'tab', { id: r.id }); });
+    if (a.watching && own) add('Back to my page', 'tab', { id: own });
+    $('live-runs').replaceChildren(...list);
+    if (a.watching !== watched) presses = a.hand?.clicks ?? 0;
+    if (a.paused && !waited) say(whom + ' waits until you press Resume.', 6000);
+    else if (watched && !a.watching && !a.runs.some((r) => r.id === watched)) say((old.find((r) => r.id === watched)?.by || 'The agent') + ' is done.', 4000);
+  };
+  const show = (a) => {
+    if (a.problem) return say(a.problem, 8000);
+    if (a.fetching) return card('Getting the browser…', Math.floor(a.fetching.got / 1e6) + ' of ' + Math.floor(a.fetching.size / 1e6) + ' MB. This happens once.', false);
+    about = a;
+    place();
+    share(a);
+    point();
+    const empty = a.url === 'about:blank', site = a.origin.replace(/^https:\/\//, '');
+    document.title = empty ? 'Browser' : site;
+    room.classList.toggle('busy', a.loading);
+    if (address) {
+      address.disabled = !!a.watching;
+      if (document.activeElement !== address) address.value = empty ? '' : a.url;
+      const blank = empty && !a.loading && !a.watching && a.tabs.length < 2;
+      if (blank !== screen.hidden) {
+        screen.hidden = blank;
+        if (blank) { card('Type a website above', '', false, true); address.focus(); } else card('');
+      }
+    }
+    $('live-close').hidden = a.tabs.length < 2 || !!a.watching;
+    $('live-files').replaceChildren(...a.files.filter((f) => f.state !== 'canceled').map((f) => f.state === 'completed'
+      ? el('a', { className: 'btn o s', href: base + '/file/' + f.id, download: f.name }, 'Save ' + f.name) : el('span', { className: 'viewer-note' }, f.name + ' ' + Math.floor(f.got / 1e6) + ' MB')));
+    if (a.crashed) say('The page crashed. Reload it.');
+    if (a.refused !== refused) { refused = a.refused; if (refused) say('Blocked ' + refused + '. Only public https sites open here.', 8000); }
+    if (a.copies !== copies) { copies = a.copies; navigator.clipboard?.writeText(a.copied).catch(() => {}); }
+    ask(a.dialog || (a.chooser && { kind: 'file', many: a.chooser.many }));
+    if (a.menu && menu.hidden) openMenu(a.menu); else if (!a.menu) menu.hidden = true;
+  };
+  const put = (picture, width, height) => {
+    if (screen.width !== width || screen.height !== height) { screen.width = width; screen.height = height; }
+    paint.drawImage(picture, 0, 0);
+    picture.close();
+    if (!seen && !screen.hidden) { seen = true; card(''); }
+  };
+  let parts = 0, decoder = null, kind = 0;
+  const draw = async (data) => {
+    // Video that comes while the picture is unpacked is newer.
+    const before = parts;
+    try { const picture = await createImageBitmap(new Blob([data])); if (before === parts) put(picture, picture.width, picture.height); } catch {}
+    send('ack');
+  };
+  const codecs = ['avc1.42E033', 'vp8'];
+  const again = (n) => { try { decoder?.close(); } catch {} decoder = null; send('film', { n, key: true }); };
+  const play = (data) => {
+    const head = new DataView(data), n = head.getUint32(2), whole = head.getUint8(1) === 1;
+    if (head.getUint8(0) === 3) return hear(new Int16Array(data, 6));
+    parts++;
+    if (!decoder || kind !== head.getUint8(0)) {
+      if (!whole) return again(n);
+      kind = head.getUint8(0);
+      const mine = decoder = new VideoDecoder({
+        output(frame) { if (mine !== decoder) return frame.close(); const n = frame.timestamp; put(frame, frame.displayWidth, frame.displayHeight); send('film', { n }); },
+        error() { if (mine === decoder) again(n); },
+      });
+      decoder.configure({ codec: codecs[kind - 1], optimizeForLatency: true });
+    }
+    try { decoder.decode(new EncodedVideoChunk({ type: whole ? 'key' : 'delta', timestamp: n, data: new Uint8Array(data, 6) })); } catch { again(n); }
+  };
+
+  // ---- Sound. Browsers play it only once the person has done something here ----
+  let sound = null, next = 0;
+  const wake = () => { try { sound ??= new AudioContext({ sampleRate: 48000 }); if (sound.state === 'suspended') sound.resume(); } catch {} };
+  for (const what of ['pointerdown', 'keydown', 'touchend']) addEventListener(what, wake, true);
+  const hear = (both) => {
+    if (sound?.state !== 'running') return;
+    const count = both.length / 2, box = sound.createBuffer(2, count, 48000), from = sound.createBufferSource();
+    for (const side of [0, 1]) { const to = box.getChannelData(side); for (let i = 0; i < count; i++) to[i] = both[2 * i + side] / 32768; }
+    // A little in reserve covers uneven arrival. What comes in much too early would only make the sound late from then on.
+    if (next < sound.currentTime) next = sound.currentTime + 0.05;
+    if (next > sound.currentTime + 0.4) return;
+    from.buffer = box;
+    from.connect(sound.destination);
+    from.start(next);
+    next += count / 48000;
+  };
+  const sentence = (t) => t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.');
+  const connect = () => {
+    ws = new WebSocket(location.origin.replace(/^http/, 'ws') + base + '/live');
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { size = ''; say(''); fit(); again(0); };
+    ws.onmessage = (e) => { tries = 0; if (typeof e.data === 'string') show(JSON.parse(e.data)); else if (new Uint8Array(e.data, 0, 1)[0] < 9) play(e.data); else draw(e.data); };
+    ws.onclose = (e) => {
+      if (e.code === 4000 || ++tries > 6) { seen = false; say(''); return card('Browser unavailable', sentence(e.reason || 'The connection was lost.'), true); }
+      say('Reconnecting…');
+      setTimeout(connect, tries * 400);
+    };
+  };
+  $('live-again').onclick = () => { tries = 0; card('Opening browser…', '', false); connect(); };
+  $('live-close').onclick = () => { const t = about.tabs.find((t) => t.front); if (t) now('close', { id: t.id }); keys.focus({ preventScroll: true }); };
+  if (address) {
+    for (const [id, go] of [['live-back', 'back'], ['live-forward', 'forward'], ['live-reload', 'reload']]) $(id).onclick = () => now('go', { to: go });
+    address.onfocus = () => address.select();
+    $('live-go').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const to = address.value.trim();
+      if (to) { now('go', { to: 'url', url: /^[a-z]+:\/\//i.test(to) ? to : 'https://' + to }); keys.focus({ preventScroll: true }); }
+    });
+  }
+  let timer;
+  for (const from of [window, window.visualViewport].filter(Boolean)) from.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(fit, 120); });
+  blank();
+  keys.focus({ preventScroll: true });
+  wake();
+  (async () => {
+    // Only a page that came over https or from this computer has a decoder. Everyone else gets pictures.
+    if (window.VideoDecoder) for (const codec of codecs) try { if ((await VideoDecoder.isConfigSupported({ codec, optimizeForLatency: true })).supported) video += (video && ',') + codec; } catch {}
+    connect();
+  })();
+})();"#

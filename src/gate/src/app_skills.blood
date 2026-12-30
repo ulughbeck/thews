@@ -1,0 +1,78 @@
+/// The skills of apps, for the `skills` tool and for MCP's Skills extension: https://modelcontextprotocol.io/extensions/skills
+/// The tool gives an agent the text to read. The extension gives a client the files, with checksums, and the client offers them as skills.
+namespace gate
+
+priv fn all_skills(who: core.Caller) -> Vec<core.SkillInfo> needs { core.Host, gate.Skills } {
+    let out = gate.Skills.list()
+    for x in app_skills(who) { out.push(core.SkillInfo { app: x.app.clone(), name: x.skill.name.clone(), description: x.skill.description.clone(), files: [f.path.clone() for f in x.skill.files] }) }
+    out
+}
+/// The ones of Thews itself come from its installation.
+priv fn app_skills(who: core.Caller) -> Vec<core.AppSkill> needs { core.Host } { [x.clone() for x in core.Host.skills(who) if x.app != "thews"] }
+priv fn app_skill(who: core.Caller, app: str, name: str) -> core.SkillDef needs { core.Host } fails { core.Fault } {
+    visible(who, app)?
+    for x in app_skills(who) { if x.app == app && x.skill.name == name { return x.skill.clone() } }
+    fail core.fault("not_found", "There is no such skill.")
+}
+priv fn read_skill(who: core.Caller, app: str, name: str, file: str) -> str needs { core.Host, gate.Skills } fails { core.Fault } {
+    let main = file.is_empty() || file == core.SKILL_FILE
+    if app == "thews" { return if main { core.read_skill(gate.Skills.read(name, "")?).text } else { gate.Skills.read(name, file)? } }
+    let s = app_skill(who, app, name)?
+    let more = std.text.join([f.path.clone() for f in s.files], ", ")
+    if main { return if more.is_empty() { s.text } else { "${s.text}\n\n[This skill has more files. Read one with `file`: $more]" } }
+    for f in s.files { if f.path == file { return f.text.clone() } }
+    fail core.fault("not_found", if more.is_empty() { "The skill $name has no other files." } else { "The skill $name has no such file. It has $more." })
+}
+
+@derive(std.Json)
+priv struct SkillPart { uri: str, digest: str, size: u64 }
+@derive(std.Json)
+priv struct SkillEntry { uri: str, @std.Json(raw) frontmatter: str, resources: Vec<SkillPart> }
+@derive(std.Json)
+priv struct SkillEntries { skills: Vec<SkillEntry>, @std.Json(rename: "nextCursor", omit_empty) next: str, @std.Json(flatten) extra: Extra }
+@derive(std.Json)
+priv struct OneSkill { skill: SkillEntry, @std.Json(flatten) extra: Extra }
+priv const SKILLS_PAGE: u64 = 100
+
+priv fn skill_uri(app: str, name: str, file: str) -> str { "skill://$app/$name/$file" }
+/// Every file of an app's skill as a client gets it, `SKILL.md` first.
+priv fn files_of(s: core.SkillDef) -> Vec<core.SourceFile> {
+    let main = core.SkillText { name: s.name.clone(), description: s.description.clone(), more: s.more.clone(), text: s.text.clone() }
+    let out: Vec<core.SourceFile> = [core.SourceFile { path: core.SKILL_FILE, text: core.write_skill(main) }]
+    for f in s.files { out.push(f.clone()) }
+    out
+}
+/// Nothing for a skill that breaks the standard, which only one from before Thews checked can.
+priv fn skill_entry(app: str, name: str, files: Vec<core.SourceFile>) -> Option<SkillEntry> {
+    let front = core.skill_front(name, files[0].text)?
+    let parts = [SkillPart { uri: skill_uri(app, name, f.path), digest: "sha256:${std.enc.hex_str(std.crypto.sha256(f.text))}", size: f.text.len() } for f in files]
+    .Some(SkillEntry { uri: skill_uri(app, name, core.SKILL_FILE), frontmatter: front, resources: parts })
+}
+priv fn skill_entries(who: core.Caller, at: u64) -> SkillEntries needs { core.Host, gate.Skills } {
+    let out: Vec<SkillEntry> = []
+    for s in gate.Skills.list() { if skill_entry("thews", s.name, gate.Skills.files(s.name) ?? continue) is .Some(e) { out.push(e) } }
+    for x in app_skills(who) { if skill_entry(x.app, x.skill.name, files_of(x.skill)) is .Some(e) { out.push(e) } }
+    let end = std.num.min(at + SKILLS_PAGE, out.len())
+    SkillEntries { skills: out[std.num.min(at, end)..end].to_vec(), next: if end < out.len() { "$end" } else { "" }, extra: extra(true, .Some(60000), "private") }
+}
+/// The app, the skill and the file that an address names.
+priv fn skill_at(uri: str) -> (str, str, str) fails { core.Fault } {
+    let parts = (std.text.strip_prefix(uri, "skill://") ?? "").split("/")
+    if parts.len() < 3 { fail core.fault("not_found", "Resource not found.") }
+    (unescape(parts[0]), unescape(parts[1]), unescape(std.text.join(parts[2..].to_vec(), "/")))
+}
+priv fn one_skill(who: core.Caller, uri: str) -> OneSkill needs { core.Host, gate.Skills } fails { core.Fault } {
+    let (app, name, file) = skill_at(uri)?
+    if file != core.SKILL_FILE { fail core.fault("not_found", "Give the address of a skill's ${core.SKILL_FILE}.") }
+    let files = if app == "thews" { gate.Skills.files(name)? } else { files_of(app_skill(who, app, name)?) }
+    let .Some(e) = skill_entry(app, name, files) else { fail core.fault("not_found", "There is no such skill.") }
+    OneSkill { skill: e, extra: extra(true, .Some(60000), "private") }
+}
+/// A file exactly as its checksum has it.
+priv fn skill_resource(who: core.Caller, uri: str) -> str needs { core.Host, gate.Skills } fails { core.Fault } {
+    let (app, name, file) = skill_at(uri)?
+    if app == "thews" { return gate.Skills.read(name, if file == core.SKILL_FILE { "" } else { file })? }
+    for f in files_of(app_skill(who, app, name)?) { if f.path == file { return f.text.clone() } }
+    fail core.fault("not_found", "Resource not found.")
+}
+priv fn text_mime(path: str) -> str { if path.ends_with(".md") { "text/markdown" } else if path.ends_with(".json") { "application/json" } else { "text/plain" } }

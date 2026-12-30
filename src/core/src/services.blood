@@ -1,0 +1,294 @@
+namespace core
+
+/// The product. Dashboard, API and MCP use only this. `host` implements it, tests use fakes.
+pub shareable service Host {
+    fn status() -> Status
+    fn apps() -> Vec<App>
+    fn app(slug: str) -> App fails { Fault }
+    /// Creates an undeployed app with source files.
+    fn create_app(who: Caller, slug: str, title: str, files: Vec<SourceFile>) -> App fails { Fault }
+    /// Writes an app for a remote MCP server, an OpenAPI document or a GraphQL endpoint, without deploying it. `kind`: mcp, openapi
+    /// or graphql. An agent can't make the host read a private address. A server that wants a sign-in fails with
+    /// `account_required` and a connect link, and the app appears once the person has signed in.
+    fn import_app(who: Caller, slug: str, title: str, kind: str, url: str) -> App fails { Fault }
+    fn copy_app(slug: str, new_slug: str) -> App fails { Fault }
+    fn update_app(slug: str, title: str, policy: str) -> App fails { Fault }
+    /// The tools that always ask, beside the ones that the app marks itself.
+    fn ask_before(slug: str, tools: Vec<str>) -> App fails { Fault } { fail fault("unsupported", "this host can't mark single tools") }
+    fn delete_app(slug: str) fails { Fault }
+    fn source(slug: str, revision: str) -> Vec<SourceFile> fails { Fault }
+    /// Replaces the working source. An empty `base` skips the conflict check.
+    fn save_source(who: Caller, slug: str, files: Vec<SourceFile>, note: str, base: str) -> Revision fails { Fault }
+    /// Newest first. A revision is a Git commit, and its ID is the commit's.
+    fn revisions(slug: str) -> Vec<Revision> fails { Fault }
+    /// The ones among `ids` that the app has.
+    fn known_revisions(slug: str, ids: Vec<str>) -> Vec<str> fails { Fault }
+    /// A Git pack with what `wants` need and someone who has `haves` lacks.
+    fn git_pack(slug: str, wants: Vec<str>, haves: Vec<str>) -> Vec<u8> fails { Fault }
+    /// Adds the commits of a pack up to `to`, without deploying. `from` must be the working source and an ancestor of `to`.
+    /// Returns the new revisions, newest first.
+    fn git_push(who: Caller, slug: str, from: str, to: str, pack: Vec<u8>) -> Vec<Revision> fails { Fault }
+    /// Builds a revision, or the working source when it's empty. A compile error returns `ok: false`, changes nothing and
+    /// keeps the old version. Otherwise the new version is the active one.
+    fn deploy(who: Caller, slug: str, revision: str) -> Built fails { Fault }
+    fn versions(slug: str) -> Vec<Version> fails { Fault }
+    fn activate(who: Caller, slug: str, version: str) fails { Fault }
+    /// Puts back the data from before a version, and the version that was in use then. What was saved since is lost.
+    fn undo_version(slug: str, version: str) fails { Fault } { fail fault("unsupported", "this host keeps no copies") }
+
+    fn accounts() -> Vec<Account>
+    /// `fields` are write-only. For a browser method pass none: sign in with `signin_start`.
+    fn add_account(app: str, slot: str, method: str, label: str, fields: Vec<Field>) -> Account fails { Fault }
+    fn rename_account(id: str, label: str) fails { Fault }
+    fn delete_account(id: str) fails { Fault }
+    fn links(app: str) -> Vec<Link> fails { Fault }
+    fn link(app: str, slot: str, account: str) fails { Fault }
+    fn unlink(app: str, slot: str, account: str) fails { Fault }
+    /// Returns the provider's authorize URL. The host keeps state and the PKCE verifier.
+    fn oauth_start(app: str, slot: str, method: str, label: str, client_id: str, client_secret: str) -> str fails { Fault }
+    /// Signs in again to an account that has OAuth, with its own client. The account and its links stay.
+    fn oauth_again(account: str) -> str fails { Fault }
+    /// A link to a small page of the dashboard where the person connects one account for one slot of an app. It works once, for 30
+    /// minutes, and only for someone with a dashboard session, so an agent can pass it on. An empty `slot` means the only one.
+    /// `account` is one whose credentials are replaced, or empty for a new one.
+    fn connect_link(who: Caller, app: str, slot: str, account: str) -> str fails { Fault } { fail fault("unsupported", "this host has no connect links") }
+    /// An agent sees only the links it asked for. `link` is the address or its last part.
+    fn connect_state(who: Caller, link: str) -> ConnectState fails { Fault } { fail fault("unsupported", "this host has no connect links") }
+    fn connect_page(link: str) -> ConnectPage fails { Fault } { fail fault("unsupported", "this host has no connect links") }
+    fn connect_cancel(link: str) fails { Fault } { fail fault("unsupported", "this host has no connect links") }
+    /// Connects an account in any way, for a person. Credentials that a check shows to be wrong aren't saved.
+    fn connect(form: ConnectForm) -> Connected fails { Fault } { fail fault("unsupported", "this host has no connect links") }
+    /// The provider's answer to a sign-in: everything after the `?` that it sent the browser back with.
+    fn oauth_return(answer: Vec<Field>) -> Connected fails { Fault } { fail fault("unsupported", "this host has no OAuth") }
+    /// Which clients there are for the method, asking the provider if need be.
+    fn oauth_setup(link: str, app: str, slot: str, method: str) -> OAuthSetup fails { Fault } { fail fault("unsupported", "this host has no OAuth") }
+    fn oauth_clients() -> Vec<OAuthClient> { [] }
+    fn delete_oauth_client(id: str) fails { Fault } { fail fault("unsupported", "this host has no OAuth") }
+    /// Asks the service whether the account works, in the way the apps that use it say.
+    fn check_account(id: str) -> Account fails { Fault } { fail fault("unsupported", "this host has no account checks") }
+    /// Like `import_app`, but a server that wants a sign-in gives a connect link instead of a failure. `only` picks the operations
+    /// whose path starts with it.
+    fn begin_import(who: Caller, slug: str, title: str, kind: str, url: str, only: str) -> Imported fails { Fault } { fail fault("unsupported", "this host can't import") }
+    /// The apps that can be added without writing one.
+    fn catalog() -> Catalog { Catalog { problem: "this host has no catalog" } }
+    /// The picture of an entry, as SVG.
+    /// Adds an app from the catalog, by the same way and rules as an import, without deploying it. An empty `slug` or
+    /// `title` takes the entry's own.
+    fn add_from_catalog(who: Caller, entry: str, slug: str, title: str) -> Imported fails { Fault } { fail fault("unsupported", "this host has no catalog") }
+    /// Reads an imported app's server or document again, rewrites its list of tools and deploys that. Changes to other files stay.
+    fn refresh_tools(who: Caller, slug: str) -> Refreshed fails { Fault } { fail fault("unsupported", "this host can't import") }
+    /// Opens the profile's site for the person, to be used through `signin_look` and `signin_hand` from the browser that they are in.
+    /// It never shows a window. Fails `unsupported` without a browser.
+    fn signin_start(account: str) fails { Fault }
+    /// Waits up to `wait_ms` for something newer than `mark`.
+    fn signin_look(account: str, mark: u64, wait_ms: u64) -> Sight fails { Fault }
+    /// One thing the person did, with its arguments as JSON. They can hold a password, so they are never logged or repeated.
+    fn signin_hand(account: str, op: str, args: str) fails { Fault }
+    /// A part of a file that the page asked for.
+    fn signin_file(account: str, name: str, data: Vec<u8>, done: bool) fails { Fault }
+    /// The name and the contents of something that the page downloaded.
+    fn signin_download(account: str, file: str) -> (str, Vec<u8>) fails { Fault }
+    /// The profiles in which a run has a page open now. The person can look at it in their browser and help there.
+    fn open_profiles(run: str) -> Vec<str> { [] }
+    /// The person's window closed. Unless it comes back at once, the profile is saved and free for apps again.
+    fn signin_leave(account: str) {}
+    fn signin_cancel(account: str)
+    /// Saves the profile and closes its browser.
+    fn signin_finish(account: str) -> Account fails { Fault }
+
+    /// Tools of active versions that the caller can see. An empty query lists all of them.
+    fn search(who: Caller, query: str, limit: u64) -> Vec<ToolInfo>
+    /// `path` is `slug.tool`.
+    fn describe(who: Caller, path: str) -> ToolInfo fails { Fault }
+    /// Validates, applies policy and waits up to `wait_ms` for the run to settle or pause.
+    fn call(who: Caller, path: str, input: str, wait_ms: u64) -> Run fails { Fault }
+    /// Compiles and runs an agent's Blood program. Its tool calls follow the same policy.
+    fn execute(who: Caller, source: str, wait_ms: u64) -> Run fails { Fault }
+    /// Waits for a paused or running run without starting it again.
+    fn wait(who: Caller, run: str, wait_ms: u64) -> Run fails { Fault }
+    fn cancel(who: Caller, run: str) fails { Fault }
+    fn skills(who: Caller) -> Vec<AppSkill>
+
+    /// What the servers behind imported apps offer beside their tools. `kind`: prompt, resource or template.
+    fn offers(who: Caller, kind: str) -> Vec<Offer> { [] }
+    /// Asks the server behind an app, in its own terms. `method`: prompts/get, resources/read or completion/complete.
+    fn ask_server(who: Caller, app: str, method: str, params: str) -> str fails { Fault } { fail fault("not_found", "no app offers this") }
+
+    /// The events that a caller's apps publish.
+    fn app_events(who: Caller) -> Vec<AppEvent> { [] }
+    /// Sends those events to an address that the client gives, once it has shown that the address is its own. Asking again with the
+    /// same address and choice refreshes it. Fails `upstream` with connection_refused, timeout, http_4xx, http_5xx or
+    /// challenge_failed when the address doesn't answer as it should.
+    fn subscribe(who: Caller, x: Subscribe) -> Subscribed fails { Fault } { fail fault("unsupported", "this host sends no events") }
+    fn unsubscribe(who: Caller, x: Subscribe) fails { Fault } { fail fault("unsupported", "this host sends no events") }
+    /// What a connection has subscribed to.
+    fn feeds(connection: str) -> Vec<Feed> { [] }
+    /// Changes whenever the tools that a caller sees do.
+    fn tools_mark(who: Caller) -> str { "" }
+
+    /// Newest first.
+    fn runs(f: RunFilter) -> Vec<Run>
+    fn run(id: str) -> Run fails { Fault }
+    fn run_steps(id: str) -> Vec<RunStep> fails { Fault }
+    /// Where a run spent its time, with the runs that it called. At most `limit` rows.
+    fn trace(id: str, limit: u64) -> Trace fails { Fault }
+    fn approvals(status: str) -> Vec<Approval>
+    fn approval(id: str) -> Approval fails { Fault }
+    /// `answer` is approve, deny or, for kind input, JSON text. Besides the owner, a connection can answer for its own runs when
+    /// its mode is model, native or automatic, but never a request marked `only`.
+    fn answer(who: Caller, id: str, answer: str) -> Run fails { Fault }
+
+    fn schedules(app: str) -> Vec<Schedule> fails { Fault }
+    fn set_schedule(app: str, name: str, enabled: bool) fails { Fault }
+    fn run_schedule(app: str, name: str) -> Run fails { Fault }
+    fn start_workflow(who: Caller, app: str, name: str, input: str) -> Run fails { Fault }
+    fn webhooks(app: str) -> Vec<Webhook> fails { Fault }
+    /// An empty secret keeps the current one.
+    fn set_webhook(app: str, name: str, enabled: bool, secret: str) fails { Fault }
+    /// The public receiver. `key` is the unguessable path part. Answers what the app answers.
+    fn deliver(key: str, req: Req) -> Res fails { Fault }
+    /// Changes a schedule of the app, or makes one of the person's own.
+    fn save_schedule(app: str, e: ScheduleEdit) -> Schedule fails { Fault } { fail fault("unsupported", "this host keeps no schedules") }
+    /// Removes the person's own schedule, or gives one of the app its times and input back.
+    fn drop_schedule(app: str, name: str) fails { Fault } { fail fault("unsupported", "this host keeps no schedules") }
+    /// The computer's own time zone.
+    fn time_zone() -> str { "UTC" }
+    /// The signing secret that Thews made for a webhook, for the owner to copy to the sender.
+    fn webhook_secret(app: str, name: str) -> str fails { Fault } { fail fault("unsupported", "this host has no webhooks") }
+    /// Registers a webhook for an account again, or removes it again, after that failed.
+    fn retry_webhook(app: str, name: str, account: str) fails { Fault } { fail fault("unsupported", "this host has no webhooks") }
+
+    /// Every watcher of the app with each account that it looks after.
+    fn watches(app: str) -> Vec<Watch> fails { Fault } { [] }
+    fn set_watch(app: str, watcher: str, account: str, on: bool) fails { Fault } { fail fault("unsupported", "this host watches no pages") }
+
+    fn settings(app: str) -> Vec<Setting> fails { Fault } { [] }
+    /// `.None` goes back to the default. For a generated one it makes a new value.
+    fn set_setting(app: str, name: str, value: Option<str>) fails { Fault } { fail fault("unsupported", "this host keeps no settings") }
+    /// The value of a generated setting, for the owner to copy.
+    fn reveal_setting(app: str, name: str) -> str fails { Fault } { fail fault("unsupported", "this host keeps no settings") }
+    /// Runs the app's own test of a setting.
+    fn check_setting(app: str, name: str) -> Run fails { Fault } { fail fault("unsupported", "this host keeps no settings") }
+    /// The programs that an app keeps running.
+    fn app_programs(app: str) -> Vec<AppProgram> { [] }
+    fn stop_app_program(app: str, id: str) fails { Fault } { fail fault("unsupported", "this host runs no programs") }
+
+    fn connections() -> Vec<Connection>
+    /// The only time the token is returned. What an agent has already started goes on with the new settings.
+    fn add_connection(x: Connection) -> NewConnection fails { Fault }
+    /// Changes everything but the token and the client, right away.
+    fn update_connection(x: Connection) -> Connection fails { Fault } { fail fault("unsupported", "this host can't change a connection") }
+    /// A new token for a connection that has one. The old one stops working.
+    fn renew_connection(id: str) -> NewConnection fails { Fault } { fail fault("unsupported", "this host can't renew a token") }
+    fn delete_connection(id: str) fails { Fault }
+    /// Turns a bearer token into a caller.
+    fn authenticate(token: str) -> Caller fails { Fault }
+
+    /// Adds a program that wants to sign in. Anyone may ask for this, so it gives no access.
+    fn register_client(name: str, redirects: Vec<str>) -> Client fails { Fault }
+    /// Fails `not_found` for an unknown client and `denied` unless `redirect` is one of its own. An ID that is an HTTPS address
+    /// is fetched, so call this only for the owner.
+    fn client(id: str, redirect: str) -> Client fails { Fault }
+    /// Returns a code that works once, for a minute. The connection starts when it's exchanged.
+    fn allow_client(x: Consent) -> str fails { Fault }
+    fn redeem_code(client: str, code: str, redirect: str, verifier: str, resource: str) -> Tokens fails { Fault }
+    fn renew_tokens(client: str, refresh: str, resource: str) -> Tokens fails { Fault }
+    /// Ends the sign-in that a token belongs to. Never says whether there was one.
+    fn forget_token(token: str)
+    /// The caller behind an access token from a sign-in. Only /mcp takes those.
+    fn signed_in(token: str) -> Caller fails { Fault }
+    /// A one-use code printed by `thews pair` becomes an owner session.
+    fn pair(code: str) -> str fails { Fault }
+    fn session(token: str) -> bool
+    /// The dashboard's form token, or empty when the one sent back didn't match.
+    fn form_token(session: str, sent: Option<str>) -> str fails { Fault } { fail fault("denied", "this host has no dashboard") }
+    fn end_session(token: str)
+    fn new_pair_code() -> str
+
+    /// A token for one app's page, which is all that the page has. It lasts as long as the page is used and the owner's `session` goes on.
+    fn page_token(app: str, session: str) -> str fails { Fault }
+    /// The page of the app's active version, and that version's ID.
+    fn page(token: str) -> (str, PageFiles) fails { Fault }
+    /// The page of an app that this caller sees, for showing it in the caller's chat.
+    fn app_page(who: Caller, slug: str) -> PageFiles fails { Fault } { fail fault("not_found", "that app has no page") }
+    /// A file that the page's app keeps, as its type and its bytes.
+    /// A file that an app keeps, with its type.
+    fn app_file(app: str, name: str) -> (str, Vec<u8>) fails { Fault }
+    fn page_file(token: str, name: str) -> (str, Vec<u8>) fails { Fault }
+    /// What the page's loader asks: `call` a tool, `wait` for a call, or keep `live` queries up to date, which answers when there's
+    /// something new. `body` and the answer are JSON.
+    fn page_ask(token: str, what: str, body: str) -> str fails { Fault }
+}
+
+/// `bytes` is sent when there are any, and `body` otherwise. `file` sends the file at that path instead of both. `save` writes the
+/// body of a successful answer to that path, so it's never in memory.
+pub struct HttpReq { method: str = "GET", url: str, headers: Vec<Field> = [], body: str = "", bytes: Vec<u8> = [], file: str = "", save: str = "" }
+/// `headers` keeps every Set-Cookie line as its own field. A body that isn't UTF-8 is in `bytes`, and `body` is empty then.
+/// `saved` says that the body went to the request's `save`, and `size` how long it was.
+pub struct HttpRes { status: u16, url: str = "", headers: Vec<Field> = [], body: str = "", bytes: Vec<u8> = [], saved: bool = false, size: u64 = 0 }
+/// `hosts`: allowed origins, exact or `https://*.example.com`. `private`: loopback and private addresses are allowed
+/// only for origins listed here. `plain` allows HTTP without encryption to public addresses too. Redirects are never followed
+/// by `Net`.
+/// `account` keeps connections for different accounts apart.
+pub struct NetPolicy { hosts: Vec<str>, account: str = "", private: Vec<str> = [], plain: bool = false, max_bytes: u64 = 1048576, timeout_ms: u64 = 20000 }
+
+pub shareable service Net {
+    fn fetch(req: HttpReq, policy: NetPolicy) -> HttpRes fails { Fault }
+
+    /// Opens a WebSocket for a run, by the same rules as a request: `req` has its address, as http or https, and its headers, with
+    /// the protocols that the app offers in Sec-WebSocket-Protocol. Its number means something only together with the run.
+    /// From then on it's read in the background, and a ping gets its answer.
+    fn open_socket(run: str, req: HttpReq, policy: NetPolicy) -> SocketOpened fails { Fault } { fail fault("unsupported", "this host opens no WebSockets") }
+    /// Returns once the message is on its way. `.Closed` ends the socket in the way that both sides agree on.
+    fn send_socket(run: str, id: u64, message: SocketMessage, wait_ms: u64) fails { Fault } { fail fault("unsupported", "this host opens no WebSockets") }
+    /// The next message, or none when the time is over. After `.Closed` the socket is gone.
+    fn receive_socket(run: str, id: u64, wait_ms: u64) -> Option<SocketMessage> fails { Fault } { fail fault("unsupported", "this host opens no WebSockets") }
+    /// Ends a run's sockets without waiting for the other side.
+    fn end_sockets(run: str) {}
+    /// The runs that still have sockets.
+    fn socket_runs() -> Vec<str> { [] }
+}
+
+@derive(Copy, Eq)
+pub enum Signing { HmacSha1, HmacSha256, HmacSha512, RS256, ES256 }
+
+/// Keeps stored credentials bound to their context and signs with the host's keys.
+pub shareable service Vault {
+    fn seal(plain: str, context: str) -> str fails { Fault }
+    fn open(sealed: str, context: str) -> str fails { Fault }
+    /// 32 random bytes for a shared secret.
+    fn new_key() -> Vec<u8> fails { Fault }
+    /// HMAC takes the key bytes directly. RS256 and ES256 take PEM and return the signature in JWT format.
+    fn sign(algorithm: Signing, key: [u8], data: [u8]) -> Vec<u8> fails { Fault }
+    fn same(a: [u8], b: [u8]) -> bool
+    /// Hex.
+    fn sha256(data: str) -> str
+}
+
+/// Compiles Blood to WebAssembly in an OS sandbox and runs modules with limits.
+pub shareable service Runner {
+    /// `kind`: app or program. Describes app modules too.
+    fn build(kind: str, files: Vec<SourceFile>) -> Built
+    /// The page of an app module that was built here.
+    fn page(module: str) -> PageFiles fails { Fault } { fail fault("unsupported", "this runner builds no pages") }
+    /// Starts a process and sends it the first line. Returns a handle.
+    fn start(module: str, first: str) -> u64 fails { Fault }
+    /// The next JSON line from the guest. `.None` once it exits. Fails on a trap, a limit or bad output.
+    fn next(handle: u64) -> Option<str> fails { Fault }
+    fn reply(handle: u64, line: str) fails { Fault }
+    fn stop(handle: u64)
+
+    /// Starts a program of this computer for a run, as the user that runs the server. Nothing confines it. Its number means
+    /// something only together with the run.
+    fn start_program(run: str, p: Program) -> u64 fails { Fault } { fail fault("unsupported", "this runner starts no programs") }
+    fn write_program(run: str, id: u64, data: Vec<u8>, close: bool) fails { Fault } { fail fault("unsupported", "this runner starts no programs") }
+    /// Returns as soon as there's output or the program ends, or when the time is over. With `text`, a character that is only
+    /// half there waits for the next call.
+    fn read_program(run: str, id: u64, wait_ms: u64, text: bool) -> ProgramOutput fails { Fault } { fail fault("unsupported", "this runner starts no programs") }
+    /// Signals the program and everything it started.
+    fn signal_program(run: str, id: u64, signal: u64) fails { Fault } { fail fault("unsupported", "this runner starts no programs") }
+    /// Kills a run's programs and what they started, or only the one with this number.
+    fn end_programs(run: str, id: Option<u64>) {}
+    /// The runs that still have programs.
+    fn program_runs() -> Vec<str> { [] }
+}

@@ -1,0 +1,122 @@
+/// The common part of Markdown: headings, paragraphs, lists, quotes, code, rules, links, bold and italics. HTML in it is shown as
+/// text, and pictures become links.
+namespace ui
+
+pub fn View.markdown<Msg>(mut v: View<Msg>, text: str) {
+    enter(mut v, "div")
+    v.attr("class", "prose")
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() { i = block_at(mut v, lines, i) }
+    leave(mut v)
+}
+
+/// Writes the block that starts at a line, and returns the line after it.
+priv fn block_at<Msg>(mut v: View<Msg>, lines: Vec<str>, from: u64) -> u64 {
+    let line = lines[from].trim()
+    if line == "" { return from + 1 }
+    if line.starts_with("```") {
+        let to = from + 1
+        while to < lines.len() && !lines[to].trim().starts_with("```") { to += 1 }
+        enter(mut v, "pre")
+        v.el("code", std.text.join(lines[from + 1..to].to_vec(), "\n"))
+        leave(mut v)
+        return to + 1
+    }
+    let marks: u64 = 0
+    while marks < line.len() && line.byte(marks) == '#' { marks += 1 }
+    if marks > 0 && marks < 7 && marks < line.len() && line.byte(marks) == ' ' {
+        enter(mut v, if marks < 3 { "h2" } else { "h3" })
+        inline(mut v, line[marks + 1..].clone())
+        leave(mut v)
+        return from + 1
+    }
+    if line == "---" || line == "***" { v.el("hr", ""); return from + 1 }
+    if line.starts_with(">") {
+        let to = from
+        let words: Vec<str> = []
+        while to < lines.len() && lines[to].trim().starts_with(">") {
+            words.push(lines[to].trim()[1..].trim())
+            to += 1
+        }
+        enter(mut v, "blockquote")
+        inline(mut v, std.text.join(words, " "))
+        leave(mut v)
+        return to
+    }
+    if item_text(line) is .Some(first) {
+        let numbered = first.0
+        let to = from
+        enter(mut v, if numbered { "ol" } else { "ul" })
+        while to < lines.len() && item_text(lines[to].trim()) is .Some(x) && x.0 == numbered {
+            enter(mut v, "li")
+            inline(mut v, x.1)
+            leave(mut v)
+            to += 1
+        }
+        leave(mut v)
+        return to
+    }
+    let to = from + 1
+    while to < lines.len() && !starts_block(lines[to].trim()) { to += 1 }
+    enter(mut v, "p")
+    inline(mut v, std.text.join([l.trim() for l in lines[from..to]], " "))
+    leave(mut v)
+    to
+}
+priv fn starts_block(line: str) -> bool {
+    line == "" || line.starts_with("#") || line.starts_with("```") || line.starts_with(">") || line == "---" || item_text(line).is_some()
+}
+/// Whether an item is numbered, and its text.
+priv fn item_text(line: str) -> Option<(bool, str)> {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return .Some((false, line[2..].clone())) }
+    let n: u64 = 0
+    while n < line.len() && std.text.is_ascii_digit(line.byte(n)) { n += 1 }
+    if n > 0 && n < 10 && line[n..].starts_with(". ") { .Some((true, line[n + 2..].clone())) } else { .None }
+}
+
+/// Text with `code`, **bold**, *italics* and [links](https://..).
+priv fn inline<Msg>(mut v: View<Msg>, text: str) {
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let mark = match text.byte(i) {
+            '*' => if i + 1 < text.len() && text.byte(i + 1) == '*' { "**" } else { "*" }
+            '`' => "`"
+            '[' => "["
+            _ => { i += 1; continue }
+        }
+        if mark == "[" {
+            if link_at(text, i) is .Some(l) {
+                if i > plain { v.put(text[plain..i]) }
+                v.link(l.0, l.1)
+                i = l.2
+                plain = i
+                continue
+            }
+            i += 1
+            continue
+        }
+        let start = i + mark.len()
+        let end = text.find_from(mark, start) ?? 0
+        if end <= start || text.byte(start) == ' ' { i = start; continue }
+        if i > plain { v.put(text[plain..i]) }
+        if mark == "`" { v.el("code", text[start..end]) }
+        else {
+            enter(mut v, if mark == "**" { "strong" } else { "em" })
+            inline(mut v, text[start..end].clone())
+            leave(mut v)
+        }
+        i = end + mark.len()
+        plain = i
+    }
+    if plain < text.len() { v.put(text[plain..]) }
+}
+/// The label, the address and where the link ends.
+priv fn link_at(text: str, from: u64) -> Option<(str, str, u64)> {
+    let mid = text.find_from("](", from) ?? return .None
+    let end = text.find_from(")", mid) ?? return .None
+    let to = text[mid + 2..end].trim()
+    if to.contains(" ") || !(to.starts_with("https://") || to.starts_with("http://") || to.starts_with("/")) { return .None }
+    .Some((text[from + 1..mid].clone(), to, end + 1))
+}

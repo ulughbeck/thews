@@ -1,0 +1,190 @@
+namespace host
+
+priv fn yaml(text: str) -> str { (core.parse_yaml(text, 5000) catch { core.Fault { message, .. } => return message }).encode() }
+test "YAML reads as the JSON that it means" {
+    let cases: Vec<(str, str)> = [
+        ("a: 1\nb: [x, 'it''s', \"q\\n\", {c: true, d: }]\n", "{\"a\":1,\"b\":[\"x\",\"it's\",\"q\\n\",{\"c\":true,\"d\":null}]}")
+        ("# top\nlist:\n- a: 1\n  b: 2\n-   - deep\n    - er\n- plain # note\n", "{\"list\":[{\"a\":1,\"b\":2},[\"deep\",\"er\"],\"plain\"]}")
+        ("t: |\n  one\n    two\n\n  three\nf: >-\n  a\n  b\n\n  c\n", "{\"t\":\"one\\n  two\\n\\nthree\\n\",\"f\":\"a b\\nc\"}")
+        ("base: &b {x: 1, y: 2}\nuse:\n  <<: *b\n  y: 3\nsame: *b\n", "{\"base\":{\"x\":1,\"y\":2},\"use\":{\"y\":3,\"x\":1},\"same\":{\"x\":1,\"y\":2}}")
+        ("'200': ok\n404: no\n\"a: b\": http://x.test/y#z\nver: 3.0.1\nnot: 0x1f\nneg: -4\nnil: ~\n", "{\"200\":\"ok\",\"404\":\"no\",\"a: b\":\"http://x.test/y#z\",\"ver\":\"3.0.1\",\"not\":\"0x1f\",\"neg\":-4,\"nil\":null}")
+        ("%YAML 1.2\n---\nlong: some words\n  that go on\nquoted: \"and\n  here\"\nflow: [a,\n  b]\n...\n", "{\"long\":\"some words that go on\",\"quoted\":\"and here\",\"flow\":[\"a\",\"b\"]}")
+        ("l:\n- {a: &w {t: s}, b: !!x 1}\n- {a: *w, b: [&z 2, *z]}\n", "{\"l\":[{\"a\":{\"t\":\"s\"},\"b\":\"1\"},{\"a\":{\"t\":\"s\"},\"b\":[2,2]}]}")
+        ("key: &anchor\n  - !!str 5\nother: !tag {a: b}\n", "{\"key\":[\"5\"],\"other\":{\"a\":\"b\"}}")
+        ("just text", "\"just text\""), ("", "null"), ("a:\n  b:\n    c: 1\n  d: 2\ne: 3", "{\"a\":{\"b\":{\"c\":1},\"d\":2},\"e\":3}")
+    ]
+    let more: Vec<(str, str)> = [
+        ("d: first words\n  go on\n\n  after a gap\n", "{\"d\":\"first words go on\\nafter a gap\"}"), ("? long key\n: 1\n", "{\"long key\":1}"), ("b: \"\\x41\\0\"\n", "{\"b\":\"A\\u0000\"}")
+        ("a: &a {x: 1}\nb: &b {x: 2, y: 2}\nc: {x: 0, <<: [*a, *b]}\nd: {'<<': 1}\n", "{\"a\":{\"x\":1},\"b\":{\"x\":2,\"y\":2},\"c\":{\"x\":0,\"y\":2},\"d\":{\"<<\":1}}")
+        ("day: 2026-07-01\non: yes\nbig: 1e3\nzero: 007\n", "{\"day\":\"2026-07-01\",\"on\":\"yes\",\"big\":1e3,\"zero\":\"007\"}")
+    ]
+    for x in cases { assert yaml(x.0) == x.1 }
+    for x in more { assert yaml(x.0) == x.1 }
+}
+test "broken YAML ends in a message" {
+    for bad in ["a: [1, 2", "a: \"x", "a: *nobody", "\tb", "- a\nb: 1", "{a: 1", "a: 1\nb: 2\na: 3", "a: 1\n---\nb: 2", "a: &x [*x]", "a: &x {b: *x}", "[a]: 1", "a: {<<: 1}"] { assert yaml(bad).contains("can't be read") || yaml(bad).starts_with("\"") }
+    // Each alias stands for ten of the one before.
+    let bomb = "a0: &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+    for i in 1..9 { bomb.push("a$i: &a$i [${std.text.join(["*a${i - 1}" for _ in 0..10], ",")}]\n") }
+    assert yaml(bomb).contains("too many values")
+    // And here a long text stands in many places.
+    assert yaml("a: &a ${"x".repeat(200_000)}\nb: [${std.text.join(["*a" for _ in 0u64..1000], ",")}]").contains("too much text")
+    assert yaml("${"[".repeat(500)}${"]".repeat(500)}").contains("nesting")
+}
+test "any text either reads as YAML or is refused" {
+    let parts = ["a", ": ", ":", "\n", "  ", "- ", "-", "[", "]", "{", "}", ",", "\"", "'", "|", ">", "&x ", "*x", "#", " #c", "<<", "1", "\\", "\n\n", "---\n", "é"]
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(24) { text.push(parts[t.pick(26)]) }
+        let _ = yaml(text)
+        true
+    }
+}
+
+priv const OLD: str = """
+    swagger: "2.0"
+    info: {title: Old, description: "one\\ntwo"}
+    host: api.test
+    basePath: /v2/
+    schemes: [http, https]
+    consumes: [application/json]
+    securityDefinitions:
+      app: {type: apiKey, in: header, name: X-App}
+      user: {type: apiKey, in: query, name: key}
+      web: {type: oauth2, flow: accessCode, authorizationUrl: https://login.test/a, tokenUrl: https://login.test/t, scopes: {r: read, w: write, z: never}}
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          security: [{app: [], user: []}]
+          parameters:
+          - {name: tag, in: query, type: array, items: {type: string}, collectionFormat: multi}
+          - {name: q, in: query, type: string, enum: [a, b]}
+          responses: {200: {schema: {type: array, items: {$$ref: '#/definitions/Pet'}}}}
+        post:
+          operationId: addPet
+          security: [{web: [r, w]}, {web: [w]}]
+          parameters:
+          - {name: pet, in: body, required: true, schema: {$$ref: '#/definitions/Pet'}}
+      /pets/{id}/photo:
+        parameters: [{name: id, in: path, required: true, type: integer}]
+        put:
+          operationId: listPets
+          security: [{web: [w]}]
+          consumes: [multipart/form-data]
+          parameters:
+          - {name: file, in: formData, type: file, required: true}
+          - {name: id, in: query, type: string}
+    definitions:
+      Pet:
+        type: object
+        required: [id, name]
+        properties:
+          id: {type: integer, readOnly: true}
+          name: {type: string}
+          friend: {$$ref: '#/definitions/Pet'}
+    """
+priv fn found_ops(c: Core, d: Document) -> Vec<Operation> fails { core.Fault } { operations(c, d, api_base(c, d)?, "")? }
+
+test "Swagger 2 in YAML becomes the same kind of list" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let d = read_api(OLD, "https://docs.test/swagger.yaml")?
+        assert api_base(c, d)? == "https://api.test/v2"
+        let ops = found_ops(c, d)?
+        // The third operation repeats an ID, so it's named after its path.
+        assert [o.local.clone() for o in ops] == ["list_pets", "add_pet", "put_pets_id_photo"]
+        let lines = api_lines(d, ops, true)?
+        assert lines[0].starts_with("{\"name\":\"list_pets\",") && lines[0].contains("\"effect\":\"read\"") && lines[0].contains("\"explode\":true") && lines[0].contains("\"account\":\"account\"")
+        // What only the server sets isn't asked for, and a type that contains itself ends somewhere.
+        assert lines[1].contains("\"required\":[\"name\"]") && lines[1].contains("\"approval\":\"always\"") && lines[1].contains("\"body\":\"json\"")
+        assert lines[2].contains("\"files\":[\"file\"]") && lines[2].contains("\"arg\":\"query_id\"") && lines[2].contains("contentEncoding")
+        let methods = auth_methods(c, d, ops)
+        assert [m.kind.clone() for m in methods] == ["custom", "oauth2"]
+        assert methods[0].places.len() == 2 && methods[0].places[0].name == "X-App" && methods[0].places[1].place == "query"
+        // Only the scopes that some operation can't do without.
+        assert methods[1].scopes == "w" && methods[1].token_url == "https://login.test/t"
+        assert problems_of(core.Manifest { title: "x", accounts: [core.SlotDef { name: "api", provider: "api.test", hosts: ["https://api.test"], methods }] }) == ""
+        assert (try read_api("{\"swagger\":\"1.2\"}", "https://a.test/")).is_err() && (try read_api("hello", "https://a.test/")).is_err()
+    }
+}
+priv fn problems_of(m: core.Manifest) -> str { std.text.join(manifest_problems(m, Outbound {}), "; ") }
+
+test "a document with a thousand operations fits in one app" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let paths = ""
+        for i in 0..1000 { paths.push("${if i > 0 { "," } else { "" }}\"/r$i\":{\"post\":{\"operationId\":\"make$i\",\"description\":\"${"words ".repeat(80)}\",\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/A\"}}}}}}") }
+        let fields = std.text.join(["\"f$i\":{\"$$ref\":\"#/components/schemas/B\"}" for i in 0..40], ",")
+        let doc = "{\"openapi\":\"3.1.0\",\"servers\":[{\"url\":\"https://api.test\"}],\"paths\":{$paths},\"components\":{\"schemas\":{\"A\":{\"type\":\"object\",\"properties\":{$fields}},\"B\":{\"type\":\"object\",\"properties\":{$fields}}}}}"
+        let d = read_api(doc, "https://api.test/o.json")?
+        let ops = found_ops(c, d)?
+        assert ops.len() == 1000
+        let files = table_files(Origins { kind: "openapi", url: "https://api.test/o.json" }, "x", api_lines(d, ops, true)?)?
+        let total = 0u64
+        for x in files {
+            assert x.text.len() < 262_144
+            total += x.text.len()
+        }
+        assert total < MAX_TABLE + 2000 && rows_of(files).len() == 1000
+        assert origins_of(files) is .Some(o) && o.url == "https://api.test/o.json"
+        assert operations(c, d, "https://api.test", "/r99")?.len() == 11
+    }
+}
+
+test "a GraphQL schema becomes one tool for each query and mutation" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let made = begin_import(c, core.owner(), "gql", "", "graphql", "https://a.test/graphql", "")?
+        assert made.app.is_some() && made.link == ""
+        let table = rows_of(source_of(c, app_row(c, "gql")?, "")?)
+        assert [r.0.clone() for r in table] == ["query_note", "mutation_add_note"]
+        assert table[0].1.contains("\"of\":\"ID!\"") && table[0].1.contains("\"select\":\"id text\"") && table[0].1.contains("\"required\":[\"arguments\"]") && table[0].1.contains("\"unchecked\":true")
+        assert table[1].1.contains("[\"LOUD\",\"SOFT\",null]") && !table[1].1.contains("\"select\"") && table[1].1.contains("\"approval\":\"always\"")
+    }
+}
+
+test "what a server sends can't leave its literal" {
+    let nasty = "\"# }\n$${evil()}\u{202e}\u{1F600}\\"
+    let line = plain_json(core.quote(nasty))
+    for i in 0..line.len() { assert line.byte(i) >= 32 && line.byte(i) < 127 && line.byte(i) != '#' }
+    assert std.json.decode<str>(line)? == nasty
+    let used = Set.new<str>()
+    let long = "x".repeat(80)
+    let first = safe_name(long, mut used)
+    let second = safe_name(long, mut used)
+    assert first.len() == 48 && second.len() == 48 && first != second && second.ends_with("_2")
+    assert safe_name("9lives", mut used) == "tool_9lives" && safe_name("getUserByID", mut used) == "get_user_by_id"
+}
+
+test "refreshing rewrites the list and leaves the person's file alone" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = begin_import(c, core.owner(), "remote", "", "mcp", "https://a.test/mcp", "")?
+        let files = source_of(c, app_row(c, "remote")?, "")?
+        for x in mut files {
+            if x.path == "app.blood" { x.text.push("\n// mine\n") }
+            if x.path == "tools.blood" { x.text = x.text.replace("{\"name\":\"list\"", "{\"name\":\"gone\"") }
+        }
+        let _ = save_source(c, "remote", files, "", "")?
+        let r = refresh_tools(c, core.owner(), "remote")?
+        assert r.added == ["list"] && r.removed == ["gone"] && r.changed.is_empty()
+        for x in source_of(c, app_row(c, "remote")?, "")? { if x.path == "app.blood" { assert x.text.ends_with("// mine\n") } }
+        // Nothing new makes no new version.
+        assert refresh_tools(c, core.owner(), "remote")?.built.is_none()
+        install(c, "own", "ops", "{\"title\":\"Own\"}")?
+        assert (try refresh_tools(c, core.owner(), "own")) is .Err(e) && e.code == "unsupported"
+    }
+}

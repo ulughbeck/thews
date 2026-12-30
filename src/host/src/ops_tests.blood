@@ -1,0 +1,50 @@
+namespace host
+
+test "what a read tool may do" {
+    let none = std.json.Value.Null
+    let post = std.json.Value.parse("{\"method\":\"POST\"}")?
+    let get = std.json.Value.parse("{\"method\":\"get\"}")?
+    let options = std.json.Value.parse("{\"method\":\"OPTIONS\"}")?
+    // op, args, allowed while strictly read, allowed while unchecked
+    let table = [
+        (Op.KvGet, none.clone(), true, true), (Op.KvSet, none.clone(), false, false), (Op.KvDelete, none.clone(), false, false)
+        (Op.SqlQuery, none.clone(), true, true), (Op.SqlExec, none.clone(), false, false), (Op.EventPublish, none.clone(), false, false)
+        (Op.WorkflowStart, none.clone(), false, false), (Op.SiteSubmit, none.clone(), false, true), (Op.McpCall, none.clone(), false, true)
+        (Op.McpList, none.clone(), true, true), (Op.HttpFetch, none.clone(), true, true), (Op.HttpFetch, get.clone(), true, true)
+        (Op.HttpFetch, post.clone(), false, true), (Op.HttpFetch, options, false, true), (Op.SiteFetch, post, false, true)
+        (Op.SiteFetch, get, true, true), (Op.BrowserOpen, none.clone(), true, true), (Op.BrowserAct, std.json.Value.parse("{\"op\":\"text\"}")?, true, true), (Op.BrowserAct, std.json.Value.parse("{\"op\":\"press\"}")?, false, true), (Op.BrowserAct, std.json.Value.parse("{\"op\":\"new-step\"}")?, false, true), (Op.Ask, none.clone(), true, true), (Op.Log, none, true, true)
+    ]
+    for row in table {
+        let harm = harm_of(row.0, row.1)
+        assert forbidden(.Read, harm, .None).is_empty() == row.2
+        assert forbidden(.Unchecked, harm, .None).is_empty() == row.3
+        assert forbidden(.Free, harm, .None).is_empty()
+    }
+    for l in [Leash.Read, Leash.Unchecked] {
+        assert forbidden(l, .Callee, .Some(.Read)).is_empty()
+        assert !forbidden(l, .Callee, .Some(.Write)).is_empty()
+        assert !forbidden(l, .Callee, .None).is_empty()
+    }
+}
+test "a nested call never gets a longer leash" {
+    let read = core.ToolDef { name: "r" }
+    let loose = core.ToolDef { name: "u", unchecked: true }
+    let write = core.ToolDef { name: "w", effect: "write", unchecked: true }
+    let odd = core.ToolDef { name: "o", effect: "harmless" }
+    assert leash_for(.Free, read) == .Read
+    assert leash_for(.Free, loose) == .Unchecked
+    assert leash_for(.Free, write) == .Free
+    assert leash_for(.Read, loose) == .Read
+    assert leash_for(.Unchecked, read) == .Read
+    assert leash_for(.Read, write) == .Read
+    assert effect_of(odd) == .Destructive
+}
+test "what the owner wants to be asked about" {
+    // Read, Write, Destructive
+    let table = [(Policy.App, false, false, false), (Policy.Destructive, false, false, true), (Policy.Writes, false, true, true), (Policy.Ask, true, true, true)]
+    for r in table {
+        assert (wants(r.0, .Read), wants(r.0, .Write), wants(r.0, .Destructive)) == (r.1, r.2, r.3)
+        assert policy_from(policy_text(r.0)) == .Some(r.0)
+    }
+    assert policy_from("trust").is_none()
+}

@@ -1,0 +1,20 @@
+namespace app
+
+priv fn sent(event: str, body: str) -> sdk.WebhookRequest {
+    let headers = Map.new()
+    headers.insert("x-github-event", event.clone())
+    headers.insert("x-github-delivery", "d-$event")
+    sdk.WebhookRequest { headers: move headers, body: body.clone(), signed: true }
+}
+test "events are kept with what happened" {
+    provide { sdk.testing.Fake([]) } {
+        assert receive(sent("ping", r#"{"zen":"Keep it simple."}"#))? == "pong"
+        assert receive(sent("issues", r#"{"action":"opened","issue":{"title":"It broke"},"repository":{"full_name":"me/app"}}"#))? == "kept"
+        assert receive(sent("push", r#"{"head_commit":{"message":"Fix it"},"repository":{"full_name":"me/app"}}"#))? == "kept"
+        let all = recent(RecentInput {})?
+        assert all.len() == 2
+        let one = recent(RecentInput { event: "issues" })?
+        assert one.len() == 1 && one[0].about == "opened: It broke" && one[0].repo == "me/app"
+        assert (try receive(sent("", "{}"))).err() is .Some(e) && e.code == "invalid"
+    }
+}

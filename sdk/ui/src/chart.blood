@@ -1,0 +1,67 @@
+/// Small charts of one row of numbers. They're drawn as SVG and say their numbers to a screen reader.
+namespace ui
+
+priv const WIDTH: f64 = 600.0
+priv const HIGH: f64 = 180.0
+priv const TOP: f64 = 18.0
+
+priv fn largest(points: Vec<(str, f64)>) -> f64 {
+    let m = 0.0
+    for p in points { if p.1 > m { m = p.1 } }
+    if m > 0.0 { m } else { 1.0 }
+}
+/// At most two digits after the point, and none that say nothing.
+fn short(x: f64) -> str {
+    let cents = std.num.max(x * 100.0 + 0.5, 0.0).to_u64()
+    let whole = "${cents / 100}"
+    if cents % 100 == 0 { whole } else if cents % 10 == 0 { "$whole.${cents / 10 % 10}" } else { "$whole.${cents / 10 % 10}${cents % 10}" }
+}
+priv fn open_chart<Msg>(mut v: View<Msg>, label: str, points: Vec<(str, f64)>) {
+    if label != "" { v.note(label) }
+    enter(mut v, "svg")
+    v.attr("class", "chart")
+    v.attr("viewBox", "0 0 ${short(WIDTH)} ${short(TOP + HIGH + 22.0)}")
+    v.attr("role", "img")
+    v.attr("aria-label", "$label: ${std.text.join(["${p.0} ${short(p.1)}" for p in points], ", ")}")
+}
+priv fn word<Msg>(mut v: View<Msg>, x: f64, y: f64, text: str) { v.el("text", text, [("x", short(x)), ("y", short(y)), ("text-anchor", "middle")]) }
+
+/// A bar for each (name, number), under `label`. Numbers below 0 count as 0.
+pub fn View.bars<Msg>(mut v: View<Msg>, label: str, points: Vec<(str, f64)>) {
+    if points.is_empty() { return }
+    let top = largest(points)
+    let step = WIDTH / points.len().to_f64()
+    open_chart(mut v, label, points)
+    for i in 0..points.len() {
+        let p = points[i]
+        let high = std.num.max(p.1, 0.0) / top * HIGH
+        let left = i.to_f64() * step
+        let wide = std.num.min(step * 0.7, 64.0)
+        v.el("rect", "", [("x", short(left + (step - wide) / 2.0)), ("y", short(TOP + HIGH - high)), ("width", short(wide)), ("height", short(high)), ("rx", "3")])
+        if points.len() <= 16 {
+            word(mut v, left + step / 2.0, TOP + HIGH - high - 5.0, short(p.1))
+            word(mut v, left + step / 2.0, TOP + HIGH + 16.0, p.0)
+        }
+    }
+    leave(mut v)
+}
+/// A line through (name, number) pairs, for something that changes over time. Numbers below 0 count as 0.
+pub fn View.line<Msg>(mut v: View<Msg>, label: str, points: Vec<(str, f64)>) {
+    if points.is_empty() { return }
+    let top = largest(points)
+    let gaps = std.num.max(points.len(), 2) - 1
+    let step = (WIDTH - 40.0) / gaps.to_f64()
+    open_chart(mut v, label, points)
+    v.el("line", "", [("x1", "0"), ("x2", short(WIDTH)), ("y1", short(TOP + HIGH)), ("y2", short(TOP + HIGH))])
+    let d = ""
+    for i in 0..points.len() { d.push("${if i == 0 { "M" } else { "L" }}${short(20.0 + i.to_f64() * step)} ${short(TOP + HIGH - std.num.max(points[i].1, 0.0) / top * HIGH)}") }
+    v.el("path", "", [("d", d)])
+    // As many names as fit.
+    let every = (points.len() + 7) / 8
+    for i in 0..points.len() { if i % every == 0 { word(mut v, 20.0 + i.to_f64() * step, TOP + HIGH + 16.0, points[i].0) } }
+    let last = points[points.len() - 1]
+    let y = TOP + HIGH - std.num.max(last.1, 0.0) / top * HIGH
+    v.el("circle", "", [("cx", short(20.0 + (points.len() - 1).to_f64() * step)), ("cy", short(y)), ("r", "3.5")])
+    word(mut v, 20.0 + (points.len() - 1).to_f64() * step, y - 8.0, short(last.1))
+    leave(mut v)
+}

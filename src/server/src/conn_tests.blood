@@ -1,0 +1,149 @@
+namespace server
+
+layer NoSkills: gate.Skills {
+    fn list() -> Vec<core.SkillInfo> { [] }
+    fn read(name: str, file: str) -> str fails { core.Fault } { fail core.fault("not_found", "none") }
+    fn files(name: str) -> Vec<core.SourceFile> fails { core.Fault } { fail core.fault("not_found", "none") }
+}
+priv const QUICK: Limits = Limits { head_ms: 300, body_ms: 300, idle_ms: 300 }
+
+/// Sends `text` over a real socket to a connection task and returns everything it answers.
+/// With `leave` it hangs up after the first answer.
+fn exchange(text: str, leave: bool) -> str needs { core.Host, gate.Skills, gate.Marks, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let (client, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(far, true) ?? ()
+    let accepted = std.sync.Channel.unbounded<std.os.Fd>()
+    assert hand_over(accepted, move far)
+    let stop = std.sync.Atomic.new(false)
+    let streams = std.sync.Atomic.new<u64>(0)
+    let site = Site { address: "http://thews.test", origins: ["http://thews.test"] }
+    let out = std.bytes.Bytes.new()
+    scope {
+        let t = fork { connection(accepted, site, QUICK, stop, streams) }
+        let _ = try std.sys.Net.send(client, text)
+        while (std.sys.Net.recv_upto(client, mut out, 65536) ?? 0) > 0 && !leave {}
+        if leave { std.sys.Net.shutdown_write(client) ?? () }
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.close_drain(move accepted) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.text.from_utf8_lossy(out)
+}
+fn talk(text: str, leave: bool = false) -> str needs { core.Host, gate.Skills, gate.Marks, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } { exchange(text, leave) ?? "no socket" }
+/// The status of the first answer, or 0.
+fn code(text: str) -> u64 {
+    if !text.starts_with("HTTP/1.1 ") { return 0 }
+    std.num.parse_u64(text[9..12]) ?? 0
+}
+fn times(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "requests that must be answered or refused" {
+    let s = std.sync.Shared.new_mutex(gate.fake_state("http://thews.test"))
+    provide { std.sys.Host, std.tasks.PoolTasks, gate.FakeHost(s), NoSkills, gate.Marks.Live } {
+        let h = "Host: thews.test\r\n"
+        let close = "${h}Connection: close\r\n"
+        let auth = "Authorization: Bearer demo-owner\r\nContent-Type: application/json\r\n"
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let cases = [
+            ("GET /health HTTP/1.1\r\n$close\r\n", 200u64),
+            ("GET /health HTTP/1.1\r\nHost: THEWS.test\r\nConnection: close\r\n\r\n", 200),
+            // Another name for this address is how a web page would reach it.
+            ("GET /health HTTP/1.1\r\nHost: evil.test\r\nConnection: close\r\n\r\n", 421),
+            // An agent reads the docs before it can sign in. This server has none.
+            ("GET /docs HTTP/1.1\r\n$close\r\n", 404),
+            ("GET /health HTTP/1.1\r\n$h$h\r\n", 400), ("GET /health HTTP/1.1\r\n\r\n", 400),
+            ("GET http://evil.test/ HTTP/1.1\r\n$h\r\n", 400), ("OPTIONS * HTTP/1.1\r\n$h\r\n", 400), ("junk\r\n\r\n", 400),
+            ("GET / HTTP/1.1\r\n${h}X : y\r\n\r\n", 400), ("GET / HTTP/1.1\r\n${h}X: y\r\n z\r\n\r\n", 400),
+            ("GET / HTTP/1.1\r\n${h}X: ${times("a", 20000)}\r\n\r\n", 431), ("GET / HTTP/1.1\r\n$h${times("X: 1\r\n", 100)}\r\n", 431),
+            ("GET /hea", 408), ("POST /mcp HTTP/1.1\r\n${h}Content-Length: 9\r\n\r\nshort", 408), ("", 0),
+            ("POST /mcp HTTP/1.1\r\n${h}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+            ("POST /mcp HTTP/1.1\r\n${h}Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", 400),
+            ("POST /mcp HTTP/1.1\r\n${h}Content-Length: 8388609\r\n\r\n", 413),
+            ("POST /mcp HTTP/1.1\r\n${h}Transfer-Encoding: chunked\r\n\r\nffffffff\r\n", 413),
+            ("POST /mcp HTTP/1.1\r\n${h}Transfer-Encoding: chunked\r\n\r\nzz\r\n", 400),
+            ("POST /mcp HTTP/1.1\r\n$close${auth}Content-Length: ${ping.len()}\r\n\r\n$ping", 200),
+            ("POST /mcp HTTP/1.1\r\n$close${auth}Transfer-Encoding: chunked\r\n\r\n5\r\n${ping[0..5]}\r\n23\r\n${ping[5..]}\r\n0\r\n\r\n", 200),
+            ("POST /mcp HTTP/1.1\r\n$close${auth}Origin: https://evil.test\r\nContent-Length: ${ping.len()}\r\n\r\n$ping", 403),
+            ("GET /mcp HTTP/1.1\r\n$close${auth}Origin: https://evil.test\r\n\r\n", 403),
+            ("POST /apps HTTP/1.1\r\n${close}Origin: null\r\n\r\n", 403), ("POST /uix HTTP/1.1\r\n${close}Origin: null\r\n\r\n", 403),
+            ("POST /apps HTTP/1.1\r\n${close}Sec-Fetch-Site: cross-site\r\n\r\n", 403),
+            ("POST /ui/x/ HTTP/1.1\r\n${close}Origin: https://evil.test\r\n\r\n", 403),
+            // A webhook comes in under a tunnel's name, and only its key counts.
+            ("POST /hooks/demo-hook HTTP/1.1\r\nHost: tunnel.test\r\nOrigin: https://x.test\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", 202),
+            ("POST /hooks/nope HTTP/1.1\r\nHost: tunnel.test\r\nConnection: close\r\n\r\n", 404),
+            ("GET /hooks/demo-hook?crc=1 HTTP/1.1\r\nHost: tunnel.test\r\nConnection: close\r\n\r\n", 202),
+        ]
+        for (text, want) in cases {
+            let got = code(talk(text))
+            if got != want { std.test.fail_msg("$got, not $want: ${core.cut(text, 90)}") }
+        }
+        assert talk("POST /ui/x/ HTTP/1.1\r\n${close}Origin: null\r\n\r\n").contains("came from another site") == false
+        let three = talk("GET /health HTTP/1.1\r\n$h\r\nGET /health HTTP/1.1\r\n$h\r\nHEAD /health HTTP/1.1\r\n$close\r\n")
+        assert three.split("HTTP/1.1 200").len() == 4 && three.ends_with("\r\n\r\n")
+        let expect = talk("POST /mcp HTTP/1.1\r\n$close${auth}Expect: 100-continue\r\nContent-Length: ${ping.len()}\r\n\r\n$ping")
+        assert expect.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200")
+        // A prompt goes out at once, and the rest of the answer follows when the client can't show it.
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"calls\":{\"path\":\"notes.clear\"}}}}"
+        let asked = talk("POST /mcp HTTP/1.1\r\n${h}Authorization: Bearer demo-native\r\nMcp-Session-Id: s-f-1\r\nContent-Type: application/json\r\nContent-Length: ${call.len()}\r\n\r\n$call", true)
+        assert asked.contains("Content-Type: text/event-stream\r\n") && asked.contains("\r\n\r\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"ask-apr_")
+        // Someone who listens hears a first beat.
+        let heard = talk("GET /mcp HTTP/1.1\r\n${h}Authorization: Bearer demo-agent\r\nAccept: text/event-stream\r\n\r\n", true)
+        assert heard.ends_with("\r\n\r\n: \n\n")
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+test "secret addresses stay out of the log" {
+    assert public_path("/ui/abc/x") == "/ui/…" && public_path("/hooks/k") == "/hooks/…" && public_path("/apps/notes") == "/apps/notes"
+}
+test "a response can't grow headers" {
+    let r = core.Res { body: "x", headers: [
+        core.Field { name: "X-A", value: "1\r\nSet-Cookie: a=b" }, core.Field { name: "X:B", value: "1" }, core.Field { name: "Content-Length", value: "9" },
+        core.Field { name: "X-Ok", value: "yes" },
+    ] }
+    let text = std.text.from_utf8_lossy(render(r, true, false))
+    assert !text.contains("Set-Cookie") && !text.contains("X:B") && text.contains("Content-Length: 1\r\n") && text.contains("X-Ok: yes\r\n")
+}
+
+test "bytes go out as they are, and only Git may send them" {
+    let raw = core.Res { bytes: [0, 255, 10] }
+    let sent = render(raw, true, false)
+    assert sent.view_of()[sent.len() - 3..] == [0u8, 255, 10]
+    assert std.text.from_utf8_lossy(sent).contains("Content-Length: 3\r\n")
+}
+
+test "stdio messages get the headers that HTTP needs" {
+    let m = std.json.decode<Line>("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"é\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")?
+    let bad = std.json.decode<Line>("{\"id\":1,\"method\":\"x\\r\\nEvil: 1\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1\\r\\nHost: x\"}}}")?
+    let state = std.sync.Mutex.new(Relay { name: "client_1" })
+    assert headers_for(m, state) == "Thews-Client: client_1\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: =?base64?w6k=?=\r\n"
+    assert !headers_for(bad, state).contains("Evil: 1") && !headers_for(bad, state).contains("Host: x")
+    keep_session(state, Heard { status: 200, body: "{\"result\":{\"protocolVersion\":\"2025-06-18\"}}", session: "s-f-1" })
+    assert headers_for(Line { method: "ping" }, state) == "Thews-Client: client_1\r\nMCP-Protocol-Version: 2025-06-18\r\nMcp-Session-Id: s-f-1\r\n"
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(": \n\nevent: message\ndata: {\"a\":1}\n\ndata: hal"))
+    assert next_event(mut rx) == .Some("") && next_event(mut rx) == .Some("{\"a\":1}") && next_event(mut rx).is_none()
+    assert head_of(std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nA: b\r\n\r\nx"))) == .Some("HTTP/1.1 200 OK\r\nA: b")
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+test "terminal output has no control characters" { assert safe("a\x1b[31mb\nc\x7f") == "a[31mb\nc" }
+
+test "the owner token is checked and csrf is bound to the session" {
+    let s = std.sync.Shared.new_mutex(gate.fake_state("http://thews.test"))
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.test.TempDir.with_prefix("forms")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { net.FileVault(tmp.join("key")?), gate.FakeHost(s), core.Host.Local("only-owner", "demo") } {
+            assert core.Host.authenticate("only-owner")?.kind == "owner"
+            assert (try core.Host.authenticate("only-other")).is_err()
+            let token = core.Host.form_token("s1", .None)?
+            assert token.len() == 64 && core.Host.form_token("s1", .Some(token.clone()))? == token
+            assert core.Host.form_token("s2", .Some(token.clone()))? == ""
+            assert core.Host.form_token("s1", .Some(""))? == ""
+        }
+    }
+}

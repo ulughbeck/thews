@@ -1,0 +1,102 @@
+namespace dash
+
+// `core` keeps these as text for its JSON. The pages read them once, here, and match on the result.
+
+@derive(Copy, Eq)
+priv enum RunState { Queued, Running, Waiting, Sleeping, Done, Failed, Denied, Unknown }
+priv const RUN_STATES: [(str, RunState, str); 8] = [
+    ("done", .Done, "Succeeded"), ("failed", .Failed, "Failed"), ("waiting", .Waiting, "Needs you"), ("running", .Running, "Running")
+    ("queued", .Queued, "Queued"), ("sleeping", .Sleeping, "Sleeping"), ("denied", .Denied, "Denied"), ("unknown", .Unknown, "Outcome unknown")
+]
+/// A status this version doesn't know has an unknown outcome.
+priv fn state_of(r: core.Run) -> RunState {
+    for s in RUN_STATES { if s.0 == r.status { return s.1 } }
+    .Unknown
+}
+/// Whether the run can still change by itself or after an answer.
+priv fn is_live(s: RunState) -> bool { s is .Queued | .Running | .Waiting | .Sleeping }
+/// Seconds between reloads of a run's page. 0 means it has settled.
+priv fn refresh_of(s: RunState) -> u64 {
+    match s { .Queued | .Running => 2, .Waiting => 5, .Sleeping => 15, .Done | .Failed | .Denied | .Unknown => 0 }
+}
+priv fn state_pill(s: RunState) -> html.Html {
+    let text = ""
+    for x in RUN_STATES { if x.1 == s { text = x.2.clone() } }
+    pill(match s { .Done => .Good, .Failed => .Bad, .Waiting | .Unknown => .Warn, .Queued | .Running | .Sleeping | .Denied => .Plain }, text)
+}
+
+@derive(Copy, Eq)
+priv enum RunKind { Tool, Program, Schedule, Workflow, Webhook, Event, Watcher, AppPage, Other }
+priv fn kind_of(r: core.Run) -> RunKind {
+    match r.kind {
+        "tool" => .Tool, "execute" => .Program, "schedule" => .Schedule, "workflow" => .Workflow, "webhook" => .Webhook, "event" => .Event, "watcher" => .Watcher, "ui" => .AppPage
+        _ => .Other
+    }
+}
+priv fn kind_text(k: RunKind) -> str {
+    match k {
+        .Tool => "Tool", .Program => "Program", .Schedule => "Schedule", .Workflow => "Workflow", .Webhook => "Webhook", .Event => "Event", .Watcher => "Watched page", .AppPage => "App page"
+        .Other => "Other"
+    }
+}
+priv fn run_title(r: core.Run) -> str {
+    match kind_of(r) {
+        .Tool => "${r.app}.${r.name}"
+        .Program => "Program"
+        .AppPage => "${r.app} page ${r.name}"
+        .Schedule | .Workflow | .Webhook | .Event | .Watcher | .Other => "${r.app} · ${r.name}"
+    }
+}
+
+/// An effect this version doesn't know is shown as the strongest one.
+@derive(Copy, Eq)
+priv enum Effect { Reads, MayChange, Writes, Destructive }
+priv fn effect_of(t: core.ToolDef) -> Effect {
+    match t.effect { "read" => if t.unchecked { .MayChange } else { .Reads }, "write" => .Writes, _ => .Destructive }
+}
+/// The same for a workflow.
+priv fn workflow_pill(w: core.WorkflowDef) -> html.Html { effect_pill(core.ToolDef { name: w.name.clone(), effect: w.effect.clone() }) }
+priv fn effect_pill(t: core.ToolDef) -> html.Html {
+    let kind = match effect_of(t) {
+        .Reads => pill(.Plain, "Reads only")
+        .MayChange => pill(.Warn, "Reads, may change things")
+        .Writes => pill(.Warn, "Writes")
+        .Destructive => pill(.Bad, "Destructive")
+    }
+    match t.approval { "always" => html"$kind${pill(.Plain, "Asks first")}", "input" => html"$kind${pill(.Plain, "Asks for some input")}", _ => kind }
+}
+
+@derive(Copy, Eq)
+priv enum AccountState { Ready, Refused, Expired, SignIn, Broken }
+priv fn account_state(a: core.Account) -> AccountState { match a.state { "ready" => .Ready, "refused" => .Refused, "expired" => .Expired, "signin" => .SignIn, _ => .Broken } }
+priv fn account_pill(a: core.Account) -> html.Html {
+    match account_state(a) {
+        .Ready => pill(.Good, "Ready"), .Refused => pill(.Bad, "Refused"), .Expired => pill(.Warn, "Needs sign-in"), .SignIn => pill(.Warn, "Not signed in yet"), .Broken => pill(.Bad, "Not working")
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AnswerState { Pending, Approved, Automatic, Denied, Answered, Expired }
+priv fn answer_state(a: core.Approval) -> AnswerState {
+    match a.status { "pending" => .Pending, "approved" => .Approved, "automatic" => .Automatic, "denied" => .Denied, "answered" => .Answered, _ => .Expired }
+}
+priv fn answer_pill(a: core.Approval) -> html.Html {
+    match answer_state(a) {
+        .Pending => pill(.Warn, if asks(a) { "Needs an answer" } else { "Needs approval" })
+        .Approved => pill(.Good, "Approved")
+        .Automatic => pill(.Plain, "Approved automatically")
+        .Denied => pill(.Plain, "Denied")
+        .Answered => pill(.Good, "Answered")
+        .Expired => pill(.Plain, "Ended")
+    }
+}
+/// Whether this is a question with a form, not a yes or no.
+priv fn asks(a: core.Approval) -> bool { a.kind == "input" }
+
+@derive(Copy, Eq)
+priv enum Tone { Plain, Good, Warn, Bad }
+priv fn tone_class(t: Tone) -> str { match t { .Plain => "", .Good => "ok", .Warn => "hm", .Bad => "no" } }
+priv fn pill(t: Tone, text: str) -> html.Html {
+    let mark = match t { .Plain | .Warn => html"", .Good => icon(.Check), .Bad => icon(.Alert) }
+    html"<span class='pill ${tone_class(t)}'>$mark$text</span>"
+}

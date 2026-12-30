@@ -1,0 +1,209 @@
+/// What someone who explores a site needs to know about its requests: each different one once, with what it sent, a shortened reply and
+/// the step that caused it. Values that look like credentials are replaced by names, and `credentials` says where the site keeps each.
+namespace engine
+
+const MAX_REPORT: u64 = 90_000
+const MAX_SHOWN: u64 = 5000
+const MAX_REQUESTS: u64 = 120
+
+/// Headers that every browser sends, which say nothing about the site.
+priv fn routine(name: str) -> bool {
+    for start in [":", "accept", "sec-"] { if name.starts_with(start) { return true } }
+    name is "cache-control" | "connection" | "content-length" | "cookie" | "dnt" | "host" | "origin" | "pragma" | "priority" | "referer" | "user-agent" | "x-client-data" | "traceparent" | "tracestate" | "baggage" | "sentry-trace" | "upgrade-insecure-requests" | "date" | "server" | "vary" | "alt-svc" | "via" | "age" | "etag" | "last-modified" | "expires" | "strict-transport-security" | "content-security-policy" | "content-security-policy-report-only" | "report-to" | "nel" | "keep-alive" | "transfer-encoding" | "content-encoding" | "x-frame-options" | "x-content-type-options" | "x-xss-protection" | "referrer-policy" | "permissions-policy" | "cross-origin-opener-policy" | "cross-origin-resource-policy" | "cross-origin-embedder-policy" | "timing-allow-origin"
+}
+priv fn any_of(text: str, words: Vec<str>) -> bool { words.any({ w => text.contains(w) }) }
+/// By its form, or by its name and length.
+priv fn is_credential(name: str, value: str) -> bool {
+    let bare = bare_value(value)
+    if value.len() < 8 || bare.contains(" ") || bare.contains("\n") { return false }
+    let formed = (value.starts_with("xox") && value.len() > 4 && value.byte(4) == '-') || (value.starts_with("eyJ") && value.contains(".")) || (value.starts_with("gh") && value.byte(3) == '_') || value.starts_with("sk-") || value.starts_with("sk_") || value.starts_with("Bearer ")
+    let low = core.lower(name).replace("-", "_")
+    let named = any_of(low, ["token", "secret", "passw", "csrf", "xsrf", "api_key", "apikey", "authorization", "session_id", "sessionid", "signature", "credential", "jwt", "bearer"]) && !any_of(low, ["page", "cursor", "next", "sync", "continu"])
+    formed || (value.len() >= 12 && named)
+}
+priv fn bare_value(v: str) -> str {
+    for p in ["Bearer ", "bearer ", "Basic ", "Token "] { if v.starts_with(p) { return v[p.len()..].clone() } }
+    v.clone()
+}
+
+/// A text somewhere in some JSON: its path, the last part of that, and the text.
+priv struct Leaf { path: str, name: str, value: str }
+priv fn leaves(v: std.json.Value, path: str, name: str, depth: u64, mut out: Vec<Leaf>) {
+    if out.len() > 20_000 || depth > 40 { return }
+    match v {
+        .Object { keys, values } => { for i in 0..keys.len() { leaves(values.get(i), if path == "" { keys.get(i).clone() } else { "$path.${keys.get(i)}" }, keys.get(i), depth + 1, mut out) } }
+        .List(items) => { for i in 0..items.len() { leaves(items.get(i), "$path[$i]", name, depth + 1, mut out) } }
+        _ => {
+            let .Some(s) = v.as_str() else { return }
+            out.push(Leaf { path: path.clone(), name: name.clone(), value: s.clone() })
+            // JSON is often kept as text inside JSON.
+            let t = s.trim()
+            if (t.starts_with("{") || t.starts_with("[")) && (try std.json.Value.parse(t)) is .Ok(inner) { leaves(inner, path, name, depth + 1, mut out) }
+        }
+    }
+}
+priv fn leaves_of(text: str) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    if (try std.json.Value.parse(text)) is .Ok(v) { leaves(v, "", "", 0, mut out) }
+    out
+}
+/// Where a value is in a text: a path when it's JSON, or what comes before it. Empty when it isn't there.
+priv fn locate(value: str, text: str) -> str {
+    if !text.contains(value) { return "" }
+    for l in leaves_of(text) { if l.value == value { return if l.path == "" { "the value itself" } else { l.path.clone() } } }
+    let at = text.find(value) ?? return ""
+    "after ${core.quote(text[text.floor_char_boundary(at - std.num.min(at, 60))..at])}"
+}
+
+priv struct Secret { value: str, label: str, sent: bool }
+priv fn hide(mut all: Vec<Secret>, value: str, sent: bool) {
+    if value.len() < 8 { return }
+    for i in 0..all.len() { if all[i].value == value { all[i].sent = all[i].sent || sent; return } }
+    all.push(Secret { value: value.clone(), label: "<credential-${all.len() + 1}>", sent })
+}
+priv fn masked(text: str, all: Vec<Secret>) -> str {
+    let out = text.clone()
+    for s in all { if out.contains(s.value) { out = out.replace(s.value, s.label) } }
+    out
+}
+/// A shortened copy: long texts are cut, lists show two items, and deep parts only their size.
+priv fn sample(v: std.json.Value, hidden: Vec<Secret>, depth: u64) -> str {
+    match v {
+        .Object { keys, values } => {
+            if depth > 6 { return core.quote("{${keys.len()} keys}") }
+            let out = ["${core.quote(masked(keys.get(i), hidden))}:${sample(values.get(i), hidden, depth + 1)}" for i in 0..std.num.min(keys.len(), 40)]
+            if keys.len() > 40 { out.push("\"…\":${core.quote("${keys.len() - 40} more keys")}") }
+            "{${std.text.join(out, ",")}}"
+        }
+        .List(items) => {
+            if depth > 6 { return core.quote("[${items.len()} items]") }
+            let out = [sample(items.get(i), hidden, depth + 1) for i in 0..std.num.min(items.len(), 2)]
+            if items.len() > 2 { out.push(core.quote("…${items.len() - 2} more")) }
+            "[${std.text.join(out, ",")}]"
+        }
+        _ => if v.as_str() is .Some(s) { core.quote(core.cut(masked(s, hidden), 160)) } else { v.encode() }
+    }
+}
+/// Only names and kinds, for a reply that's still too long.
+priv fn outline(v: std.json.Value, depth: u64) -> str {
+    match v {
+        .Object { keys, values } => {
+            if depth > 1 { return core.quote("{ ${std.text.join([keys.get(i).clone() for i in 0..std.num.min(keys.len(), 30)], ", ")} }") }
+            "{${std.text.join(["${core.quote(keys.get(i))}:${outline(values.get(i), depth + 1)}" for i in 0..std.num.min(keys.len(), 60)], ",")}}"
+        }
+        .List(items) => if items.len() == 0 { "[]" } else { "[${core.quote("${items.len()} items")},${outline(items.get(0), depth + 1)}]" }
+        _ => core.quote(if v.is_null() { "null" } else if v.as_str().is_some() { "string" } else if v.as_bool().is_some() { "boolean" } else { "number" })
+    }
+}
+priv fn pairs_json(pairs: Vec<core.Field>, hidden: Vec<Secret>) -> str {
+    "{${std.text.join(["${core.quote(masked(p.name, hidden))}:${core.quote(core.cut(masked(p.value, hidden), 300))}" for p in pairs], ",")}}"
+}
+
+/// What a request looks like when only its values differ.
+priv fn shape(e: Entry) -> str {
+    let body = body_pairs(e.sent, core.header(e.headers, "content-type") ?? "")
+    let names = [p.name.clone() for p in body]
+    names.sort()
+    let operation = ""
+    for p in body { if p.name is "operationName" | "method" { operation.push(p.value) } }
+    "${e.method} ${origin_text(e.url)}${path_text(e.url)} $operation ${std.text.join(names, ",")}"
+}
+@derive(std.Json)
+priv struct Kept { localStorage: Vec<Vec<str>> = [], sessionStorage: Vec<Vec<str>> = [] }
+const WHAT_IS_KEPT: str = "const read = (s) => Object.entries(s).filter(([, v]) => v.length < 1e6); return { localStorage: read(localStorage), sessionStorage: read(sessionStorage) };"
+
+priv fn network(b: Browsers, page: str) -> str needs { std.sys.Clock } fails { core.Fault } {
+    if !facts(b, page)?.recorded { fail core.fault("invalid", "Open the page with `network: true` to see its requests.") }
+    // What the last step started is still coming. Some pages ask again and again, and never rest for long.
+    let until = now_ms() + 3000
+    while now_ms() < until && !rests(b, page, 250)? { nap(30) }
+    let log = Log {}
+    on_tab(b, page) { t => log = t.log.clone() }?
+    let (profile, _) = where_is(b, page)?
+    let jar = std.json.decode<Vec<Cookie>>(cookies(b, profile)? ?? "[]") ?? []
+    let kept = std.json.decode<Kept>(run(b, page, on_page_script(WHAT_IS_KEPT), no_args(), 3000) ?? "{}") ?? Kept {}
+    report(log, jar, kept)
+}
+/// Separate from `network` so that it needs no browser.
+priv fn report(log: Log, jar: Vec<Cookie>, kept: Kept) -> str {
+    let list: Vec<Entry> = []
+    let counts: Map<str, u64> = Map.new()
+    for e in log.entries {
+        if !e.is_data() { continue }
+        let s = shape(e)
+        let n = counts.lookup(s) ?? 0
+        counts.insert(s, n + 1)
+        if n == 0 { list.push(e.clone()) }
+    }
+    let hidden: Vec<Secret> = []
+    for e in list {
+        let parts = [h.clone() for h in e.headers if !routine(h.name)]
+        for p in form_pairs(query_text(e.url)) { parts.push(p.clone()) }
+        for l in leaves_of(e.sent) { parts.push(core.Field { name: l.name.clone(), value: l.value.clone() }) }
+        for p in body_pairs(e.sent, core.header(e.headers, "content-type") ?? "") { parts.push(p.clone()) }
+        for p in parts { if is_credential(p.name, p.value) || (p.value.len() >= 12 && jar.any({ c => c.value == p.value })) { hide(mut hidden, bare_value(p.value), true) } }
+    }
+    for e in list { for l in leaves_of(e.body) { if is_credential(l.name, l.value) { hide(mut hidden, bare_value(l.value), false) } } }
+    for c in jar { if c.value.len() >= 12 { hide(mut hidden, c.value, false) } }
+    let found: Vec<str> = []
+    for s in hidden { if s.sent { found.push("{\"name\":${core.quote(s.label)},\"sources\":${sources(s.value, log, list, jar, kept, hidden)}}") } }
+    // The longest first, because one may be part of another.
+    hidden.sort_by { x, y => y.value.len().cmp(x.value.len()) }
+    let room = MAX_REPORT
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(list.len(), MAX_REQUESTS) { shown.push(show_entry(list[i], counts.lookup(shape(list[i])) ?? 1, hidden, mut room)) }
+    let sockets = [show_socket(x, hidden) for x in log.sockets]
+    let blocked = ["{\"host\":${core.quote(x.origin)},\"kinds\":${std.json.encode(x.kinds)}}" for x in log.blocked]
+    let others: Vec<str> = []
+    for e in log.entries {
+        let from = origin_text(e.url)
+        if from.starts_with("http") && !others.contains(from) && others.len() < 60 { others.push(from) }
+    }
+    let dropped = log.dropped + (if list.len() > MAX_REQUESTS { list.len() - MAX_REQUESTS } else { 0 })
+    "{\"requests\":[${std.text.join(shown, ",")}],\"sockets\":[${std.text.join(sockets, ",")}],\"credentials\":[${std.text.join(found, ",")}],\"hosts\":${std.json.encode(others)},\"blockedHosts\":[${std.text.join(blocked, ",")}],\"dropped\":$dropped}"
+}
+priv fn sources(value: str, log: Log, list: Vec<Entry>, jar: Vec<Cookie>, kept: Kept, hidden: Vec<Secret>) -> str {
+    let out: Vec<str> = []
+    for c in jar { if c.value == value { out.push("cookie ${c.name}") } }
+    for (area, items) in [("localStorage", kept.localStorage.clone()), ("sessionStorage", kept.sessionStorage.clone())] {
+        for x in items { if x.len() == 2 { let at = locate(value, x[1]); if at != "" { out.push("$area key ${x[0]}: $at") } } }
+    }
+    for e in list { let at = locate(value, e.body); if at != "" { out.push("response of ${e.method} ${origin_text(e.url)}${path_text(e.url)}: $at") } }
+    for e in log.entries { if e.kind == "Script" { let at = locate(value, e.body); if at != "" { out.push("script ${origin_text(e.url)}${path_text(e.url)}: $at") } } }
+    "[${std.text.join([core.quote(core.cut(masked(out[i], hidden), 400)) for i in 0..std.num.min(out.len(), 6)], ",")}]"
+}
+priv fn show_entry(e: Entry, count: u64, hidden: Vec<Secret>, mut room: u64) -> str {
+    let out: str = "{\"step\":${e.step},\"method\":${core.quote(e.method)},\"url\":${core.quote(masked("${origin_text(e.url)}${path_text(e.url)}", hidden))}"
+    let query = form_pairs(query_text(e.url))
+    if !query.is_empty() { out.push(",\"query\":${pairs_json(query, hidden)}") }
+    let headers = [h.clone() for h in e.headers if !routine(h.name)]
+    if !headers.is_empty() { out.push(",\"headers\":${pairs_json(headers, hidden)}") }
+    if e.sent != "" || e.more {
+        let kind = core.header(e.headers, "content-type") ?? ""
+        let v = std.json.Value.parse(e.sent) ?? std.json.Value.Null
+        let pairs = if v.is_object() { [] } else { body_pairs(e.sent, kind) }
+        if v.is_object() || v.is_array() { out.push(",\"json\":${sample(v, hidden, 0)}") }
+        else if !pairs.is_empty() { out.push(",\"form\":${pairs_json(pairs, hidden)}") }
+        else { out.push(",\"text\":${core.quote(if e.more { "over 1 MB" } else { core.cut(masked(e.sent, hidden), 500) })}") }
+    }
+    out.push(",\"sendsCookies\":${core.header(e.headers, "cookie").is_some()},\"status\":${e.status}")
+    if e.failed != "" { out.push(",\"failed\":${core.quote(e.failed)}") }
+    let replied = [h.clone() for h in e.replied if !routine(h.name) && h.name != "set-cookie"]
+    if !replied.is_empty() { out.push(",\"replyHeaders\":${pairs_json(replied, hidden)}") }
+    let sets = [(h.value.split("=").get_cloned(0) ?? "").trim() for h in e.replied if h.name == "set-cookie"]
+    if !sets.is_empty() { out.push(",\"setsCookies\":${std.json.encode(sets)}") }
+    if e.body != "" {
+        let v = std.json.Value.parse(e.body) ?? std.json.Value.Null
+        let reply = if v.is_null() { core.quote("${e.body.len()} characters of ${e.mime}") } else { sample(v, hidden, 0) }
+        if reply.len() > MAX_SHOWN || reply.len() > room { reply = outline(v, 0) } else { room -= reply.len() }
+        out.push(",\"response\":$reply")
+    }
+    if count > 1 { out.push(",\"count\":$count") }
+    out.push("}")
+    out
+}
+priv fn show_socket(s: Socket, hidden: Vec<Secret>) -> str {
+    let frames = ["{\"sent\":${f.sent},\"step\":${f.step},\"text\":${core.quote(core.cut(masked(f.text, hidden), 500))}}" for f in s.frames]
+    let last = if frames.len() > 20 { frames.slice(frames.len() - 20, frames.len()) } else { frames }
+    "{\"step\":${s.step},\"url\":${core.quote(masked("${origin_text(s.url)}${path_text(s.url)}", hidden))},\"messages\":${s.count},\"closed\":${s.closed},\"last\":[${std.text.join(last, ",")}]}"
+}

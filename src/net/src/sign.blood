@@ -1,0 +1,53 @@
+namespace net
+
+priv fn signing_failed() -> core.Fault { core.fault("internal", "couldn't sign the message") }
+
+/// RS256 uses PKCS#1 v1.5 and ES256 uses P-256. A private key is PEM text, without a password.
+priv fn private_signature(algorithm: core.Signing, pem: [u8], data: [u8]) -> Vec<u8> needs { Crypto } fails { core.Fault } {
+    let invalid = core.fault("invalid", "the setting needs a PEM private key without a password")
+    if pem.len == 0 || pem.len > 65536 || std.bytes.find(pem, 0, pem.len, b"ENCRYPTED PRIVATE KEY") < pem.len || std.bytes.find(pem, 0, pem.len, b",ENCRYPTED") < pem.len { fail invalid }
+    defer Crypto.clear_errors()
+    let bio = Crypto.memory(pem, pem.len.to_i32())
+    if bio == 0 { fail signing_failed() }
+    defer Crypto.free_bio(bio)
+    // Supplying a password keeps OpenSSL from ever prompting on the server's terminal.
+    let key = Crypto.read_key(bio, 0, 0, c"")
+    if key == 0 { fail invalid }
+    defer Crypto.free_key(key)
+    if algorithm == .RS256 {
+        if Crypto.is_a(key, c"RSA") != 1 || Crypto.bits(key) < 2048 || Crypto.bits(key) > 8192 {
+            fail core.fault("invalid", "RS256 needs an RSA key of 2048 to 8192 bits")
+        }
+    } else {
+        let name: [u8; 40] = [0; 40]
+        let len = 0u64
+        if Crypto.is_a(key, c"EC") != 1 || Crypto.group(key, mut name, 40, mut len) != 1 || len >= 40 || name[0..len] != b"prime256v1" {
+            fail core.fault("invalid", "ES256 needs a P-256 key")
+        }
+    }
+    let c = Crypto.md_new()
+    if c == 0 { fail signing_failed() }
+    defer Crypto.md_free(c)
+    let out: [u8; 1024] = [0; 1024]
+    let n = 1024u64
+    if Crypto.sign_init(c, 0, Crypto.sha256(), 0, key) != 1 || Crypto.sign(c, mut out, mut n, data, data.len) != 1 || n > 1024 { fail signing_failed() }
+    if algorithm == .ES256 { return jose_signature(out[0..n])? }
+    out[0..n].to_vec()
+}
+
+/// OpenSSL returns two signed DER integers. JWT takes the same two numbers as 32 unsigned bytes each.
+priv fn jose_signature(der: [u8]) -> Vec<u8> fails { core.Fault } {
+    if der.len < 8 || der[0] != 48 || der[1].to_u64() + 2 != der.len { fail signing_failed() }
+    let out: [u8; 64] = [0; 64]
+    let at = 2u64
+    for end in [32u64, 64] {
+        if at + 2 > der.len || der[at] != 2 { fail signing_failed() }
+        let n = der[at + 1].to_u64()
+        at += 2
+        if n == 0 || n > 33 || at + n > der.len || (n == 33 && der[at] != 0) { fail signing_failed() }
+        for i in 0..std.num.min(n, 32u64) { out[end - 1 - i] = der[at + n - 1 - i] }
+        at += n
+    }
+    if at != der.len { fail signing_failed() }
+    out.to_vec()
+}

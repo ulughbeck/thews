@@ -1,0 +1,129 @@
+namespace mail
+
+priv fn text_of(data: Vec<u8>) -> str { std.text.from_utf8_lossy(data) }
+priv fn from_text(s: str) -> Mail fails { BadMail } { read(std.bytes.of_str(s.replace("\n", "\r\n")))? }
+
+test "a plain message looks as it should" {
+    let m = Mail { from: "Ann Lee <ann@a.test>", to: ["bob@b.test", "Zoë \"Z\" <z@b.test>"], subject: "Hello there", date: "2026-07-01T09:00:00+02:00", text: "Hi\nBob", id: "1@a.test", headers: [("X-Tag", "a b")] }
+    let raw = text_of(write(m)?)
+    assert raw == "From: \"Ann Lee\" <ann@a.test>\r\nTo: bob@b.test, =?UTF-8?B?Wm/DqyAiWiI=?= <z@b.test>\r\nSubject: Hello there\r\nDate: Wed, 01 Jul 2026 07:00:00 +0000\r\nMessage-ID: <1@a.test>\r\nX-Tag: a b\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi\r\nBob"
+    let back = read(write(m)?)?
+    assert back.header("x-tag") == "a b" && back.date == "2026-07-01T07:00:00Z" && back.to[1] == "Zoë \"Z\" <z@b.test>"
+    let r = reply(back, "bob@b.test", "Thanks")
+    assert r.to == ["Ann Lee <ann@a.test>"] && r.subject == "Re: Hello there" && r.answers == ["1@a.test"] && reply(r, "ann@a.test", "").subject == r.subject
+    assert email("Ann <ann@a.test>") == "ann@a.test" && email(" ann@a.test ") == "ann@a.test" && name("\"Lee, \\\"A\\\"\" <a@a.test>") == "Lee, \"A\"" && name("a@a.test") == ""
+}
+test "nothing that is typed can add a header or a part" {
+    let ok = Mail { from: "a@a.test", to: ["b@b.test"], subject: "s", text: "t" }
+    assert (try write(ok)).is_ok()
+    let wrong = [
+        Mail { subject: "s\r\nBcc: x@x.test", ..ok.clone() }, Mail { from: "", ..ok.clone() }, Mail { from: "a@a.test\nX: y", ..ok.clone() }, Mail { to: ["b"], ..ok.clone() }, Mail { to: ["b@b.test, c@c.test"], ..ok.clone() }
+        Mail { to: ["X <b@b.test>\n"], ..ok.clone() }, Mail { id: "a b", ..ok.clone() }, Mail { answers: ["x>\r\nA: <b"], ..ok.clone() }, Mail { date: "today", ..ok.clone() }, Mail { headers: [("Bcc", "x@x.test")], ..ok.clone() }
+        Mail { headers: [("X", "a\nb")], ..ok.clone() }, Mail { headers: [("X: y", "a")], ..ok.clone() }, Mail { files: [File { name: "a\nb" }], ..ok.clone() }, Mail { files: [File { name: "a", kind: "text/plain; name=x" }], ..ok.clone() }
+        Mail { files: [File { name: "a", kind: "multipart/mixed" }], ..ok.clone() }, Mail { files: [File { name: "a", kind: "pdf" }], ..ok.clone() }, Mail { to: ["böb@b.test"], ..ok.clone() }
+    ]
+    for m in wrong { assert (try write(m)).is_err() }
+}
+priv const PIECES: [str; 16] = ["a", "word ", "é", "日本", " ", ",", "\"", "=?UTF-8?Q?x?=", "=", "<b>", ";", "--", "Re: ", "'", "%41", "\\"]
+priv fn some(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most) { out.push(PIECES[t.pick(16)]) }
+    out
+}
+priv fn someone(mut t: std.Tape) -> str {
+    let at = "u${t.pick(100)}@x${t.pick(9)}.test"
+    let who = some(mut t, 6).replace("<b>", "b").trim().clone()
+    // Quotes around a whole name aren't a part of it.
+    if who.starts_with("\"") { who = "n$who" }
+    if who.is_empty() { at } else { "$who <$at>" }
+}
+priv fn lines(mut t: std.Tape) -> str { std.text.join([some(mut t, 30) for _ in 0..t.pick(4)], "\n") }
+priv fn a_mail(mut t: std.Tape) -> Mail {
+    let m = Mail { from: someone(mut t), subject: some(mut t, 40).trim().clone(), text: lines(mut t) }
+    for _ in 0..t.pick(4) { m.to.push(someone(mut t)) }
+    if t.bool() { m.cc.push(someone(mut t)) }
+    if t.bool() { m.reply_to.push(someone(mut t)) }
+    if t.bool() { m.date = "2026-07-01T07:00:0${t.pick(10)}Z" }
+    if t.bool() { m.html = lines(mut t) }
+    if t.bool() { m.id = "m${t.pick(99)}@x" }
+    for i in 0..t.pick(12) { m.answers.push("r$i@x") }
+    m.headers.push(("X-Note", "v${some(mut t, 9)}v"))
+    let kinds: [str; 3] = ["application/pdf", "text/csv", "message/rfc822"]
+    for i in 0..t.pick(4) {
+        let f = File { name: "f$i${some(mut t, 5)}", kind: kinds[t.pick(3)].clone() }
+        for _ in 0..t.pick(200) { f.data.push(t.draw<u8>()) }
+        if t.pick(4) == 0 { f.id = "c$i@x" }
+        m.files.push(f)
+    }
+    m
+}
+test "written messages are read back" {
+    verify.property(seed: 71, trials: 400) { mut t =>
+        let m = a_mail(mut t)
+        let raw = (try write(m)).ok() ?? []
+        let short = true
+        for l in text_of(raw).split("\r\n") { if l.len() > 998 || l.contains("\n") || l.contains("\r") { short = false } }
+        short && (try read(raw)) == Result<Mail, BadMail>.Ok(m.clone())
+    }
+}
+test "messages of other programs" {
+    let m = from_text("""
+        Received: from x
+        \tby y; Wed
+        From: "Lee, Ann" <ann@a.test>, second@a.test
+        To: Team: bob@b.test, =?iso-8859-1?Q?J=F6rg_M=FCller?= <j@b.test>;
+        Subject: =?utf-8?B?5pel5pys?=
+         =?utf-8?B?6Kqe?= and =?utf-8*en?q?caf=C3?= =?utf-8?q?=A9?=!
+        Date: 1 Jul 26 09:00 +0200 (CEST)
+        In-Reply-To: <a@x>
+        Content-Type: multipart/mixed; boundary=outer
+
+        For old programs
+        --outer
+        Content-Type: multipart/alternative; boundary="in ner"
+
+        --in ner
+        Content-Type: text/plain; charset=windows-1252
+        Content-Transfer-Encoding: quoted-printable
+
+        5 =80 for you=
+        r tea =3D good
+        --in ner
+        Content-Type: text/html
+
+        <p>5 €</p>
+        --in ner--
+        --outer
+        Content-Type: application/pdf; name="=?utf-8?B?w6kucGRm?="
+        Content-Transfer-Encoding: BASE64
+        Content-Disposition: attachment
+
+        JVBE
+        Rg==
+        --outer
+        Content-Type: text/plain
+        Content-Disposition: attachment; filename*0*=UTF-8''caf%C3%A9; filename*1=" list.txt"
+
+        --not a mark
+        --outer--
+        The end
+        """)?
+    assert m.from == "Lee, Ann <ann@a.test>" && m.to == ["bob@b.test", "Jörg Müller <j@b.test>"] && m.subject == "日本語 and café!" && m.date == "2026-07-01T07:00:00Z" && m.answers == ["a@x"]
+    assert m.header("received") == "from x by y; Wed" && m.text == "5 € for your tea = good" && m.html == "<p>5 €</p>"
+    assert m.files.len() == 2 && m.files[0].name == "é.pdf" && text_of(m.files[0].data) == "%PDF" && m.files[1].name == "café list.txt" && text_of(m.files[1].data) == "--not a mark"
+    assert from_text("Subject: x\nDate: Thu, 01 Jan 2026 00:30:00 EST\n\nhi\n")?.date == "2026-01-01T05:30:00Z" && from_text("Subject: x\n\nhi")?.text == "hi" && from_text("Subject: only")?.subject == "only"
+}
+test "any bytes are read or refused" {
+    let parts = ["From: a", "Content-Type: multipart/mixed; boundary=x", "\n", "\n\n", "--x", "--x--", "Content-Transfer-Encoding: base64", "=?", "?=", "?B?", ";", "\"", "=", " ", "\r", "Content-Type: text/plain; name*0*=u''%", ":", "<", "é", ","]
+    verify.property(seed: 72, trials: 500) { mut t =>
+        let s = ""
+        for _ in 0..t.pick(40) { s.push(parts[t.pick(20)]) }
+        let _ = try read(std.bytes.of_str(s))
+        true
+    }
+    assert (try read([])).is_err() && (try from_text("no headers here")).is_err()
+    // Parts within parts, deeper than anyone means.
+    let deep = "A: b\n"
+    for i in 0u64..200 { deep.push("Content-Type: multipart/mixed; boundary=b$i\n\n--b$i\n") }
+    assert (try from_text(deep)).is_ok()
+}

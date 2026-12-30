@@ -1,0 +1,351 @@
+/// The text of PDFs, page by page, in the order that the file draws it:
+///
+///     for page in pdftext.read(sdk.files.read("bill.pdf")?)? { if page.contains("Total") { .. } }
+///
+/// Lines and spaces come from where the letters stand, so columns and the cells of a table can come one after another. Hebrew and Arabic are
+/// often back to front, because files have them as they look. A letter that the file gives no meaning is `\u{fffd}`, and so is a whole page
+/// that is damaged. A scan without a text layer has only empty pages.
+namespace pdftext
+
+/// A file that can't be read, and why. `sure` says that repairing it was no use, so it wasn't tried.
+@derive(Eq)
+pub struct BadFile { message: str, sure: bool = false }
+impl Show for BadFile { fn show(x: BadFile, mut s: str) { s.push(x.message) } }
+priv fn bad(why: str) -> BadFile { BadFile { message: why.clone() } }
+/// One that a repair can't help.
+priv fn surely(why: str) -> BadFile { BadFile { message: why.clone(), sure: true } }
+
+const MOST_TEXT: u64 = 134_217_728
+/// Forms, which are drawings that others use, can be inside each other.
+const MOST_DEEP: u64 = 12
+const MOST_SAVED: u64 = 512
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The text of each page.
+pub fn read(data: [u8]) -> Vec<str> fails { BadFile } {
+    let first = try pages(data)
+    if first is .Ok(p) { if p.broken == 0 { return p.texts.clone() } }
+    if first is .Err(e) { if e.sure { fail e.clone() } }
+    // What a repair finds is only better if more pages can be read.
+    let second = try pages(repaired(data)?)
+    match (move first, move second) {
+        (.Ok(a), .Ok(b)) => if b.broken < a.broken && b.texts.len() >= a.texts.len() { b.texts } else { a.whole()? }
+        (.Ok(a), .Err(_)) => a.whole()?
+        (.Err(_), .Ok(b)) => b.whole()?
+        (.Err(a), .Err(_)) => fail a
+    }
+}
+priv struct Pages { texts: Vec<str>, broken: u64 }
+priv fn Pages.whole(move p: Pages) -> Vec<str> fails { BadFile } {
+    if p.broken > 0 && p.broken == p.texts.len() { fail bad("the PDF is damaged: none of its pages can be read") }
+    p.texts
+}
+priv fn pages(data: [u8]) -> Pages fails { BadFile } {
+    let doc = pdf.parse_doc(data) catch { e => fail refused(e) }
+    let all = pdf.collect_pages(data, mut doc) catch { e => fail refused(e) }
+    let w = Work { doc, glyphs: names() }
+    let out = Pages { texts: [], broken: 0 }
+    let total = 0u64
+    for p in all {
+        let pen = Pen {}
+        let good = page(data, mut w, p, mut pen)?
+        if !good { out.broken += 1 }
+        out.texts.push(if good { text(pen) } else { UNKNOWN.clone() })
+        total += pen.size
+        if total > MOST_TEXT { fail surely("the PDF has too much text") }
+    }
+    out
+}
+/// The text of all pages, with an empty line between two.
+pub fn read_all(data: [u8]) -> str fails { BadFile } { std.text.join(read(data)?, "\n\n") }
+
+priv fn refused(e: pdf.Error) -> BadFile {
+    match e {
+        .InvalidHeader => surely("this isn't a PDF")
+        .Unsupported { what } if what.starts_with("encrypted") => surely("the PDF is encrypted. Save a copy without a password first")
+        _ => bad("the PDF can't be read: ${pdf.format_pdf_error(e)}")
+    }
+}
+// ---- Pages ----
+
+/// Whether anything of the page could be read, or there was nothing to read.
+priv fn page(data: [u8], mut w: Work, p: pdf.PageInfo, mut pen: Pen) -> bool fails { BadFile } {
+    let id = pdf.get_obj(data, mut w.doc, p.obj_num) catch { _ => return false }
+    let .Some(raw) = pdf.dict_get(data, w.doc.arena, w.doc.objstm_pool, id, "Contents") else { return true }
+    let from = pdf.resolve_obj(data, mut w.doc, raw) catch { _ => return false }
+    let parts: Vec<pdf.ObjId> = if pdf.arena_get(w.doc.arena, from) is .Array { .. } { list(mut w, from)? } else { [from] }
+    // An operator and what it's for can be in different parts.
+    let all: Vec<u8> = []
+    let good = parts.is_empty()
+    for part in parts {
+        let at = pdf.resolve_obj(data, mut w.doc, part) catch { _ => continue }
+        if pdf.arena_get(w.doc.arena, at) is .Null { good = true }
+        if stream(data, mut w, at, MOST_STREAM)? is .Some(s) {
+            if all.len() + s.len() > MOST_STREAM { fail surely("the PDF has a page that is too big") }
+            all.append_copy(s)
+            all.push('\n')
+            good = true
+        }
+    }
+    let res: Option<pdf.ObjId> = .None
+    if p.inh_resources is .Some(r) { res = (try pdf.resolve_obj(data, mut w.doc, r)).ok() }
+    run(data, mut w, mut pen, all, res, State {}, 0)?
+    if get(data, mut w, id, "Annots")? is .Some(notes) { for x in list(mut w, notes)? { if follow(data, mut w, x) is .Some(note) { added(data, mut w, mut pen, note)? } } }
+    good
+}
+/// What was filled into a form, or written on a page later: a drawing that is put into a rectangle, unless it's hidden.
+priv fn added(data: [u8], mut w: Work, mut pen: Pen, note: pdf.ObjId) fails { BadFile } {
+    if number_at(data, mut w, note, "F", 0.0)?.to_u64() & 34 != 0 { return }
+    let .Some(looks) = get(data, mut w, note, "AP")? else { return }
+    let .Some(look) = get(data, mut w, looks, "N")? else { return }
+    if pdf.arena_get(w.doc.arena, look) is .Dict { .. } {
+        let state = name_at(data, mut w, note, "AS")?
+        look = get(data, mut w, look, state)? ?? return
+    }
+    let (to, from) = (rectangle(data, mut w, note, "Rect")?, rectangle(data, mut w, look, "BBox")?)
+    draw(data, mut w, mut pen, .None, look, State { ctm: Matrix { e: to.0 - from.0, f: to.1 - from.1 } }, 0)?
+}
+priv fn rectangle(data: [u8], mut w: Work, id: pdf.ObjId, key: str) -> (f64, f64) fails { BadFile } {
+    let n = if get(data, mut w, id, key)? is .Some(x) { numbers(data, mut w, x)? } else { [] }
+    if n.len() < 4 { (0.0, 0.0) } else { (std.num.min(n[0], n[2]), std.num.min(n[1], n[3])) }
+}
+
+/// `x' = a x + c y + e` and `y' = b x + d y + f`.
+@derive(Copy)
+priv struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+/// First `m`, then `n`.
+priv fn Matrix.then(m: Matrix, n: Matrix) -> Matrix {
+    Matrix { a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d, c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d, e: m.e * n.a + m.f * n.c + n.e, f: m.e * n.b + m.f * n.d + n.f }
+}
+priv fn moved(m: Matrix, x: f64, y: f64) -> Matrix { Matrix { e: x, f: y }.then(m) }
+priv fn matrix(n: Vec<f64>) -> Matrix { if n.len() < 6 { Matrix {} } else { Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] } } }
+
+/// What `q` saves and `Q` brings back.
+@derive(Copy)
+priv struct State { ctm: Matrix = Matrix {}, font: u64 = NONE, size: f64 = 0.0, letter: f64 = 0.0, word: f64 = 0.0, stretch: f64 = 1.0, leading: f64 = 0.0 }
+
+/// Runs the operators of a page or a form.
+priv fn run(data: [u8], mut w: Work, mut pen: Pen, s: [u8], res: Option<pdf.ObjId>, start: State, depth: u64) fails { BadFile } {
+    let g = start
+    let saved: Vec<State> = []
+    let (tm, line) = (Matrix {}, Matrix {})
+    // What came before an operator. The items of an array are there without the array.
+    let args: Vec<Token> = []
+    let at = 0u64
+    loop {
+        spend(mut w, 1)?
+        let op = match next(s, mut at) {
+            .End => break
+            .Word(x) => x
+            .Open | .Close => continue
+            t => { if args.len() < MOST_ITEMS { args.push(t) }; continue }
+        }
+        let n = [x for t in args if t is .Num(x)]
+        let k = n.len()
+        match op {
+            "q" => { if saved.len() < MOST_SAVED { saved.push(g) } }
+            "Q" => { if (try saved.pop()) is .Ok(old) { g = old } }
+            "cm" => { g.ctm = matrix(n).then(g.ctm) }
+            "BT" => { tm = Matrix {}; line = tm }
+            "Tf" => {
+                if k > 0 { g.size = n[k - 1] }
+                g.font = NONE
+                for t in args { if t is .Name(name) { g.font = font(data, mut w, res, name)? } }
+            }
+            "Tc" => { if k > 0 { g.letter = n[0] } }
+            "Tw" => { if k > 0 { g.word = n[0] } }
+            "Tz" => { if k > 0 { g.stretch = n[0] / 100.0 } }
+            "TL" => { if k > 0 { g.leading = n[0] } }
+            "Td" | "TD" => {
+                if k > 1 {
+                    if op == "TD" { g.leading = 0.0 - n[1] }
+                    line = moved(line, n[0], n[1])
+                    tm = line
+                }
+            }
+            "Tm" => { line = matrix(n); tm = line }
+            "T*" | "'" | "\"" => {
+                if op == "\"" && k > 1 { g.word = n[0]; g.letter = n[1] }
+                line = moved(line, 0.0, 0.0 - g.leading)
+                tm = line
+            }
+            "ID" => { at = after_image(s, at) }
+            "Do" => {
+                if args.len() > 0 && args[0] is .Name(name) && depth < MOST_DEEP { if resource(data, mut w, res, "XObject", name)? is .Some(id) { draw(data, mut w, mut pen, res, id, g, depth)? } }
+            }
+            _ => {}
+        }
+        if op is "Tj" | "TJ" | "'" | "\"" && g.font != NONE {
+            for t in args {
+                match t {
+                    .Num(x) => { if op == "TJ" { tm = step(w.fonts[g.font], tm, 0.0 - x / 1000.0 * g.size, g.stretch) } }
+                    .Str(b) => { spend(mut w, b.len())?; show(w.fonts[g.font], w.glyphs, g, mut tm, mut pen, b) }
+                    _ => {}
+                }
+            }
+            spend(mut w, std.mem.take(mut pen.work))?
+            if pen.size > MOST_TEXT { fail surely("the PDF has too much text") }
+        }
+        args.clear()
+    }
+}
+/// Behind the bytes of a picture that is among the operators. They end with `EI`, which can also be in them by chance.
+priv fn after_image(s: [u8], start: u64) -> u64 {
+    let at = start
+    loop {
+        at = find(s, at, "EI")
+        if at + 2 >= s.len() { return s.len() }
+        let plain = blank(s[at - 1]) && blank(s[at + 2])
+        for i in at + 2..std.num.min(at + 12, s.len()) { if s[i] > 126 || (s[i] < 32 && !blank(s[i])) { plain = false } }
+        at += 2
+        if plain { return at }
+    }
+}
+/// Draws a form. It has fonts of its own, or uses those of the page.
+priv fn draw(data: [u8], mut w: Work, mut pen: Pen, res: Option<pdf.ObjId>, id: pdf.ObjId, start: State, depth: u64) fails { BadFile } {
+    if name_at(data, mut w, id, "Subtype")? != "Form" { return }
+    let .Some(s) = stream(data, mut w, id, MOST_STREAM)? else { return }
+    let g = start
+    if get(data, mut w, id, "Matrix")? is .Some(m) { g.ctm = matrix(numbers(data, mut w, m)?).then(g.ctm) }
+    let own = get(data, mut w, id, "Resources")?
+    run(data, mut w, mut pen, s, if own.is_some() { own } else { res }, g, depth + 1)?
+}
+
+// ---- Letters ----
+
+/// Text without a gap in it. `from` and `to` are places along its line, and `off` is how far the line is from the page's corner.
+priv struct Piece { text: str, from: f64, to: f64 }
+priv struct Line { pieces: Vec<Piece>, off: f64, dx: f64, dy: f64, wide: f64, tall: f64 }
+/// The lines so far, and the piece that was drawn last. `work` is what looking for a place took.
+priv struct Pen { lines: Vec<Line> = [], line: u64 = 0, piece: u64 = 0, work: u64 = 0, size: u64 = 0 }
+
+const MOST_BACK: u64 = 200
+/// Less than this between two letters is only how they fit together, in ems.
+const GAP: f64 = 0.14
+
+priv fn length(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+priv fn near(a: f64, b: f64, most: f64) -> bool { a - b <= most && b - a <= most }
+
+priv fn show(f: Font, glyphs: Map<str, str>, g: State, mut tm: Matrix, mut pen: Pen, codes: [u8]) {
+    let t = tm.then(g.ctm)
+    let text = ""
+    let i = 0u64
+    let shift = 0.0f64
+    while i < codes.len() && text.len() < MOST_TEXT {
+        let (code, n) = code_at(f, codes, i)
+        i += n
+        text.push(text_of(f, code))
+        shift += width_of(f, code) * g.size + g.letter + (if code == 32 && n == 1 { g.word } else { 0.0 })
+    }
+    tm = step(f, tm, shift, g.stretch)
+    if text.is_empty() { return }
+    let end = tm.then(g.ctm)
+    let (across, up) = (length(t.a, t.b), length(t.c, t.d))
+    let (long, x, y) = if f.vertical { (up, 0.0 - t.c, 0.0 - t.d) } else { (across, t.a, t.b) }
+    // A size below zero is a font that is turned around, together with its matrix.
+    let sign = if g.size < 0.0 { 0.0 - long } else { long }
+    let (dx, dy): (f64, f64) = if long > 0.0 { (x / sign, y / sign) } else { (1.0, 0.0) }
+    let size = if g.size < 0.0 { 0.0 - g.size } else { g.size }
+    let (wide, tall) = if f.vertical { (up * size, across * size) } else { (across * size * g.stretch, up * size) }
+    let new = Line { pieces: [], off: t.e * dy - t.f * dx, dx, dy, wide, tall }
+    pen.size += text.len()
+    put(mut pen, glyphs, new, Piece { text, from: t.e * dx + t.f * dy, to: end.e * dx + end.f * dy })
+}
+/// Whether two lines go the same way and are as good as one, for things up to `most` of a letter above or below.
+priv fn same(a: Line, b: Line, most: f64) -> bool { a.dx * b.dx + a.dy * b.dy > 0.99 && near(a.off, b.off, std.num.max(a.tall, b.tall) * most) }
+
+/// Where text goes: behind what was drawn last, or into the gap of an earlier line that was left for it, as for links. Or it starts a line.
+priv fn put(mut pen: Pen, glyphs: Map<str, str>, move new: Line, move p: Piece) {
+    let n = pen.lines.len()
+    if n > 0 && same(pen.lines[pen.line], new, 0.5) {
+        let l = pen.lines[pen.line]
+        let em = std.num.max(l.wide, new.wide)
+        let gap = p.from - l.pieces[pen.piece].to
+        // Drawn twice in one place, to look bold.
+        if l.pieces[pen.piece].text == p.text && near(l.pieces[pen.piece].from, p.from, em * 0.1) { return }
+        if gap <= em * GAP && gap >= 0.0 - em * 1.5 {
+            let old = std.mem.take(mut pen.lines[pen.line].pieces[pen.piece].text)
+            pen.lines[pen.line].pieces[pen.piece] = Piece { text: joined(old, p.text, gap < 0.0 - em * 0.1, glyphs), from: pen.lines[pen.line].pieces[pen.piece].from, to: p.to }
+            pen.lines[pen.line].wide = new.wide
+            pen.lines[pen.line].tall = new.tall
+            return
+        }
+        // Further on, or back in a line whose parts are drawn in another order.
+        pen.piece = hole(mut pen, pen.line, p.from, em) ?? pen.lines[pen.line].pieces.len()
+        let _ = try pen.lines[pen.line].pieces.insert(pen.piece, p)
+        return
+    }
+    for back in 1..=std.num.min(n, MOST_BACK) {
+        let i = n - back
+        pen.work += 1
+        if !same(pen.lines[i], new, 0.2) { continue }
+        let end = pen.lines[i].pieces.len()
+        let at = hole(mut pen, i, p.from, new.wide)
+        if at.is_none() && near(pen.lines[i].pieces[end - 1].to, p.from, new.wide) { at = .Some(end) }
+        // A line that starts with a comma waits for what comes before it.
+        let first = pen.lines[i].pieces[0]
+        if at.is_none() && p.from < first.from && (near(p.to, first.from, new.wide * GAP) || ",.;:)]".contains(first.text[0..std.text.decode_char(first.text, 0).len])) { at = .Some(0) }
+        if at is .Some(x) {
+            let _ = try pen.lines[i].pieces.insert(x, p)
+            pen.line = i
+            pen.piece = x
+            return
+        }
+    }
+    new.pieces.push(p)
+    pen.lines.push(new)
+    pen.line = n
+    pen.piece = 0
+}
+/// The place between two pieces of a line where text from `at` on belongs.
+priv fn hole(mut pen: Pen, line: u64, at: f64, em: f64) -> Option<u64> {
+    let pieces = pen.lines[line].pieces.view_of()
+    if pieces.len() > 1000 { return .None }
+    pen.work += pieces.len()
+    for i in 1..pieces.len() { if pieces[i - 1].to <= at + em * GAP && at < pieces[i].from { return .Some(i) } }
+    .None
+}
+
+/// Accents that TeX draws on their own, with the ends of the names of letters that have them.
+const ACCENTS: str = "´acute `grave ˆcircumflex ^circumflex ¨dieresis ˜tilde ~tilde ¸cedilla ˇcaron ¯macron ˘breve ˙dotaccent ˚ring ˝hungarumlaut"
+
+/// Text and what comes after it. If that is drawn `over` it, an accent and its letter become one.
+priv fn joined(move a: str, b: str, over: bool, glyphs: Map<str, str>) -> str {
+    if over && !a.is_empty() {
+        let last = a.floor_char_boundary(a.len() - 1)
+        let first = std.text.decode_char(b, 0).len
+        for x in ACCENTS.split(" ") {
+            let mark = std.text.decode_char(x, 0).len
+            let ahead = a[last..] == x[0..mark]
+            if !ahead && b[0..first] != x[0..mark] { continue }
+            let letter = if ahead { b[0..first].clone() } else { a[last..].clone() }
+            if letter == "ı" { letter = "i" }
+            if glyphs.lookup("$letter${x[mark..]}") is .Some(whole) { return "${a[0..last]}$whole${b[first..]}" }
+        }
+    }
+    a.push(b)
+    a
+}
+priv fn text(pen: Pen) -> str {
+    let out = ""
+    let blank = false
+    for l in pen.lines {
+        let s = ""
+        for i in 0..l.pieces.len() {
+            let p = l.pieces[i]
+            if i > 0 && !s.ends_with(" ") && !p.text.starts_with(" ") {
+                let gap = p.from - l.pieces[i - 1].to
+                if gap > l.wide * GAP || gap < 0.0 - l.wide * 1.5 { s.push(" ") }
+            }
+            s.push(p.text)
+        }
+        let n = s.len()
+        while n > 0 && s.byte(n - 1) == ' ' { n -= 1 }
+        // One empty line stands for any number of them.
+        if n == 0 { blank = true; continue }
+        if !out.is_empty() { out.push(if blank { "\n\n" } else { "\n" }) }
+        blank = false
+        out.push(s[0..n])
+    }
+    out
+}

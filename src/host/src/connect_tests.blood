@@ -1,0 +1,294 @@
+namespace host
+
+// The steps of an OAuth sign-in, as the tests here and next door use them.
+priv fn oauth_start(c: Core, app: str, slot: str, method: str, label: str, client_id: str, secret: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    connect(c, core.ConnectForm { app: app.clone(), slot: slot.clone(), method: method.clone(), label: label.clone(), client_id: client_id.clone(), client_secret: secret.clone() })?.go.clone()
+}
+priv fn oauth_again(c: Core, id: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    connect(c, core.ConnectForm { account: id.clone() })?.go.clone()
+}
+priv fn oauth_finish(c: Core, state: str, code: str) -> core.Account needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    come_back(c, state, [core.Field { name: "code", value: code.clone() }])?.account.clone() ?? fail core.fault("internal", "no account")
+}
+priv fn come_back(c: Core, state: str, more: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let all = more.clone()
+    all.push(core.Field { name: "state", value: state.clone() })
+    oauth_return(c, all)?
+}
+
+/// A provider with documents: a protected MCP server at `/guard/mcp`, its sign-in server at `/t`, and accounts to check.
+priv fn fake_provider(mut x: Fake, u: net.Url, req: core.HttpReq) -> Option<core.HttpRes> {
+    let auth = core.header(req.headers, "authorization") ?? ""
+    let here = u.origin()
+    match u.path {
+        "/locked" => .Some(if auth.starts_with("Bearer tok-") { fake_mcp(req) } else { json_res(401, "{}") })
+        "/guard/mcp" => {
+            if auth.starts_with("Bearer access-token-") { return .Some(fake_mcp(req)) }
+            let r = json_res(401, "{}")
+            r.headers.push(core.Field { name: "WWW-Authenticate", value: "Basic realm=\"a, b\", Bearer error=\"x\", resource_metadata=\"/meta/guard\", scope=\"tools.use\"" })
+            .Some(r)
+        }
+        "/meta/guard" => .Some(json_res(200, "{\"resource\":\"$here/guard/mcp\",\"authorization_servers\":[\"$here/t\"],\"scopes_supported\":[\"a\",\"b\"]}"))
+        "/.well-known/oauth-protected-resource/liar/mcp" => .Some(json_res(200, "{\"resource\":\"https://bank.test/mcp\",\"authorization_servers\":[\"$here/t\"]}"))
+        "/.well-known/openid-configuration/t" => .Some(json_res(200, "{\"issuer\":\"$here/t\",\"authorization_endpoint\":\"$here/auth?tenant=1\",\"token_endpoint\":\"$here/token\",\"registration_endpoint\":\"$here/register\",\"revocation_endpoint\":\"$here/revoke\",\"authorization_response_iss_parameter_supported\":true,\"code_challenge_methods_supported\":[\"S256\"]}"))
+        "/.well-known/oauth-authorization-server/wrong" => .Some(json_res(200, "{\"issuer\":\"https://bank.test\",\"authorization_endpoint\":\"$here/auth\",\"token_endpoint\":\"$here/token\"}"))
+        "/register" => {
+            x.token += 100
+            .Some(json_res(201, "{\"client_id\":\"registered-${x.token}\",\"token_endpoint_auth_method\":\"none\"}"))
+        }
+        "/revoke" => .Some(json_res(200, ""))
+        "/me" => .Some(if auth == "Bearer tok-bad" { json_res(401, "{\"said\":\"tok-bad\"}") } else if auth == "Bearer tok-odd" { json_res(403, "{}") } else { json_res(200, "{\"users\":[{\"email\":\"ann@a.test\"}]}") })
+        "/nested" => .Some(json_res(200, "{\"ok\":true,\"access_token\":\"bot-token\",\"authed_user\":{\"access_token\":\"user-token-1\",\"scope\":\"x\"}}"))
+        "/github" => .Some(json_res(200, "{\"error\":\"bad_refresh_token\",\"error_description\":\"no\\u202e\"}"))
+        "/graphql" => .Some(json_res(200, SCHEMA))
+        _ => .None
+    }
+}
+const SCHEMA: str = r#"{"data":{"__schema":{"queryType":{"name":"Q"},"mutationType":{"name":"M"},"types":[
+{"kind":"OBJECT","name":"Q","fields":[{"name":"note","description":"One note","args":[{"name":"id","defaultValue":null,"type":{"kind":"NON_NULL","name":null,"ofType":{"kind":"SCALAR","name":"ID","ofType":null}}}],"type":{"kind":"OBJECT","name":"Note","ofType":null}}]},
+{"kind":"OBJECT","name":"M","fields":[{"name":"addNote","args":[{"name":"input","defaultValue":null,"type":{"kind":"INPUT_OBJECT","name":"In","ofType":null}}],"type":{"kind":"SCALAR","name":"Boolean","ofType":null}}]},
+{"kind":"OBJECT","name":"Note","fields":[{"name":"id","args":[],"type":{"kind":"SCALAR","name":"ID"}},{"name":"text","args":[],"type":{"kind":"SCALAR","name":"String"}},{"name":"parts","args":[],"type":{"kind":"LIST","ofType":{"kind":"OBJECT","name":"Note"}}}]},
+{"kind":"INPUT_OBJECT","name":"In","inputFields":[{"name":"tone","type":{"kind":"ENUM","name":"Tone"}},{"name":"next","type":{"kind":"INPUT_OBJECT","name":"In"}}]},
+{"kind":"ENUM","name":"Tone","enumValues":[{"name":"LOUD"},{"name":"SOFT"}]}]}}}"#
+
+priv fn the_account(x: core.Connected) -> core.Account { x.account.clone() ?? core.Account { id: "", provider: "", method: "", label: "" } }
+priv fn from_documents(url: str) -> core.AuthMethod { core.AuthMethod { name: "o", kind: "oauth2", oauth: core.OAuthDef { discover: url.clone() } } }
+priv fn once(path: str) -> str { ops_input([fetch("api", "GET", "https://api.test$path")]) }
+
+test "a challenge is read among others, with quotes and commas" {
+    let x = read_challenge(401, "Digest realm=\"x, y\", nonce=\"1\", Bearer realm=\"a \\\"b\\\"\", resource_metadata=\"https://a.test/m\", scope=\"r w\"")
+    assert x.bearer && x.metadata == "https://a.test/m" && x.scope == "r w"
+    assert !read_challenge(401, "Basic resource_metadata=\"https://a.test/m\"").bearer
+    assert read_challenge(401, "Basic resource_metadata=\"https://a.test/m\"").metadata == ""
+    assert read_challenge(401, "Bearer").bearer
+    assert !read_challenge(401, "").bearer
+}
+
+test "an MCP server that wants a sign-in is found, signed in to and becomes an app" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let done = begin_import(c, agent(), "guard", "Guard", "mcp", "https://a.test/guard/mcp", "")?
+        assert done.app.is_none()
+        assert (try import_app(c, agent(), "guard", "Guard", "mcp", "https://a.test/guard/mcp")) is .Err(e) && e.code == "account_required" && e.message.contains(done.link)
+        // Another agent doesn't see the link, and the page says who asked for it.
+        assert (try connect_state(c, core.Caller { kind: "agent", id: "con_2" }, done.link)).is_err()
+        let p = connect_page(c, done.link)?
+        assert p.importing == "https://a.test/guard/mcp" && p.slot.methods.len() == 2 && p.slot.methods[0].oauth.discover == "https://a.test/guard/mcp"
+        let how = setup_of(c, p.slot.methods[0])?
+        assert how.automatic && how.scopes == "tools.use" && how.problem == ""
+
+        let go = connect(c, core.ConnectForm { link: done.link.clone(), method: "oauth" })?.go.clone()
+        assert go.starts_with("https://a.test/auth?tenant=1&response_type=code&client_id=registered-100&")
+        assert query_of(go, "resource") == "https://a.test/guard/mcp"
+        // RFC 9207: this provider always says who it is.
+        let state = query_of(go, "state")
+        assert (try come_back(c, state, [core.Field { name: "code", value: "x" }, core.Field { name: "iss", value: "https://evil.test" }])).is_err()
+        assert connect_state(c, agent(), done.link)?.error.contains("evil.test")
+        assert connect_state(c, agent(), done.link)?.state == "pending"
+        let again = connect(c, core.ConnectForm { link: done.link.clone(), method: "oauth" })?.go.clone()
+        assert query_of(again, "client_id") == "registered-100"
+        let back = come_back(c, query_of(again, "state"), [core.Field { name: "code", value: "x" }, core.Field { name: "iss", value: "https://a.test/t" }])?
+        assert back.link != ""
+        let made = connect_state(c, agent(), done.link)?
+        assert made.state == "working" && made.account != ""
+        assert (try connect(c, core.ConnectForm { link: done.link.clone(), method: "oauth" })).is_err()
+        let sent_token = [s.clone() for s in sent(f) if s.starts_with("POST https://a.test/token")]
+        assert sent_token[0].contains("resource=https%3A%2F%2Fa.test%2Fguard%2Fmcp") && !sent_token[0].contains("client_secret")
+        // The token is given back when the account goes.
+        delete_account(c, made.account)?
+        let all = sent(f)
+        assert all[all.len() - 1].starts_with("POST https://a.test/revoke") && all[all.len() - 1].contains("token=refresh-token-")
+    }
+}
+
+test "documents that speak for someone else are refused" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        assert (try find_service(c, from_documents("https://a.test/liar/mcp"))) is .Err(e) && e.message.contains("bank.test")
+        assert (try find_service(c, from_documents("https://a.test/wrong"))) is .Err(e) && e.message.contains("bank.test")
+        assert (try find_service(c, from_documents("https://a.test/nothing"))) is .Err(e) && e.code == "unsupported"
+        assert (try find_service(c, from_documents("http://a.test/guard/mcp"))) is .Err(e) && e.code == "denied"
+        assert covers("https://a.test/x", net.parse("https://a.test/x/y")?) && !covers("https://a.test/x", net.parse("https://a.test/xy")?)
+    }
+}
+
+test "a missing account gives a link that works once" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let r = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo")]))?
+        assert r.result.contains("account_required") && r.result.contains("http://127.0.0.1:1/connect/link_")
+        let link = connect_link(c, agent(), "net", "api", "")?
+        // Asking again hands out the same one.
+        assert r.result.contains(link)
+        assert (try connect_link(c, agent(), "net", "", "")).is_err()
+        assert (try connect_link(c, core.Caller { apps: ["other"], ..agent() }, "net", "api", "")) is .Err(e) && e.code == "not_found"
+        assert (try connect_link(c, agent(), "net", "api", "acc_other")).is_err()
+
+        assert (try connect(c, core.ConnectForm { link: link.clone(), method: "key" })).is_err()
+        assert connect_state(c, agent(), link)?.error.contains("token is required")
+        let done = connect(c, core.ConnectForm { link: link.clone(), method: "key", label: "Mine", fields: token("tok-secret-1") })?
+        let state = connect_state(c, agent(), link)?
+        assert state.state == "done" && state.label == "Mine" && state.error == "" && !enc(state).contains("tok-secret")
+        assert (try connect(c, core.ConnectForm { link: link.clone(), method: "key", fields: token("tok-secret-2") })) is .Err(e) && e.code == "conflict"
+        assert ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo")]))?.result.contains("[redacted]")
+
+        // New credentials for the same account keep its ID and links.
+        let id = the_account(done).id
+        let renewal = connect_link(c, agent(), "net", "api", id)?
+        assert the_account(core.Connected { account: connect_page(c, renewal)?.account.clone() }).id == id
+        let _ = connect(c, core.ConnectForm { link: renewal, fields: token("tok-secret-7") })?
+        assert accounts(c)?.len() == 1 && links(c, "net")?.len() == 1
+        let _ = ask_for(c, agent(), "net.read", ops_input([fetch("api", "GET", "https://api.test/echo")]))?
+        assert sent(f)[sent(f).len() - 1].contains("Bearer tok-secret-7")
+
+        let late = connect_link(c, agent(), "net", "open", "")?
+        advance(t, LINK_MS + 1000)
+        assert connect_state(c, agent(), late)?.state == "expired"
+        assert (try connect(c, core.ConnectForm { link: late.clone(), method: "key", fields: token("tok-secret-2") })) is .Err(e) && e.message.contains("expired")
+        assert connect_link(c, agent(), "net", "open", "")? != late
+        let dropped = connect_link(c, agent(), "net", "open", "")?
+        connect_cancel(c, dropped)?
+        assert connect_state(c, agent(), dropped)?.state == "cancelled" && (try connect_cancel(c, dropped)).is_err()
+    }
+}
+
+test "a check keeps wrong credentials out and names their owner" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", "{\"title\":\"Net\",\"tools\":[{\"name\":\"read\"}],\"accounts\":[{\"name\":\"api\",\"provider\":\"p\",$HOSTS,\"methods\":[$BEARER],\"check\":{\"url\":\"https://api.test/me\",\"owner\":\"users.0.email\"}}]}")?
+        let no = try add_account(c, "net", "api", "key", "Bad", token("tok-bad"))
+        assert no is .Err(e) && e.code == "denied" && e.message.contains("nothing was saved") && !e.message.contains("tok-bad")
+        assert accounts(c)?.is_empty()
+        // An answer that says nothing about the credential doesn't count against it.
+        let odd = add_account(c, "net", "api", "key", "Odd", token("tok-odd"))?
+        assert odd.state == "ready" && odd.problem.contains("403")
+        let good = add_account(c, "net", "api", "key", "", token("tok-good-1"))?
+        assert good.label == "ann@a.test" && good.owner == "ann@a.test" && good.checked != ""
+
+        // A 401 later marks the account everywhere, and a request that goes through clears it.
+        link(c, "net", "api", good.id)?
+        let _ = exec(c, "UPDATE accounts SET sealed=? WHERE id=?", [host.vault.Creds { fields: [host.vault.Item { name: "token", value: host.vault.plain("tok-bad") }] }.seal(good.id)?.value(), txt(good.id)])?
+        let _ = ask_for(c, agent(), "net.read", once("/me"))?
+        assert account_row(c, good.id)?.state == "refused"
+        assert check_account(c, good.id)?.problem.contains("401")
+        let _ = ask_for(c, agent(), "net.read", once("/echo"))?
+        assert account_row(c, good.id)?.state == "ready" && account_row(c, good.id)?.problem == ""
+        // Only a slot with a check can be checked.
+        install(c, "plain", "ops", net_app("q", BEARER))?
+        let other = add_account(c, "plain", "api", "key", "", token("tok-good-2"))?
+        assert (try check_account(c, other.id)) is .Err(e) && e.code == "unsupported"
+    }
+}
+
+test "OAuth clients are saved, offered again and used only where they belong" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let m = active_manifest(c, app_row(c, "net")?)?.accounts[0].methods[0].clone()
+        assert !setup_of(c, m)?.automatic
+        assert (try oauth_start(c, "net", "api", "o", "Work", "", "")).is_err()
+        let _ = oauth_finish(c, query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "client-secret-1")?, "state"), "x")?
+        let how = setup_of(c, m)?
+        assert how.automatic && how.clients.len() == 1 && how.clients[0].client_id == "client-1" && !how.clients[0].id.contains("secret")
+        // The next account needs no client.
+        let next = oauth_start(c, "net", "api", "o", "Home", "", "")?
+        assert query_of(next, "client_id") == "client-1"
+        let _ = oauth_finish(c, query_of(next, "state"), "y")?
+        assert sent(f)[sent(f).len() - 1].contains("client_secret=client-secret-1")
+        assert oauth_clients(c)?.len() == 1
+        // Another token address is another provider.
+        let elsewhere = core.AuthMethod { token_url: "https://evil.test/token", ..m.clone() }
+        assert setup_of(c, elsewhere)?.clients.is_empty()
+        delete_oauth_client(c, how.clients[0].id)?
+        assert !setup_of(c, m)?.automatic
+    }
+}
+
+test "providers that differ from the standard" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let who = host.vault.Creds { client_id: "me:1", client_secret: host.vault.plain("se cret") }
+        let form: Vec<core.Field> = [core.Field { name: "grant_type", value: "refresh_token" }, core.Field { name: "refresh_token", value: "r-123456" }]
+        let base = core.AuthMethod { name: "o", kind: "oauth2", authorize_url: "https://login.test/auth", token_url: "https://login.test/nested", scopes: "a b" }
+        let json = core.AuthMethod { oauth: core.OAuthDef { tokens: "json", reply: "authed_user" }, ..base.clone() }
+        assert token_request(c, json, form, who)?.access.reveal() == "user-token-1"
+        assert sent(f)[0].contains("content-type=application/json") && sent(f)[0].ends_with("\"client_id\":\"me:1\",\"client_secret\":\"se cret\"}")
+        let basic = host.vault.Creds { server: host.vault.Server { token_url: "https://login.test/nested", auth: "basic", resource: "https://r.test" }, ..who.clone() }
+        assert token_request(c, base, form, basic)?.access.reveal() == "bot-token"
+        assert sent(f)[1].contains("authorization=Basic ${std.enc.base64_str("me%3A1:se+cret", .Standard)}") && !sent(f)[1].contains("client_secret") && sent(f)[1].contains("resource=https%3A%2F%2Fr.test")
+        // GitHub says with a 200 that a refresh token is dead.
+        let hub = core.AuthMethod { token_url: "https://login.test/github", ..base.clone() }
+        assert (try token_request(c, hub, form, who)) is .Err(e) && e.code == "denied" && !e.message.contains("\u{202e}")
+
+        let odd = "{\"name\":\"o\",\"kind\":\"oauth2\",\"authorize_url\":\"https://login.test/auth\",\"token_url\":\"https://login.test/token\",\"scopes\":\"a b\",\"oauth\":{\"separator\":\",\",\"no_pkce\":true,\"client_auth\":\"post\",\"params\":[{\"name\":\"access_type\",\"value\":\"offline\"}]}}"
+        // What the host sets itself can't be declared.
+        assert (try install(c, "bad", "ops", net_app("p", odd.replace("access_type", "state")))) is .Err(e) && e.message.contains("can't set state")
+        install(c, "net", "ops", net_app("p", odd))?
+        assert (try oauth_start(c, "net", "api", "o", "Work", "id", "")).is_err()
+        let go = oauth_start(c, "net", "api", "o", "Work", "id", "s3cret")?
+        assert query_of(go, "scope") == "a,b" && query_of(go, "access_type") == "offline" && !go.contains("code_challenge")
+
+        // Client credentials need no person and no refresh token.
+        install(c, "robot", "ops", net_app("robot", "{\"name\":\"o\",\"kind\":\"oauth2\",\"token_url\":\"https://login.test/token\",\"scopes\":\"x\",\"oauth\":{\"grant\":\"client_credentials\",\"client_auth\":\"post\"}}"))?
+        let done = connect(c, core.ConnectForm { app: "robot", slot: "api", label: "Robot", client_id: "id", client_secret: "s3cret-robot" })?
+        assert done.go == "" && the_account(done).state == "ready"
+        let _ = ask_for(c, agent(), "robot.read", ops_input([fetch("api", "GET", "https://api.test/strict")]))?
+        assert [s.clone() for s in sent(f) if s.contains("grant_type=client_credentials")].len() == 2
+    }
+}
+
+test "credentials go where a template says, and requests are signed without showing the key" {
+    provide { FakeVault } {
+        let x = host.vault.Creds { fields: [host.vault.Item { name: "user", value: host.vault.plain("ann") }, host.vault.Item { name: "key", value: host.vault.plain("k/1 é") }] }
+        let req = core.HttpReq { method: "POST", url: "https://a.test/v1/TOKEN/me?x=1", body: "{\"k\":\"__KEY__\"}", headers: [core.Field { name: "Content-Type", value: "application/json" }] }
+        assert fill("Basic {base64({user}:{key})}", x, req, 0)? == "Basic ${std.enc.base64_str("ann:k/1 é", .Standard)}"
+        assert fill("{@method} {@path} {@query} {@time}", x, req, 5000)? == "POST /v1/TOKEN/me x=1 5"
+        // From RFC 4231, the second case.
+        let jefe = host.vault.Creds { fields: [host.vault.Item { name: "key", value: host.vault.plain("Jefe") }] }
+        assert fill("{hmac_sha256({key}, what do ya want for nothing?)}", jefe, req, 0)? == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        place(core.Placement { place: "path", name: "TOKEN", value: "" }, "1:a/b", mut req)
+        assert req.url == "https://a.test/v1/1:a%2Fb/me?x=1"
+        place(core.Placement { place: "body", name: "__KEY__", value: "" }, "a\"b", mut req)
+        assert req.body == "{\"k\":\"a\\\"b\"}"
+        let fields: Vec<core.FieldDef> = [core.FieldDef { name: "key" }]
+        assert template_problem("{hmac_sha256({key}, {@time}{@body})}", fields) == ""
+        for bad in ["{nope}", "{@nope}", "{nope({key})}", "{key", "{base64({nope})}"] { assert template_problem(bad, fields) != "" }
+    }
+}
+test "AWS signatures match the published example" {
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.test.TempDir.with_prefix("aws")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { net.FileVault(tmp.join("key")?) } {
+            // From the documentation of Signature Version 4: GET with a query, for the service `service`.
+            let x = host.vault.Creds { fields: [host.vault.Item { name: "key", value: host.vault.plain("AKIDEXAMPLE") }, host.vault.Item { name: "secret", value: host.vault.plain("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY") }] }
+            let req = core.HttpReq { method: "GET", url: "https://example.amazonaws.com/?Param2=value2&Param1=value1" }
+            let at = std.time.parse_rfc3339("2015-08-30T12:36:00Z")?.ns / 1_000_000
+            sign_aws("service", "us-east-1", x, at, mut req)?
+            let auth = core.header(req.headers, "authorization") ?? ""
+            assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=311c7f58b10b06de8540bb5a27f441ee0609f1d5ad7b191e68d7ea87d90e3d6b"
+            assert !auth.contains("wJalr") && core.header(req.headers, "x-amz-date") == .Some("20150830T123600Z")
+        }
+    }
+}

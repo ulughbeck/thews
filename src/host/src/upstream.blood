@@ -1,0 +1,185 @@
+/// Keeps imported apps like the servers behind them. While somebody uses Thews, each server is looked at again now and then: tools that
+/// changed make a new version, and its prompts and resources are remembered for agents to find.
+namespace host
+
+/// How often a server is asked, and an API's description, which can be large and rarely changes.
+const CHECK_MS: i64 = 600_000
+const CHECK_API_MS: i64 = 86_400_000
+/// After a change, so that a list that is never twice the same doesn't build a version every few minutes.
+const CHANGED_MS: i64 = 3_600_000
+/// Nobody was here for this long, so nothing is looked at until they come back.
+const AWAY_MS: i64 = 900_000
+const MAX_OFFERS: u64 = 500
+const MAX_OFFER: u64 = 20_000
+
+/// Something that a server offers beside its tools. `name` is a prompt's name, a resource's address or a template of one, and `item` is all
+/// that the server says about it.
+@derive(std.Json)
+priv struct Offered { kind: str, name: str, item: std.json.Value }
+/// The kinds, with the server's word for being able to, the method that lists them, where the list is and what names one.
+const OFFERS: [(str, str, str, str, str); 3] = [
+    ("prompt", "prompts", "prompts/list", "prompts", "name"), ("resource", "resources", "resources/list", "resources", "uri")
+    ("template", "resources", "resources/templates/list", "resourceTemplates", "uriTemplate")
+]
+
+/// Notes that somebody is using this server.
+priv fn somebody(c: Core) needs { std.sys.Clock } {
+    let now = now_ms()
+    let was = with_live(c) { l => { let was = l.wanted; l.wanted = now; was } }
+    if now - was > 60_000 { nudge(c) }
+}
+/// Remembers where the tools of the app's active version come from. It's looked at soon.
+priv fn note_origin(c: Core, uid: str, version: str) needs { std.sys.Fs } fails { core.Fault } {
+    let files = with_db(c) { d => files_of(mut d, uid, version_in(mut d, uid, version)?.revision)? }?
+    let origin: str = if origins_of(files) is .Some(o) { enc(o) } else { "" }
+    let old = row(c, "SELECT origin FROM upstreams WHERE app=?", [txt(uid)])?
+    if old is .Some(r) && r.s(0) == origin { return look_soon(c, uid) }
+    let _ = exec(c, "INSERT OR REPLACE INTO upstreams(app,origin,next,offers) VALUES(?,?,0,'[]')", [txt(uid), txt(origin)])?
+    if !origin.is_empty() { nudge(c) }
+}
+/// For apps from before this was remembered.
+priv fn note_origins(c: Core) needs { std.sys.Fs } fails { core.Fault } {
+    for a in app_rows(c)? { if !a.active.is_empty() && row(c, "SELECT 1 FROM upstreams WHERE app=?", [txt(a.uid)])?.is_none() { note_origin(c, a.uid, a.active)? } }
+}
+priv fn look_soon(c: Core, uid: str) needs { std.sys.Fs } {
+    if (try exec(c, "UPDATE upstreams SET next=0 WHERE app=? AND origin<>''", [txt(uid)])) is .Ok(n) && n > 0 { nudge(c) }
+}
+/// Looks at one server whose time has come, if there is any. A worker calls this when it has nothing else to do.
+priv fn work_upstream(c: Core) -> bool needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let wanted = with_live(c) { l => l.wanted }
+    if now - wanted > AWAY_MS { return false }
+    // One at a time. A new version takes a compiler.
+    let held = lease(c, "upstream", 0) catch { core.Fault { .. } => return false }
+    defer release(c, move held)
+    let got = try row(c, "SELECT app,origin FROM upstreams WHERE origin<>'' AND next<=? ORDER BY next LIMIT 1", [int(now)])
+    let .Ok(.Some(r)) = got else { return false }
+    let uid = r.s(0)
+    let rest = CHECK_MS
+    if (try std.json.decode<Origins>(r.s(1))) is .Ok(from) {
+        if from.kind is "openapi" | "graphql" { rest = CHECK_API_MS }
+        // A server that can't be reached is asked again next time.
+        if (try catch_up_with(c, uid, from)) is .Ok(.Some(b)) { rest = if b.ok { std.num.max(rest, CHANGED_MS) } else { CHECK_API_MS } }
+    }
+    (try exec(c, "UPDATE upstreams SET next=? WHERE app=?", [int(now_ms() + rest), txt(uid)])).is_ok()
+}
+priv fn catch_up_with(c: Core, uid: str, from: Origins) -> Option<core.Built> needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let .Some(x) = row(c, "SELECT $APP_COLS FROM apps WHERE uid=?", [txt(uid)])? else { return .None }
+    let a = app_of(x)
+    let local = local_running(c, uid)
+    // A program is only asked while it runs anyway.
+    if a.active.is_empty() || (from.kind == "program" && local.is_empty()) { return .None }
+    let offers = if from.kind == "program" { local_offers(c, local, secrets_of(c, a)?)? } else if from.kind == "mcp" { remote_offers(c, a, from)? } else { [] }
+    let _ = exec(c, "UPDATE upstreams SET offers=? WHERE app=?", [txt(enc(offers)), txt(uid)])?
+    // Edits that aren't deployed are the person's, and this would deploy them too.
+    let live = with_db(c) { d => version_in(mut d, uid, a.active)? }?.revision
+    if live != a.revision { return .None }
+    let files = source_of(c, a, "")?
+    let fresh = if from.kind == "program" { local_listed(c, a, from, local)? } else { read_again(c, a, from, net.parse(from.url)?)? }
+    let r = take_tools(c, core.Caller { kind: "system", id: "thews" }, a, files, fresh)?
+    if r.built is .Some(b) && !b.ok {
+        // The person's own code doesn't fit the new tools. Their source goes back to what is in use.
+        let _ = exec(c, "UPDATE apps SET revision=? WHERE uid=?", [txt(a.revision), txt(uid)])?
+    }
+    r.built.clone()
+}
+
+// ---- What servers offer ----
+
+priv fn take_offers(mut out: Vec<Offered>, kind: str, name_key: str, items: Vec<std.json.Value>, hide: Vec<str>) {
+    let n: u64 = 0
+    for v in items {
+        let name = gets(v, name_key)
+        // Pages and skills have ways of their own.
+        if name.is_empty() || name.starts_with("ui://") || name.starts_with("skill://") || n == MAX_OFFERS { continue }
+        if out.find_index({ x => x.kind == kind && x.name == name }).is_some() { continue }
+        let text = redact_json(v.encode(), hide)
+        if text.len() > MAX_OFFER { continue }
+        n += 1
+        out.push(Offered { kind: kind.clone(), name, item: std.json.Value.parse(text) ?? continue })
+    }
+}
+/// As every linked account sees them.
+priv fn remote_offers(c: Core, a: AppRow, from: Origins) -> Vec<Offered> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let out: Vec<Offered> = []
+    for who in senders_of(c, a, net.parse(from.url)?)?.all {
+        let s = who.clone()
+        let r = mcp_open(c, mut s, from.url)?
+        for (kind, can, method, key, name) in OFFERS {
+            if !r.can.contains(can) { continue }
+            let items = mcp_list(c, mut s, mut r, method, key) catch { core.Fault { .. } => continue }
+            take_offers(mut out, kind, name, items, sender_forms(s))
+        }
+    }
+    out
+}
+priv fn local_offers(c: Core, key: str, hide: Vec<str>) -> Vec<Offered> needs { core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let held = lease(c, key, 600_000)?
+    defer release(c, move held)
+    let x = local_of(c, key) ?? return []
+    let out: Vec<Offered> = []
+    for (kind, can, method, at, name) in OFFERS {
+        if !x.can.contains(can) { continue }
+        let v = parse_json(local_ask(c, key, method, "{}", Asker { until: now_ms() + 60_000 }, false, hide) catch { core.Fault { .. } => continue }, "the list")?
+        take_offers(mut out, kind, name, list_in(v, at), hide)
+    }
+    out
+}
+priv fn list_in(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { out.push(t.to_owned()) } } }
+    out
+}
+
+/// Whether a caller may read what an app's server offers. A connection that has only a part of the app doesn't get the rest this way.
+priv fn may_read(who: core.Caller, slug: str) -> bool { who.has_all(slug) }
+priv fn offers(c: Core, who: core.Caller, kind: str) -> Vec<core.Offer> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.Offer> = []
+    for r in rows(c, "SELECT a.slug,u.offers FROM upstreams u JOIN apps a ON a.uid=u.app WHERE u.offers<>'[]' AND a.active<>'' ORDER BY a.slug", [])? {
+        if !may_read(who, r.s(0)) { continue }
+        for x in std.json.decode<Vec<Offered>>(r.s(1)) ?? [] { if x.kind == kind { out.push(core.Offer { app: r.s(0), name: x.name.clone(), item: x.item.encode() }) } }
+    }
+    out
+}
+/// Asks the server behind an app for a prompt, a resource or how an argument goes on. `params` are the server's own. With several
+/// accounts, the first one that gets an answer counts.
+priv fn ask_upstream(c: Core, who: core.Caller, slug: str, method: str, params: str) -> str needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let missing = core.fault("not_found", "no app offers this")
+    if !may_read(who, slug) || !among(method, ["prompts/get", "resources/read", "completion/complete"]) { fail missing }
+    let a = app_row(c, slug) catch { core.Fault { .. } => fail missing }
+    let .Some(r) = row(c, "SELECT origin FROM upstreams WHERE app=? AND origin<>''", [txt(a.uid)])? else { fail missing }
+    let from = std.json.decode<Origins>(r.s(0)) catch { e => fail missing }
+    if a.active.is_empty() || !(from.kind is "mcp" | "program") { fail missing }
+    if from.kind == "program" {
+        if !c.opt.programs { fail core.fault("unsupported", "apps can't start programs on this server") }
+        let (p, hide) = program_from(c, a, from)?
+        let running = local_running(c, a.uid)
+        let key = if running.is_empty() { local_key(a.uid, p) } else { running }
+        let held = lease(c, key, 600_000)?
+        defer release(c, move held)
+        let until = Asker { until: now_ms() + LOCAL_START_MS }
+        if running.is_empty() || local_of(c, key).is_none() { let _ = local_open(c, a.uid, key, p, until, hide)? }
+        let out = local_ask(c, key, method, params, until, false, hide)?
+        check_keys(out, hide)?
+        return redact_json(out, hide)
+    }
+    let last = missing.clone()
+    let u = net.parse(from.url)?
+    for one in senders_of(c, a, u)?.all {
+        let s = one.clone()
+        if s.account is .Some(x) { touch(c, x)? }
+        let got = try {
+            let m = mcp_open(c, mut s, from.url)?
+            mcp_ask(c, mut s, mut m, 2, method, params)?
+        }
+        let hide = sender_forms(s)
+        match got {
+            .Ok(text) => {
+                check_keys(text, hide)?
+                return redact_json(text, hide)
+            }
+            .Err(e) => { last = core.fault(e.code, redact(e.message, hide)) }
+        }
+    }
+    fail last
+}

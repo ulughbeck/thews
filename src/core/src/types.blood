@@ -1,0 +1,340 @@
+namespace core
+
+/// Every host operation fails with one of these. `message` is safe to show to an agent.
+/// Codes: not_found, invalid, denied, conflict, busy, unsupported, upstream, limit, outcome_unknown, internal, and for accounts
+/// account_required (none is linked) and reconnect_required (its sign-in ended). Those two carry a connect link in the message.
+@derive(std.Json, Eq)
+pub struct Fault { code: str, message: str }
+
+pub fn fault(code: str, message: str) -> Fault { Fault { code: code.clone(), message: message.clone() } }
+
+// ---- App manifest: what a guest prints for the `describe` entry ----
+
+/// `input` and `output` hold JSON Schema text. `effect`: read, write or destructive.
+/// `approval`: auto (runs, unless the owner set a stricter rule), always (asks each time) or input (the app's `approval` entry
+/// looks at each call's input and decides).
+/// `unchecked`: a read tool that needs POST, MCP calls or page actions, which the host can't prove are reads.
+@derive(std.Json)
+pub struct ToolDef {
+    name: str, title: str = "", description: str = "",
+    input: str = "{\"type\":\"object\"}", output: str = "", effect: str = "read", approval: str = "auto", unchecked: bool = false
+}
+
+@derive(std.Json)
+pub struct FieldDef { name: str, title: str = "", description: str = "", secret: bool = true, optional: bool = false }
+
+/// Where a request carries a credential. `place`: header, query, path or body. `name` is the header, query key, or the text in the
+/// path or body that is replaced. In `value`, `{field}` stands for a field, `{@method}` and the like for a part of the request, and
+/// `{base64(..)}` or `{hmac_sha256(key, ..)}` for text with those in it. The host's sign.blood lists them all.
+@derive(std.Json, Eq)
+pub struct Placement { place: str, name: str, value: str }
+/// How an OAuth provider differs from the usual, or is found. `discover` is an issuer's or a resource's address, whose documents
+/// name the endpoints. `resource` is sent as RFC 8707 says, and `-` keeps a discovered one from being sent. `client_auth`: none,
+/// post, basic, basic_raw, or empty for what the provider or the client says. `grant`: empty, or client_credentials.
+/// `tokens`: form or json, for token requests. `reply` is the path of the member that holds the tokens, such as authed_user.
+/// `params` are added to the authorize address. `no_pkce` is for a provider that refuses PKCE from a client with a secret.
+@derive(std.Json, Eq)
+pub struct OAuthDef {
+    discover: str = "", issuer: str = "", revoke_url: str = "", resource: str = "", client_auth: str = "", grant: str = "", tokens: str = ""
+    reply: str = "", separator: str = "", params: Vec<Field> = [], no_pkce: bool = false, client_guide: str = ""
+}
+/// `kind`: bearer, header, query, basic, oauth2, custom, aws or browser.
+/// bearer: field `token`. header/query: `param` names the header or query key, field `token`, optional `prefix`.
+/// basic: fields `username`, `password`. oauth2: the *_url fields and `scopes`, or `oauth.discover`. custom: `fields` and `places`.
+/// aws: `param` is the service and `prefix` the region, fields `key`, `secret`, and optionally `session_token` and `region`.
+/// browser: a site profile, no fields.
+@derive(std.Json)
+pub struct AuthMethod {
+    name: str, title: str = "", kind: str, param: str = "", prefix: str = "", guide: str = "",
+    fields: Vec<FieldDef> = [], authorize_url: str = "", token_url: str = "", scopes: str = "", oauth: OAuthDef = OAuthDef {}, places: Vec<Placement> = []
+}
+/// How to tell that an account works: a read with it at `url`, or with `entry` the app's own `check`. `owner` is the path of a name
+/// in the JSON answer, such as `user.email`.
+@derive(std.Json, Eq)
+pub struct CheckDef { url: str = "", owner: str = "", entry: bool = false, mcp: bool = false }
+
+/// An account requirement. `provider` is the reuse key, so apps naming the same provider, methods and hosts
+/// share accounts. Credentials go only to `hosts`: exact origins, or `https://*.example.com`.
+@derive(std.Json)
+pub struct SlotDef {
+    name: str, title: str = "", provider: str, hosts: Vec<str> = [], methods: Vec<AuthMethod> = [],
+    many: bool = false, optional: bool = false, check: CheckDef = CheckDef {}
+}
+
+/// `more` has the other lines of its front matter. `files` are the ones beside its `SKILL.md`, by their path from there.
+@derive(std.Json)
+pub struct SkillDef { name: str, description: str = "", text: str, more: Vec<str> = [], files: Vec<SourceFile> = [] }
+pub struct AppSkill { app: str, skill: SkillDef }
+/// One of `every_seconds`, of at least 60, `daily` as HH:MM in UTC, and `cron` with five fields in the time zone `zone`.
+@derive(std.Json)
+pub struct ScheduleDef { name: str, title: str = "", every_seconds: u64 = 0, daily: str = "", input: str = "{}", cron: str = "", zone: str = "" }
+/// `effect` decides whether starting it from outside waits for the owner, like a tool's. A read workflow is held to reading.
+@derive(std.Json)
+pub struct WorkflowDef { name: str, title: str = "", description: str = "", effect: str = "destructive", approval: str = "auto" }
+/// `verify`: none, token (the header is the secret itself), or hmac-sha1, hmac-sha256 or hmac-sha512 with the signature in `header`.
+/// `header` and `time` name a header, or a part of one such as `Stripe-Signature#v1`. `signed` is what was signed, with `{body}`,
+/// `{time}` and `{id}`. `encoding` is hex or base64, and `key` says whether the secret is text or base64.
+/// `id` and `id_field` say where a delivery's ID is: in a header, or in the JSON body. `answers`: slack or x, whose checks of the
+/// address the host answers. With `open_get`, GET requests come in without a signature.
+/// `secret` names a setting to sign with. Without it the webhook has a secret of its own, which the sender gave, or Thews with `made`.
+/// `account` is a slot: the webhook registers itself for each account linked there.
+@derive(std.Json)
+pub struct WebhookDef {
+    name: str, title: str = "", verify: str = "none", header: str = "", prefix: str = "", encoding: str = "hex", signed: str = "{body}"
+    time: str = "", tolerance: u64 = 300, key: str = "text", id: str = "", id_field: str = "", answers: str = "", open_get: bool = false
+    secret: str = "", made: bool = false, account: str = "", guide: str = ""
+}
+/// Runs the app's `event` entry whenever `source` (an app slug) publishes `name`.
+@derive(std.Json)
+pub struct SubscriptionDef { source: str, name: str }
+
+/// `calls` lists the slugs of the other apps whose tools this app may find and call, whoever started the run. `programs` says
+/// that the app starts programs on this computer, which can do anything the server's user can. `icon` is a `data:` address or the
+/// name of a site whose logo to show, such as `notion.so`.
+@derive(std.Json)
+pub struct Manifest {
+    title: str, description: str = "", tools: Vec<ToolDef> = [], accounts: Vec<SlotDef> = [],
+    skills: Vec<SkillDef> = [], schedules: Vec<ScheduleDef> = [], workflows: Vec<WorkflowDef> = [],
+    webhooks: Vec<WebhookDef> = [], events: Vec<str> = [], subscriptions: Vec<SubscriptionDef> = [],
+    ui: bool = false, calls: Vec<str> = [], programs: bool = false
+    settings: Vec<SettingDef> = [], watchers: Vec<WatcherDef> = [], icon: str = "", icon_dark: str = ""
+}
+
+// ---- Stored resources ----
+
+/// `path` is relative, such as `app.blood` or `skills/notes/SKILL.md`.
+@derive(std.Json, Eq)
+pub struct SourceFile { path: str, text: str }
+/// `by` is owner or the ID of the connection that saved it, and empty for one from before this was recorded. `parent` is the
+/// revision that this one changed, or empty for the first.
+@derive(std.Json)
+pub struct Revision { id: str, note: str, created: str, by: str = "", parent: str = "" }
+/// `by` is owner or the ID of the connection that deployed it, and empty for one from before this was recorded.
+@derive(std.Json)
+pub struct Version {
+    id: str, revision: str, created: str, active: bool = false, manifest: Manifest,
+    by: str = ""
+    /// When the app's data was copied, before this version's migrations changed or removed some. Empty when there is no copy.
+    copied: str = ""
+}
+
+/// `active` is a version ID, or empty while undeployed. `policy` says before which tools the owner wants to be asked, on top of
+/// what the app asks for by itself: app (none), destructive, writes or ask (all). `asks` names single tools that always ask.
+@derive(std.Json)
+pub struct App {
+    slug: str, title: str, description: str = "", policy: str = "app", active: str = "",
+    revision: str = "", created: str = "", manifest: Option<Manifest> = .None, asks: Vec<str> = []
+    /// The catalog entry it came from.
+    @std.Json(omit_empty) entry: str = ""
+}
+
+/// Never carries a credential. `state`: ready, refused (the service said no last time, but it may still work), expired (needs a
+/// new sign-in), signin (the first one isn't finished) or error. `kind` is the method's kind, such as oauth2. `site` is the origin of
+/// a browser profile, or empty. `owner` is whose account the service says it is. `problem` says what's wrong with it.
+@derive(std.Json)
+pub struct Account {
+    id: str, provider: str, method: str, kind: str = "", label: str, state: str = "ready", site: str = "",
+    hosts: Vec<str> = [], created: str = "", used: str = "", owner: str = "", checked: str = "", problem: str = ""
+}
+@derive(std.Json)
+pub struct Link { app: str, slot: str, account: str }
+@derive(std.Json, Eq)
+pub struct Field { name: str, value: str }
+
+/// Where a connect link stands. `state`: pending, working (an import is being finished), done, failed, cancelled or expired.
+/// `app` is the app's ID, also of one that an import is about to add. `account` and `label` are the connected account's.
+/// `error` is what went wrong last, as the person saw it.
+@derive(std.Json)
+pub struct ConnectState {
+    link: str, app: str, slot: str = "", state: str = "pending", account: str = "", label: str = "", error: str = "", expires: str = ""
+}
+/// What the page behind a connect link shows. `by` names the connection that asked. `account` is the one that gets new
+/// credentials. `importing` is the address of a server that becomes an app once there's an account for it.
+pub struct ConnectPage { state: ConnectState, title: str, by: str = "", slot: SlotDef, account: Option<Account> = .None, importing: str = "" }
+/// What a person entered to connect an account. `link` is a connect link, or empty when `app` and `slot` say where. `account` is one
+/// that keeps its ID and links and only gets new credentials. OAuth takes a saved `client`, or `client_id` and `client_secret`.
+pub struct ConnectForm {
+    link: str = "", app: str = "", slot: str = "", method: str = "", label: str = "", account: str = "", fields: Vec<Field> = []
+    client: str = "", client_id: str = "", client_secret: str = ""
+}
+/// `go` is the provider's address to sign in at. Without one, `account` is connected, or waits for its browser sign-in.
+pub struct Connected { account: Option<Account> = .None, go: str = "", app: str = "", link: str = "" }
+/// An OAuth client of the owner's at a provider. `kind`: entered, or registered by this server.
+@derive(std.Json)
+pub struct OAuthClient { id: str, kind: str, client_id: str, provider: str, created: str = "", used: str = "" }
+/// How to sign in with a method. `automatic` means that no client has to be entered. `problem` says why the provider's own
+/// description couldn't be used.
+pub struct OAuthSetup { automatic: bool = false, clients: Vec<OAuthClient> = [], redirect: str, scopes: str = "", secret: bool = false, problem: str = "" }
+/// `link` is set instead of `app` when the server wants a sign-in first. The app appears once the person has done that.
+pub struct Imported { app: Option<App> = .None, link: str = "" }
+/// What a refresh of an imported app's tools changed, by name. `built` is the new version, if there is one.
+@derive(std.Json)
+pub struct Refreshed { added: Vec<str> = [], removed: Vec<str> = [], changed: Vec<str> = [], built: Option<Built> = .None }
+
+/// Something that the server behind an app offers beside its tools. `name` is a prompt's name, or a resource's address or its template.
+/// `item` is JSON with all that the server says about it.
+pub struct Offer { app: str, name: str, item: str }
+
+/// `kind`: tool, execute, schedule, workflow, webhook, event or ui.
+/// `status`: queued, running, waiting (approval or input), sleeping, done, failed, denied or unknown.
+/// `code` is the fault code of a run that failed, such as denied or not_found.
+/// `input` and `result` are JSON text. `via`: dashboard, api, a connection ID or a parent run ID.
+@derive(std.Json)
+pub struct Run {
+    id: str, kind: str, app: str = "", version: str = "", name: str = "", input: str = "{}",
+    status: str = "queued", result: str = "", error: str = "", via: str = "", parent: str = "",
+    created: str = "", finished: str = "", approval: str = "", wake: str = "", code: str = ""
+    /// `reads` says that it can't change anything, or that its tool says so. `accounts` are the IDs of the ones it used itself.
+    reads: bool = false, accounts: Vec<str> = []
+}
+/// Which runs to list. Empty fields match everything. `q` is a part of a tool's, app's, connection's or account's name, or a whole run
+/// ID, and then the rest doesn't count. `effect`: reads or changes. `hours` is how far back to look.
+pub struct RunFilter { app: str = "", status: str = "", via: str = "", q: str = "", effect: str = "", hours: u64 = 0, limit: u64 = 100 }
+/// A logged host operation of a run, with secrets redacted.
+@derive(std.Json)
+pub struct RunStep { seq: u64, op: str, detail: str = "", status: str = "", at: str = "" }
+/// One row of a run's timeline. `Host.trace` gives them in the order of a tree: a row's children follow it, one `depth` further in, and
+/// the first row is the run itself. `began` is in microseconds since 1970 and 0 when nobody knows, `took` in microseconds, up to now for
+/// what isn't finished.
+/// `kind`: run, step (a host operation; `op` is its name), part (one request of `http.all`), app (starting it, and what it computed
+/// between two steps) or wait (for an answer, or asleep).
+/// `status` is the one of a run or a step. `run` is the run that the row belongs to, and `host` the server of a request.
+@derive(std.Json)
+pub struct Span {
+    kind: str, depth: u64 = 0, run: str = "", seq: u64 = 0, op: str = "", detail: str = "", host: str = "",
+    status: str = "", code: str = "", began: u64 = 0, took: u64 = 0
+}
+/// What `Host.trace` found. `left` is how many more rows there are.
+@derive(std.Json)
+pub struct Trace { spans: Vec<Span> = [], left: u64 = 0 }
+
+/// `kind`: approval (approve or deny) or input (`schema` describes the JSON answer).
+/// The rest describes the version the run is pinned to, not the active one, and only `Host.approval` fills it in.
+/// `subject` is the tool, or a workflow in the same form, and `by` deployed the version.
+/// `answered_by` is owner, a connection ID, or empty.
+@derive(std.Json)
+pub struct Approval {
+    id: str, run: str, kind: str = "approval", app: str = "", tool: str = "", title: str = "",
+    detail: str = "", schema: str = "", status: str = "pending", created: str = "", answered: str = "",
+    subject: Option<ToolDef> = .None, version: str = "", by: str = "", answered_by: str = ""
+}
+/// `last` is the last run's ID.
+@derive(std.Json)
+pub struct Schedule { app: str, name: str, title: str = "", rule: str = "", enabled: bool = false, next: str = "", last: str = ""
+    /// `tool` is set for one that the person made. `changed` says that they chose another time or input than the app. `upcoming` has the
+    /// next times, and `needs` why it can't run now, or is empty.
+    timing: Timing = Timing {}, tool: str = "", input: str = "{}", approvals: str = "skip", changed: bool = false, upcoming: Vec<str> = [], needs: str = ""
+}
+/// `url` has an unguessable path. `has_secret` says whether the signing secret was entered.
+@derive(std.Json)
+pub struct Webhook { app: str, name: str, title: str = "", url: str = "", verify: str = "none", has_secret: bool = false, enabled: bool = false
+    /// `secret` is the setting that it signs with, and `made` says that Thews makes the secret. `account` is the slot that it registers
+    /// itself for, with one of `links` for each account. `last` is the last delivery's run.
+    guide: str = "", secret: str = "", made: bool = false, account: str = "", links: Vec<HookLink> = [], last: str = ""
+}
+/// Less than all of one app that a connection names in `apps`: only these accounts, by ID, or only these tools. Without a list it has all
+/// of them, also the ones that come later.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Limit { app: str, accounts: Option<Vec<str>> = .None, tools: Option<Vec<str>> = .None }
+/// An agent's access. `apps` empty means every app, and `limits` narrows single ones of them. `manage` lets it build and change apps.
+/// `approvals` says where a call that needs a yes gets it: model (the agent asks in its chat and passes the answer on), native
+/// (the client's own prompt), browser (the dashboard), automatic (the app's own requests are approved) or deny (refused).
+/// `tools`: per-app (a tool for each app), all-tools (one for each operation) or general (only search, call and execute).
+/// `expires` is empty for never. `client` is the ID of the program that signed in for it, and empty for one with a token.
+@derive(std.Json)
+pub struct Connection {
+    id: str = "", name: str, apps: Vec<str> = [], approvals: str = "model", created: str = "", used: str = "", client: str = "",
+    limits: Vec<Limit> = [], manage: bool = false, tools: str = "per-app", expires: str = ""
+}
+@derive(std.Json)
+pub struct NewConnection { connection: Connection, token: str }
+
+/// A program that can ask to sign in. `name` is what it calls itself, which nobody checked. `home` is the host that its
+/// description came from, or empty for one that registered here.
+pub struct Client { id: str, name: str, home: str = "", redirects: Vec<str> }
+/// What the owner said yes to. `connection` is an existing one to sign in to again, which then keeps its own settings instead of
+/// getting those in `access`.
+/// `challenge` is the PKCE challenge, by S256.
+pub struct Consent {
+    client: str, redirect: str, challenge: str, resource: str = "", access: Connection = Connection { name: "" }, connection: str = ""
+}
+/// `seconds` is how long `access` lasts.
+pub struct Tokens { access: str, refresh: str, seconds: u64 }
+
+@derive(std.Json)
+pub struct ToolInfo { path: str, app: str, tool: ToolDef }
+@derive(std.Json)
+pub struct SkillInfo { app: str, name: str, description: str, files: Vec<str> = [] }
+/// One primitive and where it runs. `state`: available or unavailable. `path`: browser-free or browser.
+@derive(std.Json)
+pub struct Capability { name: str, path: str, state: str, note: str = "" }
+/// `engine` is the state of the browser: none, missing, fetching, ready or broken.
+@derive(std.Json)
+/// `command` is what starts this program in a terminal.
+pub struct Status { version: str, address: str, data_dir: str, engine: str, capabilities: Vec<Capability> = [], apps: u64 = 0, pending: u64 = 0 }
+
+/// `command` is a path, or a name to look for in PATH. `env` has `KEY=VALUE` lines, added to the server's own variables, or
+/// all there is with `clean`. An empty `cwd` is the home folder.
+pub struct Program { command: str, args: Vec<str> = [], cwd: str = "", env: Vec<str> = [], clean: bool = false }
+/// What a program wrote since the last look. Once it isn't `running`, `code` is its exit code, or `signal` what killed it.
+pub struct ProgramOutput { stdout: Vec<u8> = [], stderr: Vec<u8> = [], running: bool = true, code: u64 = 0, signal: u64 = 0 }
+
+/// `status` is 101 when it's open, and otherwise what the service answered instead. `protocol` is the one that it chose, or empty.
+pub struct SocketOpened { status: u16, id: u64 = 0, protocol: str = "" }
+/// What travels through a WebSocket. `.Closed` is the last one. Its code is one of RFC 6455: 1005 stands for an end without a
+/// code and 1006 for a lost connection.
+@derive(Eq, Show)
+pub enum SocketMessage { Text(str), Bytes(Vec<u8>), Closed { code: u16, reason: str } }
+
+/// `manifest` is set only on success. `log` holds compiler output on failure, without host paths.
+@derive(std.Json)
+pub struct Built {
+    ok: bool, module: str = "", manifest: Option<Manifest> = .None, log: str = "",
+    version: str = ""
+}
+
+/// Who is calling. `kind`: owner, agent or system. An agent's `id` is its connection ID.
+@derive(std.Json)
+pub struct Caller {
+    kind: str, id: str = "", apps: Vec<str> = [], approvals: str = "model", limits: Vec<Limit> = [], manage: bool = false, tools: str = "per-app"
+}
+
+/// The app that comes with Thews, whose tools look after the others. It belongs to whoever may manage them.
+pub const BUILT_IN: str = "thews"
+pub fn owner() -> Caller { Caller { kind: "owner", id: "dashboard" } }
+/// Whether this caller can see an app.
+pub fn Caller.sees(c: Caller, slug: str) -> bool { if slug == BUILT_IN { c.manages() } else { c.kind != "agent" || c.apps.is_empty() || c.apps.contains(slug) } }
+/// Whether this caller can find and use one tool.
+pub fn Caller.permits(c: Caller, slug: str, t: ToolDef) -> bool {
+    if !c.sees(slug) { return false }
+    if c.limit_on(slug) is .Some(l) && l.tools is .Some(names) { names.contains(t.name) } else { true }
+}
+priv fn Caller.limit_on(c: Caller, slug: str) -> Option<Limit> {
+    if c.kind == "agent" { for l in c.limits { if l.app == slug { return .Some(l.clone()) } } }
+    .None
+}
+/// Whether an app may use one of its accounts for this caller.
+pub fn Caller.uses(c: Caller, slug: str, account: str) -> bool { if c.limit_on(slug) is .Some(l) && l.accounts is .Some(ids) { ids.contains(account) } else { true } }
+/// Whether this caller has all of an app. With less, it may not change the app either: its code, copies and schedules reach the rest.
+pub fn Caller.has_all(c: Caller, slug: str) -> bool { c.sees(slug) && c.limit_on(slug).is_none() }
+/// Whether this caller may hear of an app's events. They don't say whose account they are about, so it takes all accounts.
+pub fn Caller.hears(c: Caller, slug: str) -> bool { c.sees(slug) && (if c.limit_on(slug) is .Some(l) { l.accounts.is_none() } else { true }) }
+/// Whether this caller may build and change apps, within the ones it sees.
+pub fn Caller.manages(c: Caller) -> bool { c.kind != "agent" || c.manage }
+
+// ---- HTTP as the dashboard, API and MCP packages see it ----
+
+/// `bytes` has the body instead of `body` for the paths where it isn't text: those below `/git/`.
+pub struct Req {
+    method: str, path: str, query: str = "", headers: Vec<Field> = [], body: str = "", peer: str = "", bytes: Vec<u8> = []
+    /// The one of the server's own addresses that the request came to, such as http://127.0.0.1:7433.
+    origin: str = ""
+}
+
+/// `bytes` is sent when there are any, and `body` otherwise.
+pub struct Res {
+    status: u16 = 200, content_type: str = "text/html; charset=utf-8", headers: Vec<Field> = [], body: str = "", bytes: Vec<u8> = []
+    /// Why the server itself failed, for its log. It isn't sent.
+    note: str = ""
+}

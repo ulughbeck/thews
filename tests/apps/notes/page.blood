@@ -1,0 +1,74 @@
+/// The app's page: a search, a form and the notes. It changes by itself when an agent or another app adds one.
+namespace app
+
+@derive(std.Json)
+pub struct Page { query: str = "", writing: bool = false, deleting: Option<Note> }
+@derive(std.Json)
+pub enum Msg { Query(str), Write, Add(AddInput), Close, Ask(Note), Delete(str) }
+
+impl ui.Page<Msg> for Page {
+    fn view(s: Page, mut v: ui.View<Msg>) {
+        v.header("Notes", "Write short notes and find them again.") { mut v => v.button("New note", .Write, look: .Primary) }
+        v.search(s.query, "Search notes") { t => .Query(t.clone()) }
+        match v.live(FIND, FindInput { query: s.query.clone() }, keep: true) {
+            .Loading => v.loading()
+            .Failed(e) => v.error(e.message)
+            .Ready(notes) => {
+                if notes.is_empty() {
+                    if s.query == "" { v.empty("No notes yet", "Write one, or ask your agent to.") } else { v.empty("Nothing found", "No note has “${s.query}” in it.") }
+                }
+                for n in notes {
+                    v.key(n.id)
+                    card(mut v, n)
+                }
+            }
+        }
+        if s.writing { v.dialog("New note", { => .Close }) { mut v => editor(mut v) } }
+        if s.deleting is .Some(n) { v.dialog("Delete “${n.title}”?", { => .Close }) { mut v => confirm(mut v, n) } }
+    }
+    fn update(mut s: Page, move msg: Msg, mut cx: ui.Cx<Msg>) {
+        match move msg {
+            .Query(t) => s.query = move t
+            .Write => s.writing = true
+            .Add(i) => cx.call_then(ADD, i, .Close)
+            .Ask(n) => s.deleting = .Some(n)
+            .Delete(id) => {
+                s.deleting = .None
+                cx.call(DELETE, IdInput { id })
+            }
+            .Close => s = Page { query: s.query.clone(), deleting: .None }
+        }
+    }
+    fn expect(call: ui.Sent, mut d: ui.Data) {
+        if call.of(DELETE) is .Some(i) { for q in d.shown(FIND) { d.set(FIND, q.input, [n.clone() for n in q.value if n.id != i.id]) } }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, n: Note) {
+    v.card { mut v =>
+        v.row { mut v =>
+            v.heading(n.title)
+            for t in n.tags { v.badge(t) }
+        }
+        if n.body != "" { v.markdown(n.body) }
+        v.row { mut v =>
+            v.note("${n.created[0..10]}, ${n.created[11..16]} UTC")
+            v.button("Delete", .Ask(n.clone()), look: .Quiet, label: "Delete ${n.title}")
+        }
+    }
+}
+priv fn editor(mut v: ui.View<Msg>) {
+    v.form({ (i: AddInput) -> Msg => .Add(i.clone()) }) { mut v =>
+        v.field("title", "Title", required: true, focus: true)
+        v.field_area("body", "Text", hint: "Markdown works here.", rows: 6)
+        if v.failed(ADD) is .Some(e) { v.error(e.message) }
+        v.submit("Save", busy: v.busy(ADD))
+    }
+}
+priv fn confirm(mut v: ui.View<Msg>, n: Note) {
+    v.text("It's gone for good.")
+    v.row { mut v =>
+        v.button("Delete", .Delete(n.id.clone()), look: .Danger)
+        v.button("Keep it", .Close)
+    }
+}

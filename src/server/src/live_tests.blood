@@ -1,0 +1,80 @@
+namespace server
+
+/// Frames as a browser sends them, masked. Each is its kind and its text, and one below zero has more to come.
+fn sent(frames: [(i64, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (kind, text) in frames { out.push_bytes(http.ws_encode_frame(kind >= 0, std.num.max(kind, -kind).to_u8(), std.bytes.of_str(text), .Some([1u8, 2, 3, 4])).view_of()) }
+    out
+}
+
+test "the live view starts only from this server's pages, for the owner" {
+    let s = std.sync.Shared.new_mutex(gate.fake_state("http://thews.test"))
+    provide { std.sys.Host, std.tasks.PoolTasks, gate.FakeHost(s), NoSkills, gate.Marks.Live } {
+        let good = "GET /accounts/acc_1/browser/live HTTP/1.1\r\nHost: thews.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://thews.test\r\nCookie: thews_session=demo-session-0123456789abcdef\r\n\r\n"
+        assert code(talk(good, true)) == 101
+        for (part, other, want) in [
+            ("Origin: http://thews.test", "Origin: https://evil.test", 403u64), ("Origin: http://thews.test\r\n", "", 403), ("Origin: http://thews.test", "Origin: null", 403)
+            ("Host: thews.test", "Host: evil.test", 421), ("0123456789abcdef", "0123456789abcdeg", 404), ("/browser/live", "/live", 404)
+            ("Version: 13", "Version: 8", 400), ("dGhlIHNhbXBsZSBub25jZQ==", "short", 400)
+        ] {
+            let got = code(talk(good.replace(part, other), true))
+            if got != want { std.test.fail_msg("$got, not $want: $part -> $other") }
+        }
+    }
+    std.sync.Shared.release_mutex(move s)
+}
+
+test "pictures wait for the person, and input arrives in order" {
+    let s = std.sync.Shared.new_mutex(gate.fake_state("http://thews.test"))
+    provide { std.sys.Host, std.tasks.PoolTasks, gate.FakeHost(s), NoSkills, gate.Marks.Live } {
+        let .Ok((client, far)) = (try std.sys.Unix.pair()) else { std.sync.Shared.release_mutex(move s); return std.test.fail_msg("no socket") }
+        std.sys.Net.set_nonblocking(far, true) ?? ()
+        let stop = std.sync.Atomic.new(false)
+        let early = std.sync.Shared.new_mutex(sent([(1, "[\"size\",{\"width\":300}]")]))
+        let req = core.Req { method: "GET", path: "/accounts/acc_1/browser/live", headers: [core.Field { name: "cookie", value: "thews_session=demo-session-0123456789abcdef" }] }
+        scope {
+            let t = fork { live(far, std.sync.Shared.with_mutex(early) { mut b => std.mem.take(mut b) }, req, "acc_1", QUICK, stop) }
+            let rx = std.bytes.Bytes.new()
+            // What it is about, and two pictures. The third one waits.
+            let first = [frame(client, mut rx) for _ in 0..3]
+            assert first == ["1 {\"url\":\"https://shop.example/\"}", "2 \u{1}", "2 \u{2}"]
+            std.sys.Clock.sleep(std.time.millis(80))
+            assert (try std.sys.Net.recv_upto(client, mut rx, 65536)) is .Err(_)
+            give(client, [(1, "[\"ack\"]")])
+            assert frame(client, mut rx) == "2 \u{3}"
+            // A file is named first and then sent, and a message can come in pieces with a ping between them.
+            give(client, [
+                (1, "[\"mouse\",{\"x\":1}]"), (1, "[\"file\",{\"name\":\"a.txt\",\"last\":true}]"), (-2, "hel"), (9, "hi"), (0, "lo"), (1, "[\"bad\",{}]")
+            ])
+            let rest = [frame(client, mut rx) for _ in 0..2]
+            assert rest.contains("10 hi") && rest.contains("1 {\"problem\":\"That can't be done.\"}")
+            give(client, [(1, "[\"key\",{\"key\":\"q\"}]"), (1, "[\"ack\"]"), (1, "[\"ack\"]")])
+            // The end says why, and that connecting again won't help.
+            let last = frame(client, mut rx)
+            while last.starts_with("2 ") { last = frame(client, mut rx) }
+            assert last.starts_with("8 ") && last.ends_with("The sign-in is closed.")
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sys.Net.close_quiet(move far)
+        std.sys.Net.close_quiet(move client)
+        std.sync.Shared.release_mutex(move early)
+    }
+    let did = std.sync.Shared.with_mutex(s) { x => x.hands.clone() }
+    assert did == ["size {\"width\":300}", "mouse {\"x\":1}", "file a.txt 5 true", "key {\"key\":\"q\"}"]
+    std.sync.Shared.release_mutex(move s)
+}
+fn give(fd: std.os.Fd, frames: [(i64, str)]) needs { std.sys.Net } { assert (try std.sys.Net.send_from(fd, sent(frames), 0)) is .Ok(_) }
+/// The next frame from the server: its kind and its content.
+fn frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let until = now_ms() + 3000
+    while now_ms() < until {
+        if http.ws_decode_frame(rx.view_of(), 1000) is .Frame { frame, consumed } {
+            rx.consume(consumed)
+            return "${frame.opcode} ${std.text.from_utf8_lossy(frame.payload)}"
+        }
+        let _ = try std.sys.Net.recv_upto(fd, mut rx, 65536)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    "nothing"
+}

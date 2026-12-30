@@ -1,0 +1,21 @@
+namespace sdk
+
+test "steps say which page they are for" {
+    let opened = "{\"page\":\"pg_1\",\"account\":\"acc_1\"}"
+    provide { testing.Fake([
+        ("browser.open", opened), ("browser.act", "null"), ("browser.act", "7"), ("browser.act", "{\"title\":\"T\",\"nodes\":[{\"role\":\"button\",\"name\":\"Go\",\"selector\":\"#a\"}]}")
+        ("browser.act", "12"), ("browser.act", "null"), ("browser.act", "{\"status\":200,\"url\":\"https://a.test/api\",\"headers\":[],\"body\":\"{\\\"n\\\":5}\"}")
+    ]) } {
+        let p = browser.open("shop", "/orders", account: "Ann", network: true)?
+        assert testing.Sent.args(0).text == "{\"slot\":\"shop\",\"account\":\"Ann\",\"url\":\"/orders\",\"fresh\":false,\"network\":true}"
+        p.fill("#q", "tea")?
+        assert testing.Sent.args(1).text == "{\"page\":\"pg_1\",\"account\":\"acc_1\",\"op\":\"fill\",\"selector\":\"#q\",\"text\":\"tea\"}"
+        assert p.evaluate<u64>("args.a + 1", obj().set("a", 6u64))? == 7
+        assert p.snapshot()?.nodes[0].selector == "#a"
+        // The mark comes first, then what leads to the reply, and then the wait from the mark on.
+        let r = p.response_to(browser.Match { path: "/api" }) { try p.click("#a") }?
+        assert r.json<Json>()?.get("n").as_u64()? == 5
+        assert testing.Sent.args(4).get("op").as_str()? == "mark" && testing.Sent.args(5).get("op").as_str()? == "click"
+        assert testing.Sent.args(6).get("since").as_u64()? == 12
+    }
+}

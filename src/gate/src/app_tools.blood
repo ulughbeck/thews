@@ -1,0 +1,195 @@
+namespace gate
+
+// Each app also has one MCP tool of its own, named after its slug, so an agent sees what's there without searching.
+// It goes through `call`, so scopes, policies and approvals are the same. A connection can also have one tool for each operation, or
+// only the general ones.
+
+/// Tools named in a description, and the most that are offered as a fixed choice.
+priv const SHOWN: u64 = 8
+priv const CHOICES: u64 = 25
+
+/// The deployed apps the caller sees that have tools, by slug, with the name of each one's MCP tool. An app called like one
+/// of the general tools gets `_app` after its name.
+priv fn app_tools(who: core.Caller) -> Vec<(str, core.App)> needs { core.Host } {
+    let apps = usable_apps(who)
+    apps.sort_by { a, b => a.slug.cmp(b.slug) }
+    let out: Vec<(str, core.App)> = []
+    for a in apps {
+        let name = a.slug.clone()
+        while tool_of(name) is .Some(_) || (name != a.slug && has_slug(apps, name)) { name.push("_app") }
+        out.push((name, a.clone()))
+    }
+    out
+}
+/// Deployed apps with only the tools that the caller may use, and at least one of them.
+priv fn usable_apps(who: core.Caller) -> Vec<core.App> needs { core.Host } {
+    let out: Vec<core.App> = []
+    for a in visible_apps(who) {
+        let x = a.clone()
+        let .Some(m) = a.manifest.clone() else { continue }
+        m.tools.retain({ t => who.permits(a.slug, t) })
+        if a.active == "" || m.tools.is_empty() { continue }
+        x.manifest = .Some(m)
+        out.push(x)
+    }
+    out
+}
+priv fn has_slug(apps: Vec<core.App>, slug: str) -> bool {
+    for a in apps { if a.slug == slug { return true } }
+    false
+}
+priv fn app_of(who: core.Caller, name: str) -> Option<core.App> needs { core.Host } {
+    if who.tools != "per-app" { return .None }
+    for (n, a) in app_tools(who) { if n == name { return .Some(a.clone()) } }
+    .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AppToolArgs { operation: str = "", @std.Json(raw) input: str = "{}" }
+
+/// Runs one of the app's tools. Without an operation it lists them.
+priv fn app_tool(t: Turn, app: core.App, args: str) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    try {
+        if resumed(t)? is .Some(j) { return conclude(t, move j) }
+        let a = decode<AppToolArgs>(args) catch { core.Fault { code, message } =>
+            fail core.fault(code, "$message. Pass {\"operation\":\"...\",\"input\":{...}}, with the tool's own fields inside input.")
+        }
+        if a.operation == "" { return reply_json(search_tool(t.who, SearchArgs { app: app.slug.clone(), limit: 50 })?) }
+        let prefix = "${app.slug}."
+        let name = if a.operation.starts_with(prefix) { a.operation[prefix.len()..].clone() } else { a.operation.clone() }
+        call_tool(t, CallArgs { calls: std.json.encode(OneCall { path: "$prefix$name", input: a.input.clone() }) })?
+    } catch { core.Fault { code, message } => refusal(code, message) }
+}
+
+@derive(std.Json)
+priv struct TextSchema { @std.Json(rename: "type") kind: str = "string", @std.Json(rename: "enum", omit_empty) choices: Vec<str>, description: str }
+@derive(std.Json)
+priv struct ObjectSchema { @std.Json(rename: "type") kind: str = "object", description: str }
+@derive(std.Json)
+priv struct AppToolFields { operation: TextSchema, input: ObjectSchema }
+@derive(std.Json)
+priv struct AppToolSchema {
+    @std.Json(rename: "type") kind: str = "object", properties: AppToolFields, @std.Json(rename: "additionalProperties") more: bool = false
+}
+
+priv fn app_defs(who: core.Caller) -> Vec<ToolOut> needs { core.Host } {
+    let accounts = core.Host.accounts()
+    let out: Vec<ToolOut> = []
+    for (name, app) in app_tools(who) {
+        let .Some(m) = app.manifest.clone() else { continue }
+        let hints = Hints { read: true, open: true }
+        for t in m.tools {
+            if t.effect != "read" || t.unchecked { hints.read = false }
+            if t.effect == "destructive" { hints.destructive = true }
+        }
+        let schema = AppToolSchema { properties: AppToolFields {
+            operation: TextSchema {
+                choices: if m.tools.len() > CHOICES { [] } else { [t.name.clone() for t in m.tools] }
+                description: "A tool of the ${app.slug} app. Leave it out to list them with their input schemas."
+            }
+            input: ObjectSchema { description: "What that tool takes." }
+        } }
+        out.push(ToolOut { name: name.clone(), title: core.cut(app.title, 80), description: about_app(app, m, accounts, links_for(who, app.slug)), input: std.json.encode(schema), annotations: hints, meta: RESULT_META, icons: icons_of(app) })
+    }
+    out
+}
+
+/// The accounts of an app that the caller may use.
+priv fn links_for(who: core.Caller, slug: str) -> Vec<core.Link> needs { core.Host } { [l.clone() for l in core.Host.links(slug) ?? [] if who.uses(slug, l.account)] }
+/// What the app is, whose accounts it uses and its first tools, such as `add(title, body?)`.
+priv fn about_app(app: core.App, m: core.Manifest, accounts: Vec<core.Account>, links: Vec<core.Link>) -> str {
+    let labels: Vec<str> = []
+    for a in accounts { for l in links { if l.account == a.id && labels.len() < 3 && !labels.contains(a.label) { labels.push(core.cut(flat(a.label), 40)) } } }
+    let missing = false
+    for s in m.accounts {
+        let linked = false
+        for l in links { if l.slot == s.name { linked = true } }
+        if !linked && !s.optional { missing = true }
+    }
+    let tools: Vec<str> = []
+    for t in m.tools { if tools.len() < SHOWN { tools.push(hint(t)) } }
+    let more = if m.tools.len() > SHOWN { ", and ${m.tools.len() - SHOWN} more" } else { "" }
+    let what = flat(app.description)
+    if what != "" && !what.ends_with(".") { what.push(".") }
+    let using = if labels.is_empty() { "" } else { " (${std.text.join(labels, ", ")})" }
+    let need = if missing { " It needs an account first: connect one with the setup tool, or the person does in the dashboard." } else { "" }
+    core.cut("${flat(app.title)}$using. ${core.cut(what, 240)}$need Tools: ${std.text.join(tools, ", ")}$more. Pass {operation, input}, or {} to list them with their input schemas.", 1200)
+}
+priv fn flat(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()], " ") }
+
+/// A tool's name with the first fields it takes.
+priv fn hint(t: core.ToolDef) -> str {
+    let fields = field_names(t.input) catch { std.json.Bad { .. } => [] }
+    let shown: Vec<str> = []
+    for f in fields { if shown.len() < 4 { shown.push(core.cut(f, 40)) } }
+    if fields.len() > 4 { shown.push("…") }
+    "${t.name}(${std.text.join(shown, ", ")})"
+}
+/// The properties of an object schema, with `?` after the ones that can be left out.
+priv fn field_names(schema: str) -> Vec<str> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(schema)
+    let needed: Vec<str> = []
+    let list = c.opt_field("required")? ?? std.json.Cursor.new("[]")
+    while list.next_elem()? is .Some(e) { needed.push(e.as_str()?) }
+    let out: Vec<str> = []
+    let .Some(props) = c.opt_field("properties")? else { return out }
+    while props.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw) ?? continue
+        out.push(if needed.contains(name) { name.clone() } else { "$name?" })
+    }
+    out
+}
+
+// ---- One tool for each operation ----
+
+/// Tools on one page of the list.
+priv const PAGE_TOOLS: u64 = 500
+priv struct Direct { name: str, path: str, app: str, tool: core.ToolDef }
+/// Named `app_tool`. Names that would clash, are too long or belong to a general tool end in a hash of the path instead, so that a
+/// name never means another tool than before.
+priv fn directs(who: core.Caller) -> Vec<Direct> needs { core.Host } {
+    let apps = usable_apps(who)
+    apps.sort_by { a, b => a.slug.cmp(b.slug) }
+    let out: Vec<Direct> = []
+    for a in apps { if a.manifest is .Some(m) { for t in m.tools { out.push(Direct { name: "${a.slug}_${t.name}", path: "${a.slug}.${t.name}", app: a.title.clone(), tool: t.clone() }) } } }
+    let count: Map<str, u64> = Map.new()
+    for d in out { count.insert(d.name.clone(), (count.lookup(d.name) ?? 0) + 1) }
+    for d in mut out {
+        if (count.lookup(d.name) ?? 0) > 1 || d.name.len() > 64 || tool_of(d.name) is .Some(_) { d.name = "${core.cut(d.name, 55)}_${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(d.path)))[0..8]}" }
+    }
+    out
+}
+priv fn direct_of(who: core.Caller, name: str) -> Option<str> needs { core.Host } {
+    if who.tools != "all-tools" { return .None }
+    for d in directs(who) { if d.name == name { return .Some(d.path.clone()) } }
+    .None
+}
+priv fn direct_tool(t: Turn, path: str, args: str) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    try {
+        if resumed(t)? is .Some(j) { return conclude(t, move j) }
+        call_tool(t, CallArgs { calls: std.json.encode(OneCall { path: path.clone(), input: args.clone() }) })?
+    } catch { core.Fault { code, message } => refusal(code, message) }
+}
+priv fn hints_of(t: core.ToolDef) -> Hints { Hints { read: t.effect == "read" && !t.unchecked, destructive: t.effect == "destructive", open: true } }
+priv fn direct_def(d: Direct) -> ToolOut {
+    let about = d.tool.description.trim()
+    if about != "" && !about.ends_with(".") { about.push(".") }
+    let asks = match d.tool.approval { "always" => " Asks the user before each call.", "input" => " Asks the user for some inputs.", _ => "" }
+    ToolOut {
+        name: d.name.clone(), title: "${flat(d.app)}: ${if d.tool.title == "" { d.tool.name.clone() } else { d.tool.title.clone() }}", input: d.tool.input.clone(), annotations: hints_of(d.tool), meta: RESULT_META
+        description: "${core.cut(about, 4000)} Part of the app ${flat(d.app)}, and the same as call with path ${d.path}.$asks".trim()
+    }
+}
+
+/// The first line an agent reads when it connects. Some clients show nothing else until a tool is used.
+priv fn apps_line(who: core.Caller) -> str needs { core.Host } {
+    let line = "Live apps, use these first for what they cover: "
+    let all = app_tools(who)
+    for i in 0..all.len() {
+        if line.len() + all[i].0.len() > 220 { return "$line, and ${all.len() - i} more\n\n" }
+        if i > 0 { line.push(", ") }
+        line.push(all[i].0)
+    }
+    if all.is_empty() { "" } else { "$line\n\n" }
+}

@@ -1,0 +1,98 @@
+/// Finding tools by words. A tool's words come from its name, title, description and fields, and from its app's ID, title,
+/// description and linked accounts. Whole words count, with plurals folded, and BM25 ranks them: rare words weigh more, and a
+/// match in few words beats one in many.
+namespace host
+
+const BM25_K1: f64 = 1.2
+const BM25_B: f64 = 0.75
+
+/// The words of a text in lower case, also the parts of `camelCase` and `snake_case`.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for i in 0..text.len() {
+        let part = in_word(text.byte(i))
+        if !part || starts_word(text, i) {
+            add_word(mut out, text, from, i)
+            from = if part { i } else { i + 1 }
+        }
+    }
+    add_word(mut out, text, from, text.len())
+    out
+}
+priv fn in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b >= 128 }
+/// `getHTTPPage` is get, http and page.
+priv fn starts_word(s: str, i: u64) -> bool {
+    if i == 0 || !std.text.is_ascii_upper(s.byte(i)) { return false }
+    let before = s.byte(i - 1)
+    std.text.is_ascii_lower(before) || std.text.is_ascii_digit(before) || (std.text.is_ascii_upper(before) && i + 1 < s.len() && std.text.is_ascii_lower(s.byte(i + 1)))
+}
+priv fn add_word(mut out: Vec<str>, text: str, from: u64, to: u64) { if to > from { out.push(singular(core.lower(text[from..to]))) } }
+priv fn singular(w: str) -> str {
+    if w.len() > 4 && w.ends_with("ies") { return "${w[0..w.len() - 3]}y" }
+    if w.len() > 3 && w.ends_with("s") && !w.ends_with("ss") { return w[0..w.len() - 1].clone() }
+    w.clone()
+}
+
+/// One thing to find. `len` counts all its words, `hits` how often each of the wanted ones is there.
+priv struct Doc { len: f64, hits: Vec<f64> }
+priv fn doc_of(words: Vec<str>, wanted: Vec<str>) -> Doc {
+    let d = Doc { len: words.len().to_f64(), hits: [0.0 for w in wanted] }
+    for w in words { if wanted.find_index({ x => x == w }) is .Some(i) { d.hits[i] += 1.0 } }
+    d
+}
+/// A score for each document, zero for one without any of the words.
+priv fn rank(docs: Vec<Doc>, wanted: u64) -> Vec<f64> {
+    let n = docs.len().to_f64()
+    let total = 0.0
+    for d in docs { total += d.len }
+    let average = if total == 0.0 { 1.0 } else { total / n }
+    let out = [0.0 for d in docs]
+    for t in 0..wanted {
+        let having: f64 = 0.0
+        for d in docs { if d.hits[t] > 0.0 { having += 1.0 } }
+        let weight = std.f64.ln(1.0 + (n - having + 0.5) / (having + 0.5))
+        for i in 0..docs.len() {
+            let tf = docs[i].hits[t]
+            if tf > 0.0 { out[i] += weight * tf * (BM25_K1 + 1.0) / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * docs[i].len / average)) }
+        }
+    }
+    out
+}
+
+/// The names and descriptions of a tool's fields.
+priv fn field_words(schema: str) -> str {
+    let v = std.json.Value.parse(schema) catch { e => return "" }
+    let out = ""
+    if v.get_view("properties") is .Some(p) && p is .Object { keys, values } {
+        for i in 0..keys.len() { out.push("${keys.get(i)} ${gets(values.get(i), "description")} ") }
+    }
+    out
+}
+priv fn account_labels(c: Core, who: core.Caller, a: AppRow) -> str needs { std.sys.Fs } fails { core.Fault } {
+    std.text.join([r.s(0) for r in rows(c, "SELECT a.label,a.id FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=?", [txt(a.uid)])? if who.uses(a.slug, r.s(1))], " ")
+}
+/// The tools that have any word of the query, best first. Without a query, all of them by app and in the order of the manifest.
+priv fn search(c: Core, reach: Reach, query: str, limit: u64) -> Vec<core.ToolInfo> needs { std.sys.Fs } fails { core.Fault } {
+    let wanted: Vec<str> = []
+    for w in words_of(core.cut(query, 500)) { if !wanted.contains(w) { wanted.push(w.clone()) } }
+    let found: Vec<core.ToolInfo> = []
+    let docs: Vec<Doc> = []
+    for f in visible_apps(c, reach)? {
+        let about = if wanted.is_empty() { "" } else { "${f.app.slug} ${f.app.title} ${f.manifest.description} ${account_labels(c, reach.who, f.app)?}" }
+        for t in f.manifest.tools {
+            if !may_use(reach, f.app.slug, t) { continue }
+            found.push(core.ToolInfo { path: "${f.app.slug}.${t.name}", app: f.app.slug.clone(), tool: t.clone() })
+            if !wanted.is_empty() { docs.push(doc_of(words_of("${t.name} ${t.title} ${t.description} ${field_words(t.input)} $about"), wanted)) }
+        }
+    }
+    let cap = if limit == 0 { 200 } else { std.num.min(limit, 5000) }
+    if !wanted.is_empty() {
+        let scores = rank(docs, wanted.len())
+        let order = [i for i in 0..found.len() if scores[i] > 0.0]
+        order.sort_by { a, b => if scores[a] == scores[b] { a.cmp(b) } else if scores[a] > scores[b] { .Less } else { .Greater } }
+        return [found[order[k]].clone() for k in 0..std.num.min(cap, order.len())]
+    }
+    found.truncate(cap)
+    found
+}

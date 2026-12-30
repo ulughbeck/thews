@@ -1,0 +1,23 @@
+Package {
+    name: "net"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env, .Scheduler, .Process]
+    deps: [
+        Dep {
+            name: "core"
+            source: .Path {
+                path: "../core"
+            }
+            caps: [.Clock, .Random]
+        }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "curl_*", "thews_net_*", "malloc", "realloc", "free", "memcpy", "memmove",
+            "fopen", "fclose", "fseek", "ftell", "fread", "fwrite",
+            "EVP_*", "HMAC", "RAND_bytes", "CRYPTO_memcmp", "BIO_new_mem_buf", "BIO_free",
+            "PEM_read_bio_PrivateKey", "ERR_clear_error",
+        ]
+        common: Link { libs: ["curl", "crypto"] }
+    }
+}

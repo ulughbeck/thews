@@ -1,0 +1,56 @@
+/// Finding an app in the catalog and adding it.
+namespace dash
+
+test "the catalog comes first, and other ways to add an app after it" {
+    let page = get("/add").body
+    // Not everything at once, but a way to see it.
+    assert page.contains("Tracker") && page.contains("More 8") && !page.contains("More 9") && page.contains("href='/add?show=72'>Show more")
+    let rest = get("/add?show=132").body
+    assert rest.contains("More 79") && !rest.contains("Show more")
+    assert page.find("Tracker")? < page.find("From an MCP server")?
+    assert page.contains("The weather &lt;b&gt;everywhere") && page.contains("No account needed") && page.contains("MCP server · tracker.dev") && page.contains("action='/add/catalog/tracker'")
+}
+test "searching the catalog" {
+    let found = get("/add?q=EMAIL").body
+    assert found.contains("Locked") && found.contains("Mailbox") && !found.contains("Tracker") && found.contains("2 apps") && found.contains("value='EMAIL'")
+    assert get("/add?q=more").body.contains("href='/add?show=120&amp;q=more'>Show more")
+    let none = get("/add?q=%3Cscript%3Ezz").body
+    assert none.contains("No matching apps") && !none.contains("<script>zz") && none.contains("From an MCP server")
+}
+test "a catalog that can't be read leaves the other ways" {
+    let d = fake()
+    d.broken = "catalog"
+    let page = ask(d, sample("/add", "")).res
+    assert page.status == 200 && page.body.contains("The list of apps is damaged: x.") && page.body.contains("From an MCP server")
+    assert ask(d, sample("/add/catalog/tracker", "")).res.status >= 400
+}
+test "an entry says how it signs in and where to read more" {
+    let page = get("/add/catalog/mailbox").body
+    assert page.contains("Sign in or access token") && page.contains("href='https://integrations.sh/tracker.dev/'") && page.contains("mcp.tracker.example")
+    assert get("/add/catalog/more-1").body.contains("Access token") && !get("/add/catalog/locked").body.contains("Signing in")
+    assert get("/add/catalog/nothing").status == 404
+    // The browser gets the logo by itself, and only from where the policy lets it.
+    assert get("/add/catalog/tracker").body.contains("<img src='${core.logo_url("tracker.dev").replace("&", "&amp;")}'")
+    assert get("/add/catalog/tracker").body.contains("text-anchor='middle'>T</text></svg></span>")
+}
+test "adding an entry leads to connecting its account" {
+    let one = post("/add/catalog/tracker", "x=1")
+    assert one.log == ["add_from_catalog tracker||", "deploy owner|desk|"]
+    assert to(one.res).starts_with("/apps/desk")
+    // One that wants a sign-in first has no app yet.
+    let locked = post("/add/catalog/locked", "title=My+Mail")
+    assert locked.log == ["add_from_catalog locked|my-mail|My Mail"] && to(locked.res) == "/connect/link_mcp"
+    // A name that's taken asks for another, with what was entered.
+    let again = post("/add/catalog/forecast", "title=My+desk&slug=desk")
+    assert again.res.status == 409 && again.res.body.contains("role='alert'") && again.res.body.contains("value='My desk'") && again.log.len() == 1
+    assert post("/add/catalog/tracker", "slug=../x").log.is_empty()
+}
+test "an entry that was added already says so" {
+    let d = fake()
+    d.apps[0].entry = "tracker"
+    let slug = d.apps[0].slug.clone()
+    let list = ask(d, sample("/add", "")).res.body
+    assert list.contains("<span>Added</span>") && list.contains("href='/apps/$slug'>Open") && !list.contains("action='/add/catalog/tracker'")
+    let page = ask(d, sample("/add/catalog/tracker", "")).res.body
+    assert page.contains("added this already") && page.contains("href='/apps/$slug'") && page.contains("value='Tracker 2'") && page.contains("action='/add/catalog/tracker'")
+}

@@ -1,0 +1,159 @@
+namespace mail
+
+/// The whole message. It fails when an address or a header can't be one, such as one with a line break in it, so what a person or
+/// an agent typed can't add headers.
+pub fn write(m: Mail) -> Vec<u8> fails { BadMail } {
+    let head = std.bytes.Bytes.new()
+    if m.from.is_empty() { fail bad("a message needs `from`") }
+    header(mut head, "From", address(m.from)?)
+    for (label, list) in [("To", m.to.clone()), ("Cc", m.cc.clone()), ("Bcc", m.bcc.clone()), ("Reply-To", m.reply_to.clone())] {
+        if !list.is_empty() { header(mut head, label, std.text.join([address(a)? for a in list], ", ")) }
+    }
+    header(mut head, "Subject", words(one_line("subject", m.subject)?))
+    if !m.date.is_empty() {
+        let t = std.time.parse_rfc3339(m.date) catch { std.Malformed { .. } => fail bad("`date` isn't a time like 2026-07-01T07:00:00Z") }
+        header(mut head, "Date", std.time.format_civil(std.time.utc(t), "%a, %d %b %Y %H:%M:%S +0000"))
+    }
+    if !m.id.is_empty() { header(mut head, "Message-ID", "<${message_id(m.id)?}>") }
+    if !m.answers.is_empty() {
+        header(mut head, "In-Reply-To", "<${message_id(m.answers[m.answers.len() - 1])?}>")
+        header(mut head, "References", std.text.join(["<${message_id(x)?}>" for x in m.answers], " "))
+    }
+    for (label, value) in m.headers {
+        if !label_ok(label) || is_own(label) { fail bad("`$label` can't be one of the `headers`") }
+        header(mut head, label, words(one_line(label, value)?))
+    }
+    header(mut head, "MIME-Version", "1.0")
+    let body = part_of("text/plain; charset=utf-8", m.text)
+    if !m.html.is_empty() {
+        let html = part_of("text/html; charset=utf-8", m.html)
+        body = if m.text.is_empty() { html } else { together("alternative", [body, html]) }
+    }
+    if !m.files.is_empty() {
+        let all: Vec<std.bytes.Bytes> = [body]
+        for f in m.files { all.push(attached(f)?) }
+        body = together("mixed", all)
+    }
+    head.push_bytes(body)
+    head.into_vec()
+}
+priv fn one_line(what: str, s: str) -> str fails { BadMail } {
+    for i in 0..s.len() { if s.byte(i) < 32 && s.byte(i) != '\t' || s.byte(i) == 127 { fail bad("`$what` can't have line breaks or control characters") } }
+    s.clone()
+}
+priv fn label_ok(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) >= 127 || s.byte(i) == ':' { return false } }
+    !s.is_empty() && s.len() < 100
+}
+priv fn is_own(label: str) -> bool {
+    std.text.ascii_lower_str(label) is "from" | "to" | "cc" | "bcc" | "reply-to" | "subject" | "date" | "message-id" | "in-reply-to" | "references" | "mime-version" | "content-type" | "content-transfer-encoding" | "content-disposition" | "content-id"
+}
+priv fn message_id(s: str) -> str fails { BadMail } {
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) >= 127 || s.byte(i) == '<' || s.byte(i) == '>' { fail bad("`${one_line("id", s)?}` isn't a message ID") } }
+    if s.is_empty() { fail bad("a message ID is empty") }
+    s.clone()
+}
+/// An address for a header. The name is quoted, or encoded when it isn't ASCII, looks as if it already were, or
+/// has spaces that a line break would change.
+priv fn address(a: str) -> str fails { BadMail } {
+    let _ = one_line("an address", a)?
+    let (who, at) = (name(a), email(a))
+    let middle = std.text.rfind(at, "@") ?? 0
+    let good = middle > 0 && middle + 1 < at.len()
+    for i in 0..at.len() { if at.byte(i) <= 32 || at.byte(i) >= 127 || "<>,;:\"()[]\\".contains(at[i..i + 1]) { good = false } }
+    if !good { fail bad("`$a` isn't an address like ann@b.test or Ann Lee <ann@b.test>") }
+    if who.is_empty() { return at }
+    if !is_ascii(who) || who.contains("=?") || who.contains("  ") || who.contains("\t") { return "${words(who)} <$at>" }
+    "\"${who.replace("\\", "\\\\").replace("\"", "\\\"")}\" <$at>"
+}
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) > 127 { return false } }
+    true
+}
+/// Text for a header. What isn't ASCII, or could be taken for something encoded, is encoded in pieces of up to 75 characters.
+priv fn words(s: str) -> str {
+    if is_ascii(s) && !s.contains("=?") && s.trim() == s && !s.contains("  ") && !s.contains("\t") { return s.clone() }
+    let out: Vec<str> = []
+    let from = 0u64
+    while from < s.len() {
+        let end = std.num.min(from + 45, s.len())
+        while !s.is_char_boundary(end) { end -= 1 }
+        out.push("=?UTF-8?B?${std.enc.base64_str(s[from..end], .Standard)}?=")
+        from = end
+    }
+    std.text.join(out, " ")
+}
+/// One header, broken at spaces into lines of up to 76 characters where that's possible.
+priv fn header(mut out: std.bytes.Bytes, label: str, value: str) {
+    out.push_str("$label:")
+    let line = label.len() + 1
+    for w in value.split(" ") {
+        if line + 1 + w.len() > 76 && line > label.len() + 1 {
+            out.push_str("\r\n")
+            line = 0
+        }
+        out.push_str(" $w")
+        line += 1 + w.len()
+    }
+    out.push_str("\r\n")
+}
+
+/// A part with its own headers.
+priv fn part_of(kind: str, text: str) -> std.bytes.Bytes { encoded("Content-Type: $kind\r\n", std.bytes.of_str(text.replace("\r\n", "\n").replace("\n", "\r\n"))) }
+priv fn encoded(head: str, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    let line = 0u64
+    let plain = true
+    for b in data {
+        line = if b == '\n' { 0 } else { line + 1 }
+        if b == 0 || b > 126 || line > 200 || (b < 32 && b != '\r' && b != '\n' && b != '\t') { plain = false }
+    }
+    // Only our own texts have both characters of each line break. A file goes as it is, so it's encoded.
+    if plain && head.starts_with("Content-Type: text/") && !head.contains("Disposition") {
+        out.push_str("Content-Transfer-Encoding: 7bit\r\n\r\n")
+        out.push_bytes(data)
+        return out
+    }
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n")
+    let text = std.enc.base64_str(data, .Standard)
+    let from = 0u64
+    while from < text.len() {
+        let end = std.num.min(from + 76, text.len())
+        out.push_str(text[from..end])
+        if end < text.len() { out.push_str("\r\n") }
+        from = end
+    }
+    out
+}
+priv fn attached(f: File) -> std.bytes.Bytes fails { BadMail } {
+    let slash = f.kind.find("/") ?? 0
+    if slash == 0 || slash + 1 == f.kind.len() || !label_ok(f.kind) || f.kind.contains(";") || f.kind.contains("\"") || std.text.ascii_lower_str(f.kind).starts_with("multipart/") { fail bad("`${one_line("kind", f.kind)?}` isn't a type like application/pdf") }
+    let called = one_line("name", f.name)?
+    let head = "Content-Type: ${f.kind}\r\nContent-Disposition: ${if f.id.is_empty() { "attachment" } else { "inline" }}"
+    if !called.is_empty() {
+        let plain = is_ascii(called) && !called.contains("\"") && !called.contains("\\") && !called.contains("%") && !called.contains("=?") && called.len() < 60
+        if plain { head.push("; filename=\"$called\"") } else {
+            head.push(";\r\n filename*=UTF-8''")
+            std.enc.push_percent(mut head, called, .Component)
+        }
+    }
+    head.push("\r\n")
+    if !f.id.is_empty() { head.push("Content-ID: <${message_id(f.id)?}>\r\n") }
+    encoded(head, f.data)
+}
+/// Several parts as one. What stands between them is made from what's in them, so nobody can write it into a message on purpose.
+priv fn together(how: str, parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    for p in parts { all.push_bytes(p) }
+    let line = "=_${std.enc.hex_str(std.hash.blake3(all))[0..40]}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content-Type: multipart/$how;\r\n boundary=\"$line\"\r\n\r\n")
+    for p in parts {
+        out.push_str("--$line\r\n")
+        out.push_bytes(p)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$line--\r\n")
+    out
+}

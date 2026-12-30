@@ -1,0 +1,24 @@
+# For a Linux machine without Docker. See the README.
+[Unit]
+Description=Thews
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=thews
+Environment=THEWS_DATA=/var/lib/thews THEWS_URL=https://thews.example.com
+ExecStart=/opt/thews/bin/thews serve
+StateDirectory=thews
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

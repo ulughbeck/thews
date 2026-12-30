@@ -1,0 +1,96 @@
+/// Many files have wrong places or lengths in them, and every reader opens them. `pdf` doesn't. So this makes a good file of what is there.
+namespace pdftext
+
+/// Where an object is: 1 with its place, or 2 with the number of the object that it's packed in and its place there. 0 is for none.
+@derive(Copy)
+priv struct Row { kind: u64 = 0, at: u64 = 0, more: u64 = 0 }
+const MOST_OBJECTS: u64 = 1_000_000
+
+priv fn repaired(data: [u8]) -> Vec<u8> fails { BadFile } {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_str("%PDF-1.7\n")
+    let rows: Vec<Row> = []
+    let packs: Vec<u64> = []
+    let root = ""
+    let at = 0u64
+    loop {
+        let start = find(data, at, "obj") + 3
+        if start >= data.len() { break }
+        at = start
+        let words = std.text.from_utf8_lossy(data[start - std.num.min(start, 27)..start - 3]).replace("\r", " ").replace("\n", " ").trim().split(" ")
+        if words.len() < 2 { continue }
+        let gen = std.num.parse_u64(words[words.len() - 1]) ?? continue
+        let n = std.num.parse_u64(words[words.len() - 2]) ?? continue
+        if n == 0 || n >= MOST_OBJECTS || gen > 65_535 { continue }
+        let end = find(data, start, "endobj")
+        let body = data[start..end]
+        // Up to the bytes of a stream, if it has some.
+        let (i, inside) = (0u64, 0u64)
+        loop {
+            match next(body, mut i) {
+                .End | .Word("endobj") => break
+                .Word("stream") => { inside = i; break }
+                .Name(x) => {
+                    if x == std.bytes.of_str("ObjStm") { packs.push(n) }
+                    if x == std.bytes.of_str("Catalog") && root.is_empty() { root = "$n $gen R" }
+                }
+                _ => {}
+            }
+        }
+        while rows.len() <= n { rows.push(Row {}) }
+        rows[n] = Row { kind: 1, at: out.len(), more: gen }
+        out.push_str("$n $gen obj")
+        let open = find(body, 0, "<<") + 2
+        if inside == 0 || open > inside { out.push_bytes(body); out.push_str("\nendobj\n"); at = end; continue }
+        // Of two entries with a name the first counts.
+        let from = start + inside + (if data[start + inside..].starts_with("\r\n") { 2 } else { 1 })
+        let to = std.num.max(find(data, from, "endstream"), from)
+        at = std.num.min(to, data.len())
+        if from > data.len() { break }
+        out.push_str("<</Length ${at - from}")
+        out.push_bytes(body[open..inside])
+        out.push_str("\n")
+        out.push_bytes(data[from..at])
+        out.push_str("\nendstream\nendobj\n")
+    }
+    // The last trailer is the newest.
+    at = 0
+    loop {
+        at = find(data, at, "/Root") + 5
+        if at >= data.len() { break }
+        let i = at
+        if next(data, mut i) is .Num(n) { if next(data, mut i) is .Num(gen) { root = "${n.to_u64()} ${gen.to_u64()} R" } }
+    }
+    if root.is_empty() || rows.is_empty() { fail bad("the PDF is damaged") }
+    if packs.is_empty() { return with_table(out, rows, root) }
+    let half = with_table(out, rows, root)
+    let w = Work { doc: pdf.parse_doc(half) catch { e => fail refused(e) }, glyphs: Map.new() }
+    for p in packs {
+        let id = pdf.get_obj(half, mut w.doc, p.to_u32()) catch { _ => continue }
+        let .Some(s) = stream(half, mut w, id, MOST_STREAM)? else { continue }
+        let i = 0u64
+        for k in 0..number_at(half, mut w, id, "N", 0.0)?.to_u64() {
+            let .Num(x) = next(s, mut i) else { break }
+            let _ = next(s, mut i)
+            let n = x.to_u64()
+            if n == 0 || n >= MOST_OBJECTS || k > 65_535 { break }
+            while rows.len() <= n { rows.push(Row {}) }
+            if rows[n].kind != 1 { rows[n] = Row { kind: 2, at: p, more: k } }
+        }
+    }
+    with_table(out, rows, root)
+}
+priv fn with_table(objects: std.bytes.Bytes, rows: Vec<Row>, root: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(objects)
+    out.push_str("${rows.len()} 0 obj<</Type/XRef/Size ${rows.len() + 1}/W[1 4 2]/Root $root/Length ${rows.len() * 7 + 7}>>stream\n")
+    for r in rows { row(mut out, r) }
+    row(mut out, Row { kind: 1, at: objects.len() })
+    out.push_str("\nendstream\nendobj\nstartxref\n${objects.len()}\n%%EOF\n")
+    out.into_vec()
+}
+priv fn row(mut out: std.bytes.Bytes, r: Row) {
+    out.push_byte(r.kind.to_u8())
+    out.push_u32_be(r.at.to_u32())
+    out.push_u16_be(r.more.to_u16())
+}

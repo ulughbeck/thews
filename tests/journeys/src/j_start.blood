@@ -1,0 +1,51 @@
+namespace journeys
+
+/// Pair, write an app with a mistake in it, fix it, deploy it and use it, all from the dashboard.
+priv fn start(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let nobody = Browser { port: w.port }
+    same("the dashboard without a session", "${nobody.open("/")?.status}", "401")?
+    let link = w.cli(["pair"])?.trim().clone()
+    let code = param(link, "code")
+    let b = w.sign_in()?
+    same("the dashboard after pairing", "${b.open("/")?.status}", "200")?
+    // Its code was replaced or is still good. Either way it works once at most.
+    let first = nobody.post("/pair", "code=${enc(code)}&next=/")?
+    let again = nobody.post("/pair", "code=${enc(code)}&next=/")?
+    want(again.cookie == "" && again.status != 200, "a pairing code worked twice (${first.status}, ${again.status})")?
+
+    let good = w.source("ledger")?
+    let bad = good.replace("let n = count()? + 1", "let n = cuont()? + 1")
+    want(bad != good, "the test app has no line to break")?
+    b.create("ledger", bad)?
+    let broken = b.deploy("ledger")?
+    has("the page after a failed build", broken.main(), "cuont")?
+    has("the page after a failed build", broken.main(), "app.blood")?
+    lacks("the compile error", broken.body, w.dir)?
+    same("the app's active version after a failed build", text(w.api("GET", "/api/apps/ledger")?, "active"), "")?
+
+    let fixed = b.deploy("ledger", good)?
+    want(fixed.status == 200 && !fixed.main().contains("cuont"), "deploying the fixed app led to ${fixed.url}: ${cut(fixed.main(), 600)}")?
+    want(text(w.api("GET", "/api/apps/ledger")?, "active") != "", "the fixed app isn't live")?
+
+    // The form with its own fields, not JSON.
+    let here = "/apps/ledger/tools/add"
+    let made = b.submit(b.open(here)?, here, [head("in/text", "Milk & <b>eggs</b>")], "send")?
+    want(made.url.starts_with("/activity/"), "running the write tool led to ${made.url} (${made.status}): ${cut(made.main(), 500)}")?
+    let run = b.settled(made.url)?
+    has("the write tool's result", run.main(), "Milk & <b>eggs</b>")?
+    lacks("the run's page", run.body, "<b>eggs")?
+    let list = b.tool("ledger", "list")?
+    has("the read tool's result", list.main(), "Milk & <b>eggs</b>")?
+    has("the activity page", b.open("/activity")?.main(), "ledger.add")?
+
+    // A mistake in the input is caught before anything runs.
+    let refused = b.submit(b.open(here)?, here, [head("in/text", "")], "send")?
+    want(text(w.call("ledger.list")?, "0.text") == "Milk & <b>eggs</b>", "the entry isn't stored")?
+    same("entries after an empty input", "${items(w.call("ledger.list")?, "").len()}", "1")?
+    want(refused.status >= 400 || refused.main().contains("ailed"), "an empty text was accepted: ${cut(refused.main(), 300)}")?
+
+    let out = b.submit(b.open("/settings")?, "/signout")?
+    same("the dashboard after signing out", "${b.open("/")?.status}", "401")?
+    want(out.status < 500, "signing out answered ${out.status}")?
+}

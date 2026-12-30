@@ -1,0 +1,22 @@
+# From the project folder: docker compose -f deploy/compose.yaml up -d
+# Then: docker compose -f deploy/compose.yaml exec thews bin/thews pair
+services:
+  thews:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    environment:
+      # The address you open in a browser. Anything beyond this computer needs https and a proxy: see the README.
+      THEWS_URL: ${THEWS_URL:-http://127.0.0.1:7433}
+      # auto is Helium, blood is Blood Browser.
+      THEWS_BROWSER: ${THEWS_BROWSER:-auto}
+    ports: ["127.0.0.1:7433:7433"]
+    volumes: [data:/data]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    # The browser needs a little more than Docker's defaults for its own sandbox, and more shared memory.
+    security_opt: ["no-new-privileges:true", "seccomp=./seccomp.json"]
+    shm_size: 1gb
+volumes:
+  data:

@@ -1,0 +1,32 @@
+/// Tools that a page offers through `document.modelContext`. The browser keeps the list and runs the calls itself.
+namespace engine
+
+priv fn tool_list(b: Browsers, page: str) -> str fails { core.Fault } {
+    let tools: Vec<PageTool> = []
+    on_tab(b, page) { t => tools = t.tools.clone() }?
+    let out = ["{\"name\":${core.quote(t.name)},\"description\":${core.quote(t.description)},\"inputSchema\":${t.input}}" for t in tools]
+    "{\"tools\":[${std.text.join(out, ",")}]}"
+}
+priv fn tool_call(b: Browsers, page: str, name: str, input: std.json.Value, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let known = false
+    let which = "\"toolName\":${core.quote(name)}"
+    on_tab(b, page) { t => for x in t.tools { if x.name == name { known = true; if x.id != "" { which = "\"toolId\":${core.quote(x.id)}" } } } }?
+    let target = facts(b, page)?.target
+    if !known { fail core.fault("not_found", "The page has no tool with that name.") }
+    let got = on_page(b, page, "WebMCP.invokeTool", "{\"frameId\":${core.quote(target)},$which,\"input\":${input.encode()}}", 10_000)?
+    let id = text_in(got, "invocationId")
+    let until = now_ms() + ms.to_i64()
+    loop {
+        let answer: Option<ToolAnswer> = .None
+        on_tab(b, page) { t => for x in t.done { if x.id == id { answer = .Some(x.clone()) } } }?
+        if answer is .Some(a) {
+            if a.status == "Completed" { return if a.output == "" { "null" } else { a.output.clone() } }
+            fail core.fault("upstream", core.cut("The page's tool failed. ${a.error}".trim(), 500))
+        }
+        if now_ms() > until {
+            let _ = try on_page(b, page, "WebMCP.cancelInvocation", "{\"invocationId\":${core.quote(id)}}", 2000)
+            fail core.fault("outcome_unknown", "The page's tool didn't finish in time.")
+        }
+        nap(10)
+    }
+}

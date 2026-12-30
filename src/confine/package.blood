@@ -1,0 +1,5 @@
+Package {
+    name: "confine", entry: "confine.main", caps: [.Env, .Process, .Stdio]
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: ["syscall", "prctl", "open", "malloc", "memcpy"] }
+}

@@ -1,0 +1,131 @@
+/// `wasm-ld [OPTIONS] -o MODULE OBJECT...`, as Blood calls it. Options can come from a file: `@FILE`.
+/// Objects of a page are LLVM bitcode instead of code, because pages are made as small as possible. Clang turns them into one object first,
+/// and sees them all at once when it does. `BLOOD_CC` is the Clang that made them.
+namespace wasmld
+
+struct Job { out: str = "", inputs: Vec<str> = [], want: Want }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args == ["--version"] {
+            std.sys.Stdio.write_out("Thews' linker for WebAssembly\n") ?? ()
+            return 0
+        }
+        try {
+            let job = read_args(args)?
+            std.sys.Fs.write(job.out, make(job)?)?
+            0
+        } catch {
+            Bad { why } => {
+                std.sys.Stdio.eprintln("wasm-ld: $why")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("wasm-ld: $path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn read_args(args: Vec<str>) -> Job needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let all: Vec<str> = []
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if !a.starts_with("@") {
+            all.push(a)
+            continue
+        }
+        let file = a[1..].clone()
+        all.append_move(words(std.sys.Fs.read_text(file) catch { std.Malformed { .. } => fail bad("$file isn't text"), _ => ? }))
+    }
+    let job = Job { want: Want { stack: 0, entry: "_start" } }
+    let i: u64 = 0
+    while i < all.len() {
+        let a = all[i].clone()
+        i += 1
+        if a == "-o" || a == "-z" {
+            let v = all.get_cloned(i) ?? fail bad("$a needs a value")
+            i += 1
+            if a == "-o" { job.out = v } else if v.starts_with("stack-size=") { job.want.stack = std.num.parse_u64(v[11..]) ?? 0 } else { fail bad("unknown option -z $v") }
+        } else if a.starts_with("--export-if-defined=") { job.want.exports.push(a[20..].clone()) }
+        else if a == "--no-entry" { job.want.entry = "" }
+        else if a == "--allow-undefined" { job.want.missing = true }
+        // These say what this linker always does, or are for LLVM's optimizer, which Clang runs.
+        else if a == "--gc-sections" || a == "--stack-first" || a == "--export-memory" || a == "-O2" || a == "--rsp-quoting=posix" { }
+        else if a.starts_with("--lto-O") || a.starts_with("--mllvm=-mattr=") || a.starts_with("--thinlto-cache-dir=") { }
+        else if a.starts_with("-") { fail bad("unknown option $a") }
+        else { job.inputs.push(a) }
+    }
+    if job.out == "" || job.inputs.is_empty() { fail bad("usage: wasm-ld [OPTIONS] -o MODULE OBJECT...") }
+    if job.want.stack == 0 || job.want.stack % 16 != 0 { fail bad("-z stack-size= must be a multiple of 16") }
+    job.want.name = std.path.file_name(job.out) ?? ""
+    job
+}
+
+/// The words of a file with options: separated by spaces and lines, with quotes and backslashes as in a shell.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Writer.new()
+    let (quote, started, escaped): (u8, bool, bool) = (0, false, false)
+    for c in std.bytes.of_str(text) {
+        if escaped {
+            word.push_u8(c)
+            escaped = false
+        } else if c == '\\' && quote != '\'' {
+            escaped = true
+            started = true
+        } else if quote != 0 { if c == quote { quote = 0 } else { word.push_u8(c) } }
+        else if c == '"' || c == '\'' {
+            quote = c
+            started = true
+        } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word = std.bytes.Writer.new()
+            started = false
+        } else {
+            word.push_u8(c)
+            started = true
+        }
+    }
+    if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Clang 16 leaves out all files of bitcode but the first. Then each becomes an object of its own, which only makes the page larger.
+priv fn make(job: Job) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Bad, std.sys.IoError } {
+    let whole = load(job, false)?
+    link(whole, job.want) catch { Bad { why } => {
+        if !why.starts_with("no object has ") { fail Bad { why } }
+        link(load(job, true)?, job.want)?
+    } }
+}
+priv fn load(job: Job, alone: bool) -> Vec<Object> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Bad, std.sys.IoError } {
+    let out: Vec<Object> = []
+    let bitcode: Vec<str> = []
+    for path in job.inputs {
+        let bytes = std.sys.Fs.read(path)?
+        if is_bitcode(bytes) { bitcode.push(path.clone()) } else { out.push(object(path, move bytes)?) }
+    }
+    let whole = "${job.out}.o"
+    let parts: Vec<Vec<str>> = if bitcode.is_empty() { [] } else if alone { [[f.clone()] for f in bitcode] } else { [bitcode] }
+    for files in parts {
+        compile(files, whole)?
+        out.push(object(files[0], std.sys.Fs.read(whole)?)?)
+        std.sys.Fs.remove(whole)?
+    }
+    out
+}
+priv fn object(path: str, move bytes: Vec<u8>) -> Object fails { Bad } {
+    read_object(path, move bytes) catch { Bad { why } => fail bad("$path: $why") }
+}
+/// One object from many files of bitcode. Clang can add others to the one that it compiles, and then optimizes them together.
+priv fn compile(files: Vec<str>, out: str) needs { std.sys.Env, std.sys.Process } fails { Bad } {
+    let cc = std.sys.Env.var("BLOOD_CC") ?? ""
+    let cmd = std.sys.command(if cc == "" { "clang" } else { cc })
+    cmd.args = ["--target=wasm32-unknown-unknown", "-Oz", "-Wno-override-module", "-c", "-o", out.clone(), "-x", "ir", files[0].clone()]
+    for f in files[1..] { for a in ["-Xclang", "-mlink-bitcode-file", "-Xclang", f.clone()] { cmd.args.push(a.clone()) } }
+    let done = std.sys.Process.run_status(cmd) catch { e => fail bad("Clang doesn't run: ${e.kind.message()}") }
+    if !(done.status is .Code { code: 0 }) { fail bad("Clang failed: ${done.stderr.trim()}") }
+}

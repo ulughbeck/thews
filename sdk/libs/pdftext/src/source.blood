@@ -1,0 +1,287 @@
+/// The file under the text: its objects, streams and tokens. Nothing here trusts the file. What is damaged is as if it weren't there, and work
+/// that goes over a limit ends the reading.
+namespace pdftext
+
+const MOST_STREAM: u64 = 67_108_864
+const MOST_ITEMS: u64 = 1_000_000
+
+/// The file with what is left to spend on it: steps, and bytes of unpacked streams.
+priv struct Work {
+    doc: pdf.Doc, steps: u64 = 400_000_000, room: u64 = 536_870_912
+    fonts: Vec<Font> = [], known: Map<pdf.ObjId, u64> = Map.new(), glyphs: Map<str, str>
+}
+priv fn spend(mut w: Work, n: u64) fails { BadFile } {
+    if n > w.steps { fail surely("the PDF is too complex") }
+    w.steps -= n
+}
+
+// ---- Objects ----
+
+/// An entry of a dictionary, or of a stream's, wherever it is in the file.
+priv fn get(data: [u8], mut w: Work, id: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> fails { BadFile } {
+    let dict = if pdf.arena_get(w.doc.arena, id) is .Stream { dict: d, .. } { d } else { id }
+    let .Dict { len, .. } = pdf.arena_get(w.doc.arena, dict) else { return .None }
+    spend(mut w, len.to_u64() + 1)?
+    let .Some(raw) = pdf.dict_get(data, w.doc.arena, w.doc.objstm_pool, dict, key) else { return .None }
+    follow(data, mut w, raw)
+}
+priv fn follow(data: [u8], mut w: Work, raw: pdf.ObjId) -> Option<pdf.ObjId> {
+    let id = pdf.resolve_obj(data, mut w.doc, raw) catch { _ => return .None }
+    if pdf.arena_get(w.doc.arena, id) is .Null { .None } else { .Some(id) }
+}
+priv fn resource(data: [u8], mut w: Work, res: Option<pdf.ObjId>, kind: str, name: [u8]) -> Option<pdf.ObjId> fails { BadFile } {
+    let .Some(r) = res else { return .None }
+    let .Some(all) = get(data, mut w, r, kind)? else { return .None }
+    get(data, mut w, all, name)?
+}
+/// The items of an array, which can be references. Anything else has none.
+priv fn list(mut w: Work, id: pdf.ObjId) -> Vec<pdf.ObjId> fails { BadFile } {
+    let .Array { start, len } = pdf.arena_get(w.doc.arena, id) else { return [] }
+    spend(mut w, len.to_u64())?
+    w.doc.arena.items()[start.to_u64()..start.to_u64() + len.to_u64()].to_vec()
+}
+priv fn bytes(data: [u8], w: Work, s: pdf.ByteSpan) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pdf.push_span(mut out, data, w.doc.arena.pool(), w.doc.objstm_pool, s)
+    out.into_vec()
+}
+priv fn name(data: [u8], w: Work, id: pdf.ObjId) -> str { if pdf.arena_get(w.doc.arena, id) is .Name(s) { std.text.from_utf8_lossy(bytes(data, w, s)) } else { "" } }
+priv fn name_at(data: [u8], mut w: Work, id: pdf.ObjId, key: str) -> str fails { BadFile } { if get(data, mut w, id, key)? is .Some(x) { name(data, w, x) } else { "" } }
+priv fn number(data: [u8], w: Work, id: pdf.ObjId) -> Option<f64> {
+    match pdf.arena_get(w.doc.arena, id) {
+        .Int(n) => .Some(n.to_f64())
+        .Real(s) => .Some(real(bytes(data, w, s)))
+        _ => .None
+    }
+}
+priv fn number_at(data: [u8], mut w: Work, id: pdf.ObjId, key: str, other: f64) -> f64 fails { BadFile } {
+    if get(data, mut w, id, key)? is .Some(x) { number(data, w, x) ?? other } else { other }
+}
+priv fn numbers(data: [u8], mut w: Work, id: pdf.ObjId) -> Vec<f64> fails { BadFile } {
+    let out: Vec<f64> = []
+    for x in list(mut w, id)? { out.push(if follow(data, mut w, x) is .Some(n) { number(data, w, n) ?? 0.0 } else { 0.0 }) }
+    out
+}
+
+// ---- Streams ----
+
+/// What is in a stream, or nothing if it's damaged, bigger than `most`, or packed in a way that is only for pictures.
+priv fn stream(data: [u8], mut w: Work, id: pdf.ObjId, most: u64) -> Option<Vec<u8>> fails { BadFile } {
+    let .Stream { data_src: .Main, data_start, data_len, .. } = pdf.arena_get(w.doc.arena, id) else { return .None }
+    let filters: Vec<pdf.ObjId> = []
+    if get(data, mut w, id, "Filter")? is .Some(f) { filters = if pdf.arena_get(w.doc.arena, f) is .Array { .. } { list(mut w, f)? } else { [f] } }
+    let settings: Vec<pdf.ObjId> = []
+    if get(data, mut w, id, "DecodeParms")? is .Some(p) { settings = if pdf.arena_get(w.doc.arena, p) is .Array { .. } { list(mut w, p)? } else { [p] } }
+    if filters.len() > 8 || data_len > most { return .None }
+    let out = data[data_start..data_start + data_len].to_vec()
+    for i in 0..filters.len() {
+        let .Some(f) = follow(data, mut w, filters[i]) else { return .None }
+        let set = if settings.get_cloned(i) is .Some(x) { follow(data, mut w, x) } else { Option<pdf.ObjId>.None }
+        let how: Vec<u64> = []
+        for (key, other) in [("Predictor", 1.0f64), ("Colors", 1.0), ("BitsPerComponent", 8.0), ("Columns", 1.0), ("EarlyChange", 1.0)] {
+            how.push((if set is .Some(x) { number_at(data, mut w, x, key, other)? } else { other }).to_u64())
+        }
+        let limit = std.num.min(most, w.room)
+        let unpacked: Option<Vec<u8>> = match name(data, w, f) {
+            "FlateDecode" | "Fl" => inflated(out, limit)
+            "LZWDecode" | "LZW" => lzw(out, how[4], limit)
+            "ASCII85Decode" | "A85" => ascii85(out)
+            "ASCIIHexDecode" | "AHx" => .Some(unhex(out))
+            "Crypt" => .Some(out.clone())
+            _ => .None
+        }
+        if unpacked is .Some(u) && how[0] > 1 { unpacked = unpredicted(u, how) }
+        let .Some(u) = move unpacked else {
+            if w.room < most { fail surely("the PDF is too big when it's unpacked") }
+            return .None
+        }
+        out = u
+        w.room -= std.num.min(out.len(), w.room)
+    }
+    // An empty one takes some work too.
+    spend(mut w, 100)?
+    .Some(out)
+}
+/// As far as it goes, because a cut or wrong checksum is no reason to lose the text.
+priv fn inflated(s: [u8], limit: u64) -> Option<Vec<u8>> {
+    if s.len() < 2 { return .Some([]) }
+    let out: Vec<u8> = []
+    let end = std.compress.deflate.inflate_prefix_into(s[2..], std.compress.deflate.Options { max_out: limit, max_blocks: 1_000_000 }, 32_768, mut out) catch { _ => return .None }
+    if end is .PrefixReached { .. } || end is .NeedInput { .. } && out.is_empty() { .None } else { .Some(out) }
+}
+/// Undoes what was done to rows of numbers to pack them better: each byte is a difference from others near it.
+@overflow(wrap)
+priv fn unpredicted(s: [u8], how: Vec<u64>) -> Option<Vec<u8>> {
+    let (kind, colors, bits, columns) = (how[0], how[1], how[2], how[3])
+    if colors == 0 || colors > 32 || bits == 0 || bits > 16 || columns == 0 || columns > 1_000_000 { return .None }
+    let step = (colors * bits + 7) / 8
+    let row = (columns * colors * bits + 7) / 8
+    // Kind 2 is TIFF's, and has no byte in front of a row that says how the row was done.
+    let head: u64 = if kind == 2 { 0 } else { 1 }
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let at = 0u64
+    while at + head < s.len() {
+        let how_row = if kind == 2 { 1 } else { s[at] }
+        let base = out.len()
+        for i in 0..std.num.min(row, s.len() - at - head) {
+            let left: i32 = if i >= step { out[base + i - step].to_i32() } else { 0 }
+            let up: i32 = if base > 0 { out[base + i - row].to_i32() } else { 0 }
+            let corner: i32 = if i >= step && base > 0 { out[base + i - row - step].to_i32() } else { 0 }
+            let guess = match how_row { 1 => left, 2 => up, 3 => (left + up) / 2, 4 => nearest(left, up, corner), _ => 0 }
+            out.push(s[at + head + i] + guess.to_u8())
+        }
+        at += head + row
+    }
+    .Some(out)
+}
+priv fn nearest(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let (x, y, z) = (std.i32.abs(p - a), std.i32.abs(p - b), std.i32.abs(p - c))
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+priv fn lzw(s: [u8], early: u64, limit: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    // Where in `out` the bytes of each code from 258 are, and how many.
+    let table: Vec<(u64, u64)> = []
+    let (hold, bits, wide) = (0u64, 0u64, 9u64)
+    let last: (u64, u64) = (0, 0)
+    for b in s {
+        hold = ((hold << 8) | b.to_u64()) & 0xFFFF_FFFF
+        bits += 8
+        if bits < wide { continue }
+        bits -= wide
+        let code = (hold >> bits) & ((1 << wide) - 1)
+        if code == 257 { break }
+        if code == 256 { table.clear(); wide = 9; last = (0, 0); continue }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) } else {
+            // The next free code is the last bytes and the first of them again.
+            let (from, n) = if code - 258 < table.len() { table[code - 258] } else if last.1 > 0 { (last.0, last.1 + 1) } else { return .None }
+            if out.len() + n > limit { return .None }
+            for i in from..from + n { out.push(out[i]) }
+        }
+        if last.1 > 0 && table.len() < 3838 { table.push((last.0, last.1 + 1)) }
+        last = (start, out.len() - start)
+        let next_code = table.len() + 258 + early
+        wide = if next_code >= 2048 { 12 } else if next_code >= 1024 { 11 } else if next_code >= 512 { 10 } else { 9 }
+    }
+    .Some(out)
+}
+priv fn ascii85(s: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let (hold, n) = (0u64, 0u64)
+    for c in s {
+        if c == '~' { break }
+        if c == 'z' && n == 0 { for _ in 0u64..4 { out.push(0) } }
+        if c < '!' || c > 'u' { continue }
+        hold = hold * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 {
+            for i in 0u64..4 { out.push(((hold >> (24 - i * 8)) & 255).to_u8()) }
+            hold = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { hold = hold * 85 + 84 }
+        for i in 0..n - 1 { out.push(((hold >> (24 - i * 8)) & 255).to_u8()) }
+    }
+    .Some(out)
+}
+
+// ---- Tokens ----
+
+/// Where `what` is next, or the end.
+priv fn find(s: [u8], from: u64, what: str) -> u64 { if from < s.len() { std.bytes.find(s, from, s.len(), what) } else { s.len() } }
+
+/// What pages, forms, tables of letters and the readable part of fonts are made of. `Word` is an operator, and also `<<` and `>>`.
+priv enum Token { End, Num(f64), Str(Vec<u8>), Name(Vec<u8>), Word(str), Open, Close }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 || c == 12 }
+priv fn plain(c: u8) -> bool { !blank(c) && !(c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%') }
+priv fn digit(c: u8) -> Option<u8> {
+    let low = c | 32
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+/// Any bytes give tokens, and each takes at least one.
+priv fn next(s: [u8], mut at: u64) -> Token {
+    while at < s.len() && (blank(s[at]) || s[at] == '%') {
+        if s[at] == '%' { while at < s.len() && s[at] != '\n' && s[at] != '\r' { at += 1 } } else { at += 1 }
+    }
+    if at >= s.len() { return .End }
+    let c = s[at]
+    let start = at
+    at += 1
+    if c == '[' { return .Open }
+    if c == ']' { return .Close }
+    if c == '(' { return .Str(string(s, mut at)) }
+    if (c == '<' || c == '>') && at < s.len() && s[at] == c {
+        at += 1
+        return .Word(if c == '<' { "<<" } else { ">>" })
+    }
+    if c == '<' {
+        let end = std.bytes.find_byte(s, at, s.len(), '>')
+        at = std.num.min(end + 1, s.len())
+        return .Str(unhex(s[start + 1..end]))
+    }
+    if c != '/' && !plain(c) { return .Word("") }
+    while at < s.len() && plain(s[at]) { at += 1 }
+    if c == '/' { return .Name(unescaped(s[start + 1..at])) }
+    if c < '0' || c > '9' { if c != '-' && c != '.' && c != '+' { return .Word(std.text.from_utf8_lossy(s[start..at])) } }
+    .Num(real(s[start..at]))
+}
+priv fn unescaped(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        if s[i] == '#' && i + 2 < s.len() {
+            if digit(s[i + 1]) is .Some(a) { if digit(s[i + 2]) is .Some(b) { out.push(a * 16 + b); i += 3; continue } }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+priv fn string(s: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let deep = 0u64
+    while at < s.len() {
+        let c = s[at]
+        at += 1
+        if c == '(' { deep += 1 }
+        if c == ')' { if deep == 0 { break }; deep -= 1 }
+        if c != '\\' || at >= s.len() { out.push(c); continue }
+        let e = s[at]
+        at += 1
+        if e >= '0' && e <= '7' {
+            let n = (e - '0').to_u32()
+            for _ in 0u64..2 { if at < s.len() && s[at] >= '0' && s[at] <= '7' { n = n * 8 + (s[at] - '0').to_u32(); at += 1 } }
+            out.push((n & 255).to_u8())
+        } else if e == '\r' { if at < s.len() && s[at] == '\n' { at += 1 } } else if e != '\n' {
+            out.push(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'f' => 12, _ => e })
+        }
+    }
+    out
+}
+priv fn unhex(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for c in s {
+        if c == '>' { break }
+        let .Some(d) = digit(c) else { continue }
+        if half is .Some(h) { out.push(h * 16 + d); half = .None } else { half = .Some(d) }
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    out
+}
+/// A number such as `-.5`. PDFs have none with an exponent.
+priv fn real(s: [u8]) -> f64 {
+    let (n, part) = (0.0f64, 0.0f64)
+    for c in s {
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_f64()
+            if part == 0.0 { n = n * 10.0 + d } else { n += d * part; part /= 10.0 }
+        } else if c == '.' && part == 0.0 { part = 0.1 } else if c != '-' && c != '+' { break }
+    }
+    if s.len() > 0 && s[0] == '-' { 0.0 - n } else { n }
+}

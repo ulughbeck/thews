@@ -1,0 +1,157 @@
+/// Shrinking property tests. A failure prints a small input and a token that replays it.
+namespace host
+
+/// A schema with one value it accepts and one it must refuse.
+priv struct Sample { schema: str, good: str, bad: str }
+priv fn a_sample(mut t: std.Tape, depth: u64) -> Sample {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => {
+            let lo = t.int_span(-50, 50)
+            let hi = lo + t.int_span(0, 50)
+            let good = t.int_span(lo, hi)
+            let bad = if t.bool() { "${hi + 1}" } else { "$lo.5" }
+            Sample { schema: "{\"type\":\"integer\",\"minimum\":$lo,\"maximum\":$hi}", good: "$good", bad }
+        }
+        1 => {
+            let max = t.uint_span(1, 6)
+            let text = std.text.repeat("é", t.uint_span(1, max))
+            Sample { schema: "{\"type\":\"string\",\"minLength\":1,\"maxLength\":$max}", good: core.quote(text), bad: if t.bool() { "\"\"" } else { core.quote(std.text.repeat("x", max + 1)) } }
+        }
+        2 => Sample { schema: "{\"type\":[\"boolean\",\"null\"]}", good: if t.bool() { "true" } else { "null" }, bad: "0" }
+        3 => {
+            let n = t.pick(3)
+            Sample { schema: "{\"enum\":[\"a\",1,{\"b\":[]}]}", good: if n == 0 { "\"a\"" } else if n == 1 { "1" } else { "{\"b\":[]}" }, bad: "{\"b\":{}}" }
+        }
+        4 => {
+            let item = a_sample(mut t, depth - 1)
+            let n = t.pick(3)
+            let list = [item.good.clone() for i in 0..n]
+            let good = "[${std.text.join(list, ",")}]"
+            list.push(item.bad.clone())
+            Sample { schema: "{\"type\":\"array\",\"items\":${item.schema},\"maxItems\":3}", good, bad: "[${std.text.join(list, ",")}]" }
+        }
+        _ => {
+            let a = a_sample(mut t, depth - 1)
+            let b = a_sample(mut t, depth - 1)
+            let good = if t.bool() { "{\"a\":${a.good},\"b\":${b.good}}" } else { "{\"a\":${a.good}}" }
+            let bad = match t.pick(4) {
+                0 => "{\"b\":${b.good}}"
+                1 => "{\"a\":${a.good},\"b\":${b.bad}}"
+                2 => "{\"a\":${a.good},\"c\":1}"
+                _ => "{\"a\":${a.bad}}"
+            }
+            Sample { schema: "{\"type\":\"object\",\"required\":[\"a\"],\"additionalProperties\":false,\"properties\":{\"a\":${a.schema},\"b\":${b.schema}}}", good, bad }
+        }
+    }
+}
+test "schemas accept what fits and refuse what doesn't" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let s = a_sample(mut t, 3)
+        accepts(s.schema, s.good) && !accepts(s.schema, s.bad)
+    }
+}
+
+priv fn echoed(secret: str, how: u64) -> str {
+    let out = ""
+    match how {
+        0 => out = secret.clone()
+        1 => std.enc.push_percent(mut out, secret, .Component)
+        2 => std.enc.push_percent(mut out, secret, .Form)
+        3 => out = std.enc.base64_str(secret, .Standard)
+        4 => out = std.enc.base64_str(secret, .UrlNoPad)
+        5 => out = core.html(secret)
+        6 => out = std.enc.hex_str(secret)
+        _ => {
+            let q = std.json.encode(secret)
+            out = q[1..q.len() - 1].clone()
+        }
+    }
+    out
+}
+test "a known secret never survives, in any encoding, and JSON stays JSON" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let secret = t.utf8(16)
+        t.assume(secret.len() >= 4 && !HIDDEN.contains(secret))
+        let f = forms([secret.clone()])
+        let text = "${t.ascii(8)}${echoed(secret, t.pick(8))}${t.ascii(8)}"
+        let json = "{\"a\":[1,${core.quote(text)},true],${core.quote(text)}:null}"
+        let out = std.json.Value.parse(redact_json(json, f)) catch { e => return false }
+        let shown = gets_at(out, "a", 1)
+        shown.contains(HIDDEN) && !shown.contains(secret) && redact(text, f).contains(HIDDEN) && redact_body(json, f).contains(HIDDEN)
+    }
+}
+priv fn gets_at(v: std.json.Value, key: str, i: u64) -> str {
+    if v.get_view(key) is .Some(list) && list.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+test "generated source keeps any text inside its literal" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let s = lit(t.utf8(24))
+        // The only plain quotes are the ends, and every dollar sign is doubled.
+        let inner = s[1..s.len() - 1].clone().replace("\\\\", "").replace("\\\"", "").replace("$$$$", "")
+        !inner.contains("\"") && !inner.contains("$") && !inner.contains("\n") && s.starts_with("\"") && s.ends_with("\"")
+    }
+}
+
+/// Ops with their expected answers, worked out without the host.
+priv struct Script { ops: Vec<str>, want: Vec<str>, posts: u64 = 0 }
+priv fn a_script(mut t: std.Tape) -> Script {
+    let s = Script { ops: [], want: [] }
+    let kept: Map<str, str> = Map.new()
+    for i in 0..t.uint_span(1, 7) {
+        let key = if t.bool() { "a" } else { "b" }
+        match t.pick(4) {
+            0 => {
+                s.ops.push(say("kv.set", "{\"key\":\"$key\",\"value\":$i}"))
+                s.want.push("null")
+                kept.insert(key, "$i")
+            }
+            1 => {
+                s.ops.push(say("kv.get", "{\"key\":\"$key\"}"))
+                s.want.push(kept.lookup(key) ?? "null")
+            }
+            2 => {
+                s.ops.push(say("http.fetch", "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/none\",\"body\":\"$i\"}"))
+                s.want.push("{\"status\":404,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"}],\"body\":\"{}\"}")
+                s.posts += 1
+            }
+            _ => {
+                s.ops.push(say("ask", "{\"title\":\"?\",\"detail\":\"\",\"schema\":\"\"}"))
+                s.want.push("7")
+            }
+        }
+    }
+    s
+}
+/// Runs a script, answering its questions. The host is reopened at every question where `restarts` has a set bit.
+priv fn replayed(s: Script, restarts: u64) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let id = ""
+    let round = 0u64
+    loop {
+        let c = open(options())?
+        defer close(move c)
+        if id.is_empty() {
+            install(c, "ops", "ops", OPS_APP)?
+            id = call(c, core.owner(), "ops.write", ops_input(s.ops), 0)?.id
+        }
+        loop {
+            pump(c)?
+            let r = run_row(c, id)?
+            if r.status != .Waiting { return r.result }
+            let _ = answer_request(c, core.owner(), r.approval, "7")?
+            round += 1
+            if (restarts >> (round % 8)) & 1 == 1 { break }
+        }
+    }
+}
+test "replay gives the same answers and repeats no change, wherever the host restarts" {
+    verify.property(seed: 14, trials: 40) { mut t =>
+        let s = a_script(mut t)
+        let restarts = t.pick(256)
+        let f = new_fake()
+        defer std.sync.Shared.release_mutex(move f)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+            let got = replayed(s, restarts) catch { core.Fault { .. } => return false }
+            got == "[${std.text.join(s.want, ",")}]" && sent(f).len() == s.posts
+        }
+    }
+}

@@ -1,0 +1,207 @@
+namespace dash
+
+// ---- What runs by itself ----
+
+/// An app's workflows, schedules, webhooks and watched pages.
+priv fn automation_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    if !v.live { return show_app(c, v, .Automation, "", no_version(v, "let it run by itself")) }
+    let flows = html""
+    for w in v.m.workflows {
+        let runs = [r.clone() for r in core.Host.runs(core.RunFilter { app: v.app.slug.clone(), limit: 200 }) if kind_of(r) == .Workflow && r.name == w.name]
+        let last = if runs.is_empty() { html"" } else { state_pill(state_of(runs[0])) }
+        flows.add(html"<a class='li' href='${v.base}/workflows?name=${enc(w.name)}'><div class='cell'><span class='icon'>${icon(.Flow)}</span><div><strong>${titled(w.title, w.name)}</strong>${if w.description.is_empty() { html"" } else { html"<p class='meta'>${w.description}</p>" }}</div></div>$last</a>")
+    }
+    let rows = html""
+    for s in core.Host.schedules(v.app.slug)? { rows.add(schedule_row(c, v, s)) }
+    let hooks = webhook_boxes(c, v)?
+    let pages = watched(c, v)?
+    let new = if v.m.tools.is_empty() { html"" } else { button("${v.base}/new-schedule", "New schedule", if rows.is_empty() && flows.is_empty() && hooks.is_empty() { "" } else { "o s" }) }
+    if flows.is_empty() && rows.is_empty() && hooks.is_empty() && pages.is_empty() {
+        return show_app(c, v, .Automation, "", empty("Nothing runs by itself yet", "Run one of this app's tools on a schedule: every hour, or at nine on workdays. An app can also bring workflows and webhooks.", new))
+    }
+    let out = html"<h2 class='big'>Automation</h2>"
+    if !flows.is_empty() { out.add(html"<section><h2 class='gapdown'>Workflows</h2><div class='box list'>$flows</div></section>") }
+    if !rows.is_empty() || !new.is_empty() { out.add(html"<section><div class='row sp gapdown'><h2>Schedules</h2>$new</div>${if rows.is_empty() { html"<p class='muted small'>None yet.</p>" } else { html"<ul class='box list'>$rows</ul>" }}</section>") }
+    if !hooks.is_empty() { out.add(html"<section><h2 class='gapdown'>Webhooks</h2>${reach_note()}<div class='stack'>$hooks</div></section>") }
+    out.add(pages)
+    show_app(c, v, .Automation, "", html"<div class='body t parts'>$out</div>")
+}
+priv fn schedule_row(c: Ctx, v: AppView, s: core.Schedule) -> html.Html {
+    let label = titled(s.title, s.name)
+    let state = if !s.enabled { html"<span class='pill'>Paused</span>" } else if s.needs.is_empty() { html"<span class='pill ok'>Enabled</span>" } else { html"<span class='pill hm'>${cut_at(s.needs, ":")}</span>" }
+    let needs = if s.needs.is_empty() { html"" } else { html"<p class='warn small wrap'>${s.needs}. ${if s.needs.starts_with("Account") { html"<a class='u' href='${v.base}/accounts'>Connect one</a>" } else if s.needs.starts_with("Setting") { html"<a class='u' href='${v.base}/settings'>Open settings</a>" } else { html"<a class='u' href='${v.base}/schedules/${enc(s.name)}'>Change it</a>" }}</p>" }
+    let next = html""
+    for t in s.upcoming { next.add(html"${if next.is_empty() { "Next " } else { ", " }}${when(c.now, t)}") }
+    let about = if s.tool.is_empty() { html"" } else { html"<span class='mono'>${s.tool}</span>" }
+    let last = if s.last.is_empty() { html"" } else { html"<a class='u' href='/activity/${enc(s.last)}'>Last run</a>" }
+    let changed = if s.changed { html"<span>Changed by you</span>" } else { html"" }
+    let toggle = if s.enabled { html"<button class='btn o s' name='action' value='pause'>Pause<span class='sr'> $label</span></button>" } else { html"<button class='btn o s' name='action' value='enable'>Enable<span class='sr'> $label</span></button>" }
+    let act = form(c, "${v.base}/schedules", "row", html"${hidden("name", s.name)}<a class='btn g s' href='${v.base}/schedules/${enc(s.name)}'>Edit<span class='sr'> $label</span></a><button class='btn g s' name='action' value='run'>Run now<span class='sr'> $label</span></button>$toggle")
+    html"<li><div><strong class='name'>$label</strong> $state<p class='meta'><span class='cap'>${s.rule}</span>$about$changed$last</p>${if next.is_empty() { html"" } else { html"<p class='muted small'>$next</p>" }}$needs</div>$act</li>"
+}
+priv fn cut_at(s: str, mark: str) -> str { s[0..s.find(mark) ?? s.len()].clone() }
+
+priv fn schedule_post(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    let name = val(c.form, "name")
+    match val(c.form, "action") {
+        "run" => return go(href(.Run(core.Host.run_schedule(v.app.slug, name)?.id)))
+        "enable" => core.Host.set_schedule(v.app.slug, name, true)?
+        "pause" => core.Host.set_schedule(v.app.slug, name, false)?
+        "drop" => core.Host.drop_schedule(v.app.slug, name)?
+        _ => fail core.fault("invalid", "Choose enable, pause or run.")
+    }
+    go("${v.base}/automation?done=saved")
+}
+
+// ---- One schedule ----
+
+/// How the form asks for times: every so often, at a time on some days, or as a cron rule.
+priv struct Times { way: str = "days", n: str = "1", unit: str = "3600", at: str = "09:00", days: Vec<str> = [], cron: str = "", zone: str }
+priv const DAYS: [(str, str); 7] = [("1", "Mon"), ("2", "Tue"), ("3", "Wed"), ("4", "Thu"), ("5", "Fri"), ("6", "Sat"), ("0", "Sun")]
+priv const UNITS: [(str, str); 3] = [("60", "minutes"), ("3600", "hours"), ("86400", "days")]
+/// A few to pick from. Any other name can be typed.
+priv const ZONES: [str; 36] = [
+    "UTC", "Africa/Cairo", "Africa/Johannesburg", "Africa/Lagos", "Africa/Nairobi", "America/Argentina/Buenos_Aires", "America/Bogota", "America/Chicago", "America/Denver"
+    "America/Los_Angeles", "America/Mexico_City", "America/New_York", "America/Sao_Paulo", "America/Toronto", "Asia/Almaty", "Asia/Bangkok", "Asia/Dubai", "Asia/Hong_Kong"
+    "Asia/Jakarta", "Asia/Jerusalem", "Asia/Karachi", "Asia/Kolkata", "Asia/Manila", "Asia/Seoul", "Asia/Shanghai", "Asia/Singapore", "Asia/Tashkent", "Asia/Tokyo"
+    "Australia/Sydney", "Europe/Amsterdam", "Europe/Berlin", "Europe/Istanbul", "Europe/London", "Europe/Moscow", "Europe/Paris", "Pacific/Auckland"
+]
+
+priv fn times_of(t: core.Timing) -> Times {
+    let out = Times { zone: if t.zone.is_empty() { "UTC" } else { t.zone.clone() }, cron: t.cron.clone() }
+    if t.every_seconds > 0 {
+        out.way = "every"
+        for i in 0u64..3 {
+            let size = std.num.parse_u64(UNITS[2 - i].0) ?? 1
+            if t.every_seconds % size != 0 { continue }
+            out.unit = UNITS[2 - i].0.clone()
+            out.n = "${t.every_seconds / size}"
+            return out
+        }
+        // Uneven seconds have no unit of their own here.
+        out.n = "${t.every_seconds / 60}"
+        out.unit = "60"
+        return out
+    }
+    let f = t.cron.split(" ")
+    if f.len() == 5 && f[2] == "*" && f[3] == "*" && (try std.num.parse_u64(f[0])).ok() is .Some(m) && (try std.num.parse_u64(f[1])).ok() is .Some(h) && plain_days(f[4]) is .Some(days) {
+        out.at = "${two(h)}:${two(m)}"
+        out.days = days
+        return out
+    }
+    out.way = "cron"
+    out
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// The days of a cron field that only lists some, or has none for every day.
+priv fn plain_days(field: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if field == "*" { return .Some(out) }
+    for p in core.lower(field).replace("mon-fri", "1,2,3,4,5").replace("1-5", "1,2,3,4,5").split(",") {
+        let one = ""
+        for d in DAYS { if p == d.0 || p == core.lower(d.1) || (p == "7" && d.0 == "0") { one = d.0.clone() } }
+        if one.is_empty() { return .None }
+        out.push(one)
+    }
+    .Some(out)
+}
+priv fn times_in(form: Vec<core.Field>) -> Times {
+    Times { way: val(form, "way"), n: val(form, "n").trim(), unit: val(form, "unit"), at: val(form, "at").trim(), days: vals(form, "day"), cron: val(form, "cron").trim(), zone: val(form, "zone").trim() }
+}
+priv fn timing_in(t: Times) -> core.Timing fails { core.Fault } {
+    match t.way {
+        "every" => {
+            let n = std.num.parse_u64(t.n) catch { e => fail core.fault("invalid", "Enter a whole number for the interval.") }
+            if n == 0 || n > 1_000_000 { fail core.fault("invalid", "Enter an interval from 1 minute to a year.") }
+            core.Timing { every_seconds: n * (std.num.parse_u64(t.unit) ?? 60) }
+        }
+        "days" => {
+            let p = t.at.split(":")
+            let h = if p.len() >= 2 { std.num.parse_u64(p[0]) ?? 99 } else { 99 }
+            let m = if p.len() >= 2 { std.num.parse_u64(p[1]) ?? 99 } else { 99 }
+            if h > 23 || m > 59 { fail core.fault("invalid", "Enter a time such as 09:00.") }
+            for d in t.days { if !["0", "1", "2", "3", "4", "5", "6"].to_vec().contains(d) { fail core.fault("invalid", "Choose the days again.") } }
+            core.Timing { cron: "$m $h * * ${if t.days.is_empty() || t.days.len() == 7 { "*" } else { std.text.join(t.days, ",") }}", zone: t.zone.clone() }
+        }
+        "cron" => {
+            if t.cron.is_empty() { fail core.fault("invalid", "Enter a cron rule, such as 0 9 * * MON-FRI.") }
+            core.Timing { cron: t.cron.clone(), zone: t.zone.clone() }
+        }
+        _ => fail core.fault("invalid", "Choose when it runs.")
+    }
+}
+priv fn times_form(t: Times) -> html.Html {
+    let units = html""
+    for u in UNITS { units.add(html"<option value='${u.0}'${if u.0 == t.unit { " selected" } else { "" }}>${u.1}</option>") }
+    let days = html""
+    for d in DAYS { days.add(html"<label class='chip'><input type='checkbox' name='day' value='${d.0}'${if t.days.contains(d.0) { " checked" } else { "" }}>${d.1}</label>") }
+    let zones = html""
+    for z in ZONES { zones.add(html"<option value='$z'>") }
+    let every = html"<div class='row inset'><label class='sr' for='f-n'>Number</label><input class='num' id='f-n' type='number' name='n' min='1' value='${html.raw(t.n)}'><label class='sr' for='f-unit'>Unit</label><select class='num' id='f-unit' name='unit'>$units</select></div>"
+    let at = html"<div class='row inset'><label class='sr' for='f-at'>Time</label><input class='num' id='f-at' type='time' name='at' value='${html.raw(t.at)}'><span class='row'>$days</span><p class='hint'>No day means every day.</p></div>"
+    let cron = html"<div class='inset'><input class='mono' type='text' name='cron' aria-label='Cron rule' value='${html.raw(t.cron)}' placeholder='0 9 * * MON-FRI' spellcheck='false' autocapitalize='none'><p class='hint'>Minute, hour, day of the month, month, day of the week.</p></div>"
+    let zone = html"<div class='fld'><label for='f-zone'>Time zone</label><input id='f-zone' type='text' name='zone' list='zones' value='${html.raw(t.zone)}' spellcheck='false' autocapitalize='none'><datalist id='zones'>$zones</datalist><p class='hint'>For days and cron rules. The time follows the clocks there, also when they change.</p></div>"
+    html"<fieldset class='group'><legend>When it runs</legend>${pick("radio", "way", "days", "At a time", "", t.way == "days")}$at${pick("radio", "way", "every", "Every", "", t.way == "every")}$every${pick("radio", "way", "cron", "By a cron rule", "", t.way == "cron")}$cron$zone</fieldset>"
+}
+priv fn answers_form(now: str) -> html.Html {
+    html"<fieldset class='group'><legend>When something in it asks for approval</legend>${pick("radio", "approvals", "skip", "Run without asking", "Saving this schedule is your approval. A stricter rule of yours for an app still asks", now != "ask")}${pick("radio", "approvals", "ask", "Wait for me", "Each run waits on the Approvals page, and later times are skipped until you answer", now == "ask")}</fieldset>"
+}
+
+/// A form for a new schedule, or for one that exists.
+priv struct ScheduleView { times: Times, title: str = "", approvals: str = "skip", draft: Draft, problem: html.Html = html.none(), status: u16 = 200 }
+priv fn new_schedule(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    if !v.live { return automation_tab(c, v)? }
+    let tool = val(c.query, "tool")
+    if tool.is_empty() {
+        let list = html""
+        for t in v.m.tools { list.add(html"<a class='li' href='${v.base}/new-schedule?tool=${enc(t.name)}'><div><strong>${titled(t.title, t.name)}</strong><p class='muted small wrap'>${core.cut(t.description, 200)}</p></div>${effect_pill(t)}</a>") }
+        return show_app(c, v, .Automation, "New schedule", html"<div class='body t'>${back("${v.base}/automation", "Automation")}${heading("New schedule", "Choose the tool that it runs.", html"")}<div class='box list'>$list</div></div>")
+    }
+    let t = find_tool(v, tool)?
+    schedule_form(c, v, "", t, ScheduleView { times: Times { zone: core.Host.time_zone() }, draft: new_draft(t.input) })
+}
+priv fn schedule_of(v: AppView, name: str) -> core.Schedule needs { core.Host } fails { core.Fault } {
+    for s in core.Host.schedules(v.app.slug)? { if s.name == name { return s.clone() } }
+    fail core.fault("not_found", "This app has no schedule with that name.")
+}
+priv fn edit_schedule(c: Ctx, v: AppView, name: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let s = schedule_of(v, name)?
+    let t = schedule_tool(v, s)
+    let draft = if t.name.is_empty() { Draft { form: false, json: pretty(s.input) } } else { draft_from(t.input, s.input) }
+    schedule_form(c, v, name, t, ScheduleView { times: times_of(s.timing), title: s.title.clone(), approvals: s.approvals.clone(), draft })
+}
+/// The tool that a schedule calls. One of the app's own schedules has none, so any JSON will do for it.
+priv fn schedule_tool(v: AppView, s: core.Schedule) -> core.ToolDef {
+    for t in v.m.tools { if !s.tool.is_empty() && t.name == s.tool { return t.clone() } }
+    core.ToolDef { name: "", input: "" }
+}
+priv fn schedule_form(c: Ctx, v: AppView, name: str, t: core.ToolDef, w: ScheduleView) -> core.Res needs { core.Host } {
+    let own = !t.name.is_empty()
+    let to = if name.is_empty() { "${v.base}/new-schedule?tool=${enc(t.name)}" } else { "${v.base}/schedules/${enc(name)}" }
+    let head = if name.is_empty() { "New schedule" } else { titled(w.title, name) }
+    let about = if own { html"Runs <code class='copy'>${v.app.slug}.${t.name}</code> with the input below." } else { html"The app brought this schedule. You can change its times and its input." }
+    let label = if own { input(Input { name: "title", label: "Name", value: w.title.clone(), optional: true, extra: html" maxlength='100'" }) } else { html"" }
+    let edit = form(c, to, "f", html"$label${times_form(w.times)}${answers_form(w.approvals)}${editor(t.input, w.draft)}<div class='row'><button class='btn' name='action' value='send'>${if name.is_empty() { "Create schedule" } else { "Save schedule" }}</button></div>")
+    let gone = if name.is_empty() { html"" } else if own {
+        html"<section class='box p danger'><h2>Remove schedule</h2>${confirm(c, "${v.base}/schedules", html"${hidden("name", name)}${hidden("action", "drop")}This removes the schedule. Runs it already made stay in Activity.", "Remove")}</section>"
+    } else { html"<section class='box p'><h2>Start over</h2><p class='hint'>Goes back to the times and input that the app chose.</p>${form(c, "${v.base}/schedules", "row gapup", html"${hidden("name", name)}<button class='btn o s' name='action' value='drop'>Reset to the app's</button>")}</section>" }
+    show_app(c, v, .Automation, head, html"<div class='body t'>${back("${v.base}/automation", "Automation")}${heading(head, about, html"")}${w.problem}<section class='box p'>$edit</section>$gone</div>", w.status)
+}
+priv fn save_schedule(c: Ctx, v: AppView, name: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let old: Option<core.Schedule> = if name.is_empty() { .None } else { .Some(schedule_of(v, name)?) }
+    let t = if old is .Some(s) { schedule_tool(v, s) } else { find_tool(v, val(c.query, "tool"))? }
+    let (d, ready) = read_draft(c.form, t.input)
+    let w = ScheduleView { times: times_in(c.form), title: val(c.form, "title"), approvals: val(c.form, "approvals"), draft: d.clone() }
+    if !ready {
+        w.status = if d.problem.is_empty() { 200 } else { 400 }
+        return schedule_form(c, v, name, t, w)
+    }
+    try {
+        let _ = core.Host.save_schedule(v.app.slug, core.ScheduleEdit { name: name.clone(), title: w.title.clone(), tool: t.name.clone(), timing: timing_in(w.times)?, input: d.json.clone(), approvals: w.approvals.clone() })?
+        go("${v.base}/automation?done=saved")
+    } catch { core.Fault { code, message } => {
+        w.problem = fault_notice(core.fault(code, message))
+        w.status = problem(code).status
+        schedule_form(c, v, name, t, w)
+    } }
+}

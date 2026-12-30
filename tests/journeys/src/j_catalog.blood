@@ -1,0 +1,55 @@
+namespace journeys
+
+/// A registry of the operator's own, which the test site stands in for, is searched and added from by the person and by an agent.
+priv fn catalog(mut w: World) needs { Outside } fails { Bad } {
+    // Without a registry the other ways to add an app stay.
+    w.env = ["THEWS_CATALOG=${w.a}/nothing"]
+    w.serve()?
+    let first = w.sign_in()?
+    has("no registry", first.open("/add")?.main(), "isn't available")?
+    has("the other ways to add an app", first.open("/add")?.main(), "From an MCP server")?
+    let _ = w.halt(15)?
+
+    w.env = ["THEWS_PRIVATE_NETWORK=off", "THEWS_CATALOG=${w.a}/registry.json"]
+    w.serve()?
+    let b = w.sign_in()?
+    let found = b.open("/add?q=guarded")?
+    has("a search", found.main(), "Guarded notes")?
+    lacks("a search for something else", found.main(), "Notes API")?
+    // One click, then the sign-in at the service, and the app is there with its picture.
+    let asked = b.submit(found, "/add/catalog/guarded-notes")?
+    want(asked.url.starts_with("/connect/"), "adding a guarded server led to ${asked.url}: ${cut(asked.main(), 400)}")?
+    w.approve(b, asked, asked.url, "Bob", "bob")?
+    ready(b, asked.url)?
+    has("the app's logo", b.open("/apps/guarded-notes")?.body, "url=https://a.dev'")?
+    has("the catalog afterwards", b.open("/add?q=guarded")?.main(), "Added")?
+    // Another one from the same entry needs another name.
+    let page = b.open("/add/catalog/guarded-notes")?
+    has("the entry's page", page.main(), "added this already")?
+    let taken = b.submit(page, "/add/catalog/guarded-notes", [head("title", "Again"), head("slug", "guarded-notes")])?
+    same("a name that's taken", "${taken.status}", "409")?
+
+    // An API's document leads to its account. Bob's is for the same site, so it can be chosen.
+    let api = b.submit(b.open("/add?q=api")?, "/add/catalog/notes-api")?
+    want(api.url.starts_with("/apps/notes-api/accounts") && api.main().contains("Bob"), "adding an API led to ${api.url}: ${cut(api.main(), 400)} ${api.compile_error()}")?
+
+    let a = b.connect("laptop")?
+    has("the guarded notes", a.done("guarded-notes.list_notes")?.encode(), "Welcome note for bob")?
+    let list = a.manage("apps_catalog", "{\"query\":\"notes\"}")?
+    has("an agent's search", list.text, "\"entry\":\"guarded-notes\"")?
+    has("what it says about an app that's there", list.text, "\"added\":[\"guarded-notes\"]")?
+    // The rules for an agent are the importer's: it reads no private address, and gives the person a link.
+    let kept = a.manage("apps_install", "{\"entry\":\"notes-api\",\"slug\":\"second-api\"}")?
+    want(kept.failed && kept.text.contains("private address"), "an agent read a private document: ${cut(kept.text, 400)}")?
+    let link = a.manage("apps_install", "{\"entry\":\"guarded-notes\",\"slug\":\"second\"}")?
+    want(!link.failed && link.text.contains("/connect/") && link.text.contains("wants a sign-in"), "an agent's install of a guarded server: ${cut(link.text, 400)}")?
+}
+priv fn ready(b: Browser, link: str) needs { Outside } fails { Bad } {
+    let end = now_ms() + 400_000
+    loop {
+        let now = b.open(link)?
+        if now.url.starts_with("/apps/") || now.text().contains("is ready to use") { return }
+        want(now.text().contains("Adding") && now_ms() < end, "adding the app didn't finish: ${cut(now.text(), 400)}")?
+        nap(300)
+    }
+}

@@ -1,0 +1,54 @@
+/// Failing with a reason, and reading JSON without ceremony.
+namespace journeys
+
+/// Why a journey failed, or why it couldn't run.
+pub enum Bad { Wrong(str), Skipped(str) }
+
+/// Everything a journey may touch. It has no product code to call, only processes, sockets and files.
+pub bundle Outside = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+
+pub fn wrong(why: str) -> Bad { .Wrong(cut(why, 1500)) }
+pub fn cut(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { "${s[0..s.floor_char_boundary(n)]}…" } }
+pub fn want(ok: bool, why: str) fails { Bad } { if !ok { fail wrong(why) } }
+pub fn same(what: str, got: str, expected: str) fails { Bad } {
+    if got != expected { fail wrong("$what: expected '$expected', got '${cut(got, 700)}'") }
+}
+pub fn has(what: str, text: str, part: str) fails { Bad } {
+    if !text.contains(part) { fail wrong("$what doesn't have '$part': ${cut(text, 700)}") }
+}
+/// `where` names the place, never the secret.
+pub fn lacks(place: str, text: str, part: str) fails { Bad } {
+    let at = text.find(part) ?? return
+    let from = text.floor_char_boundary(if at > 120 { at - 120 } else { 0 })
+    fail wrong("$place has '$part': …${cut(text[from..].clone(), 300)}")
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+pub fn parse(what: str, text: str) -> std.json.Value fails { Bad } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail wrong("$what isn't JSON: ${cut(text, 500)}") }
+}
+/// The value at a path such as `results.0.run`, or null.
+pub fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let now = v.clone()
+    for part in path.split(".") {
+        let next = if now.is_array() { now.at_view(std.num.parse_u64(part) ?? return .Null) } else { now.get_view(part) }
+        let .Some(found) = next else { return .Null }
+        now = found.to_owned()
+    }
+    now
+}
+/// Text as it is, and anything else as JSON. Empty for null.
+pub fn text(v: std.json.Value, path: str) -> str {
+    let x = at(v, path)
+    if x.is_null() { return "" }
+    x.as_str() ?? x.encode()
+}
+pub fn items(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let list = if path == "" { v.clone() } else { at(v, path) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+pub fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }

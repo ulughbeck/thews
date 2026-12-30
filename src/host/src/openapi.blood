@@ -1,0 +1,552 @@
+/// Turns an OpenAPI 3 or Swagger 2 document, in JSON or YAML, into a list of tools. The SDK's `sdk.openapi.route` makes the calls, so
+/// a document with a thousand operations needs no more code than one with three.
+namespace host
+
+const MAX_DOCUMENT: u64 = 41_943_040
+/// Schemas are cut shorter until the list fits: how long one tool's line may be, and whether it says what the tool returns.
+const DETAILS: [(u64, bool); 7] = [(40_000, true), (8_000, true), (8_000, false), (3_000, false), (1_200, false), (600, false), (350, false)]
+
+/// A parsed document. `at` finds a shared schema without walking through all of them.
+priv struct Document { root: std.json.Value, old: bool, from: str, at: Map<str, u64>, shelf: std.json.Value }
+
+priv fn openapi_files(c: Core, mut s: Sender, from: Origins, u: net.Url, title: str, entry: Option<core.CatalogEntry> = .None) -> Vec<core.SourceFile> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    s.most = MAX_DOCUMENT
+    let res = send(c, mut s, core.HttpReq { url: from.url.clone(), headers: [core.Field { name: "Accept", value: "application/json, application/yaml;q=0.9, */*;q=0.5" }] })?
+    s.most = MAX_BODY
+    if res.status >= 300 { fail core.fault("upstream", "the document's server answered ${res.status}") }
+    let d = read_api(res.body, if res.url.is_empty() { from.url.clone() } else { res.url.clone() })?
+    let base = api_base(c, d)?
+    let origin = net.origin_of(base)?
+    let about = if d.root.get_view("info") is .Some(i) { i.to_owned() } else { std.json.Value.Null }
+    let name = if !title.trim().is_empty() { title.trim() } else if gets(about, "title").is_empty() { u.host.clone() } else { core.cut(gets(about, "title"), 100) }
+    let ops = operations(c, d, base, from.only)?
+    if ops.is_empty() { fail core.fault("invalid", if from.only.is_empty() { "the document has no operations this host can call" } else { "the document has no operations below ${from.only}" }) }
+    let methods = auth_methods(c, d, ops)
+    if entry is .Some(e) { methods = as_entry(methods, e) }
+    let shut = c.opt.out.guards(net.parse(origin)?)
+    let host = net.parse(origin)?
+    let slot: Option<core.SlotDef> = if methods.is_empty() && !shut && !needs_sign_in(entry) { .None } else {
+        .Some(core.SlotDef {
+            name: "api", title: core.cut(name, 100), provider: provider_name(host), hosts: [origin.clone()], methods: if methods.is_empty() { [bearer_method()] } else { methods.clone() }, many: true
+            optional: !needs_sign_in(entry) && (methods.is_empty() || takes_nobody(d, ops))
+        })
+    }
+    let out = table_files(from, "The operations of ${tidy(hush(u.text()), 200)}.", api_lines(d, ops, slot.is_some())?)?
+    let consts = "const BASE: str = ${lit(base)}\nconst SLOT: str = ${if slot.is_some() { "\"api\"" } else { "\"\"" }}"
+    out.push(app_file("the API at ${host.host}", name, tidy(gets(about, "description"), 1000), consts, slot, "sdk.openapi.route(BASE, table(), name, input, SLOT)", icon_in(entry)))
+    out
+}
+priv fn read_api(text: str, from: str) -> Document fails { core.Fault } {
+    let body = std.text.strip_prefix(text, "\u{feff}") ?? text
+    // Most documents are JSON. What isn't may still be YAML, whose reader says what's wrong.
+    let root = std.json.Value.parse(body) catch { std.json.Bad { .. } => core.parse_yaml(body) catch {
+        core.Fault { message, .. } => fail core.fault("unsupported", "the document isn't JSON or YAML that Thews can read: $message")
+    } }
+    let old = gets(root, "swagger").starts_with("2")
+    if !old && !gets(root, "openapi").starts_with("3") { fail core.fault("unsupported", "this isn't an OpenAPI 3 or Swagger 2 document") }
+    let shelf = follow(root, if old { ["definitions"] } else { ["components", "schemas"] }, 0) ?? std.json.Value.Null
+    let at: Map<str, u64> = Map.new()
+    if shelf is .Object { keys, values: _ } { for i in 0..keys.len() { at.insert(keys.get(i).clone(), i) } }
+    Document { root, old, from: from.clone(), at, shelf }
+}
+priv fn follow(v: std.json.Value, path: Vec<str>, i: u64) -> Option<std.json.Value> {
+    if i == path.len() { return .Some(v.clone()) }
+    if v.is_array() { return if v.at_view(std.num.parse_u64(path[i]) ?? v.len()) is .Some(x) { follow(x, path, i + 1) } else { .None } }
+    if v.get_view(path[i]) is .Some(x) { follow(x, path, i + 1) } else { .None }
+}
+priv fn find_ref(d: Document, pointer: str) -> Option<std.json.Value> {
+    if !pointer.starts_with("#/") { return .None }
+    if shelf_place(d, pointer) is .Some(i) && d.shelf is .Object { keys: _, values } { return .Some(values.get(i).clone()) }
+    let rest = pointer[2..].clone()
+    follow(d.root, [p.replace("~1", "/").replace("~0", "~") for p in rest.split("/")], 0)
+}
+/// Where a shared schema is, if the pointer is to one.
+priv fn shelf_place(d: Document, pointer: str) -> Option<u64> {
+    let start = if d.old { "#/definitions/" } else { "#/components/schemas/" }
+    if !pointer.starts_with(start) { return .None }
+    let name = pointer[start.len()..].clone()
+    d.at.lookup(name.replace("~1", "/").replace("~0", "~"))
+}
+/// The thing itself when it's a reference to something else in the document.
+priv fn target(d: Document, v: std.json.Value) -> std.json.Value {
+    let x = v.clone()
+    for _ in 0u64..8 {
+        let to = gets(x, "$$ref")
+        if to.is_empty() { break }
+        x = find_ref(d, to) ?? return empty_object()
+    }
+    x
+}
+
+// ---- Where it goes ----
+
+/// The first server, resolved against the document's own address. A document can't send the app to a place without HTTPS.
+priv fn api_base(c: Core, d: Document) -> str fails { core.Fault } {
+    if d.old {
+        let u = net.parse(d.from)?
+        let schemes = texts(d.root, "schemes")
+        let scheme = if schemes.contains("https") || schemes.is_empty() && gets(d.root, "host").is_empty() == false { "https" } else { schemes.get_cloned(0) ?? u.scheme.clone() }
+        let host = gets(d.root, "host")
+        let start = if host.is_empty() { u.origin() } else { "$scheme://$host" }
+        return base_of(c, d, "$start${gets(d.root, "basePath")}")?
+    }
+    base_of(c, d, server_in(d.root) ?? "/")?
+}
+priv fn server_in(v: std.json.Value) -> Option<str> {
+    let .Some(s) = follow(v, ["servers", "0"], 0) else { return .None }
+    let url = gets(s, "url")
+    if s.get_view("variables") is .Some(vars) && vars is .Object { keys, values } { for i in 0..keys.len() { url = url.replace("{${keys.get(i)}}", gets(values.get(i), "default")) } }
+    .Some(if url.is_empty() { "/" } else { url })
+}
+priv fn base_of(c: Core, d: Document, url: str) -> str fails { core.Fault } {
+    let u = net.parse(net.resolve(d.from, url)?)?
+    need_secure(u, c.opt.out)?
+    let text = net.Url { query: "", ..u.clone() }.text()
+    std.text.strip_suffix(text, "/") ?? text
+}
+
+// ---- Operations ----
+
+priv struct Param { name: str, place: str, arg: str, style: str, explode: bool, required: bool, schema: std.json.Value, about: str }
+/// `body` is json, form, multipart, text or binary, and empty for none. `media` is its type.
+priv struct Operation {
+    local: str, method: str, path: str, base: str = "", title: str, about: str, params: Vec<Param>, body: str = "", media: str = "", required: bool = false
+    schema: std.json.Value = .Null, answer: std.json.Value = .Null, accept: str = "", security: Vec<Vec<Need>> = [], open: bool = false
+}
+/// A security scheme and the scopes that an operation wants of it.
+priv struct Need { scheme: str, scopes: Vec<str> }
+
+priv fn operations(c: Core, d: Document, base: str, only: str) -> Vec<Operation> fails { core.Fault } {
+    let out: Vec<Operation> = []
+    let used = Set.new<str>()
+    let .Some(paths) = follow(d.root, ["paths"], 0) else { return out }
+    let .Object { keys, values } = paths else { return out }
+    let origin = net.origin_of(base)?
+    for i in 0..keys.len() {
+        let path = keys.get(i).clone()
+        if !path.starts_with("/") || !(only.is_empty() || path.starts_with(only)) { continue }
+        let item = target(d, values.get(i))
+        for method in ["get", "post", "put", "patch", "delete", "head"] {
+            let .Some(op) = item.get_view(method) else { continue }
+            let own = server_in(op) ?? server_in(item) ?? ""
+            let there = if own.is_empty() || d.old { base.clone() } else { base_of(c, d, own) catch { core.Fault { .. } => continue } }
+            // Another origin would need another account, so what lives there is left out.
+            if net.origin_of(there)? != origin { continue }
+            if out.len() >= MAX_IMPORT { fail core.fault("limit", "the document has more than $MAX_IMPORT operations. Import only the paths you need") }
+            let o = read_operation(d, path, method, item, op.to_owned(), mut used) ?? continue
+            if there != base { o.base = there }
+            out.push(o)
+        }
+    }
+    out
+}
+/// `.None` for an operation this host can't call.
+priv fn read_operation(d: Document, path: str, method: str, item: std.json.Value, op: std.json.Value, mut used: Set<str>) -> Option<Operation> {
+    let id = gets(op, "operationId")
+    let by_path = "$method $path"
+    let throwaway = Set.new<str>()
+    let wanted = safe_name(if id.is_empty() { by_path.clone() } else { id.clone() }, mut throwaway)
+    let o = Operation {
+        local: safe_name(if id.is_empty() || used.contains(wanted) { by_path } else { id }, mut used), method: std.text.ascii_upper_str(method), path: path.clone()
+        title: tidy(gets(op, "summary"), 100), about: if gets(op, "description").is_empty() { gets(op, "summary") } else { gets(op, "description") }, params: []
+        security: needs_of(d, op)
+    }
+    if o.about.is_empty() { o.about = "${o.method} $path" }
+    let form: Vec<Param> = []
+    for source in [op.clone(), item.clone()] {
+        let .Some(list) = source.get_view("parameters") else { continue }
+        for i in 0..list.len() {
+            let .Some(raw) = list.at_view(i) else { continue }
+            let p = target(d, raw)
+            let name = gets(p, "name")
+            let place = gets(p, "in")
+            if name.is_empty() || name.len() > 100 { continue }
+            if place == "body" && d.old && o.body.is_empty() {
+                o.body = "json"
+                o.media = "application/json"
+                o.required = is_true(p, "required")
+                o.schema = follow(p, ["schema"], 0) ?? empty_object()
+                continue
+            }
+            let known = o.params.find_index({ x => x.name == name && x.place == place }).is_some()
+            if known || !among(place, ["path", "query", "header", "formData"]) { continue }
+            if place == "header" && (!header_name_ok(name) || among(core.lower(name), ["authorization", "accept", "content-type"])) { continue }
+            let x = read_param(d, p, name, place)
+            if place == "formData" {
+                form.push(x)
+                continue
+            }
+            o.params.push(x)
+        }
+    }
+    // Two parameters can share a name. The one in the path keeps it.
+    let taken: Vec<str> = ["body", "account"]
+    for place in ["path", "query", "header"] {
+        for x in mut o.params {
+            if x.place != place { continue }
+            if taken.contains(x.arg) { x.arg = "${place}_${x.name}" }
+            taken.push(x.arg.clone())
+        }
+    }
+    if !form.is_empty() { form_body(d, op, form, mut o) }
+    if op.get_view("requestBody") is .Some(raw) { if !read_body(d, target(d, raw), mut o) { return .None } }
+    read_answer(d, op, mut o)
+    .Some(o)
+}
+priv fn read_param(d: Document, p: std.json.Value, name: str, place: str) -> Param {
+    let kind = gets(p, "collectionFormat")
+    let style = if !gets(p, "style").is_empty() { gets(p, "style") } else if kind == "ssv" { "spaceDelimited" } else if kind == "pipes" { "pipeDelimited" } else if place == "query" { "form" } else { "simple" }
+    let explode = if d.old { kind == "multi" } else if p.get_view("explode") is .Some(x) { x.as_bool() ?? false } else { style == "form" || style == "deepObject" }
+    // Swagger 2 writes the schema's keywords on the parameter itself. A schema under `content` means JSON text.
+    let schema = follow(p, ["schema"], 0) ?? if d.old { p.clone() } else if p.get_view("content").is_some() { style = "json"; empty_object() } else { empty_object() }
+    Param { name: name.clone(), place: place.clone(), arg: name.clone(), style, explode, required: is_true(p, "required") || place == "path", schema, about: gets(p, "description") }
+}
+/// Swagger 2 lists the fields of a form as parameters.
+priv fn form_body(d: Document, op: std.json.Value, form: Vec<Param>, mut o: Operation) {
+    let props = std.json.object()
+    let required: Vec<str> = []
+    let files = false
+    for p in form {
+        let file = gets(p.schema, "type") == "file"
+        if file { files = true }
+        props.push(p.name, if file { std.json.Value.parse("{\"type\":\"string\",\"format\":\"binary\"}") ?? .Null } else { described(p.schema, p.about) })
+        if p.required { required.push(p.name.clone()) }
+    }
+    let takes = texts(op, "consumes")
+    if takes.is_empty() { takes = texts(d.root, "consumes") }
+    o.body = if files || takes.contains("multipart/form-data") && !takes.contains("application/x-www-form-urlencoded") { "multipart" } else { "form" }
+    o.media = if o.body == "form" { "application/x-www-form-urlencoded" } else { "multipart/form-data" }
+    o.required = !required.is_empty()
+    let s = std.json.object()
+    s.push("type", jstr("object"))
+    s.push("properties", std.json.ObjectBuilder.finish(move props))
+    s.push("required", json_list(required))
+    o.schema = std.json.ObjectBuilder.finish(move s)
+}
+priv fn body_kind(media: str) -> str {
+    let m = core.lower(media)
+    if m.contains("json") && !m.contains("ndjson") && !m.contains("seq") { "json" } else if m.starts_with("application/x-www-form-urlencoded") { "form" } else if m.starts_with("multipart/") { "multipart" }
+    else if m.starts_with("text/") || m.contains("xml") || m.contains("yaml") || m.contains("ndjson") { "text" } else { "binary" }
+}
+/// Takes the kind of body that is easiest to write. False when a required one has none that works.
+priv fn read_body(d: Document, body: std.json.Value, mut o: Operation) -> bool {
+    let .Some(kinds) = follow(body, ["content"], 0) else { return !is_true(body, "required") }
+    let .Object { keys, values } = kinds else { return !is_true(body, "required") }
+    for want in ["json", "form", "multipart", "text", "binary"] {
+        for i in 0..keys.len() {
+            if body_kind(keys.get(i)) != want { continue }
+            o.body = want.clone()
+            o.media = if keys.get(i).contains("*") { "application/octet-stream" } else { keys.get(i).clone() }
+            o.required = is_true(body, "required")
+            o.schema = follow(values.get(i), ["schema"], 0) ?? empty_object()
+            return true
+        }
+    }
+    !is_true(body, "required")
+}
+priv fn read_answer(d: Document, op: std.json.Value, mut o: Operation) {
+    let .Some(all) = follow(op, ["responses"], 0) else { return }
+    let .Object { keys, values } = all else { return }
+    for i in 0..keys.len() {
+        if !keys.get(i).starts_with("2") { continue }
+        let r = target(d, values.get(i))
+        if d.old {
+            o.answer = follow(r, ["schema"], 0) ?? .Null
+            return
+        }
+        let .Some(kinds) = follow(r, ["content"], 0) else { continue }
+        let .Object { keys: names, values: media } = kinds else { continue }
+        for j in 0..names.len() {
+            if body_kind(names.get(j)) == "json" {
+                o.answer = follow(media.get(j), ["schema"], 0) ?? .Null
+                o.accept = names.get(j).clone()
+                return
+            }
+        }
+        // An event stream never ends, so anything else is better.
+        for j in 0..names.len() { if o.accept.is_empty() && !names.get(j).contains("event-stream") && !names.get(j).contains("*") { o.accept = names.get(j).clone() } }
+        return
+    }
+}
+
+// ---- The list ----
+
+priv fn api_lines(d: Document, ops: Vec<Operation>, many: bool) -> Vec<str> fails { core.Fault } {
+    for detail in DETAILS {
+        let out: Vec<str> = []
+        let total = 0u64
+        for o in ops {
+            let line = api_line(d, o, many, detail.0, detail.1)
+            total += line.len()
+            out.push(line)
+            if total > MAX_TABLE { break }
+        }
+        if total <= MAX_TABLE { return out }
+    }
+    fail core.fault("limit", "the document describes too much for one app. Import only the paths you need")
+}
+/// The deepest version of an operation that fits in `room`.
+priv fn api_line(d: Document, o: Operation, many: bool, room: u64, answers: bool) -> str {
+    let line = ""
+    for depth in [8u64, 5, 3, 2, 1, 0] {
+        line = tool_line(api_tool(d, o, depth, answers && depth > 1, room), many)
+        if line.len() <= room { break }
+    }
+    line
+}
+priv fn api_tool(d: Document, o: Operation, depth: u64, answers: bool, room: u64) -> Tool {
+    let words = if room > 1000 { 2000u64 } else { 200 }
+    let props = std.json.object()
+    let required: Vec<str> = []
+    let args: buf<std.json.Value> = std.buf.new()
+    for p in o.params {
+        props.push(p.arg, described(slim(d, p.schema, depth, true, room), core.cut(p.about, words / 4)))
+        if p.required { required.push(p.arg.clone()) }
+        let a = std.json.object()
+        a.push("name", jstr(p.name))
+        a.push("in", jstr(p.place))
+        if p.arg != p.name { a.push("arg", jstr(p.arg)) }
+        if p.style != "form" && p.style != "simple" { a.push("style", jstr(p.style)) }
+        if p.explode { a.push("explode", .Bool(true)) }
+        args.push(std.json.ObjectBuilder.finish(move a))
+    }
+    let call = std.json.object()
+    call.push("method", jstr(o.method))
+    call.push("path", jstr(o.path))
+    if !o.base.is_empty() { call.push("base", jstr(o.base)) }
+    if o.params.len() > 0 { call.push("args", .List(args)) }
+    if !o.accept.is_empty() { call.push("accept", jstr(o.accept)) }
+    if !o.body.is_empty() {
+        call.push("body", jstr(o.body))
+        call.push("media", jstr(o.media))
+        let own = target(d, o.schema)
+        if o.body == "multipart" { call.push("files", json_list(file_fields(d, own))) }
+        props.push("body", match o.body {
+            "binary" => std.json.Value.parse("{\"type\":\"string\",\"description\":\"The bytes as Base64\"}") ?? .Null
+            "text" => std.json.Value.parse("{\"type\":\"string\"}") ?? .Null
+            _ => slim(d, own, depth, true, room)
+        })
+        if o.required { required.push("body") }
+    }
+    let schema = std.json.object()
+    schema.push("type", jstr("object"))
+    schema.push("properties", std.json.ObjectBuilder.finish(move props))
+    if !required.is_empty() { schema.push("required", json_list(required)) }
+    schema.push("additionalProperties", .Bool(false))
+    let reads = o.method == "GET" || o.method == "HEAD"
+    Tool {
+        name: o.local.clone(), title: o.title.clone(), description: core.cut(o.about, words), effect: if reads { "read" } else if o.method == "DELETE" { "destructive" } else { "write" }
+        always: !reads, input: std.json.ObjectBuilder.finish(move schema)
+        output: if answers && !o.answer.is_null() { .Some(slim(d, o.answer, std.num.min(depth, 3), false, room)) } else { .None }
+        call: std.json.ObjectBuilder.finish(move call)
+    }
+}
+/// The fields of a multipart body that are files. The caller gives them as Base64.
+priv fn file_fields(d: Document, schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if schema.get_view("properties") is .Some(p) && p is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let x = target(d, values.get(i))
+            let one = if x.get_view("items") is .Some(item) { target(d, item) } else { x }
+            if gets(one, "format") == "binary" || gets(one, "contentMediaType").starts_with("application/octet") { out.push(keys.get(i).clone()) }
+        }
+    }
+    out
+}
+priv fn described(schema: std.json.Value, about: str) -> std.json.Value {
+    if about.is_empty() || !schema.is_object() || schema.get_view("description").is_some() { return if schema.is_object() { schema.clone() } else { empty_object() } }
+    let o = std.json.object()
+    if schema is .Object { keys, values } { for i in 0..keys.len() { o.push(keys.get(i), values.get(i).clone()) } }
+    o.push("description", jstr(core.cut(about, 500)))
+    std.json.ObjectBuilder.finish(move o)
+}
+/// A schema with its references filled in, down to a depth, and without what doesn't help to write a call. Below that depth, and
+/// where one goes around in a circle, anything is accepted.
+///
+/// `room` bounds the work, because a small document can refer to itself its way into a huge one.
+priv fn slim(d: Document, v: std.json.Value, depth: u64, sending: bool, room: u64) -> std.json.Value {
+    let left = room / 20 + 40
+    slim_in(d, v, depth, sending, mut left, 0)
+}
+/// `hops` counts references that lead to nothing but another one.
+priv fn slim_in(d: Document, v: std.json.Value, depth: u64, sending: bool, mut left: u64, hops: u64) -> std.json.Value {
+    if left == 0 || hops > 8 { return empty_object() }
+    let to = gets(v, "$$ref")
+    if !to.is_empty() {
+        // Shared schemas are used over and over, so they're read where they are instead of being copied.
+        if shelf_place(d, to) is .Some(i) && d.shelf is .Object { keys: _, values } { return slim_in(d, values.get(i), depth, sending, mut left, hops + 1) }
+        let found = find_ref(d, to) ?? return empty_object()
+        return slim_in(d, found, depth, sending, mut left, hops + 1)
+    }
+    let .Object { keys, values } = v else { return if v.is_bool() { v.clone() } else { empty_object() } }
+    left -= 1
+    let o = std.json.object()
+    let hidden: Vec<str> = []
+    if v.get_view("properties") is .Some(p) && p is .Object { keys: names, values: subs } {
+        for i in 0..names.len() { if is_true(subs.get(i), if sending { "readOnly" } else { "writeOnly" }) { hidden.push(names.get(i).clone()) } }
+    }
+    for i in 0..keys.len() {
+        let x = values.get(i)
+        match keys.get(i) {
+            "type" => o.push("type", if is_true(v, "nullable") && x.is_str() { json_list([x.as_str() ?? "", "null"]) } else { x.clone() })
+            "description" => o.push("description", jstr(core.cut(x.as_str() ?? "", if depth > 2 { 300 } else { 100 })))
+            // A file is Base64 text here.
+            "format" => if x.as_str() == .Some("binary") { o.push("contentEncoding", jstr("base64")) } else { o.push("format", x.clone()) }
+            "enum" => if x.len() <= 100 { o.push("enum", if is_true(v, "nullable") { with_null(x) } else { x.clone() }) }
+            "const" | "default" | "pattern" | "minLength" | "maxLength" | "minItems" | "maxItems" => o.push(keys.get(i), x.clone())
+            "minimum" | "maximum" => if x.is_number() { o.push(keys.get(i), x.clone()) }
+            "required" => if x.is_array() && depth > 0 { o.push("required", json_list([r.clone() for r in texts(v, "required") if !hidden.contains(r)])) }
+            "properties" => if depth > 0 && x is .Object { keys: names, values: subs } {
+                let props = std.json.object()
+                for j in 0..names.len() { if !hidden.contains(names.get(j)) { props.push(names.get(j), slim_in(d, subs.get(j), depth - 1, sending, mut left, 0)) } }
+                o.push("properties", std.json.ObjectBuilder.finish(move props))
+            }
+            // Without the list of properties, forbidding the others would forbid them all.
+            "additionalProperties" => if depth > 0 { o.push("additionalProperties", if x.is_bool() { x.clone() } else { slim_in(d, x, depth - 1, sending, mut left, 0) }) }
+            "items" => o.push("items", if depth > 0 { slim_in(d, x, depth - 1, sending, mut left, 0) } else { empty_object() })
+            "allOf" | "anyOf" | "oneOf" => if depth > 0 && x.is_array() {
+                let all: buf<std.json.Value> = std.buf.new()
+                for j in 0..x.len() { if x.at_view(j) is .Some(one) { all.push(slim_in(d, one, depth - 1, sending, mut left, 0)) } }
+                o.push(keys.get(i), .List(all))
+            }
+            _ => {}
+        }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+priv fn with_null(list: std.json.Value) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && !x.is_null() { out.push(x.to_owned()) } }
+    out.push(.Null)
+    .List(out)
+}
+
+// ---- Signing in ----
+
+/// Alternatives, each with everything it needs at once. An operation without its own uses the document's.
+priv fn needs_of(d: Document, op: std.json.Value) -> Vec<Vec<Need>> {
+    let out: Vec<Vec<Need>> = []
+    let list = follow(op, ["security"], 0) ?? follow(d.root, ["security"], 0) ?? .Null
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let all: Vec<Need> = []
+        if x is .Object { keys, values: _ } { for j in 0..keys.len() { all.push(Need { scheme: keys.get(j).clone(), scopes: texts(x, keys.get(j)) }) } }
+        out.push(all)
+    }
+    out
+}
+/// Whether some operation works without an account.
+priv fn takes_nobody(d: Document, ops: Vec<Operation>) -> bool {
+    for o in ops {
+        if o.security.is_empty() && follow(d.root, ["security"], 0).is_some() { return true }
+        for x in o.security { if x.is_empty() { return true } }
+    }
+    false
+}
+/// Sign-in methods that the document describes and this host can do. Schemes that are always needed together become one method.
+priv fn auth_methods(c: Core, d: Document, ops: Vec<Operation>) -> Vec<core.AuthMethod> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<core.AuthMethod> = []
+    let used = Set.new<str>()
+    let .Some(schemes) = follow(d.root, if d.old { ["securityDefinitions"] } else { ["components", "securitySchemes"] }, 0) else { return out }
+    let .Object { keys, values } = schemes else { return out }
+    let alone: Vec<str> = []
+    let sets: Vec<Vec<str>> = []
+    for o in ops { for x in o.security {
+        let names = [n.scheme.clone() for n in x]
+        if names.len() == 1 { if !alone.contains(names[0]) { alone.push(names[0].clone()) } } else if names.len() > 1 && !sets.contains(names) { sets.push(names) }
+    } }
+    for names in sets { if joined_method(d, schemes, names, mut used) is .Some(m) { out.push(m) } }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        if !(alone.is_empty() && sets.is_empty()) && !alone.contains(name) { continue }
+        if out.len() >= 8 { break }
+        let s = target(d, values.get(i))
+        let title = core.cut(tidy(name, 60), 60)
+        match simple_kind(s) {
+            "bearer" => out.push(core.AuthMethod { name: safe_name(name, mut used), title, kind: "bearer" })
+            "basic" => out.push(core.AuthMethod { name: safe_name(name, mut used), title, kind: "basic" })
+            "header" | "query" => out.push(core.AuthMethod { name: safe_name(name, mut used), title, kind: simple_kind(s), param: gets(s, "name") })
+            _ => for m in oauth_methods(c, d, s, name, ops, mut used) { if out.len() < 8 { out.push(m.clone()) } }
+        }
+    }
+    out
+}
+/// bearer, basic, header or query, and empty for anything else.
+priv fn simple_kind(s: std.json.Value) -> str {
+    let place = gets(s, "in")
+    match gets(s, "type") {
+        "basic" => "basic"
+        "http" => match core.lower(gets(s, "scheme")) { "bearer" => "bearer", "basic" => "basic", _ => "" }
+        "apiKey" => if place == "header" && header_name_ok(gets(s, "name")) { "header" } else if place == "query" && !gets(s, "name").is_empty() { "query" } else { "" }
+        _ => ""
+    }
+}
+/// Several keys that go out together, such as an API key and an application key.
+priv fn joined_method(d: Document, schemes: std.json.Value, names: Vec<str>, mut used: Set<str>) -> Option<core.AuthMethod> {
+    let m = core.AuthMethod { name: "", title: "Keys", kind: "custom" }
+    let inner = Set.new<str>()
+    for n in names {
+        let s = target(d, follow(schemes, [n.clone()], 0) ?? return .None)
+        let field = safe_name(n, mut inner)
+        let title = tidy(n, 60)
+        match simple_kind(s) {
+            "bearer" => m.places.push(core.Placement { place: "header", name: "Authorization", value: "Bearer {$field}" })
+            "header" => m.places.push(core.Placement { place: "header", name: gets(s, "name"), value: "{$field}" })
+            "query" => m.places.push(core.Placement { place: "query", name: gets(s, "name"), value: "{$field}" })
+            _ => return .None
+        }
+        m.fields.push(core.FieldDef { name: field, title })
+    }
+    m.name = safe_name(std.text.join(names, " "), mut used)
+    .Some(m)
+}
+priv fn oauth_methods(c: Core, d: Document, s: std.json.Value, name: str, ops: Vec<Operation>, mut used: Set<str>) -> Vec<core.AuthMethod> {
+    let out: Vec<core.AuthMethod> = []
+    let scopes = std.text.join(scopes_for(ops, name), " ")
+    let title = tidy(name, 60)
+    if gets(s, "type") == "openIdConnect" {
+        let url = std.text.strip_suffix(gets(s, "openIdConnectUrl"), "/.well-known/openid-configuration") ?? return out
+        if secure(url, c.opt.out) { out.push(core.AuthMethod { name: safe_name(name, mut used), title, kind: "oauth2", scopes, oauth: core.OAuthDef { discover: url } }) }
+        return out
+    }
+    if gets(s, "type") != "oauth2" { return out }
+    let person: std.json.Value = if d.old { if gets(s, "flow") == "accessCode" { s.clone() } else { .Null } } else { follow(s, ["flows", "authorizationCode"], 0) ?? .Null }
+    let machine: std.json.Value = if d.old { if gets(s, "flow") == "application" { s.clone() } else { .Null } } else { follow(s, ["flows", "clientCredentials"], 0) ?? .Null }
+    let ask = net.resolve(d.from, gets(person, "authorizationUrl")) ?? ""
+    let token = net.resolve(d.from, gets(person, "tokenUrl")) ?? ""
+    if person.is_object() && secure(ask, c.opt.out) && secure(token, c.opt.out) {
+        out.push(core.AuthMethod { name: safe_name(name, mut used), title: title.clone(), kind: "oauth2", authorize_url: ask, token_url: token, scopes: scopes.clone(), oauth: core.OAuthDef { params: if ask.starts_with("https://accounts.google.com/") { google_params() } else { [] } } })
+    }
+    let alone = net.resolve(d.from, gets(machine, "tokenUrl")) ?? ""
+    if machine.is_object() && secure(alone, c.opt.out) {
+        out.push(core.AuthMethod { name: safe_name("$name machine", mut used), title: "Client credentials", kind: "oauth2", token_url: alone, scopes, oauth: core.OAuthDef { grant: "client_credentials", client_auth: "post" } })
+    }
+    out
+}
+priv fn secure(url: str, o: Outbound) -> bool {
+    let u = net.parse(url) catch { core.Fault { .. } => return false }
+    (try need_secure(u, o)).is_ok()
+}
+/// The scopes that these operations need, not every one that the document lists. An operation often takes any of several, and
+/// then the one that serves most of the others is asked for.
+priv fn scopes_for(ops: Vec<Operation>, scheme: str) -> Vec<str> {
+    let open: Vec<Vec<str>> = []
+    for o in ops {
+        let ways: Vec<str> = []
+        for x in o.security { for n in x { if n.scheme == scheme { ways.push(std.text.join(n.scopes, " ")) } } }
+        if !ways.is_empty() && !ways.contains("") { open.push(ways) }
+    }
+    let out: Vec<str> = []
+    while !open.is_empty() {
+        let votes: Map<str, u64> = Map.new()
+        let best = open[0][0].clone()
+        for ways in open { for w in ways { votes.insert(w.clone(), (votes.lookup(w) ?? 0) + 1) } }
+        for ways in open { for w in ways {
+            let (a, b) = (votes.lookup(w) ?? 0, votes.lookup(best) ?? 0)
+            if a > b || (a == b && w.len() < best.len()) { best = w.clone() }
+        } }
+        for one in best.split(" ") { if !out.contains(one) { out.push(one.clone()) } }
+        open = [w.clone() for w in open if !w.contains(best)]
+    }
+    out
+}

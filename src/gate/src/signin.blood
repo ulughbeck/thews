@@ -1,0 +1,109 @@
+/// What an MCP client uses to sign in with OAuth: descriptions of this server, registration and tokens. The owner says yes
+/// on the dashboard's /oauth/authorize. Codes and tokens are the host's work.
+namespace gate
+
+const RESOURCE_PATH: str = "/.well-known/oauth-protected-resource"
+const SERVER_PATH: str = "/.well-known/oauth-authorization-server"
+
+/// Whether `handle` answers this path as part of signing in.
+pub fn signs_in(path: str) -> bool {
+    path == SERVER_PATH || path == RESOURCE_PATH || path == "$RESOURCE_PATH/mcp" || path == "/oauth/register" || path == "/oauth/token" || path == "/oauth/revoke"
+}
+priv fn origin_of(req: core.Req) -> str needs { core.Host } { if req.origin.is_empty() { core.Host.status().address } else { req.origin.clone() } }
+
+@derive(std.Json)
+priv struct ResourceInfo {
+    resource: str, @std.Json(rename: "authorization_servers") servers: Vec<str>, @std.Json(rename: "bearer_methods_supported") methods: Vec<str> = ["header"]
+    @std.Json(rename: "resource_name") name: str = "Thews"
+}
+@derive(std.Json)
+priv struct ServerInfo {
+    issuer: str, authorization_endpoint: str, token_endpoint: str, registration_endpoint: str, revocation_endpoint: str
+    response_types_supported: Vec<str> = ["code"], response_modes_supported: Vec<str> = ["query"]
+    grant_types_supported: Vec<str> = ["authorization_code", "refresh_token"], code_challenge_methods_supported: Vec<str> = ["S256"]
+    token_endpoint_auth_methods_supported: Vec<str> = ["none"], revocation_endpoint_auth_methods_supported: Vec<str> = ["none"]
+    authorization_response_iss_parameter_supported: bool = true, client_id_metadata_document_supported: bool = true
+}
+@derive(std.Json)
+priv struct Registration { client_name: str = "", redirect_uris: Vec<str> = [] }
+@derive(std.Json)
+priv struct Registered {
+    client_id: str, client_name: str, redirect_uris: Vec<str>, token_endpoint_auth_method: str = "none"
+    grant_types: Vec<str> = ["authorization_code", "refresh_token"], response_types: Vec<str> = ["code"]
+}
+@derive(std.Json)
+priv struct TokenAnswer { access_token: str, token_type: str = "Bearer", expires_in: u64, refresh_token: str }
+@derive(std.Json)
+priv struct Refusal { error: str, error_description: str }
+
+priv fn refuse(status: u16, error: str, why: str) -> core.Res { unkept(json_res(status, std.json.encode(Refusal { error: error.clone(), error_description: why.clone() }))) }
+priv fn unkept(r: core.Res) -> core.Res {
+    let out = r.clone()
+    out.headers.push(core.Field { name: "Cache-Control", value: "no-store" })
+    out
+}
+
+priv fn sign_in(req: core.Req) -> core.Res needs { core.Host } {
+    let reads = req.path.starts_with("/.well-known/")
+    if reads != (req.method == "GET" || req.method == "HEAD") || (!reads && req.method != "POST") {
+        let r = refuse(405, "invalid_request", "Use ${if reads { "GET" } else { "POST" }} here.")
+        r.headers.push(core.Field { name: "Allow", value: if reads { "GET, HEAD" } else { "POST" } })
+        return r
+    }
+    // One issuer, whichever address the client knows. A token is for the address that it's used at.
+    let home = core.Host.status().address
+    if req.path == SERVER_PATH {
+        return json_res(200, std.json.encode(ServerInfo {
+            issuer: home.clone(), authorization_endpoint: "$home/oauth/authorize", token_endpoint: "$home/oauth/token"
+            registration_endpoint: "$home/oauth/register", revocation_endpoint: "$home/oauth/revoke"
+        }))
+    }
+    if reads { return json_res(200, std.json.encode(ResourceInfo { resource: "${origin_of(req)}/mcp", servers: [home] })) }
+    if req.path == "/oauth/register" { return register(req) }
+    if !core.lower(core.header(req.headers, "content-type") ?? "").starts_with("application/x-www-form-urlencoded") { return refuse(400, "invalid_request", "Send the fields as application/x-www-form-urlencoded.") }
+    if repeats(req.body) { return refuse(400, "invalid_request", "A field was sent twice.") }
+    if req.path == "/oauth/revoke" {
+        core.Host.forget_token(param(req.body, "token"))
+        return unkept(json_res(200, "{}"))
+    }
+    token(req.body)
+}
+priv fn register(req: core.Req) -> core.Res needs { core.Host } {
+    if !core.lower(core.header(req.headers, "content-type") ?? "").starts_with("application/json") { return refuse(400, "invalid_client_metadata", "Send the client's description as application/json.") }
+    let asked = std.json.decode<Registration>(req.body) catch { std.json.Bad { .. } => return refuse(400, "invalid_client_metadata", "The client's description isn't valid JSON.") }
+    let x = core.Host.register_client(asked.client_name, asked.redirect_uris) catch { core.Fault { code, message } =>
+        return if code == "invalid" { refuse(400, "invalid_redirect_uri", message) } else { refuse(status_of(code), "temporarily_unavailable", message) }
+    }
+    unkept(json_res(201, std.json.encode(Registered { client_id: x.id.clone(), client_name: x.name.clone(), redirect_uris: x.redirects.clone() })))
+}
+/// A program without a secret proves itself with the PKCE verifier, and later with a refresh token that works once.
+priv fn token(form: str) -> core.Res needs { core.Host } {
+    let get = [param(form, n) for n in ["grant_type", "client_id", "resource", "code", "redirect_uri", "code_verifier", "refresh_token"]]
+    if get[1].is_empty() { return refuse(401, "invalid_client", "client_id is missing.") }
+    let t = try {
+        match get[0] {
+            "authorization_code" => core.Host.redeem_code(get[1], get[3], get[4], get[5], get[2])?
+            "refresh_token" => core.Host.renew_tokens(get[1], get[6], get[2])?
+            _ => return refuse(400, "unsupported_grant_type", "grant_type has to be authorization_code or refresh_token.")
+        }
+    } catch { core.Fault { code, message } =>
+        return match code {
+            "denied" => refuse(400, "invalid_grant", message)
+            "unsupported" => refuse(400, "invalid_target", message)
+            "invalid" => refuse(400, "invalid_request", message)
+            _ => refuse(status_of(code), "server_error", message)
+        }
+    }
+    unkept(json_res(200, std.json.encode(TokenAnswer { access_token: t.access.clone(), expires_in: t.seconds, refresh_token: t.refresh.clone() })))
+}
+/// OAuth forbids sending a field twice, because two readers could pick different ones.
+priv fn repeats(form: str) -> bool {
+    let seen: Vec<str> = []
+    for part in form.split("&") {
+        let name = part[0..part.find("=") ?? part.len()].clone()
+        if name.is_empty() { continue }
+        if seen.contains(name) || seen.len() > 50 { return true }
+        seen.push(name)
+    }
+    false
+}

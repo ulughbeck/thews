@@ -1,0 +1,174 @@
+/// What a page asked the network for, for `network` and `wait_response`. Chromium reports it, so a page can't fake or hide it.
+namespace engine
+
+const MAX_ENTRIES: u64 = 400
+const MAX_SOCKETS: u64 = 40
+/// Of an answer that's kept while exploring. `wait_response` reads larger ones from Chromium itself.
+const KEEP_BODY: u64 = 2_097_152
+const MAX_SCRIPTS: u64 = 60
+
+/// `on` keeps answers too, for exploring a site. `step` counts what the app did. `active` is when the last request began or ended.
+struct Log {
+    on: bool = false, step: u64 = 0, seq: u64 = 0, entries: Vec<Entry> = [], sockets: Vec<Socket> = [], blocked: Vec<Blocked> = []
+    dropped: u64 = 0, active: i64 = 0, answered: u64 = 0
+}
+/// `kind` is Chromium's word for what asked, such as Fetch. `body` is empty unless the log is on. `failed` says why there was no
+/// answer. `session` is where its body can be read.
+struct Entry {
+    id: str, session: str, seq: u64, step: u64, kind: str, method: str, url: str, headers: Vec<core.Field> = [], sent: str = "", more: bool = false
+    status: u16 = 0, replied: Vec<core.Field> = [], mime: str = "", body: str = "", base64: bool = false, size: u64 = 0, done: bool = false, failed: str = ""
+}
+priv struct Socket { id: str, url: str, step: u64, frames: Vec<Frame> = [], count: u64 = 0, closed: bool = false }
+priv struct Frame { sent: bool, step: u64, text: str }
+priv struct Blocked { origin: str, kinds: Vec<str> }
+
+/// Applies one event of the `Network` domain. Returns the ID of a request whose answer the log wants to keep.
+fn Log.event(mut l: Log, method: str, p: std.json.Cursor, session: str, rules: Rules, now: i64) -> str fails { std.json.Bad } {
+    let id = p.str_or("requestId", "")?
+    match method {
+        "Network.requestWillBeSent" => {
+            l.active = now
+            if p.opt_field("redirectResponse")? is .Some(r) { if l.entry(id) is .Some(i) {
+                l.entries[i].reply(r)?
+                l.entries[i].done = true
+            } }
+            let r = p.field("request")?
+            let url = r.str_or("url", "")?
+            let kind = p.str_or("type", "Other")?
+            if url.starts_with("http") && !may_ask(rules, url) { l.block(url, kind); return "" }
+            if !(url.starts_with("http:") || url.starts_with("https:")) || r.str_or("method", "")? == "OPTIONS" { return "" }
+            l.seq += 1
+            let sent = r.str_or("postData", "")?
+            if !l.on && sent.len() > 65536 { sent = "" }
+            l.entries.push(Entry {
+                id, session: session.clone(), seq: l.seq, step: l.step, kind, method: r.str_or("method", "")?, url: "$url${r.str_or("urlFragment", "")?}"
+                headers: headers_of(r)?, more: sent == "" && (r.opt_bool("hasPostData")? ?? false), sent
+            })
+            if l.entries.len() > MAX_ENTRIES {
+                let _ = try l.entries.remove(0)
+                l.dropped += 1
+            }
+        }
+        "Network.requestWillBeSentExtraInfo" => { if l.entry(id) is .Some(i) { l.entries[i].headers = headers_of(p)? } }
+        "Network.responseReceived" => { if l.entry(id) is .Some(i) { l.entries[i].reply(p.field("response")?)? } }
+        "Network.responseReceivedExtraInfo" => { if l.entry(id) is .Some(i) { l.entries[i].replied = headers_of(p)? } }
+        "Network.dataReceived" => {
+            let .Some(i) = l.entry(id) else { return "" }
+            l.entries[i].size += p.u64_or("dataLength", 0)?
+        }
+        "Network.loadingFinished" => {
+            l.active = now
+            let .Some(i) = l.entry(id) else { return "" }
+            l.entries[i].done = true
+            l.entries[i].size = std.num.max(l.entries[i].size, p.f64_or("encodedDataLength", 0.0)?.to_u64())
+            if l.on && l.worth(i) { return id }
+        }
+        "Network.loadingFailed" => {
+            l.active = now
+            let .Some(i) = l.entry(id) else { return "" }
+            l.entries[i].done = true
+            l.entries[i].failed = p.str_or("errorText", "failed")?
+        }
+        "Network.webSocketCreated" => {
+            let url = p.str_or("url", "")?
+            if !may_ask(rules, url.replace("wss://", "https://").replace("ws://", "http://")) { l.block(url, "WebSocket"); return "" }
+            l.sockets.push(Socket { id, url, step: l.step })
+            if l.sockets.len() > MAX_SOCKETS { let _ = try l.sockets.remove(0) }
+        }
+        "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
+            let step = l.step
+            for i in 0..l.sockets.len() { if l.sockets[i].id == id {
+                l.sockets[i].count += 1
+                if !l.on { return "" }
+                l.sockets[i].frames.push(Frame { sent: method == "Network.webSocketFrameSent", step, text: core.cut(p.field("response")?.str_or("payloadData", "")?, 4000) })
+                if l.sockets[i].frames.len() > 100 { let _ = try l.sockets[i].frames.remove(0) }
+            } }
+        }
+        "Network.webSocketClosed" => { for i in 0..l.sockets.len() { if l.sockets[i].id == id { l.sockets[i].closed = true } } }
+        _ => {}
+    }
+    ""
+}
+/// The newest request with this ID, since a redirect goes on with the same one.
+fn Log.entry(l: Log, id: str) -> Option<u64> {
+    let i = l.entries.len()
+    while i > 0 {
+        i -= 1
+        if l.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+/// Whether the answer helps someone who explores a site. Scripts are kept because they can hold keys.
+fn Log.worth(l: Log, i: u64) -> bool {
+    let e: view Entry = l.entries[i]
+    if e.kind == "Script" {
+        let n = 0u64
+        for x in l.entries { if x.kind == "Script" { n += 1 } }
+        return n <= MAX_SCRIPTS
+    }
+    let text = e.mime.contains("json") || e.mime.contains("text") || e.mime.contains("html") || e.mime.contains("xml") || e.mime.contains("javascript")
+    e.is_data() && text && !e.mime.contains("event-stream")
+}
+/// Made by the page's code or a navigation, not a picture, a style or the like.
+fn Entry.is_data(e: Entry) -> bool { e.kind is "XHR" | "Fetch" | "Document" | "EventSource" }
+fn Entry.reply(mut e: Entry, r: std.json.Cursor) fails { std.json.Bad } {
+    e.status = r.u64_or("status", 0)?.to_u16()
+    e.mime = core.lower(r.str_or("mimeType", "")?)
+    if e.replied.is_empty() { e.replied = headers_of(r)? }
+}
+fn Log.got_body(mut l: Log, id: str, ok: bool, text: str) {
+    let .Some(i) = l.entry(id) else { return }
+    if !ok { return }
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let body = c.str_or("body", "")?
+        if body.len() <= KEEP_BODY || l.entries[i].kind == "Script" {
+            l.entries[i].body = body
+            l.entries[i].base64 = c.bool_or("base64Encoded", false)?
+        }
+    }
+}
+fn Log.block(mut l: Log, url: str, kind: str) {
+    let origin = origin_text(url)
+    for i in 0..l.blocked.len() { if l.blocked[i].origin == origin {
+        if !l.blocked[i].kinds.contains(kind) { l.blocked[i].kinds.push(kind.clone()) }
+        return
+    } }
+    if l.blocked.len() < 60 { l.blocked.push(Blocked { origin, kinds: [kind.clone()] }) }
+}
+/// Whether all of the answer is here. Chromium only calls a request finished once the page has read its answer, which not every page
+/// does.
+fn Entry.whole(e: Entry) -> bool { e.done || (e.status > 0 && core.header(e.replied, "content-length") == .Some("${e.size}")) }
+/// Whether nothing is under way and nothing happened for `quiet_ms`.
+fn Log.rests(l: Log, now: i64, quiet_ms: i64) -> bool {
+    for e in l.entries { if !e.whole() && e.is_data() && e.kind != "EventSource" { return false } }
+    now - l.active >= quiet_ms
+}
+
+/// `headers` is an object of names and values. One that came several times has its values on lines of their own.
+priv fn headers_of(c: std.json.Cursor) -> Vec<core.Field> fails { std.json.Bad } {
+    let out: Vec<core.Field> = []
+    let .Some(h) = c.opt_field("headers")? else { return out }
+    while h.next_field()? is .Some(f) {
+        let value = f.value.as_str() ?? ""
+        for v in value.split("\n") { out.push(core.Field { name: core.lower(f.key_str()?), value: v.clone() }) }
+    }
+    out
+}
+/// `scheme://host:port` of an address as a browser prints it.
+priv fn origin_text(url: str) -> str {
+    let from = (url.find("://") ?? return core.cut(url, 40)) + 3
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    url[0..end].clone()
+}
+/// The path of an address, without its query.
+priv fn path_text(url: str) -> str {
+    let rest = url[origin_text(url).len()..]
+    let end = std.num.min(rest.find("?") ?? rest.len(), rest.find("#") ?? rest.len())
+    if end == 0 { "/" } else { rest[0..end].clone() }
+}
+priv fn query_text(url: str) -> str {
+    let at = url.find("?") ?? return ""
+    url[at + 1..url.find("#") ?? url.len()].clone()
+}

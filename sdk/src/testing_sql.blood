@@ -1,0 +1,8 @@
+/// The database of `sdk.testing`. This one is empty, because the SDK that goes into an app's build has no SQLite in it.
+/// `scripts/test-app` puts `sdk/testing/testing_sql.blood.txt` in its place, which has a real one.
+namespace sdk.testing
+
+priv struct Tables {}
+priv fn sql_answer(mut _t: Tables, name: str, _args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    fail sdk.error("unsupported", "There's no scripted reply to $name. Run the tests with scripts/test-app to have a real database")
+}

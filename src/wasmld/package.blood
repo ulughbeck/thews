@@ -1,0 +1,5 @@
+/// The linker for WebAssembly: joins the objects of an app into the module that runs. Blood calls it by the name wasm-ld.
+Package {
+    name: "wasmld", entry: "wasmld.main", caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Random]
+}

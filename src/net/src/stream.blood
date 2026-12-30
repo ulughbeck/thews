@@ -1,0 +1,90 @@
+/// A plain or TLS connection for a protocol that libcurl doesn't speak. It's opened by the same checks as a request, to the address
+/// that was checked, and nothing here waits once it's open.
+namespace net
+
+/// Bytes that libcurl has taken over but not sent yet stay in the same place, because some TLS libraries insist on that.
+pub const CHUNK: u64 = 65536
+/// Asked for again later.
+priv const AGAIN: i32 = 81
+
+/// `url` and `headers` are what the policy agreed to. Give it back with `close_stream`.
+pub linear struct Stream {
+    pub url: Url, pub headers: Vec<core.Field>
+    /// The connection belongs to `multi`, so the two stay together until the end.
+    priv handle: u64, priv multi: u64, priv pin: u64, priv chunk: u64, priv at: u64 = 0, priv end: u64 = 0
+}
+/// What became of an attempt to move bytes. `Wait` means that the other side has to do something first.
+@derive(Copy, Eq, Show)
+pub enum Moved { Some, Wait, Over }
+
+/// Connects to where `req` goes. Nothing of the request is sent yet: its method and body don't count.
+pub fn open_stream(req: core.HttpReq, policy: core.NetPolicy) -> Stream needs { Curl, std.sys.Dns, std.sys.Clock } fails { core.Fault } {
+    let plan = plan_request(req, policy)?
+    provide { std.mem.Arena } { connect(req, policy, plan)? }
+}
+priv fn connect(req: core.HttpReq, policy: core.NetPolicy, plan: Plan) -> Stream needs { Curl, std.mem.Arena, std.sys.Clock } fails { core.Fault } {
+    let s = Stream { url: plan.url.clone(), headers: plan.headers.clone(), handle: 0, multi: 0, pin: 0, chunk: 0 }
+    errdefer close_stream(move s)
+    s.pin = pin_of(plan)?
+    s.chunk = Curl.malloc(CHUNK)
+    s.handle = Curl.easy_init()
+    s.multi = Curl.multi_init()
+    if s.chunk == 0 || s.handle == 0 || s.multi == 0 { fail core.fault("internal", OUT_OF_MEMORY) }
+    connect_by(s.handle, plan, s.pin)?
+    // Without the path, which can hold a credential and isn't needed yet.
+    must(Curl.set_text(s.handle, 10002, ctext(plan.url.origin())?))? // URL
+    must(Curl.set_long(s.handle, 141, 1))? // CONNECT_ONLY
+    must(Curl.set_long(s.handle, 84, 2))? // HTTP_VERSION 1.1, or TLS would agree on HTTP/2
+    must(Curl.set_long(s.handle, 213, 1))? // TCP_KEEPALIVE, to notice when the other side is gone
+    if Curl.multi_add(s.multi, s.handle) != 0 { fail core.fault("internal", "libcurl did not start the connection") }
+    let code = perform(s.multi, s.handle, 0, 0)?
+    if code != 0 { fail explain(code, s.handle, core.HttpReq { url: req.url.clone() }, policy, false, false) }
+    s
+}
+pub fn close_stream(move s: Stream) needs { Curl } {
+    let Stream { handle, multi, pin, chunk, .. } = move s
+    if multi != 0 && handle != 0 { let _ = Curl.multi_remove(multi, handle) }
+    if handle != 0 { Curl.easy_cleanup(handle) }
+    if multi != 0 { let _ = Curl.multi_cleanup(multi) }
+    if pin != 0 { Curl.free_list(pin) }
+    if chunk != 0 { Curl.free(chunk) }
+}
+/// The descriptor to wait for, or -1.
+pub fn Stream.descriptor(s: Stream) -> i32 needs { Curl } {
+    let slot = Curl.malloc(8)
+    if slot == 0 { return -1 }
+    defer Curl.free(slot)
+    let n: i32 = -1
+    if Curl.get_long(s.handle, 0x50002C, slot) == 0 { let _ = Curl.load_i32(mut n, slot, 4) } // ACTIVESOCKET
+    n
+}
+/// Adds what has arrived to `to`, up to 64 KB. TLS can hold more than the descriptor tells, so read until it says `Wait`.
+pub fn Stream.read(mut s: Stream, mut to: std.bytes.Bytes) -> Moved needs { Curl } {
+    let from = to.len()
+    to.resize(from + CHUNK, 0)
+    let got = 0u64
+    let code = Curl.recv(s.handle, mut to.slice_mut(from, from + CHUNK), CHUNK, mut got)
+    to.truncate(from + if code == 0 { got } else { 0 })
+    if code == AGAIN { .Wait } else if code != 0 || got == 0 { .Over } else { .Some }
+}
+/// Whether bytes that `write` took are still here.
+pub fn Stream.holds(s: Stream) -> bool { s.at < s.end }
+/// Takes up to 64 KB of `data` when it holds nothing, and says how many. `flush` sends them.
+pub fn Stream.write(mut s: Stream, data: [u8]) -> u64 needs { Curl } {
+    if s.at < s.end || data.len == 0 { return 0 }
+    s.at = 0
+    s.end = std.num.min(data.len, CHUNK)
+    let _ = Curl.copy_in(s.chunk, data[0..s.end], s.end)
+    s.end
+}
+/// Sends what `write` took. `Some` means that it's all on its way.
+pub fn Stream.flush(mut s: Stream) -> Moved needs { Curl } {
+    while s.at < s.end {
+        let sent = 0u64
+        let code = Curl.send(s.handle, s.chunk + s.at, s.end - s.at, mut sent)
+        if code == AGAIN || (code == 0 && sent == 0) { return .Wait }
+        if code != 0 { return .Over }
+        s.at += sent
+    }
+    .Some
+}

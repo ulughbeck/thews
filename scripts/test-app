@@ -1,0 +1,60 @@
+#!/bin/sh
+# Checks and tests an app: scripts/test-app NAME [blood test options]. Builds in .tmp and changes nothing else.
+# The tests get the SDK with a real database in it, which has the app's migrations.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+name=$1; shift
+ws="$root/.tmp/ws/${BUILD_AS:+$BUILD_AS-}app-$name"
+export PATH="$root/.tools:/usr/bin:/bin" TMPDIR="$root/.tmp/t" XDG_CACHE_HOME="$root/.tmp/cache"
+mkdir -p "$ws/app/src" "$TMPDIR"
+rsync -a --delete --exclude .blood --exclude package.lock --exclude package.blood --exclude testing --exclude /libs --exclude src/testing_sql.blood --exclude src/testing_migrations.blood "$root/sdk/" "$ws/sdk/"
+for p in core appdb; do rsync -a --delete --exclude .blood --exclude package.lock "$root/src/$p/" "$ws/$p/"; done
+# An app has this library too, and there is only one of each.
+sed 's/name: "yaml", source: \.Blood/name: "yaml", source: .Path { path: "..\/yaml" }/' "$root/src/core/package.blood" > "$ws/core/package.blood"
+rsync -a --delete --include '*/' --include '*.blood' --exclude '*' "$root/tests/apps/$name/" "$ws/app/src/"
+# Writes standard input to a file, but leaves it alone when nothing changed, so that the next build is quick.
+put() { cat > "$1.new"; if cmp -s "$1.new" "$1"; then rm "$1.new"; else mv "$1.new" "$1"; fi; }
+put "$ws/sdk/src/testing_sql.blood" < "$root/sdk/testing/testing_sql.blood.txt"
+{
+  echo 'namespace sdk.testing'
+  echo 'priv fn migration_files() -> Vec<(str, str)> { ['
+  for f in "$root/tests/apps/$name"/migrations/*.sql; do
+    [ ! -f "$f" ] || { printf '("migrations/%s", r####"' "$(basename "$f")"; cat "$f"; echo '"####),'; }
+  done
+  echo '] }'
+} | put "$ws/sdk/src/testing_migrations.blood"
+# The libraries of every app, as the runner lays them out. Ours name Blood's packages by their release, and here those are in the next folder.
+members="" deps="" names=$(cd "$root" && for d in .tools/libs/*/ sdk/libs/*/; do basename "$d"; done)
+for n in $names; do
+  from="$root/.tools/libs/$n"; [ -d "$from" ] || from="$root/sdk/libs/$n"
+  rsync -a --delete --exclude package.blood --exclude '*_tests.blood' "$from/" "$ws/$n/"
+  sed -e '/^ *test_deps:/d' -e 's/name: "\([a-z]*\)", source: \.Blood/name: "\1", source: .Path { path: "..\/\1" }/' "$from/package.blood" | put "$ws/$n/package.blood"
+  members="$members\"$n\", " deps="$deps
+        Dep { name: \"$n\", source: .Path { path: \"../$n\" }, caps: [] }"
+done
+echo "Workspace { members: [$members\"sdk\", \"app\", \"core\", \"appdb\"], toolchain: \"0.0.25\" }" | put "$ws/workspace.blood"
+put "$ws/sdk/package.blood" <<'P'
+Package {
+    name: "guest", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
+        Dep { name: "appdb", source: .Path { path: "../appdb" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "time", source: .Path { path: "../time" }, caps: [] }
+    ]
+}
+P
+put "$ws/app/package.blood" <<P
+Package {
+    name: "app", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "guest", source: .Path { path: "../sdk" }, caps: [.Clock, .Fs, .Random, .Stdio] }$deps
+    ]
+}
+P
+cd "$ws"
+stamp=$(cat workspace.blood */package.blood | cksum)
+[ "$(cat .stamp 2>/dev/null)" = "$stamp" ] || { blood pkg lock >&2; echo "$stamp" > .stamp; }
+blood check
+if ls app/src/*_tests.blood >/dev/null 2>&1; then exec blood test app "$@"; fi
+echo "no tests"

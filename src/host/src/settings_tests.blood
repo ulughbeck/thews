@@ -1,0 +1,166 @@
+namespace host
+
+const SET_APP: str = "{\"title\":\"Set\",\"programs\":true,\"settings\":[{\"name\":\"zone\",\"title\":\"Time zone\"},{\"name\":\"size\",\"kind\":\"choice\",\"choices\":[\"s\",\"m\"],\"default\":\"m\"},{\"name\":\"limit\",\"kind\":\"number\",\"min\":1,\"max\":10,\"default\":\"5\"},{\"name\":\"loud\",\"kind\":\"switch\",\"default\":\"false\"},{\"name\":\"nick\",\"optional\":true},{\"name\":\"key\",\"title\":\"API key\",\"kind\":\"secret\",\"hosts\":[\"https://api.test\"],\"env\":\"API_KEY\",\"check\":true},{\"name\":\"seal\",\"kind\":\"generated\"}],\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"}]}"
+priv fn get(name: str) -> str { say("setting.get", "{\"name\":\"$name\"}") }
+priv fn setting_now(c: Core, name: str) -> core.Setting needs { std.sys.Fs } fails { core.Fault } {
+    for s in settings(c, "set")? { if s.def.name == name { return s.clone() } }
+    fail core.fault("not_found", name)
+}
+
+test "settings are checked, kept and read" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "set", "ops", SET_APP)?
+        assert setting_now(c, "zone")?.missing && setting_now(c, "key")?.missing
+        assert !setting_now(c, "size")?.missing && !setting_now(c, "nick")?.missing && !setting_now(c, "seal")?.missing
+        assert setting_now(c, "size")?.value == "m" && !setting_now(c, "size")?.set
+        // An agent hears what's missing, and where the person can set it.
+        let r = ask_for(c, agent(), "set.read", ops_input([get("zone"), get("size"), get("limit"), get("loud"), get("nick"), get("none")]))?.result
+        assert r.contains("setting_required: the setting 'Time zone' has no value yet") && r.contains("http://127.0.0.1:1/apps/set/settings")
+        assert r.contains(",\"m\",5,false,null,\"not_found")
+        let bad: Vec<(str, str)> = [("size", "xl"), ("limit", "11"), ("limit", "x"), ("loud", "yes"), ("zone", "a\0b"), ("key", ""), ("seal", "mine"), ("none", "x")]
+        for x in bad { assert (try set_setting(c, "set", x.0, .Some(x.1.clone()))).is_err() }
+        set_setting(c, "set", "zone", .Some("Asia/Tashkent"))?
+        set_setting(c, "set", "limit", .Some("7"))?
+        assert ask_for(c, agent(), "set.read", ops_input([get("zone"), get("limit")]))?.result == "[\"Asia/Tashkent\",7]"
+        set_setting(c, "set", "limit", .None)?
+        assert setting_now(c, "limit")?.value == "5"
+        // Values belong to this app and go with it.
+        delete_app(c, "set")?
+        assert rows(c, "SELECT 1 FROM settings", [])?.is_empty()
+    }
+}
+test "a secret never reaches the app, and goes only where the manifest says" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        // It asks for the key and sends it to the address in its input.
+        install(c, "set", "secretly", SET_APP.replace("{\"name\":\"zone\",\"title\":\"Time zone\"},", ""))?
+        let secret = "sk-\"quoted\" & more"
+        set_setting(c, "set", "key", .Some(secret.clone()))?
+        assert setting_now(c, "key")?.set && setting_now(c, "key")?.value == ""
+        assert (try reveal_setting(c, "set", "key")).is_err()
+        let ok = ask_for(c, core.owner(), "set.write", "{\"url\":\"https://api.test/echo\"}")?
+        assert ok.status == "done"
+        let sent = with_fake(f) { x => x.sent.clone() }
+        assert sent.len() == 1 && sent[0].contains("x-key=$secret") && sent[0].contains("{\"key\":${core.quote(secret)}}")
+        assert !ok.result.contains("sk-")
+        for r in rows(c, "SELECT detail,reply FROM steps", [])? { assert !r.s(0).contains("sk-") && !r.s(1).contains("sk-") }
+        // Another host, and a redirect to one.
+        for url in ["https://other.test/echo", "https://api.test/away"] { assert ask_for(c, core.owner(), "set.write", "{\"url\":\"$url\"}")?.error.contains("may not go to https://other.test") }
+        let all = with_fake(f) { x => x.sent.clone() }
+        for l in all { assert !(l.contains("other.test") && l.contains("sk-")) }
+
+        // A stand-in from another run is only text.
+        let shown = row(c, "SELECT reply FROM steps WHERE op='setting.get' LIMIT 1", [])? ?? fail core.fault("internal", "no step")
+        let stale = shown.s(0).replace("{\"ok\":\"", "").replace("\"}", "")
+        assert stale.starts_with(STAND_IN)
+        let before = with_fake(f) { x => x.sent.len() }
+        let _ = ask_for(c, core.owner(), "set.write", "{\"url\":\"https://api.test/echo\",\"with\":\"$stale\"}")?
+        let last = with_fake(f) { x => x.sent[before].clone() }
+        assert last.contains(stale) && !last.contains("sk-")
+        // A private key can't be substituted into a request, even for a listed host.
+        let pem = "-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----"
+        for value in [pem.clone(), std.enc.base64_str(pem, .Standard)] {
+            set_setting(c, "set", "key", .Some(value.clone()))?
+            let blocked = ask_for(c, core.owner(), "set.write", "{\"url\":\"https://api.test/echo\"}")?
+            assert blocked.status == "failed" && !blocked.error.contains(value)
+        }
+        assert with_fake(f) { x => x.sent.len() } == before + 1
+    }
+}
+test "secrets sign, and become variables of the app's programs" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(Options { programs: true, ..options() })?
+        defer close(move c)
+        install(c, "set", "ops", SET_APP)?
+        let run = say("program.run", "{\"command\":\"date\",\"env\":{\"API_KEY\":\"own\",\"B\":\"2\"}}")
+        assert ask_for(c, core.owner(), "set.write", ops_input([run.clone()]))?.result.contains("setting_required")
+        set_setting(c, "set", "key", .Some("hi"))?
+        set_setting(c, "set", "key", .Some("hiya"))?
+        let _ = ask_for(c, core.owner(), "set.write", ops_input([run]))?
+        assert with_fake(f) { x => x.did[0].clone() } == "start date  in  with B=2,API_KEY=hiya"
+        let args = "{\"name\":\"seal\",\"text\":\"abc\",\"encoding\":\"base64\"}"
+        let signed = ask_for(c, core.owner(), "set.read", ops_input([say("setting.sign", args), say("setting.sign", "{\"name\":\"zone\",\"text\":\"abc\"}"), say("setting.sign", "{\"name\":\"key\",\"text\":\"abc\",\"algorithm\":\"md5\"}")]))?.result
+        let key = reveal_setting(c, "set", "seal")?
+        assert signed.starts_with("[\"${sign_64(std.bytes.of_str(key), "abc")}\",\"invalid: ") && signed.contains("algorithm must be")
+        // A new one replaces it.
+        set_setting(c, "set", "seal", .None)?
+        assert reveal_setting(c, "set", "seal")? != key
+        // A program doesn't get a private key, even if the setting names a variable.
+        let private = std.enc.base64_str("-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----", .Standard)
+        set_setting(c, "set", "key", .Some(private.clone()))?
+        let _ = ask_for(c, core.owner(), "set.write", ops_input([say("program.run", r#"{"command":"date"}"#)]))?
+        let commands = with_fake(f) { x => x.did.clone() }
+        assert commands.len() >= 2 && !std.text.join(commands, " ").contains(private)
+    }
+}
+test "declarations of settings that can't work are refused" {
+    let bad: Vec<core.SettingDef> = [
+        core.SettingDef { name: "a", kind: "x" }, core.SettingDef { name: "a", kind: "choice" }, core.SettingDef { name: "a", kind: "secret", default: "x" }, core.SettingDef { name: "a", hosts: ["https://a.test"] }
+        core.SettingDef { name: "a", kind: "number", default: "x" }, core.SettingDef { name: "a", kind: "secret", hosts: ["http://a.test"] }, core.SettingDef { name: "a", env: "LD_PRELOAD" }, core.SettingDef { name: "a", env: "A-B" }
+        core.SettingDef { name: "a", env: "PATH" }, core.SettingDef { name: "a b" }
+    ]
+    for d in bad {
+        let out: Vec<str> = []
+        setting_problems(mut out, core.Manifest { title: "T", settings: [d.clone()] }, Outbound {})
+        if out.is_empty() { dbg(enc(d)) }
+        assert !out.is_empty()
+    }
+}
+test "a secret stays with the addresses it was entered for" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let one = "{\"title\":\"Set\",\"tools\":[{\"name\":\"read\"}],\"settings\":[{\"name\":\"k\",\"kind\":\"secret\",\"hosts\":[\"https://a.test\"]}]}"
+        install(c, "set", "ops", one)?
+        set_setting(c, "set", "k", .Some("sesame"))?
+        assert !setting_now(c, "k")?.missing
+        // An agent's version is live at once, but the secret doesn't follow it to another address.
+        let two = one.replace("[\"https://a.test\"]", "[\"https://a.test\",\"https://b.test\"]")
+        assert agent_deploys(c, agent(), "set", "ops", two, "")?.ok
+        assert setting_now(c, "k")?.missing && ask_for(c, agent(), "set.read", ops_input([get("k")]))?.result.contains("setting_required")
+        set_setting(c, "set", "k", .Some("sesame"))?
+        assert !setting_now(c, "k")?.missing
+    }
+}
+
+test "a private setting signs on the host from PEM or its base64" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.test.TempDir.with_prefix("host-sign")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let cmd = std.sys.command("openssl")
+        cmd.cwd = dir.clone()
+        cmd.args = ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", "private.pem"]
+        cmd.timeout_ns = 10_000_000_000
+        let _ = std.sys.Process.run(cmd)?
+        let pem = std.sys.Fs.read_text("$dir/private.pem")?
+        provide { net.FileVault("$dir/vault"), FakeRunner(f), FakeNet(f), FakeEngine(f) } {
+            let c = open(Options { data_dir: "$dir/data", ..options() })?
+            defer close(move c)
+            install(c, "set", "ops", SET_APP)?
+            let sign = say("setting.sign", r#"{"name":"key","algorithm":"ES256","encoding":"base64url","text":"a.b"}"#)
+            for value in [pem.clone(), std.enc.base64_str(pem, .Standard)] {
+                set_setting(c, "set", "key", .Some(value.clone()))?
+                let r = ask_for(c, core.owner(), "set.read", ops_input([sign.clone()]))?
+                let signatures = std.json.decode<Vec<str>>(r.result)?
+                assert std.enc.base64_decode_vec(signatures[0], .UrlNoPad)?.len() == 64
+                for row in rows(c, "SELECT detail,reply FROM steps", [])? {
+                    assert !row.s(0).contains(value) && !row.s(1).contains(value) && !row.s(1).contains("PRIVATE KEY")
+                }
+            }
+        }
+    }
+}

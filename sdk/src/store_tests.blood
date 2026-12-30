@@ -1,0 +1,60 @@
+namespace sdk
+
+priv fn load_or(ok: bool) -> str needs { Read } fails { Error } {
+    log("load")?
+    if ok { "new" } else { fail error("upstream", "down") }
+}
+priv fn top(ok: bool) -> str needs { Read } fails { Error } { cache.through("top", 1000, cache.Options { stale_ms: 5000 }) { try load_or(ok) }? }
+priv fn keep(name: str, data: [u8]) -> files.Info needs { Write } fails { Error } { files.put(name, data)? }
+
+test "files keep text and bytes" {
+    provide { testing.Fake([]) } {
+        assert keep("a/x", b"\xff\x00")?.size == 2 && files.read("a/x")? == b"\xff\x00".to_vec()
+        assert (try files.text("a/x")).is_err()
+        let _ = files.put("a/y", "one\ntwo", "text/plain")?
+        assert files.append("a/y", "!")?.kind == "text/plain" && files.text("a/y")? == "one\ntwo!"
+        assert files.read("a/y", 4, 3)? == b"two".to_vec() && files.read("a/y", 99)?.is_empty()
+        assert files.list("a/", 1)?[0].name == "a/x" && files.list("a/", 9, "a/x")?.len() == 1
+        assert files.rename("a/y", "b")?.name == "b" && files.info("a/y")?.is_none() && files.copy("b", "c")?.size == 8
+        files.delete("b")?
+        assert (try files.read("b")).err() is .Some(e) && e.code == "not_found"
+    }
+}
+test "the cache loads once, and an old value outlives a failure" {
+    provide { testing.Fake([]) } {
+        assert (try top(false)).is_err()
+        assert top(true)? == "new" && top(false)? == "new" && cache.get<str>("top")? == .Some("new")
+        assert testing.Sent.ops().len() > 0
+        cache.delete("top")?
+        assert cache.get<str>("top")?.is_none()
+    }
+    let old = r#"{"value":"old","found":true,"fresh":false,"load":true}"#
+    provide { testing.Fake([("cache.get", old.clone()), ("log", "null"), ("cache.set", "null"), ("cache.get", old), ("log", "null"), ("cache.set", "null")]) } {
+        assert top(false)? == "old"
+        // It gave up its turn, without a value.
+        assert testing.Sent.args(2).get("value").is_null() && testing.Sent.args(2).get("fresh_ms").is_null()
+        assert top(true)? == "new" && testing.Sent.args(5).get("stale_ms").as_u64()? == 5000
+    }
+}
+test "answers have text or bytes" {
+    let text = http.response(raw(r#"{"status":200,"body":"","base64":"aGk="}"#)?)?
+    assert text.body == "hi" && text.bytes.is_empty() && text.data() == b"hi".to_vec()
+    let bytes = http.response(raw(r#"{"status":200,"body":"","base64":"/wA="}"#)?)?
+    assert bytes.body == "" && bytes.bytes == b"\xff\x00".to_vec() && bytes.data().len() == 2
+    let saved = http.response(raw(r#"{"status":200,"body":"","file":{"name":"a","size":3,"type":"x/y","changed":""}}"#)?)?
+    assert saved.file is .Some(f) && f.size == 3 && f.kind == "x/y"
+}
+priv fn change() needs { Write } fails { Error } {
+    let _ = sql.batch([sql.run("insert into a values (?)", [json(1u64)]), sql.must(2, "delete from a")])?
+    let _ = http.download("https://a.test/x", "x", slot: "s")?
+}
+priv fn several() -> Vec<Result<Json, Error>> needs { Read } fails { Error } { call_all([("a.b", obj()), ("a.c", obj().set("n", 1u64))])? }
+test "operations are written as the host reads them" {
+    provide { testing.Fake([("sql.batch", "[]"), ("http.fetch", r#"{"status":200,"file":{"name":"x","size":1}}"#), ("tools.call", "1"), ("tools.call", r#"{"error":{"code":"denied","message":"no"}}"#)]) } {
+        change()?
+        assert testing.Sent.args(0).text == r#"{"statements":[{"sql":"insert into a values (?)","params":[1]},{"sql":"delete from a","params":[],"changes":2}]}"#
+        assert testing.Sent.args(1).get("save").as_str()? == "x" && testing.Sent.args(1).get("slot").as_str()? == "s"
+        let r = several()?
+        assert r[0] is .Ok(x) && x.text == "1" && r[1] is .Err(e) && e.code == "denied"
+    }
+}

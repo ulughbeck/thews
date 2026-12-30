@@ -1,0 +1,400 @@
+namespace gate
+
+/// The commit that every made-up app is at, as far as Git is concerned.
+pub const FAKE_HEAD: str = "f1edc3f708ed2630ca20494ccc80fb13f2306baf"
+
+/// A stand-in `core.Host` with made-up apps, for tests and `server.demo`. Tokens: demo-owner, demo-agent (every
+/// app), demo-notes (only `notes` and `draft`), demo-user (can't manage), demo-native (prompts in its client), demo-browser and
+/// demo-direct (a tool for each operation, and in `notes` only reading). The dashboard has the session
+/// demo-session-0123456789abcdef, and a sign-in is
+/// always open: `hands` has what the person did in it, each look shows a new picture, and the key `q` closes it.
+pub struct FakeState {
+    apps: Vec<core.App>, files: Map<str, Vec<core.SourceFile>>, runs: Vec<core.Run>, approvals: Vec<core.Approval>,
+    notes: Vec<str>, owners: Vec<str>, next: u64 = 1, hands: Vec<str> = [], address: str = "http://127.0.0.1:7433"
+}
+pub fn fake_state(address: str) -> FakeState {
+    let s = FakeState { apps: [], files: Map.new(), runs: [], approvals: [], notes: ["milk"], owners: [], address: address.clone() }
+    for slug in ["notes", "vault"] {
+        let m = core.Manifest { title: slug.clone(), tools: fake_tools(slug) }
+        s.apps.push(core.App { slug: slug.clone(), title: "The $slug app", active: "v1", revision: "r1", manifest: .Some(m) })
+        s.files.insert(slug.clone(), [
+            core.SourceFile { path: "app.blood", text: "namespace app\n" }, core.SourceFile { path: "skills/use/SKILL.md", text: "# Use\n" },
+        ])
+    }
+    s
+}
+priv fn fake_tools(slug: str) -> Vec<core.ToolDef> {
+    if slug == "vault" { return [core.ToolDef { name: "open", description: "Reads the vault." }] }
+    [
+        core.ToolDef { name: "list", description: "Lists saved notes." },
+        core.ToolDef {
+            name: "add", description: "Saves a note.\nReturns how many there are.", effect: "write",
+            input: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}"
+        },
+        core.ToolDef { name: "clear", description: "Deletes every note.", effect: "destructive", approval: "always" },
+        core.ToolDef { name: "ask", description: "Asks the person a question." },
+        core.ToolDef { name: "big", description: "Returns a large result.", unchecked: true },
+        core.ToolDef { name: "shot", description: "Returns an image." },
+        core.ToolDef { name: "screen", description: "Returns pictures and files." },
+        core.ToolDef { name: "slow", description: "Takes two seconds." },
+        core.ToolDef { name: "broken", description: "Always fails." },
+    ]
+}
+priv struct Fixture { result: str = "", error: str = "", status: str = "done" }
+
+priv fn fake_run(who: core.Caller, app: str, name: str, input: str, kind: str, mut s: FakeState) -> core.Run {
+    let id = "run_${s.next}"
+    s.next += 1
+    let r = core.Run { id: id, kind: kind.clone(), app: app.clone(), name: name.clone(), input: input.clone(), via: who.id.clone(), status: "done" }
+    match name {
+        "list" => { r.result = std.json.encode(s.notes) }
+        "add" => {
+            let text = (try { std.json.Cursor.new(input).str_or("text", "")? } catch { std.json.Bad { .. } => "" })
+            if text == "" {
+                r.status = "failed"
+                r.error = "text is required"
+            } else {
+                s.notes.push(text)
+                r.result = "${s.notes.len()}"
+            }
+        }
+        "broken" => {
+            r.status = "failed"
+            r.error = "The service said no."
+        }
+        "big" => {
+            let words: Vec<str> = []
+            for i in 0u64..90000 { words.push("word $i é") }
+            r.result = std.json.encode(words)
+        }
+        "screen" => { r.result = "[{\"mimeType\":\"image/jpeg\",\"width\":9,\"base64\":\"_-8\"},{\"name\":\"a b.pdf\",\"type\":\"application/pdf\",\"base64\":\"AAAA\"},{\"type\":\"resource_link\",\"uri\":\"https://a.test/x\",\"name\":\"x\"},{\"base64\":\"AAAA\"}]" }
+        "shot" => { r.result = "{\"page\":\"x\",\"shot\":{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}" }
+        "slow" => { r.status = "running" }
+        "clear" | "ask" => {
+            let asks = if name == "ask" { "input" } else { "approval" }
+            let a = core.Approval {
+                id: "apr_${s.next}", run: r.id.clone(), kind: asks, app: app.clone(), tool: name.clone(), title: "Run $app.$name",
+                detail: input.clone(), schema: if name == "ask" { "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"}},\"required\":[\"n\"]}" } else { "" }, version: "v2"
+            }
+            r.status = "waiting"
+            r.approval = a.id.clone()
+            s.approvals.push(a)
+        }
+        _ => { r.result = "\"opened\"" }
+    }
+    s.runs.push(r.clone())
+    r
+}
+priv fn lost(what: str) -> core.Fault { core.fault("not_found", "No $what has that ID.") }
+
+pub layer FakeHost(state: std.sync.Shared<std.sync.Mutex<FakeState>>): core.Host needs { std.sys.Clock } {
+    fn status() -> core.Status {
+        let address = std.sync.Shared.with_mutex(state) { mut s => s.address.clone() }
+        core.Status {
+            version: "demo", address: address, data_dir: "/demo", engine: "none",
+            capabilities: [core.Capability { name: "site.get", path: "browser-free", state: "available" }]
+        }
+    }
+    fn apps() -> Vec<core.App> { fake_apps(state) }
+    fn app(slug: str) -> core.App fails { core.Fault } {
+        for a in fake_apps(state) { if a.slug == slug { return a.clone() } }
+        fail core.fault("not_found", "No app named $slug.")
+    }
+    fn create_app(who: core.Caller, slug: str, title: str, files: Vec<core.SourceFile>) -> core.App fails { core.Fault } {
+        fake_create(state, slug, title, files)?
+    }
+    fn import_app(who: core.Caller, slug: str, title: str, kind: str, url: str) -> core.App fails { core.Fault } {
+        if kind != "mcp" && kind != "openapi" { fail core.fault("invalid", "kind must be mcp or openapi") }
+        fake_create(state, slug, title, [core.SourceFile { path: "app.blood", text: url.clone() }])?
+    }
+    fn catalog() -> core.Catalog {
+        let base = core.CatalogEntry { id: "forecast", slug: "forecast", title: "Forecast", description: "The weather anywhere.", site: "weather.gov", auth: "none", kind: "mcp", url: "https://weather.example/mcp" }
+        core.Catalog { entries: [base.clone(), core.CatalogEntry { id: "issues", slug: "issues", title: "Issues", description: "Find and change issues.", auth: "oauth", kind: "mcp", url: "https://a.test/mcp", ..base.clone() }] }
+    }
+    fn add_from_catalog(who: core.Caller, entry: str, slug: str, title: str) -> core.Imported fails { core.Fault } {
+        if entry == "issues" { return core.Imported { link: "http://localhost/connect/abc" } }
+        if entry != "forecast" { fail lost("entry") }
+        core.Imported { app: .Some(fake_create(state, if slug == "" { entry.clone() } else { slug.clone() }, title, [core.SourceFile { path: "app.blood", text: "x" }])?) }
+    }
+    fn copy_app(slug: str, new_slug: str) -> core.App fails { core.Fault } { fail core.fault("unsupported", "demo") }
+    fn update_app(slug: str, title: str, policy: str) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for a in mut s.apps {
+                if a.slug == slug {
+                    a.title = title.clone()
+                    a.policy = policy.clone()
+                    return a.clone()
+                }
+            }
+            fail lost("app")
+        }
+    }
+    fn delete_app(slug: str) fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: Vec<core.App> = []
+            for a in s.apps { if a.slug != slug { kept.push(a.clone()) } }
+            s.apps = kept
+        }
+    }
+    fn source(slug: str, revision: str) -> Vec<core.SourceFile> fails { core.Fault } { fake_source(state, slug)? }
+    fn save_source(who: core.Caller, slug: str, files: Vec<core.SourceFile>, note: str, base: str) -> core.Revision fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for a in mut s.apps {
+                if a.slug == slug {
+                    if base != "" && base != a.revision { fail core.fault("conflict", "The source changed. Read it again.") }
+                    a.revision = "r${s.next + 1}"
+                    s.next += 1
+                    s.files.insert(slug.clone(), files.clone())
+                    return core.Revision { id: a.revision.clone(), note: note.clone(), created: "" }
+                }
+            }
+            fail lost("app")
+        }
+    }
+    fn revisions(slug: str) -> Vec<core.Revision> fails { core.Fault } { [core.Revision { id: "r1", note: "", created: "" }] }
+    fn known_revisions(_slug: str, ids: Vec<str>) -> Vec<str> fails { core.Fault } { [x.clone() for x in ids if x == FAKE_HEAD] }
+    fn git_pack(_slug: str, _wants: Vec<str>, haves: Vec<str>) -> Vec<u8> fails { core.Fault } { std.bytes.of_str("PACK for ${haves.len()}") }
+    fn git_push(who: core.Caller, slug: str, from: str, _to: str, pack: Vec<u8>) -> Vec<core.Revision> fails { core.Fault } {
+        if from != FAKE_HEAD { fail core.fault("conflict", "Pull first.") }
+        [core.Revision { id: "r2", note: "${who.kind} $slug ${pack.len()}", created: "" }]
+    }
+    fn deploy(_who: core.Caller, slug: str, _revision: str) -> core.Built fails { core.Fault } {
+        for f in fake_source(state, slug)? {
+            if f.text.contains("BROKEN") { return core.Built { ok: false, log: "app.blood:1: unbound_name BROKEN" } }
+        }
+        core.Built { ok: true, module: "/demo/modules/x.wasm", manifest: .Some(core.Manifest { title: slug.clone() }) }
+    }
+    fn versions(slug: str) -> Vec<core.Version> fails { core.Fault } {
+        [core.Version { id: "v1", revision: "r1", created: "", active: true, manifest: core.Manifest { title: slug.clone() } }]
+    }
+    fn activate(_who: core.Caller, _slug: str, version: str) fails { core.Fault } { if version != "v1" && version != "v2" { fail lost("version") } }
+
+    fn accounts() -> Vec<core.Account> { [] }
+    fn add_account(app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account fails { core.Fault } {
+        core.Account { id: "acc_1", provider: app.clone(), method: method.clone(), label: label.clone() }
+    }
+    fn rename_account(id: str, label: str) fails { core.Fault } {}
+    fn delete_account(id: str) fails { core.Fault } {}
+    fn links(app: str) -> Vec<core.Link> fails { core.Fault } { [] }
+    fn link(app: str, slot: str, account: str) fails { core.Fault } {}
+    fn unlink(app: str, slot: str, account: str) fails { core.Fault } {}
+    fn oauth_start(app: str, slot: str, method: str, label: str, client_id: str, client_secret: str) -> str fails { core.Fault } {
+        "https://example.com/authorize"
+    }
+    fn oauth_again(account: str) -> str fails { core.Fault } { "https://example.com/authorize" }
+    fn signin_start(account: str) fails { core.Fault } {}
+    fn signin_look(account: str, mark: u64, wait_ms: u64) -> core.Sight fails { core.Fault } {
+        if std.sync.Shared.with_mutex(state, { s => s.hands.contains("key {\"key\":\"q\"}") }) { fail core.fault("conflict", "The sign-in is closed.") }
+        core.Sight { mark: mark + 1, about: if mark == 0 { "{\"url\":\"https://shop.example/\"}" } else { "" }, picture: [(mark + 1).to_u8()] }
+    }
+    fn signin_file(account: str, name: str, data: Vec<u8>, done: bool) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => s.hands.push("file $name ${data.len()} $done") } }
+    fn signin_download(account: str, file: str) -> (str, Vec<u8>) fails { core.Fault } { fail core.fault("unsupported", "No browser.") }
+    fn signin_hand(account: str, op: str, args: str) fails { core.Fault } {
+        if op == "bad" { fail core.fault("invalid", "That can't be done.") }
+        std.sync.Shared.with_mutex(state) { mut s => s.hands.push("$op $args") }
+    }
+    fn signin_cancel(account: str) {}
+    fn signin_finish(account: str) -> core.Account fails { core.Fault } { fail core.fault("unsupported", "No engine.") }
+
+    fn search(who: core.Caller, query: str, limit: u64) -> Vec<core.ToolInfo> { fake_search(state, who, query, limit) }
+    fn describe(who: core.Caller, path: str) -> core.ToolInfo fails { core.Fault } { fake_describe(state, who, path)? }
+    fn call(who: core.Caller, path: str, input: str, wait_ms: u64) -> core.Run fails { core.Fault } {
+        let t = fake_describe(state, who, path)?
+        if t.tool.approval == "always" && who.approvals == "deny" { fail core.fault("denied", "This connection can't ask for approval.") }
+        let r = std.sync.Shared.with_mutex(state) { mut s => fake_run(who, t.app, t.tool.name, input, "tool", mut s) }
+        if r.status == "running" && wait_ms > 0 { return fake_wait(state, who, r.id, wait_ms)? }
+        r
+    }
+    fn execute(who: core.Caller, source: str, wait_ms: u64) -> core.Run fails { core.Fault } {
+        let name = if source.contains("notes.clear") { "clear" } else if source.contains("SLOW") { "slow" } else { "program" }
+        let r = std.sync.Shared.with_mutex(state) { mut s => fake_run(who, "", name, "{}", "execute", mut s) }
+        if r.status == "running" && wait_ms > 0 { return fake_wait(state, who, r.id, wait_ms)? }
+        r
+    }
+    fn wait(who: core.Caller, run: str, wait_ms: u64) -> core.Run fails { core.Fault } { fake_wait(state, who, run, wait_ms)? }
+    fn cancel(who: core.Caller, run: str) fails { core.Fault } {
+        let r = fake_wait(state, who, run, 0)?
+        if r.status == "done" { fail core.fault("conflict", "The run has already ended.") }
+        std.sync.Shared.with_mutex(state) { mut s => let _ = finish(mut s, run, "failed", "") }
+    }
+    fn skills(who: core.Caller) -> Vec<core.AppSkill> {
+        if !who.sees("notes") { return [] }
+        let more = core.SourceFile { path: "more.md", text: "More about notes" }
+        [core.AppSkill { app: "notes", skill: core.SkillDef { name: "use", description: "How to use notes: \"both\" kinds.", text: "# Use", more: ["metadata:", "  by: me"], files: [more] } }]
+    }
+
+    fn offers(who: core.Caller, kind: str) -> Vec<core.Offer> {
+        match kind {
+            "prompt" => [core.Offer { app: "notes", name: "sum.up", item: "{\"name\":\"sum.up\",\"title\":\"Sum up\"}" }]
+            "resource" => [core.Offer { app: "notes", name: "notes://all", item: "{\"uri\":\"notes://all\",\"name\":\"All\"}" }]
+            _ => [core.Offer { app: "notes", name: "notes://{id}", item: "{\"uriTemplate\":\"notes://{id}\",\"name\":\"One\"}" }]
+        }
+    }
+    fn ask_server(who: core.Caller, app: str, method: str, params: str) -> str fails { core.Fault } {
+        if app != "notes" { fail lost("prompt") }
+        "{\"resultType\":\"theirs\",\"contents\":[{\"uri\":\"notes://all\",\"text\":\"hi\"}],\"asked\":${core.quote("$method $params")}}"
+    }
+    fn runs(_f: core.RunFilter) -> Vec<core.Run> { std.sync.Shared.with_mutex(state) { mut s => s.runs.clone() } }
+    fn run(id: str) -> core.Run fails { core.Fault } { fake_find(state, id)? }
+    fn trace(_id: str, _limit: u64) -> core.Trace fails { core.Fault } { core.Trace {} }
+    fn run_steps(id: str) -> Vec<core.RunStep> fails { core.Fault } {
+        [core.RunStep { seq: 0, op: "tools.call", detail: "notes.list", status: "done" }, core.RunStep { seq: 1, op: "log", detail: "one note", status: "done" }, core.RunStep { seq: 2, op: "tools.call", detail: "notes.broken", status: "failed" }]
+    }
+    fn approvals(status: str) -> Vec<core.Approval> { std.sync.Shared.with_mutex(state) { mut s => s.approvals.clone() } }
+    fn approval(id: str) -> core.Approval fails { core.Fault } { fake_approval(state, id)? }
+    fn answer(who: core.Caller, id: str, answer: str) -> core.Run fails { core.Fault } {
+        let a = fake_approval(state, id)?
+        let mode = ["model", "native", "automatic"].to_vec().contains(who.approvals)
+        if who.kind != "owner" && (!mode || fake_find(state, a.run)?.via != who.id) { fail core.fault("denied", "Only the owner can answer.") }
+        if a.kind == "input" && answer != "deny" && !answer.contains("\"n\"") { fail core.fault("invalid", "answer.n is required") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if answer == "deny" { return finish(mut s, a.run, "denied", "") ?? fail lost("run") }
+            if a.tool == "clear" && a.kind == "approval" { s.notes.clear() }
+            finish(mut s, a.run, "done", if a.kind == "input" { answer.clone() } else { "\"cleared\"" }) ?? fail lost("run")
+        }
+    }
+
+    fn schedules(app: str) -> Vec<core.Schedule> fails { core.Fault } { [] }
+    fn set_schedule(app: str, name: str, enabled: bool) fails { core.Fault } {}
+    fn run_schedule(app: str, name: str) -> core.Run fails { core.Fault } { fail lost("schedule") }
+    fn start_workflow(who: core.Caller, app: str, name: str, input: str) -> core.Run fails { core.Fault } { fail lost("workflow") }
+    fn webhooks(app: str) -> Vec<core.Webhook> fails { core.Fault } { [] }
+    fn set_webhook(app: str, name: str, enabled: bool, secret: str) fails { core.Fault } {}
+    fn deliver(key: str, req: core.Req) -> core.Res fails { core.Fault } {
+        if key != "demo-hook" { fail lost("webhook") }
+        core.Res { status: 202, content_type: "text/plain", bytes: req.bytes.clone() }
+    }
+
+    fn connections() -> Vec<core.Connection> { [] }
+    fn add_connection(x: core.Connection) -> core.NewConnection fails { core.Fault } { core.NewConnection { connection: core.Connection { id: "con_1", ..x.clone() }, token: "demo-agent" } }
+    fn update_connection(x: core.Connection) -> core.Connection fails { core.Fault } { x.clone() }
+    fn renew_connection(id: str) -> core.NewConnection fails { core.Fault } { core.NewConnection { connection: core.Connection { id: id.clone(), name: "x" }, token: "demo-agent" } }
+    fn delete_connection(id: str) fails { core.Fault } {}
+    fn authenticate(token: str) -> core.Caller fails { core.Fault } {
+        if token == "demo-owner" { return core.owner() }
+        let full = core.Caller { kind: "agent", id: "con_1", manage: true }
+        match token {
+            "demo-agent" => return full
+            "demo-notes" => return core.Caller { id: "con_2", apps: ["notes", "draft"], approvals: "deny", ..full }
+            "demo-user" => return core.Caller { manage: false, ..full }
+            "demo-native" => return core.Caller { approvals: "native", ..full }
+            "demo-browser" => return core.Caller { approvals: "browser", ..full }
+            "demo-direct" => return core.Caller { tools: "all-tools", limits: [core.Limit { app: "notes", tools: .Some(["list"]) }], ..full }
+            _ => {}
+        }
+        fail core.fault("denied", "Unknown token.")
+    }
+    fn register_client(name: str, redirects: Vec<str>) -> core.Client fails { core.Fault } {
+        if redirects.is_empty() { fail core.fault("invalid", "redirect_uris is empty") }
+        core.Client { id: "client_1", name: name.clone(), redirects: redirects.clone() }
+    }
+    fn client(id: str, _redirect: str) -> core.Client fails { core.Fault } { fail lost("client") }
+    fn allow_client(_x: core.Consent) -> str fails { core.Fault } { fail lost("client") }
+    fn redeem_code(client: str, code: str, redirect: str, verifier: str, resource: str) -> core.Tokens fails { core.Fault } {
+        if resource != "" && !resource.ends_with("/mcp") { fail core.fault("unsupported", "resource has to be this server's /mcp") }
+        if "$client $code $redirect $verifier" != "client_1 good http://127.0.0.1:1/cb long" { fail core.fault("denied", "the code is wrong") }
+        core.Tokens { access: "thews_at_1", refresh: "thews_rt_1", seconds: 3600 }
+    }
+    fn renew_tokens(_client: str, refresh: str, _resource: str) -> core.Tokens fails { core.Fault } {
+        if refresh != "thews_rt_1" { fail core.fault("denied", "the refresh token isn't valid") }
+        core.Tokens { access: "thews_at_2", refresh: "thews_rt_2", seconds: 3600 }
+    }
+    fn forget_token(_token: str) {}
+    fn signed_in(token: str) -> core.Caller fails { core.Fault } {
+        if token != "thews_at_1" { fail core.fault("denied", "the access token isn't valid") }
+        core.Caller { kind: "agent", id: "con_oauth", apps: ["notes"] }
+    }
+    fn pair(code: str) -> str fails { core.Fault } { fail core.fault("denied", "Unknown code.") }
+    fn session(token: str) -> bool { token == "demo-session-0123456789abcdef" }
+    fn end_session(token: str) {}
+    fn new_pair_code() -> str { "demo-code" }
+    fn app_page(who: core.Caller, slug: str) -> core.PageFiles fails { core.Fault } {
+        if !who.sees(slug) { fail lost("page") }
+        core.PageFiles { title: "Notes", style: "", script: "page()", chat: "chat()", module: "x.wasm", wasm: "aGk=", assets: [core.PageAsset { name: "a.svg", kind: "image/svg+xml", base64: "PHN2Zy8+" }] }
+    }
+    fn page_token(_app: str, _session: str) -> str fails { core.Fault } { "demo-page" }
+    fn page(_token: str) -> (str, core.PageFiles) fails { core.Fault } { fail lost("page") }
+    fn app_file(_app: str, _name: str) -> (str, Vec<u8>) fails { core.Fault } { fail lost("file") }
+    fn page_file(_token: str, _name: str) -> (str, Vec<u8>) fails { core.Fault } { fail lost("page") }
+    fn page_ask(_token: str, _what: str, _body: str) -> str fails { core.Fault } { fail lost("page") }
+}
+priv fn finish(mut s: FakeState, run: str, status: str, result: str) -> Option<core.Run> {
+    for r in mut s.runs {
+        if r.id == run {
+            r.status = status.clone()
+            r.result = result.clone()
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn fake_apps(state: std.sync.Shared<std.sync.Mutex<FakeState>>) -> Vec<core.App> {
+    std.sync.Shared.with_mutex(state) { mut s => s.apps.clone() }
+}
+priv fn fake_create(state: std.sync.Shared<std.sync.Mutex<FakeState>>, slug: str, title: str, files: Vec<core.SourceFile>) -> core.App fails { core.Fault } {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        for a in s.apps { if a.slug == slug { fail core.fault("conflict", "That name is taken.") } }
+        let a = core.App { slug: slug.clone(), title: title.clone(), revision: "r1" }
+        s.apps.push(a.clone())
+        s.files.insert(slug.clone(), files.clone())
+        a
+    }
+}
+priv fn fake_source(state: std.sync.Shared<std.sync.Mutex<FakeState>>, slug: str) -> Vec<core.SourceFile> fails { core.Fault } {
+    std.sync.Shared.with_mutex(state) { mut s => s.files.lookup(slug) ?? fail lost("app") }
+}
+priv fn fake_search(state: std.sync.Shared<std.sync.Mutex<FakeState>>, who: core.Caller, query: str, limit: u64) -> Vec<core.ToolInfo> {
+    let out: Vec<core.ToolInfo> = []
+    for a in fake_apps(state) {
+        if !who.sees(a.slug) { continue }
+        if a.manifest is .Some(m) {
+            for t in m.tools {
+                let path = "${a.slug}.${t.name}"
+                let hit = query == ""
+                for w in core.lower(query).split(" ") {
+                    if w != "" && core.lower("$path ${t.description}").contains(w) { hit = true }
+                }
+                if hit && out.len() < limit && who.permits(a.slug, t) { out.push(core.ToolInfo { path: path, app: a.slug.clone(), tool: t.clone() }) }
+            }
+        }
+    }
+    out
+}
+priv fn fake_describe(state: std.sync.Shared<std.sync.Mutex<FakeState>>, who: core.Caller, path: str) -> core.ToolInfo fails { core.Fault } {
+    for t in fake_search(state, who, "", 1000) { if t.path == path { return t.clone() } }
+    fail core.fault("not_found", "No tool at $path.")
+}
+priv fn fake_find(state: std.sync.Shared<std.sync.Mutex<FakeState>>, id: str) -> core.Run fails { core.Fault } {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        for r in s.runs { if r.id == id { return r.clone() } }
+        fail lost("run")
+    }
+}
+priv fn fake_approval(state: std.sync.Shared<std.sync.Mutex<FakeState>>, id: str) -> core.Approval fails { core.Fault } {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        for a in s.approvals { if a.id == id { return a.clone() } }
+        fail lost("approval")
+    }
+}
+/// A slow run takes two seconds in total, however the waiting is split up.
+priv fn fake_wait(state: std.sync.Shared<std.sync.Mutex<FakeState>>, who: core.Caller, run: str, wait_ms: u64) -> core.Run needs { std.sys.Clock } fails { core.Fault } {
+    let r = fake_find(state, run)?
+    if who.kind == "agent" && r.via != who.id { fail lost("run") }
+    if r.status != "running" { return r }
+    let ms = if wait_ms > 2000 { 2000 } else { wait_ms }
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    std.sync.Shared.with_mutex(state) { mut s =>
+        for r in mut s.runs {
+            if r.id == run && r.status == "running" {
+                let waited = (std.num.parse_u64(r.wake) ?? 0) + ms
+                r.wake = "$waited"
+                if waited >= 2000 {
+                    r.status = "done"
+                    r.result = "\"slept\""
+                }
+            }
+        }
+    }
+    fake_find(state, run)?
+}

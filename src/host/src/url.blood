@@ -1,0 +1,43 @@
+namespace host
+
+/// `net` decides what an address means. This file only adds this host's rules on top.
+priv fn is_allowed(u: net.Url, hosts: Vec<str>) -> bool { net.allowed(u.text(), hosts) }
+
+/// The same for the hosts of a slot, which for a browser profile can be every HTTPS site. A private address needs its name there.
+priv fn in_slot(u: net.Url, hosts: Vec<str>) -> bool { is_allowed(u, hosts) || (hosts.contains(core.ANYWHERE) && u.scheme == "https" && u.port == 443) }
+/// Which addresses apps may reach. Public ones always. With `any`, also this computer, private networks and slots without
+/// HTTPS. Without it, `listed` has origins of that kind, and each needs an account slot that names it.
+pub struct Outbound { any: bool = false, listed: Vec<str> = [] }
+/// Whether private addresses and plain HTTP are fine here.
+fn Outbound.trusts(o: Outbound, u: net.Url) -> bool { o.any || is_allowed(u, o.listed) }
+/// Whether only a slot that names it gets there.
+fn Outbound.guards(o: Outbound, u: net.Url) -> bool { !o.any && is_allowed(u, o.listed) }
+
+/// HTTPS, or an address that's trusted without it. For anything that carries a credential.
+priv fn need_secure(u: net.Url, o: Outbound) fails { core.Fault } {
+    if u.scheme != "https" && !o.trusts(u) { fail core.fault("denied", "${u.origin()} doesn't use HTTPS") }
+}
+/// Checks an origin rule written by an app author.
+priv fn check_rule(rule: str, o: Outbound) fails { core.Fault } {
+    if !net.host_rule_ok(rule) { fail core.fault("invalid", "$rule must be an origin such as https://api.example.com or https://*.example.com") }
+    if !rule.starts_with("https://") { need_secure(net.parse(rule)?, o)? }
+}
+/// Hides the values of credential-like parameters, by the same rule `web` uses for links.
+priv fn hush(url: str) -> str {
+    let p = web.page("https://x.invalid/", 200, "<a href=\"${core.html(url)}\">x</a>")
+    if p.links.get_view(0) is .Some(l) { l.url.clone() } else { "" }
+}
+/// `a=b&c=d` as a JSON object. The last value of a repeated name wins.
+priv fn form_object(text: str) -> str {
+    let m: Map<str, str> = Map.new()
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len()
+        let name = ""
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut name, part[0..eq].clone())
+        if eq < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..part.len()].clone()) }
+        m.insert(name, value)
+    }
+    enc(m)
+}

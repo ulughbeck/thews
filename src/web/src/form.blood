@@ -1,0 +1,463 @@
+namespace web
+
+/// A form with every value, including secret ones.
+pub struct Form {
+    node: u64, id: str = "", name: str = "", method: str = "GET", action: str = "", enctype: str = "", novalidate: bool = false
+    controls: Vec<Control> = []
+}
+/// `kind` is the input type, `select`, or `textarea`. `button` elements have kind submit, reset or button.
+pub struct Control {
+    node: u64, name: str = "", kind: str = "", value: str = "", label: str = "", options: Vec<PageOption> = []
+    checked: bool = false, required: bool = false, disabled: bool = false, readonly: bool = false, multiple: bool = false
+}
+/// What to put in one field. A checkbox takes its value or `true` and `false`. No values clears the field.
+pub struct Input { name: str, values: Vec<str> = [] }
+
+const MAX_CONTROLS: u64 = 5000
+const MAX_INPUTS: u64 = 1000
+const MAX_BODY: u64 = 1048576
+const URLENCODED: str = "application/x-www-form-urlencoded"
+
+priv fn input_type(n: dom.Node) -> str {
+    if n.tag == "select" || n.tag == "textarea" { return n.tag.clone() }
+    let t = std.text.ascii_lower_str(n.attr("type").trim())
+    if n.tag == "button" { return if t == "reset" || t == "button" { t } else { "submit" } }
+    match t {
+        "hidden" | "password" | "email" | "tel" | "url" | "search" | "number" | "range" | "date" | "month" | "week" | "time" | "datetime-local" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button" => t
+        _ => "text"
+    }
+}
+priv fn is_button(kind: str) -> bool { kind == "submit" || kind == "image" || kind == "reset" || kind == "button" }
+
+priv fn method_of(s: str) -> str {
+    let m = std.text.ascii_upper_str(s.trim())
+    if m == "POST" || m == "DIALOG" { m } else { "GET" }
+}
+/// An empty action means the page itself, whatever `base` says. Actions that aren't web URLs come back empty.
+priv fn action_of(url: str, base: str, action: str) -> str {
+    let target = if action.trim_view().is_empty() { absolute(url, "", true) } else { absolute(base, action, true) }
+    let full = target ?? ""
+    let hash = std.text.find_byte_in(full, 0, full.len(), '#')
+    full[0..hash].clone()
+}
+priv fn enctype_of(s: str) -> str {
+    let e = std.text.ascii_lower_str(s.trim())
+    if e == "multipart/form-data" || e == "text/plain" { e } else { URLENCODED }
+}
+/// A disabled fieldset disables its controls, except those in its legend.
+priv fn is_disabled(d: dom.Doc, i: u64) -> bool {
+    if d.nodes[i].has("disabled") { return true }
+    let at = i
+    while at > 0 {
+        let up = d.nodes[at].parent
+        if d.nodes[up].tag == "fieldset" && d.nodes[up].has("disabled") && !(d.nodes[at].tag == "legend" && d.nodes[at].nth == 1) { return true }
+        at = up
+    }
+    false
+}
+
+priv fn collect_forms(d: dom.Doc, url: str, base: str) -> (Vec<Form>, bool) {
+    let forms: Vec<Form> = []
+    // Form nodes in order, so a control finds its form with a binary search.
+    let l = lookup(d)
+    for i in 0..d.nodes.len() {
+        let n: view dom.Node = d.nodes[i]
+        if n.tag != "form" || d.around(i, "template") != dom.NONE { continue }
+        forms.push(Form {
+            node: i, id: n.attr("id").to_owned(), name: n.attr("name").to_owned(), method: method_of(n.attr("method")),
+            action: action_of(url, base, n.attr("action")), enctype: enctype_of(n.attr("enctype")), novalidate: n.has("novalidate")
+        })
+    }
+    if forms.is_empty() { return (forms, false) }
+    let count: u64 = 0
+    for i in 0..d.nodes.len() {
+        let n: view dom.Node = d.nodes[i]
+        if !is_control(n.tag) { continue }
+        let owner = if n.has("form") { first_in(l.ids, n.attr("form")) } else { n.owner }
+        let at = form_at(forms, owner)
+        if at == dom.NONE || d.around(i, "datalist") != dom.NONE { continue }
+        if count >= MAX_CONTROLS { return (forms, true) }
+        count += 1
+        let kind = input_type(n)
+        let c = Control {
+            node: i, name: n.attr("name").to_owned(), kind, value: n.attr("value").to_owned(), label: name_of(d, l, i),
+            checked: n.has("checked"), required: n.has("required"), disabled: is_disabled(d, i),
+            readonly: n.has("readonly"), multiple: n.has("multiple")
+        }
+        if (c.kind == "checkbox" || c.kind == "radio") && !n.has("value") { c.value = "on" }
+        if c.kind == "textarea" { c.value = if i + 1 < n.end { d.nodes[i + 1].text.clone() } else { "" } }
+        if c.kind == "select" { read_options(d, i, mut c) }
+        if c.kind == "radio" && c.checked {
+            // The last checked radio in a group wins.
+            for x in mut forms[at].controls { if x.kind == "radio" && x.name == c.name { x.checked = false } }
+        }
+        forms[at].controls.push(c)
+    }
+    (forms, false)
+}
+priv fn form_at(forms: Vec<Form>, node: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = forms.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if forms[mid].node < node { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < forms.len() && forms[lo].node == node { lo } else { dom.NONE }
+}
+priv fn read_options(d: dom.Doc, i: u64, mut c: Control) {
+    let last = dom.NONE
+    let first = dom.NONE
+    let group_end: u64 = 0
+    for at in i + 1..d.nodes[i].end {
+        let n: view dom.Node = d.nodes[at]
+        if n.tag == "optgroup" && n.has("disabled") { group_end = n.end }
+        if n.tag != "option" { continue }
+        let text = words_in(d, at)
+        let o = PageOption {
+            value: if n.has("value") { n.attr("value").to_owned() } else { text.clone() }
+            label: if n.attr("label").is_empty() { text } else { squash(n.attr("label")) }
+            selected: n.has("selected"), disabled: n.has("disabled") || at < group_end
+        }
+        if o.selected { last = c.options.len() }
+        if first == dom.NONE && !o.disabled { first = c.options.len() }
+        c.options.push(o)
+    }
+    if c.multiple { return }
+    let list = std.num.parse_u64(d.nodes[i].attr("size").trim()) ?? 1
+    let shown = if last != dom.NONE { last } else if list > 1 { dom.NONE } else { first }
+    for k in 0..c.options.len() { c.options[k].selected = k == shown }
+}
+
+// ---- What a form shows ----
+
+/// Values that work like a credential: passwords, credential-like names, and hidden values that look random.
+priv fn is_secret(c: Control) -> bool {
+    if c.kind == "password" { return true }
+    if c.kind == "checkbox" || c.kind == "radio" || c.kind == "select" { return false }
+    let name = std.text.ascii_lower_str(c.name)
+    if c.kind != "hidden" { return credential_parameter(name) }
+    for w in ["csrf", "xsrf", "token", "nonce", "authenticity", "verification", "secret", "session", "signature", "password", "ticket", "viewstate", "eventvalidation", "captcha", "samlresponse", "apikey", "api_key"] {
+        if name.contains(w) { return true }
+    }
+    let run: u64 = 0
+    let digits = false
+    let letters = false
+    for i in 0..c.value.len() {
+        let b = c.value.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '+' || b == '=' || b == '.' || b == '%' {
+            run += 1
+            if std.text.is_ascii_digit(b) { digits = true } else if std.text.is_ascii_alpha(b) { letters = true }
+            if run >= 20 && digits && letters { return true }
+        } else {
+            run = 0
+            digits = false
+            letters = false
+        }
+    }
+    false
+}
+priv fn form_out(s: State, i: u64, mut cut: bool) -> PageForm {
+    let f: view Form = s.forms[i]
+    let out = PageForm {
+        index: i, name: brief(f.name), id: brief(f.id), method: f.method.clone(), action: hushed(f.action), enctype: f.enctype.clone()
+    }
+    for c in f.controls {
+        if c.kind == "submit" || c.kind == "image" {
+            if out.buttons.len() >= MAX_FIELDS { cut = true } else {
+                out.buttons.push(PageButton { name: brief(c.name), value: if is_secret(c) { "" } else { brief(c.value) }, label: c.label.clone(), disabled: c.disabled })
+            }
+            continue
+        }
+        if c.name.is_empty() || is_button(c.kind) { continue }
+        let choice = c.kind == "radio" || c.kind == "checkbox"
+        let option = PageOption { value: core.cut(c.value, MAX_VALUE_OUT), label: c.label.clone(), selected: c.checked, disabled: c.disabled }
+        if choice {
+            let at = out.fields.find_index({ x => x.name == c.name && x.r#type == c.kind }) ?? dom.NONE
+            if at != dom.NONE {
+                if out.fields[at].options.len() >= MAX_OPTIONS { cut = true } else { out.fields[at].options.push(option) }
+                if c.checked && !out.fields[at].present { out.fields[at].value = core.cut(c.value, MAX_VALUE_OUT) }
+                if c.checked { out.fields[at].present = true }
+                if c.required { out.fields[at].required = true }
+                if !c.disabled { out.fields[at].disabled = false }
+                if c.kind == "checkbox" { out.fields[at].multiple = true }
+                continue
+            }
+        }
+        if out.fields.len() >= MAX_FIELDS {
+            cut = true
+            continue
+        }
+        let secret = is_secret(c)
+        let field = PageField {
+            name: core.cut(c.name, MAX_NAME_OUT), r#type: c.kind.clone(), label: c.label.clone(), required: c.required,
+            multiple: c.multiple, disabled: c.disabled, readonly: c.readonly, secret
+        }
+        if choice {
+            field.present = c.checked
+            field.value = if c.checked { option.value.clone() } else { "" }
+            field.options.push(option)
+        } else if c.kind == "select" {
+            for o in c.options {
+                if o.selected && !field.present {
+                    field.present = true
+                    field.value = core.cut(o.value, MAX_VALUE_OUT)
+                }
+                if field.options.len() < MAX_OPTIONS {
+                    field.options.push(PageOption { value: core.cut(o.value, MAX_VALUE_OUT), label: brief(o.label), ..o.clone() })
+                } else { cut = true }
+            }
+        } else {
+            field.present = !c.value.is_empty()
+            if !secret { field.value = core.cut(c.value, MAX_VALUE_OUT) }
+        }
+        out.fields.push(field)
+    }
+    out
+}
+
+// ---- Submission ----
+
+/// Reads fields from JSON: `{"name": "text" | number | true | null | [..]}`, or a list of `{"name","value"}`.
+pub fn inputs(json: str) -> Vec<Input> fails { core.Fault } {
+    try { read_inputs(json)? } catch { std.json.Bad { .. } => fail core.fault("invalid", "Fields must be a JSON object of names and values."), _ => ? }
+}
+priv fn read_inputs(json: str) -> Vec<Input> fails { std.json.Bad, core.Fault } {
+    let out: Vec<Input> = []
+    let v = std.json.Value.parse(json)?
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let x = Input { name: keys.get(i).clone() }
+                scalars(values.get(i), mut x.values)?
+                out.push(x)
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let f = std.json.decode<core.Field>(items.get(i).encode())?
+                let at = out.find_index({ x => x.name == f.name }) ?? dom.NONE
+                if at == dom.NONE { out.push(Input { name: f.name, values: [f.value] }) } else { out[at].values.push(f.value) }
+            }
+        },
+        _ => fail core.fault("invalid", "Fields must be a JSON object of names and values.")
+    }
+    out
+}
+priv fn scalars(v: std.json.Value, mut out: Vec<str>) fails { core.Fault } {
+    match v {
+        .Null => {},
+        .Str { value } => out.push(value.clone()),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { .. } => out.push(v.encode()),
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i).is_array() { fail core.fault("invalid", "A field's values can't be nested lists.") }
+                scalars(items.get(i), mut out)?
+            }
+        },
+        .Object { .. } => fail core.fault("invalid", "A field's value must be text, a number, true, false or a list of those.")
+    }
+}
+
+/// Builds the request a browser would send. `form` is an index, name or ID, and may be empty when there is one form.
+/// `button` is a name, value or label. Empty means the form's first submit button, as when pressing Enter.
+/// The caller still has to check the URL against the account's hosts: an action may point anywhere.
+pub fn submit(s: State, form: str, fields: Vec<Input>, button: str) -> core.HttpReq fails { core.Fault } {
+    let at = pick_form(s, form)?
+    if fields.len() > MAX_INPUTS { fail core.fault("limit", "At most $MAX_INPUTS fields can be filled at once.") }
+    if s.cut { fail core.fault("limit", "This page has too many form fields to submit without a browser.") }
+    let f = s.forms[at].clone()
+    let by = pick_button(f, button)?
+    for x in fields {
+        if x.values.any({ v => !v.is_empty() }) && f.controls.any({ k => k.name == x.name && for_person(k, s.doc.nodes[k.node]) }) {
+            fail core.fault("reconnect_required", "only the person may enter passwords, one-time codes and card numbers, in the browser itself")
+        }
+        fill(mut f, x)?
+    }
+    let method = f.method.clone()
+    let action = f.action.clone()
+    let enctype = f.enctype.clone()
+    let check = !f.novalidate
+    if by != dom.NONE {
+        let n: view dom.Node = s.doc.nodes[f.controls[by].node]
+        if n.has("formmethod") { method = method_of(n.attr("formmethod")) }
+        if n.has("formaction") { action = action_of(s.url, s.base, n.attr("formaction")) }
+        if n.has("formenctype") { enctype = enctype_of(n.attr("formenctype")) }
+        if n.has("formnovalidate") { check = false }
+    }
+    if method == "DIALOG" { fail core.fault("unsupported", "This form only closes a dialog. It needs a browser.") }
+    if action.is_empty() { fail core.fault("unsupported", "This form doesn't submit to a web address. It needs a browser.") }
+    if method == "POST" && enctype != URLENCODED {
+        fail core.fault("unsupported", "This form is sent as $enctype, which isn't supported without a browser.")
+    }
+    if check { require(f)? }
+    let data = encode(f, by)
+    if data.len() > MAX_BODY { fail core.fault("limit", "The form is larger than 1 MiB.") }
+    let headers: Vec<core.Field> = [core.Field { name: "Referer", value: referrer(s.url, action) }]
+    if method == "GET" {
+        let q = std.text.find_byte_in(action, 0, action.len(), '?')
+        return core.HttpReq { method, url: "${action[0..q]}?$data", headers }
+    }
+    headers.push(core.Field { name: "Origin", value: origin(s.url) })
+    headers.push(core.Field { name: "Content-Type", value: URLENCODED })
+    core.HttpReq { method, url: action, headers, body: data }
+}
+
+priv fn origin(url: str) -> str { try { std.url.parse(url)?.origin() } catch { std.Malformed { .. } => "null" } }
+/// The whole page address within an origin, only the origin across origins.
+priv fn referrer(url: str, target: str) -> str {
+    let own = origin(url)
+    if own != origin(target) { return "$own/" }
+    absolute(url, "", true) ?? "$own/"
+}
+
+priv fn pick_form(s: State, form: str) -> u64 fails { core.Fault } {
+    if s.forms.is_empty() { fail core.fault("not_found", "This page has no forms.") }
+    if form.is_empty() {
+        if s.forms.len() == 1 { return 0 }
+        fail core.fault("invalid", "This page has ${s.forms.len()} forms. Say which one by index or name.")
+    }
+    for i in 0..s.forms.len() { if s.forms[i].name == form || s.forms[i].id == form { return i } }
+    let i = std.num.parse_u64(form) ?? dom.NONE
+    if i < s.forms.len() { return i }
+    fail core.fault("not_found", "This page has no form \"${brief(form)}\".")
+}
+priv fn submits(c: Control) -> bool { c.kind == "submit" || c.kind == "image" }
+priv fn pick_button(f: Form, button: str) -> u64 fails { core.Fault } {
+    if button.is_empty() {
+        let first = f.controls.find_index({ c => submits(c) }) ?? dom.NONE
+        if first != dom.NONE && f.controls[first].disabled { fail core.fault("invalid", "This form's button is disabled.") }
+        return first
+    }
+    for by in ["name", "value", "label"] {
+        let found = dom.NONE
+        for i in 0..f.controls.len() {
+            let c: view Control = f.controls[i]
+            if !submits(c) { continue }
+            if (if by == "name" { c.name == button } else if by == "value" { c.value == button } else { c.label == button }) {
+                if found != dom.NONE { fail core.fault("invalid", "Several buttons have the $by \"${brief(button)}\". Use another of name, value or label.") }
+                found = i
+            }
+        }
+        if found != dom.NONE {
+            if f.controls[found].disabled { fail core.fault("invalid", "The button \"${brief(button)}\" is disabled.") }
+            return found
+        }
+    }
+    fail core.fault("not_found", "This form has no submit button \"${brief(button)}\".")
+}
+
+/// Fields that no app fills in: the person signs in and pays.
+priv fn for_person(k: Control, n: view dom.Node) -> bool {
+    let what = core.lower(n.attr("autocomplete"))
+    k.kind == "password" || what.contains("password") || what.contains("one-time-code") || what.contains("cc-")
+}
+/// Puts the caller's values in the controls named `x.name`.
+priv fn fill(mut f: Form, x: Input) fails { core.Fault } {
+    let shown = brief(x.name)
+    let hits: Vec<u64> = []
+    for i in 0..f.controls.len() { if f.controls[i].name == x.name && !is_button(f.controls[i].kind) { hits.push(i) } }
+    if hits.is_empty() || x.name.is_empty() {
+        if f.controls.any({ c => c.name == x.name && submits(c) }) { fail core.fault("invalid", "\"$shown\" is a button. Pass it as the button.") }
+        let names: Vec<str> = []
+        for c in f.controls { if !c.name.is_empty() && !is_button(c.kind) && c.kind != "hidden" && !names.contains(c.name) && names.len() < 30 { names.push(brief(c.name)) } }
+        fail core.fault("invalid", "This form has no field \"$shown\". Its fields: ${std.text.join(names, ", ")}.")
+    }
+    // Frameworks pair a checkbox with a hidden default of the same name. The visible control is the one meant.
+    if hits.any({ i => f.controls[i].kind != "hidden" }) { hits.retain({ i => f.controls[i].kind != "hidden" }) }
+    if hits.any({ i => f.controls[i].kind == "file" }) { fail core.fault("unsupported", "\"$shown\" is a file upload, which isn't supported without a browser.") }
+    hits.retain({ i => !f.controls[i].disabled })
+    if hits.is_empty() { fail core.fault("invalid", "The field \"$shown\" is disabled.") }
+    if hits.any({ i => f.controls[i].readonly && f.controls[i].kind != "checkbox" && f.controls[i].kind != "radio" && f.controls[i].kind != "select" }) {
+        fail core.fault("invalid", "The field \"$shown\" is read-only.")
+    }
+    let kind = f.controls[hits[0]].kind.clone()
+    if kind == "select" { return choose(mut f.controls[hits[0]], x)? }
+    if kind == "checkbox" || kind == "radio" {
+        hits.retain({ i => f.controls[i].kind == kind })
+        if kind == "radio" && x.values.len() > 1 { fail core.fault("invalid", "\"$shown\" takes one value.") }
+        for i in hits { f.controls[i].checked = false }
+        for v in x.values {
+            let i = hits.find_index({ i => f.controls[i].value == v }) ?? dom.NONE
+            if i != dom.NONE {
+                f.controls[hits[i]].checked = true
+            } else if hits.len() == 1 && (v == "true" || v == "on") {
+                f.controls[hits[0]].checked = true
+            } else if !(kind == "checkbox" && hits.len() == 1 && (v == "false" || v.is_empty())) {
+                let known: Vec<str> = []
+                for h in hits { if known.len() < 30 { known.push(brief(f.controls[h].value)) } }
+                fail core.fault("invalid", "\"$shown\" has no choice \"${brief(v)}\". Its choices: ${std.text.join(known, ", ")}.")
+            }
+        }
+        return
+    }
+    if x.values.len() > hits.len() { fail core.fault("invalid", "\"$shown\" takes ${if hits.len() == 1 { "one value" } else { "at most ${hits.len()} values" }}.") }
+    if x.values.is_empty() { for i in hits { f.controls[i].value = "" } }
+    for k in 0..x.values.len() { f.controls[hits[k]].value = x.values[k].clone() }
+}
+priv fn choose(mut c: Control, x: Input) fails { core.Fault } {
+    let shown = brief(x.name)
+    if !c.multiple && x.values.len() > 1 { fail core.fault("invalid", "\"$shown\" takes one value.") }
+    for o in mut c.options { o.selected = false }
+    for v in x.values {
+        let i = c.options.find_index({ o => o.value == v }) ?? c.options.find_index({ o => o.label == v }) ?? dom.NONE
+        if i == dom.NONE {
+            let known: Vec<str> = []
+            for o in c.options { if known.len() < 30 { known.push(brief(o.value)) } }
+            fail core.fault("invalid", "\"$shown\" has no option \"${brief(v)}\". Its options: ${std.text.join(known, ", ")}.")
+        }
+        if c.options[i].disabled { fail core.fault("invalid", "The option \"${brief(v)}\" of \"$shown\" is disabled.") }
+        c.options[i].selected = true
+    }
+}
+
+/// Fails with the names of required fields that are still empty.
+priv fn require(f: Form) fails { core.Fault } {
+    let missing: Vec<str> = []
+    for c in f.controls {
+        if !c.required || c.disabled || c.name.is_empty() || c.kind == "hidden" || is_button(c.kind) { continue }
+        let filled = match c.kind {
+            "checkbox" => c.checked
+            "radio" => f.controls.any({ o => o.kind == "radio" && o.name == c.name && o.checked })
+            "select" => c.options.any({ o => o.selected && !o.value.is_empty() })
+            _ => c.readonly || !c.value.is_empty()
+        }
+        if !filled && !missing.contains(c.name) && missing.len() < 30 { missing.push(brief(c.name)) }
+    }
+    if !missing.is_empty() { fail core.fault("invalid", "Missing required fields: ${std.text.join(missing, ", ")}.") }
+}
+
+priv fn encode(f: Form, by: u64) -> str {
+    let out = ""
+    for i in 0..f.controls.len() {
+        let c: view Control = f.controls[i]
+        if c.disabled || (is_button(c.kind) && i != by) { continue }
+        if c.kind == "image" {
+            let dot = if c.name.is_empty() { "" } else { "${c.name}." }
+            pair(mut out, "${dot}x", "0")
+            pair(mut out, "${dot}y", "0")
+            continue
+        }
+        if c.name.is_empty() { continue }
+        match c.kind {
+            "checkbox" | "radio" => { if c.checked { pair(mut out, c.name, c.value) } },
+            "select" => { for o in c.options { if o.selected && !o.disabled { pair(mut out, c.name, o.value) } } },
+            "file" => pair(mut out, c.name, ""),
+            "hidden" => pair(mut out, c.name, if c.name == "_charset_" { "UTF-8" } else { c.value }),
+            "textarea" | "submit" => pair(mut out, c.name, c.value),
+            // One-line controls drop line breaks.
+            _ => pair(mut out, c.name, c.value.replace("\r", "").replace("\n", ""))
+        }
+    }
+    out
+}
+priv fn pair(mut out: str, name: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    std.url.encode_form(mut out, crlf(name))
+    out.push("=")
+    std.url.encode_form(mut out, crlf(value))
+}
+priv fn crlf(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+}

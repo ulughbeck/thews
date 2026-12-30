@@ -1,0 +1,116 @@
+namespace dash
+
+priv const COOKIE: str = "thews_session"
+priv const MAX_FIELDS: u64 = 4000
+priv const PAGE_CSP: str = "default-src 'none'; style-src 'self'; img-src 'self' ${core.LOGOS}; form-action 'self'; base-uri 'none'; manifest-src 'self'; frame-ancestors 'none'"
+
+/// One request after the session check. `form` is empty unless this is a POST with a valid CSRF token.
+priv struct Ctx {
+    posted: bool, target: str, query: Vec<core.Field>, form: Vec<core.Field>, session: str, csrf: str, now: i64
+}
+
+
+/// Decodes `a=b&c=d`. Bad escapes and text that isn't UTF-8 are refused, not guessed at.
+priv fn parse_form(text: str) -> Vec<core.Field> fails { core.Fault } {
+    let out: Vec<core.Field> = []
+    if text.is_empty() { return out }
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        if out.len() == MAX_FIELDS { fail core.fault("limit", "This form has too many fields.") }
+        let eq = part.find("=") ?? part.len()
+        let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
+        out.push(core.Field { name: unescape(part[0..eq].clone(), true)?, value: unescape(value, true)? })
+    }
+    out
+}
+
+priv fn unescape(s: str, form: bool) -> str fails { core.Fault } {
+    let out = ""
+    try {
+        if form { std.enc.push_percent_decode_form(mut out, s)? } else { std.enc.push_percent_decode(mut out, s)? }
+    } catch { std.Malformed { .. } => fail core.fault("invalid", "The address or form has text that can't be read.") }
+    out
+}
+
+/// Escapes one path segment or query value.
+priv fn enc(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// The first value of a field, or empty.
+priv fn val(fields: Vec<core.Field>, name: str) -> str {
+    for f in fields { if f.name == name { return f.value.clone() } }
+    ""
+}
+priv fn vals(fields: Vec<core.Field>, name: str) -> Vec<str> { [f.value.clone() for f in fields if f.name == name] }
+priv fn has(fields: Vec<core.Field>, name: str) -> bool {
+    for f in fields { if f.name == name { return true } }
+    false
+}
+
+priv fn segments(path: str) -> Vec<str> fails { core.Fault } {
+    let out: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() { out.push(unescape(part, false)?) } }
+    out
+}
+
+/// Every value sent for the session cookie, because another local port can set one with the same name.
+priv fn session_cookies(headers: Vec<core.Field>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers {
+        if core.lower(h.name) != "cookie" { continue }
+        for part in h.value.split(";") {
+            let pair = part.trim()
+            if !pair.starts_with("$COOKIE=") { continue }
+            let token = pair[COOKIE.len() + 1..].clone()
+            if token_ok(token) && out.len() < 8 { out.push(token) }
+        }
+    }
+    out
+}
+
+/// Letters, digits, `_` and `-`, so a token is safe in a header or path.
+priv fn token_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Accepts only a path on this server. Anything a browser could read as another host becomes `/`.
+priv fn local_path(s: str) -> str {
+    if s.len() > 6000 || !s.starts_with("/") || s.starts_with("//") { return "/" }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == '\\' || b >= 127 { return "/" }
+    }
+    if s.starts_with("/pair") || s.starts_with("/signout") || s.starts_with("/ui/") { "/" } else { s.clone() }
+}
+
+priv fn guarded(csp: str) -> Vec<core.Field> {
+    [
+        core.Field { name: "Content-Security-Policy", value: csp.clone() },
+        // With `no-referrer`, browsers send forms with `Origin: null`, which the server refuses.
+        core.Field { name: "Referrer-Policy", value: "same-origin" },
+        core.Field { name: "X-Content-Type-Options", value: "nosniff" },
+        core.Field { name: "Cache-Control", value: "no-store" }
+    ]
+}
+
+priv fn go(path: str) -> core.Res {
+    let headers = guarded(PAGE_CSP)
+    headers.push(core.Field { name: "Location", value: local_path_or_app(path) })
+    core.Res { status: 303, headers, body: "" }
+}
+/// `/ui/` is an app's page. The address is built here from a checked token, never from a request's text.
+priv fn local_path_or_app(path: str) -> str {
+    if path.starts_with("/ui/") || path == "/pair" { path.clone() } else { local_path(path) }
+}
+
+priv fn set_session(mut r: core.Res, token: str, age: u64) {
+    r.headers.push(core.Field { name: "Set-Cookie", value: "$COOKIE=$token; Path=/; Max-Age=$age; HttpOnly; SameSite=Strict" })
+}

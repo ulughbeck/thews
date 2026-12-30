@@ -1,0 +1,109 @@
+namespace fixture
+
+@derive(std.Json)
+priv struct LogReply { requests: Vec<Entry> }
+
+pub const MAX_WAIT_MS: u64 = 30000
+
+/// Answers every route except `/send-hook`, which needs the network. `now` is in seconds and `at` is the same as text.
+pub fn handle(mut st: State, req: Req, now: u64, at: str) -> Res {
+    if req.path == "/_log" { return json(200, std.json.encode(LogReply { requests: st.log.clone() })) }
+    if req.path == "/_reset" {
+        if req.method != "POST" { return not_allowed("POST") }
+        st.reset()
+        return json(200, "{\"reset\":true}")
+    }
+    let user = signed_in(st, req, now)
+    let r = route(mut st, req, now)
+    st.record(req, r.status, user, at)
+    r
+}
+
+/// Who the request's credentials belong to, or empty.
+pub fn signed_in(st: State, req: Req, now: u64) -> str {
+    if st.by_bearer(req, now) is .Some(w) { return w.user.clone() }
+    if st.by_key(req) is .Some(w) { return w.user.clone() }
+    match st.login(req, now) { .Valid { user, .. } => user.clone(), _ => "" }
+}
+
+priv const PAGES: [str; 18] = [
+    "/", "/landing", "/redirect/same", "/redirect/cross", "/redirect/loop", "/app", "/app/data.json", "/app/message.json", "/app/ticks.json",
+    "/openapi.json", "/oauth/authorize", "/oauth/callback", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource/guard/mcp", "/openapi.yaml", "/registry.json",
+]
+/// The methods of a path, or empty when it is unknown or checks them itself.
+priv fn allowed(path: str) -> str {
+    if path == "/login" || path == "/notes" { return "GET, POST" }
+    if path == "/logout" || path == "/expire-session" || path == "/oauth/approve" || path == "/oauth/token" || path == "/oauth/register" || path == "/oauth/revoke" || path == "/_more-tools" { return "POST" }
+    for p in PAGES { if p == path { return "GET" } }
+    ""
+}
+
+priv fn route(mut st: State, req: Req, now: u64) -> Res {
+    let p = req.path.clone()
+    let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
+    let allow = allowed(p)
+    if allow != "" && !allow.split(", ").contains(method) { return not_allowed(allow) }
+    if p == "/api/notes" || p == "/api/keyed/notes" { return api_notes(mut st, req, now, p != "/api/notes", "") }
+    for prefix in ["/api/notes/", "/api/keyed/notes/"] {
+        if p.starts_with(prefix) && p.len() > prefix.len() { return api_notes(mut st, req, now, prefix != "/api/notes/", p[prefix.len()..]) }
+    }
+    if p == "/api/hooks" || p.starts_with("/api/hooks/") { return api_hooks(mut st, req, now) }
+    match p {
+        "/" => home(req),
+        "/login" => login(mut st, req, now),
+        "/notes" => notes(mut st, req, now),
+        "/logout" => logout(mut st, req, now),
+        "/expire-session" => expire(mut st, req),
+        "/landing" => landing(req),
+        "/redirect/same" => redirect(302, target(req)),
+        "/redirect/cross" => redirect(302, "${req.other_origin()}${target(req)}"),
+        "/redirect/loop" => redirect(302, "/redirect/loop"),
+        "/app" => app_page(),
+        "/app/data.json" => app_data(st, req, now),
+        "/app/message.json" => json(200, "{\"message\":\"Loaded by button\"}"),
+        "/app/ticks.json" => app_ticks(mut st),
+        "/api/whoami" => whoami(req),
+        "/api/reflect" => reflect(req),
+        "/api/fail" => json_error(500, "internal", "This endpoint always fails."),
+        "/openapi.json" => openapi(req),
+        "/registry.json" => registry(req),
+        "/oauth/authorize" => authorize(mut st, req, now),
+        "/oauth/approve" => approve(mut st, req, now),
+        "/oauth/token" => token(mut st, req, now),
+        "/oauth/callback" => callback(req),
+        "/.well-known/oauth-authorization-server" => oauth_metadata(req),
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => resource_metadata(req),
+        "/.well-known/oauth-protected-resource/guard/mcp" => guard_metadata(req),
+        "/oauth/register" => register(mut st, req),
+        "/oauth/revoke" => revoke_token(mut st, req),
+        "/_more-tools" => more_tools(mut st),
+        "/guard/mcp" => guarded_mcp(mut st, req, now),
+        "/graphql" => graphql(mut st, req, now),
+        "/openapi.yaml" => yaml_document(req),
+        "/odd/search" | "/odd/form" | "/odd/upload" | "/odd/picture" => odd(req),
+        "/mcp" => mcp(mut st, req, now),
+        "/hook" => receive_hook(req),
+        "/ear" => receive_event(req),
+        "/blob" => blob(req),
+        "/slow" => slow(req),
+        _ => text(404, "Not found\n"),
+    }
+}
+
+/// A registry of services in the form of integrations.sh, with what this site has.
+priv fn registry(req: Req) -> Res {
+    let at = req.origin()
+    json(200, "{\"version\":1,\"data\":[{\"slug\":\"guarded-notes\",\"kind\":\"mcp\",\"name\":\"Guarded notes\",\"domain\":\"a.dev\",\"description\":\"Notes behind a sign-in.\",\"connectUrl\":\"$at/guard/mcp\",\"auth\":{\"kind\":\"oauth\"}},{\"slug\":\"notes-api\",\"kind\":\"openapi\",\"name\":\"Notes API\",\"domain\":\"a.dev\",\"description\":\"Notes over HTTP.\",\"connectUrl\":\"$at/openapi.json\",\"auth\":{\"kind\":\"token\"}}]}")
+}
+/// Where a redirect test ends: `to`, or `/landing`.
+priv fn target(req: Req) -> str {
+    let to = req.q("to")
+    if to == "" { return "/landing" }
+    safe_next(to)
+}
+priv fn slow(req: Req) -> Res {
+    let r = text(200, "Done\n")
+    r.wait_ms = std.num.min(std.num.parse_u64(req.q("ms")) ?? 1000, MAX_WAIT_MS)
+    r
+}

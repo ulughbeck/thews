@@ -1,0 +1,16 @@
+/// Git's formats: objects, packs and the lines of its protocol. Pure: no function has needs, and there's no `git` program.
+Package {
+    name: "git"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep {
+            name: "core"
+            source: .Path {
+                path: "../core"
+            }
+            caps: [.Clock, .Random]
+        }
+    ]
+    test_caps: [.Env, .Fs, .Process]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

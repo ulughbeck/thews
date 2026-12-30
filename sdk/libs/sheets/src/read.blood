@@ -1,0 +1,220 @@
+namespace sheets
+
+/// Empty cells between others are there as empty text, so a column is always in the same place. More than this isn't read.
+const MOST_CELLS: u64 = 5_000_000
+
+/// The sheets of an Excel file (`.xlsx`), in their order. Hidden ones are there too.
+pub fn read_xlsx(data: [u8]) -> Vec<Sheet> fails { BadFile } {
+    let z = zip.Archive.from_bytes(data) catch { e => fail bad("this isn't an .xlsx file. The older .xls has to be saved as .xlsx first") }
+    let links: Map<str, str> = Map.new()
+    let book = "xl/workbook.xml"
+    each(part(z, "_rels/.rels")?) { t, b => if t.named(b, "Relationship") && value(t, b, "Type").ends_with("/officeDocument") { book = place("", value(t, b, "Target")) } }?
+    let dir = if book.contains("/") { book[0..(std.text.rfind(book, "/") ?? 0) + 1].clone() } else { "" }
+    let strings = "${dir}sharedStrings.xml"
+    let styles = "${dir}styles.xml"
+    each(part(z, "${dir}_rels/${book[dir.len()..]}.rels")?) { t, b =>
+        if t.kind is .StartTag | .EmptyTag && t.named(b, "Relationship") {
+            let to = place(dir, value(t, b, "Target"))
+            let kind = value(t, b, "Type")
+            if kind.ends_with("/sharedStrings") { strings = to.clone() }
+            if kind.ends_with("/styles") { styles = to.clone() }
+            links.insert(value(t, b, "Id"), to)
+        }
+    }?
+    let found: Vec<(str, str)> = []
+    let late = false
+    each(part(z, book)?) { t, b =>
+        if t.kind is .StartTag | .EmptyTag {
+            if local(t, b) == "sheet" { found.push((value(t, b, "name"), links.lookup(value(t, b, "id")) ?? "")) }
+            if local(t, b) == "workbookPr" { late = value(t, b, "date1904") is "1" | "true" }
+        }
+    }?
+    let texts: Vec<str> = if z.find(strings).is_some() { shared(part(z, strings)?)? } else { [] }
+    let shapes: Vec<Shape> = if z.find(styles).is_some() { shapes_of(part(z, styles)?)? } else { [] }
+    let left = MOST_CELLS
+    let out: Vec<Sheet> = []
+    for (name, path) in found {
+        // A chart on a page of its own is in the list too.
+        if path.contains("worksheets/") || path.contains("sheet") && !path.contains("chartsheets/") { out.push(Sheet { name: name.clone(), rows: rows_of(part(z, path)?, texts, shapes, late, mut left)? }) }
+    }
+    out
+}
+priv fn part(z: zip.Archive, name: str) -> Vec<u8> fails { BadFile } {
+    z.bytes(name, zip.Options.default()) catch { e => fail bad(if e is .Missing { "the file lacks its part $name" } else { "the file's part $name can't be read: $e" }) }
+}
+/// The place of a part that another one names, from the folder of that one or from the top.
+priv fn place(dir: str, target: str) -> str { if target.starts_with("/") { target[1..].clone() } else { std.path.normalize("$dir$target") } }
+
+// ---- XML ----
+
+priv fn each(data: Vec<u8>, body: (xml.Token, [u8]) -> ()) fails { BadFile } {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: 67_108_864 })
+    s.push(data)
+    s.finish()
+    loop {
+        match s.next() catch { e => fail bad("the file is damaged: $e") } {
+            .Token { token } => body(token, s.buffer())
+            .NeedMore | .Eof => break
+        }
+    }
+}
+priv fn local(t: xml.Token, b: [u8]) -> str { std.text.from_utf8_lossy(t.local(b)) }
+/// An attribute by its name, whatever prefix it has.
+priv fn value(t: xml.Token, b: [u8], name: str) -> str { if t.attr(b, name) is .Some(a) { a.value(b) } else { "" } }
+priv fn words(t: xml.Token, b: [u8]) -> str { match t.kind { .Text => xml.decode(t.content(b)), .Cdata => std.text.from_utf8_lossy(t.content(b)), _ => "" } }
+
+/// The texts that cells name by their number. How to say one in Japanese isn't a part of it.
+priv fn shared(data: Vec<u8>) -> Vec<str> fails { BadFile } {
+    let out: Vec<str> = []
+    let now = ""
+    let (inside, aside) = (false, false)
+    each(data) { t, b =>
+        let n = if t.kind is .StartTag | .EndTag | .EmptyTag { local(t, b) } else { "" }
+        match t.kind {
+            .StartTag => {
+                if n == "si" { now = "" }
+                if n == "t" { inside = true }
+                if n == "rPh" { aside = true }
+            }
+            .EndTag => {
+                if n == "si" { out.push(now.clone()) }
+                if n == "t" { inside = false }
+                if n == "rPh" { aside = false }
+            }
+            .EmptyTag => { if n == "si" { out.push("") } }
+            .Text | .Cdata => { if inside && !aside { now.push(words(t, b)) } }
+            _ => {}
+        }
+    }?
+    out
+}
+
+/// What a number in a cell stands for, by the cell's style.
+@derive(Copy, Eq)
+priv enum Shape { Number, Day, Clock, Both }
+priv fn shapes_of(data: Vec<u8>) -> Vec<Shape> fails { BadFile } {
+    let own: Map<str, Shape> = Map.new()
+    let out: Vec<Shape> = []
+    let cells = false
+    each(data) { t, b =>
+        let n = if t.kind is .StartTag | .EndTag | .EmptyTag { local(t, b) } else { "" }
+        if n == "cellXfs" { cells = t.kind is .StartTag }
+        if t.kind is .EndTag { return }
+        if n == "numFmt" { own.insert(value(t, b, "numFmtId"), shape_of(value(t, b, "formatCode"))) }
+        if n == "xf" && cells {
+            let id = value(t, b, "numFmtId")
+            out.push(own.lookup(id) ?? match std.num.parse_u64(id) ?? 0 { 14 | 15 | 16 | 17 => .Day, 18 | 19 | 20 | 21 | 45 | 46 | 47 => .Clock, 22 => .Both, _ => .Number })
+        }
+    }?
+    out
+}
+/// A format such as `dd/mm/yy hh:mm`. Text in quotes and what's in brackets, such as a color, don't count. An `m` alone is a month.
+priv fn shape_of(format: str) -> Shape {
+    let (day, clock, month) = (false, false, false)
+    let low = std.text.ascii_lower_str(format)
+    let i = 0u64
+    while i < low.len() {
+        let c = low.byte(i)
+        if c == '"' || c == '[' {
+            let end = std.text.find_byte_in(low, i + 1, low.len(), if c == '"' { '"' } else { ']' })
+            // `[h]:mm` counts more than 24 hours.
+            if c == '[' && end > i + 1 && (low.byte(i + 1) == 'h' || low.byte(i + 1) == 's') { clock = true }
+            i = end + 1
+            continue
+        }
+        if c == '\\' || c == '_' || c == '*' {
+            i += 2
+            continue
+        }
+        // Only the first of up to four parts, which is for numbers above zero. `General` has no letters of a date in front.
+        if c == ';' || low[i..].starts_with("general") { break }
+        if c == 'y' || c == 'd' { day = true }
+        if c == 'h' || c == 's' { clock = true }
+        if c == 'm' { month = true }
+        i += 1
+    }
+    if month && !clock { day = true }
+    if day && clock { .Both } else if day { .Day } else if clock { .Clock } else { .Number }
+}
+
+// ---- Cells ----
+
+priv fn rows_of(data: Vec<u8>, texts: Vec<str>, shapes: Vec<Shape>, late: bool, mut left: u64) -> Vec<Vec<str>> fails { BadFile } {
+    let out: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let (at, kind, style, now) = (0u64, "", 0u64, "")
+    let (inside, aside, over) = (false, false, false)
+    each(data) { t, b =>
+        if over { return }
+        let n = if t.kind is .StartTag | .EndTag | .EmptyTag { local(t, b) } else { "" }
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if n == "row" {
+                    let number = std.num.parse_u64(value(t, b, "r")) ?? out.len() + 1
+                    if number > MOST_ROWS || number < out.len() + 1 { over = number > MOST_ROWS } else { while out.len() + 1 < number { out.push([]) } }
+                    row = []
+                    if t.kind is .EmptyTag { out.push([]) }
+                }
+                if n == "c" {
+                    at = column_of(value(t, b, "r")) ?? row.len()
+                    kind = value(t, b, "t")
+                    style = std.num.parse_u64(value(t, b, "s")) ?? 0
+                    now = ""
+                }
+                if (n == "v" || n == "t") && t.kind is .StartTag { inside = true }
+                if n == "rPh" && t.kind is .StartTag { aside = true }
+            }
+            .EndTag => {
+                if n == "v" || n == "t" { inside = false }
+                if n == "rPh" { aside = false }
+                if n == "c" && at < MOST_COLUMNS && at >= row.len() {
+                    if at + 1 - row.len() > left { over = true } else {
+                        left -= at + 1 - row.len()
+                        while row.len() < at { row.push("") }
+                        row.push(match kind {
+                            "s" => texts.get_cloned(std.num.parse_u64(now.trim()) ?? texts.len()) ?? ""
+                            "b" => if now.trim() == "1" { "true" } else { "false" }
+                            "" | "n" => shown(now.trim(), shapes.get_cloned(style) ?? .Number, late)
+                            _ => now.clone()
+                        })
+                    }
+                }
+                if n == "row" {
+                    while !row.is_empty() && row[row.len() - 1].is_empty() { row.truncate(row.len() - 1) }
+                    out.push(std.mem.take(mut row))
+                }
+            }
+            .Text | .Cdata => { if inside && !aside { now.push(words(t, b)) } }
+            _ => {}
+        }
+    }?
+    if over { fail bad("the file has more than $MOST_CELLS cells") }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+/// 27 for `AB12`.
+priv fn column_of(place: str) -> Option<u64> {
+    let n = 0u64
+    for i in 0..place.len() {
+        let c = std.text.ascii_lower(place.byte(i))
+        if c < 'a' || c > 'z' { return if i == 0 { .None } else { .Some(n - 1) } }
+        if i > 2 { return .Some(MOST_COLUMNS) }
+        n = n * 26 + (c - 'a').to_u64() + 1
+    }
+    .None
+}
+/// A number as Excel keeps it, or the date that it stands for.
+priv fn shown(raw: str, s: Shape, late: bool) -> str {
+    let n = std.num.parse_f64(raw) ?? return raw.clone()
+    // 2958466 is the year 10000.
+    if s == .Number || n < 0.0 || n >= 2_958_466.0 { return if raw.contains("E") || raw.contains("e") || raw.len() > 15 { "$n" } else { raw.clone() } }
+    // Files from old Macs count from 1904.
+    let secs = (n * 86_400.0 + 0.5).to_i64() + (if late { 1462 * 86_400 } else { 0 })
+    let day = std.time.civil_from_days(secs / 86_400 - DAY_ONE)
+    let clock = std.time.utc(std.time.Timestamp { ns: secs % 86_400 * 1_000_000_000 }).time
+    match s {
+        .Clock => std.time.format_time(clock)
+        .Day => if secs % 86_400 == 0 { std.time.format_date(day) } else { "${std.time.format_date(day)}T${std.time.format_time(clock)}" }
+        _ => "${std.time.format_date(day)}T${std.time.format_time(clock)}"
+    }
+}

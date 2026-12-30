@@ -1,0 +1,35 @@
+namespace sdk
+
+test "times are read and written as in a place" {
+    provide { sdk.testing.Fake([]) } {
+        let berlin = sdk.time.zone("Europe/Berlin")?
+        assert sdk.time.home()?.name == "UTC" && berlin.name == "Europe/Berlin"
+        let start = berlin.instant("2026-07-01T09:00")?
+        assert start == "2026-07-01T07:00:00Z" && berlin.local(start)? == "2026-07-01T09:00:00+02:00" && berlin.date("2026-06-30T22:00:00Z")? == "2026-07-01"
+        assert berlin.show(start, "%A, %-d %B %Y, %H:%M")? == "Wednesday, 1 July 2026, 09:00"
+        assert berlin.instant("2026-12-24")? == "2026-12-23T23:00:00Z" && berlin.instant("2026-12-24 08:30:15")? == "2026-12-24T07:30:15Z"
+        // Clocks jump from 2:00 to 3:00 on 29 March, and show 2:30 twice on 25 October.
+        assert berlin.instant("2026-03-29T02:30")? == "2026-03-29T01:00:00Z" && berlin.instant("2026-10-25T02:30")? == "2026-10-25T00:30:00Z"
+        assert berlin.day("2026-03-28T12:00:00Z", 1)? == "2026-03-28T23:00:00Z" && berlin.day("2026-03-28T12:00:00Z", 2)? == "2026-03-29T22:00:00Z"
+        assert berlin.shift("2026-03-28T08:00:00Z", 1)? == "2026-03-29T07:00:00Z" && berlin.shift("2026-01-31T08:00:00Z", 0, 1)? == "2026-02-28T08:00:00Z"
+        assert sdk.time.zone("America/New_York")?.local("2026-01-02T03:04:05Z")? == "2026-01-01T22:04:05-05:00" && sdk.time.zone("UTC")?.local("2026-01-02T03:04:05Z")? == "2026-01-02T03:04:05Z"
+        assert sdk.time.between("2026-01-01T00:00:00Z", "2026-01-01T01:00:00+01:00")? == 0 && sdk.time.between("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z")? == -86400
+        for bad in ["", "2026", "2026-02-30", "2026-07-01T9:00", "2026-07-01T25:00", "2026-07-01x09:00", "2026-07-01T09:00:00Z", "日本日本日本"] { assert (try berlin.instant(bad)).is_err() }
+        assert (try berlin.date("yesterday")).is_err() && (try berlin.shift("2026-01-01T00:00:00Z", 9_000_000_000)).is_err() && (try sdk.time.zone("Mars/Base")).is_err()
+    }
+}
+test "a local time leads back to itself" {
+    provide { sdk.testing.Fake([]) } {
+        for name in ["Europe/Berlin", "America/New_York", "Asia/Tashkent", "Australia/Sydney"] {
+            let z = sdk.time.zone(name)?
+            let at = "2026-01-01T00:17:00Z"
+            for _ in 0u64..400 {
+                // Only the hour that comes twice in autumn is read as its first time.
+                let again = z.instant(z.show(at, "%Y-%m-%dT%H:%M:%S")?)?
+                assert again == at || sdk.time.between(again, at)? == 3600
+                assert sdk.time.between(z.day(at)?, at)? >= 0 && z.date(z.day(at)?)? == z.date(at)? && z.date(z.day(at, 1)?)? == z.date(z.shift(at, 1)?)?
+                at = std.time.format_rfc3339(std.time.Timestamp { ns: (std.time.parse_rfc3339(at) ?? std.time.Timestamp { ns: 0 }).ns + 79_200_000_000_000 })
+            }
+        }
+    }
+}

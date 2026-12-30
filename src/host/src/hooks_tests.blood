@@ -1,0 +1,315 @@
+namespace host
+
+priv fn head(name: str, value: str) -> core.Field { core.Field { name: name.clone(), value: value.clone() } }
+priv fn posted(headers: Vec<core.Field>, body: str) -> core.Req { core.Req { method: "POST", path: "", headers: headers.clone(), bytes: std.bytes.of_str(body) } }
+priv fn sign_hex(secret: str, text: str) -> str { std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(text))) }
+priv fn sign_64(secret: Vec<u8>, text: str) -> str { std.enc.base64_str(std.crypto.hmac_sha256(secret, std.bytes.of_str(text)), .Standard) }
+priv fn takes(w: core.WebhookDef, secret: str, headers: Vec<core.Field>, body: str, now: i64) -> bool needs { core.Vault } {
+    (try check_signature(w, host.vault.plain(secret), headers, std.bytes.of_str(body), now * 1000)).is_ok()
+}
+
+test "each service's signature is checked as it documents" {
+    provide { FakeVault } {
+        let github = core.WebhookDef { name: "h", verify: "hmac-sha256", header: "X-Hub-Signature-256", prefix: "sha256=" }
+        // GitHub's own example.
+        assert takes(github, "It's a Secret to Everybody", [head("x-hub-signature-256", "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17")], "Hello, World!", 0)
+        assert !takes(github, "It's a Secret to Everybody", [head("x-hub-signature-256", "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17")], "Hello, World!", 0)
+        assert !takes(github, "", [head("x-hub-signature-256", "sha256=${sign_hex("", "x")}")], "x", 0)
+
+        // Slack's own example.
+        let slack = core.WebhookDef { name: "h", verify: "hmac-sha256", header: "X-Slack-Signature", prefix: "v0=", signed: "v0:{time}:{body}", time: "X-Slack-Request-Timestamp" }
+        let form = "token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c"
+        let sent = [head("X-Slack-Request-Timestamp", "1531420618"), head("X-Slack-Signature", "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503")].to_vec()
+        assert takes(slack, "8f742231b10e8888abcd99yyyzzz85a5", sent, form, 1_531_420_700)
+        // An old one is refused, and so is a new time that wasn't signed.
+        assert !takes(slack, "8f742231b10e8888abcd99yyyzzz85a5", sent, form, 1_531_420_618 + 301)
+        assert !takes(slack, "8f742231b10e8888abcd99yyyzzz85a5", [head("X-Slack-Request-Timestamp", "1531420700"), sent[1].clone()], form, 1_531_420_700)
+        assert !takes(slack, "8f742231b10e8888abcd99yyyzzz85a5", [sent[1].clone()], form, 1_531_420_700)
+
+        let stripe = core.WebhookDef { name: "h", verify: "hmac-sha256", header: "Stripe-Signature#v1", signed: "{time}.{body}", time: "Stripe-Signature#t" }
+        let v1 = sign_hex("whsec_a", "1000.{}")
+        assert takes(stripe, "whsec_a", [head("Stripe-Signature", "t=1000,v1=${sign_hex("old", "1000.{}")},v1=$v1,v0=x")], "{}", 1100)
+        assert !takes(stripe, "whsec_a", [head("Stripe-Signature", "t=1001,v1=$v1")], "{}", 1100)
+        assert !takes(stripe, "whsec_a", [head("Stripe-Signature", "t=1000,v0=$v1")], "{}", 1100)
+
+        let shopify = core.WebhookDef { name: "h", verify: "hmac-sha256", header: "X-Shopify-Hmac-Sha256", encoding: "base64" }
+        assert takes(shopify, "s", [head("x-shopify-hmac-sha256", sign_64(std.bytes.of_str("s"), "{\"id\":1}"))], "{\"id\":1}", 0)
+
+        // The Standard Webhooks example.
+        let standard = core.WebhookDef { name: "h", verify: "hmac-sha256", header: "webhook-signature", prefix: "v1,", encoding: "base64", signed: "{id}.{time}.{body}", time: "webhook-timestamp", id: "webhook-id", key: "base64" }
+        let three = [head("webhook-id", "msg_p5jXN8AQM9LWM0D4loKWxJek"), head("webhook-timestamp", "1614265330"), head("webhook-signature", "v1a,x v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=")].to_vec()
+        assert takes(standard, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", three, "{\"test\": 2432232314}", 1_614_265_330)
+        assert !takes(standard, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", three, "{\"test\": 2432232315}", 1_614_265_330)
+
+        let gitlab = core.WebhookDef { name: "h", verify: "token", header: "X-Gitlab-Token" }
+        assert takes(gitlab, "tok", [head("x-gitlab-token", "tok")], "", 0)
+        assert !takes(gitlab, "tok", [head("x-gitlab-token", "tok2")], "", 0)
+        assert !takes(gitlab, "", [head("x-gitlab-token", "")], "", 0)
+    }
+}
+test "webhook declarations that can't be right are refused" {
+    let good = core.Manifest { title: "T", settings: [core.SettingDef { name: "key", kind: "secret" }, core.SettingDef { name: "zone" }], webhooks: [core.WebhookDef { name: "h", verify: "hmac-sha256", header: "X-S#v1", secret: "key" }] }
+    let check = [
+        core.WebhookDef { name: "h", verify: "md5", header: "X" }, core.WebhookDef { name: "h", verify: "token" }, core.WebhookDef { name: "h", encoding: "x" }, core.WebhookDef { name: "h", key: "x" }
+        core.WebhookDef { name: "h", answers: "slack" }, core.WebhookDef { name: "h", signed: "x" }, core.WebhookDef { name: "h", signed: "{body}{body}" }, core.WebhookDef { name: "h", signed: "{time}{body}" }
+        core.WebhookDef { name: "h", time: "X-Time" }, core.WebhookDef { name: "h", signed: "{id}{body}" }, core.WebhookDef { name: "h", tolerance: 1 }, core.WebhookDef { name: "h", secret: "zone" }
+        core.WebhookDef { name: "h", account: "nope" }
+    ]
+    let out: Vec<str> = []
+    webhook_problems(mut out, good)
+    assert out.is_empty()
+    for w in check {
+        let bad: Vec<str> = []
+        webhook_problems(mut bad, core.Manifest { webhooks: [w.clone()], ..good.clone() })
+        if bad.is_empty() { dbg(enc(w)) }
+        assert !bad.is_empty()
+    }
+}
+priv fn hook_key(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    for w in webhooks(c, app)? { if w.name == name { return w.url.replace("http://127.0.0.1:1/hooks/", "") } }
+    ""
+}
+priv fn ran(c: Core, key: str, req: core.Req) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    match accept(c, key, req)? { .Ran(id) => id.clone(), .Answered(r) => "answered ${r.status} ${r.body}" }
+}
+priv fn refusal(c: Core, key: str, req: core.Req) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } { match try ran(c, key, req) { .Ok(id) => id, .Err(e) => e.code.clone() } }
+
+test "deliveries reach the app as they came, once each" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "busy", "echo", BUSY_APP)?
+        let key = hook_key(c, "busy", "h")?
+        assert key.len() == 64
+        let body = "{\"a\":1}"
+        let good = sign_hex("hook-secret", body)
+        let signed = posted([head("x-sign", "sha256=$good"), head("X-GitHub-Delivery", "d1"), head("Cookie", "c")], body)
+        signed.query = "a=1&b=x%20y"
+        assert refusal(c, key, signed) == "not_found"
+        assert (try set_webhook(c, "busy", "h", true, "")).is_err()
+        set_webhook(c, "busy", "h", true, "hook-secret")?
+        assert webhooks(c, "busy")?[0].has_secret
+        assert refusal(c, "0000", signed) == "not_found"
+        assert refusal(c, key, posted(signed.headers, "{\"a\":2}")) == "denied"
+        assert refusal(c, key, posted([], body)) == "denied"
+        assert refusal(c, key, core.Req { method: "GET", path: "", headers: signed.headers.clone() }) == "denied"
+        let first = ran(c, key, signed)?
+        assert ran(c, key, signed)? == first
+        pump(c)?
+        let v = parse_json(run_row(c, first)?.result, "result")?
+        assert gets(v, "method") == "POST" && gets(v, "body") == body && getj(v, "query") == "{\"a\":\"1\",\"b\":\"x y\"}" && is_true(v, "signed")
+        assert getj(v, "headers") == "{\"x-github-delivery\":\"d1\"}"
+        assert runs(c, core.RunFilter { limit: 10 })?.len() == 1
+        assert webhooks(c, "busy")?[0].last == first
+        // An empty secret keeps the old one.
+        set_webhook(c, "busy", "h", true, "")?
+        // The ID isn't signed, so the same signed body under another one, or none, is still the same delivery.
+        assert ran(c, key, posted([head("X-Sign", good)], body))? == first
+        assert ran(c, key, posted([head("X-Sign", good), head("webhook-id", "d2")], body))? == first
+        let next = "{\"a\":3}"
+        assert ran(c, key, posted([head("X-Sign", sign_hex("hook-secret", next))], next))? != first
+        // Bytes that aren't text come as Base64.
+        set_webhook(c, "busy", "plain", true, "")?
+        let raw = ran(c, hook_key(c, "busy", "plain")?, core.Req { method: "PUT", path: "", bytes: [255, 0, 254] })?
+        pump(c)?
+        let b = parse_json(run_row(c, raw)?.result, "result")?
+        assert gets(b, "base64") == "/wD+" && gets(b, "body") == "" && gets(b, "method") == "PUT" && !is_true(b, "signed")
+        set_webhook(c, "busy", "h", false, "")?
+        assert refusal(c, key, signed) == "not_found"
+        // The key survives a new version.
+        let _ = deploy(c, core.owner(), "busy", "")?
+        assert hook_key(c, "busy", "h")? == key
+    }
+}
+test "what a sender hears" {
+    let run = core.Run { id: "r", kind: "webhook", status: "done", result: "{\"status\":201,\"headers\":{\"Content-Type\":\"text/x\",\"Retry-After\":\"5\",\"Set-Cookie\":\"a=b\"},\"body\":\"hi\"}" }
+    let r = hook_answer(run)
+    assert r.status == 201 && r.body == "hi" && r.content_type == "text/x"
+    assert core.header(r.headers, "retry-after") == .Some("5") && core.header(r.headers, "set-cookie").is_none()
+    assert core.header(r.headers, "content-security-policy").is_some()
+    assert hook_answer(core.Run { result: "{\"base64\":\"/wA=\"}", ..run.clone() }).bytes == [255u8, 0]
+    assert hook_answer(core.Run { result: "null", ..run.clone() }).status == 204
+    assert hook_answer(core.Run { result: "{\"status\":99}", ..run.clone() }).status == 500
+    // It pauses or takes long: the delivery has arrived. It fails: the sender tries again, and learns nothing else.
+    for s in ["waiting", "sleeping", "running", "unknown"] { assert hook_answer(core.Run { status: s.clone(), ..run.clone() }).status == 202 }
+    let bad = hook_answer(core.Run { status: "failed", error: "password is x", ..run.clone() })
+    assert bad.status == 500 && bad.body == ""
+    assert hook_answer(core.Run { status: "failed", code: "invalid", ..run.clone() }).status == 400
+}
+test "a failed delivery is taken again, and one that went through isn't" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "sad", "boom", "{\"title\":\"Sad\",\"webhooks\":[{\"name\":\"h\",\"id_field\":\"event.id\"}]}")?
+        set_webhook(c, "sad", "h", true, "")?
+        let key = hook_key(c, "sad", "h")?
+        let first = ran(c, key, posted([], "{\"event\":{\"id\":7}}"))?
+        assert ran(c, key, posted([], "{\"event\":{\"id\":7},\"try\":2}"))? == first
+        pump(c)?
+        let second = ran(c, key, posted([], "{\"event\":{\"id\":7},\"try\":3}"))?
+        assert second != first
+        assert ran(c, key, posted([], "{\"event\":{\"id\":8}}"))? != second
+    }
+}
+test "the host answers a service's check of the address itself" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "social", "echo", "{\"title\":\"Social\",\"settings\":[{\"name\":\"key\",\"kind\":\"secret\"}],\"webhooks\":[{\"name\":\"x\",\"verify\":\"hmac-sha256\",\"header\":\"X-S\",\"answers\":\"x\",\"secret\":\"key\"},{\"name\":\"slack\",\"verify\":\"hmac-sha256\",\"header\":\"X-S\",\"answers\":\"slack\",\"made\":true},{\"name\":\"open\",\"verify\":\"hmac-sha256\",\"header\":\"X-S\",\"open_get\":true}]}")?
+        assert (try set_webhook(c, "social", "x", true, "")).is_err()
+        set_setting(c, "social", "key", .Some("app-secret"))?
+        set_webhook(c, "social", "x", true, "")?
+        let asked = core.Req { method: "GET", path: "", query: "crc_token=abc&nonce=1" }
+        assert ran(c, hook_key(c, "social", "x")?, asked)? == "answered 200 {\"response_token\":\"sha256=${sign_64(std.bytes.of_str("app-secret"), "abc")}\"}"
+        assert refusal(c, hook_key(c, "social", "x")?, core.Req { method: "GET", path: "" }) == "denied"
+
+        // Thews made this secret, and only the owner sees it.
+        set_webhook(c, "social", "slack", true, "")?
+        assert (try set_webhook(c, "social", "slack", true, "mine")).is_err()
+        let secret = webhook_secret(c, "social", "slack")?
+        assert secret.len() == 64 && webhook_secret(c, "social", "slack")? == secret
+        assert (try webhook_secret(c, "social", "open")).is_err()
+        let hello = "{\"type\":\"url_verification\",\"challenge\":\"c-1\"}"
+        assert ran(c, hook_key(c, "social", "slack")?, posted([head("X-S", sign_hex(secret, hello))], hello))? == "answered 200 {\"challenge\":\"c-1\"}"
+        assert refusal(c, hook_key(c, "social", "slack")?, posted([], hello)) == "denied"
+
+        set_webhook(c, "social", "open", true, "z")?
+        let id = ran(c, hook_key(c, "social", "open")?, core.Req { method: "GET", path: "", query: "hub.challenge=9" })?
+        pump(c)?
+        assert run_row(c, id)?.result.contains("\"signed\":false") && run_row(c, id)?.result.contains("\"hub.challenge\":\"9\"")
+        assert refusal(c, hook_key(c, "social", "open")?, posted([], "x")) == "denied"
+    }
+}
+const PULL_APP: str = "{\"title\":\"Pulls\",\"accounts\":[{\"name\":\"api\",\"provider\":\"p\",\"hosts\":[\"https://api.test\"],\"many\":true,\"methods\":[{\"name\":\"b\",\"kind\":\"bearer\"}]}],\"webhooks\":[{\"name\":\"h\",\"verify\":\"hmac-sha256\",\"header\":\"X-S\",\"account\":\"api\"}]}"
+priv fn links_now(c: Core) -> Vec<core.HookLink> needs { core.Vault, std.sys.Fs } fails { core.Fault } { webhooks(c, "pulls")?[0].links.clone() }
+
+test "a webhook registers itself when an account is linked, and removes itself again" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        // It asks for its secret and sends it to the service with the account.
+        install(c, "pulls", "register", PULL_APP)?
+        tick(c)?
+        assert links_now(c)?.is_empty()
+        let a = add_account(c, "pulls", "api", "b", "Mine", [core.Field { name: "token", value: "tok-secret-1" }])?
+        advance(t, 31_000)
+        tick(c)?
+        assert links_now(c)?[0].state == "registering"
+        pump(c)?
+        advance(t, 31_000)
+        tick(c)?
+        let x = links_now(c)?[0]
+        assert x.state == "active" && x.label == "Mine" && x.error == ""
+        // The service got the real secret and the account's key. The app and its records only ever had a stand-in.
+        let sent = with_fake(f) { x => x.sent.clone() }
+        assert sent.len() == 1 && sent[0].starts_with("POST https://api.test/echo | ") && sent[0].contains("authorization=Bearer tok-secret-1")
+        let secret = sent[0][sent[0].len() - 64..sent[0].len()].clone()
+        for r in rows(c, "SELECT detail,reply FROM steps", [])? { assert !r.s(0).contains(secret) && !r.s(1).contains(secret) }
+        // Its address takes what is signed with that secret, and says whose it is.
+        let raw = row(c, "SELECT key FROM hook_links", [])? ?? fail core.fault("internal", "")
+        let key = host.vault.stored(raw.s(0)).open("webhook-key")?.reveal()
+        assert refusal(c, key, posted([head("X-S", "00")], "{}")) == "denied"
+        let id = ran(c, key, posted([head("X-S", sign_hex(secret, "{}"))], "{}"))?
+        assert run_row(c, id)?.input.contains("\"account\":\"${a.id}\"")
+
+        // Unlinked: it runs once more with that account, and then the address is gone.
+        unlink(c, "pulls", "api", a.id)?
+        advance(t, 31_000)
+        tick(c)?
+        assert links_now(c)?[0].state == "removing"
+        assert refusal(c, key, posted([head("X-S", sign_hex(secret, "[]"))], "[]")) == "not_found"
+        pump(c)?
+        advance(t, 31_000)
+        tick(c)?
+        assert links_now(c)?.is_empty()
+        assert with_fake(f) { x => x.sent.len() } == 2
+    }
+}
+test "deleting an app takes its webhooks back first" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "pulls", "register", PULL_APP)?
+        let a = app_row(c, "pulls")?
+        assert !unlink_hooks(c, a)?
+        let _ = add_account(c, "pulls", "api", "b", "Mine", [core.Field { name: "token", value: "tok-secret-1" }])?
+        for _ in 0u64..2 {
+            advance(t, 31_000)
+            tick(c)?
+            pump(c)?
+        }
+        advance(t, 31_000)
+        tick(c)?
+        assert links_now(c)?[0].state == "active"
+        assert unlink_hooks(c, a)? && links(c, "pulls")?.is_empty()
+        // Without the wait for its turn: the sweep is due at once.
+        tick(c)?
+        assert links_now(c)?[0].state == "removing"
+        pump(c)?
+        tick(c)?
+        assert links_now(c)?.is_empty() && with_fake(f) { x => x.sent.len() } == 2
+        delete_app(c, "pulls")?
+        assert (try app_row(c, "pulls")).is_err()
+    }
+}
+test "a webhook that its service keeps stops a deletion only once" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "pulls", "register", PULL_APP)?
+        let a = add_account(c, "pulls", "api", "b", "Mine", [core.Field { name: "token", value: "tok-secret-1" }])?
+        let _ = exec(c, "INSERT INTO hook_links(app,name,account,slot,hash,key,secret,state,status,error,run,version) VALUES(?,'h',?,'api','x','','','','active','','','')", [txt(app_row(c, "pulls")?.uid), txt(a.id)])?
+        // Nobody works here, so it's never removed.
+        let e = (try delete_app(c, "pulls")).err() ?? fail core.fault("internal", "")
+        assert e.code == "conflict" && e.message.contains("Delete the app again")
+        delete_app(c, "pulls")?
+        assert (try app_row(c, "pulls")).is_err()
+    }
+}
+test "a registration that fails can be tried again" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "pulls", "boom", PULL_APP)?
+        let a = add_account(c, "pulls", "api", "b", "Mine", [core.Field { name: "token", value: "tok-secret-1" }])?
+        for _ in 0u64..2 {
+            advance(t, 31_000)
+            tick(c)?
+            pump(c)?
+        }
+        assert links_now(c)?[0].state == "failed" && links_now(c)?[0].error == "no luck"
+        let was = links_now(c)?[0].run
+        retry_webhook(c, "pulls", "h", a.id)?
+        assert links_now(c)?[0].state == "registering" && links_now(c)?[0].run != was
+        assert (try retry_webhook(c, "pulls", "h", a.id)).is_err()
+        assert (try retry_webhook(c, "pulls", "h", "acc_x")).is_err()
+        pump(c)?
+        // It never got there, so unlinking has nothing to undo.
+        unlink(c, "pulls", "api", a.id)?
+        for _ in 0u64..2 {
+            advance(t, 31_000)
+            tick(c)?
+        }
+        assert links_now(c)?.is_empty()
+    }
+}

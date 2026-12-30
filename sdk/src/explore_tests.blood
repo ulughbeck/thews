@@ -1,0 +1,92 @@
+namespace sdk
+
+test "looking never acts, and acting says what it saw" {
+    let click = obj().set("url", "/a").set("steps", list([obj().set("do", "Click").set("selector", "#x")]))
+    provide { testing.Fake([]) } { assert (try explore.call("shop", "explore_look", click)) is .Err(e) && e.code == "invalid" }
+    provide { testing.Fake([
+        ("browser.open", "{\"page\":\"pg_1\",\"account\":\"acc_1\"}"), ("browser.act", "null"), ("browser.act", "null"), ("browser.act", "null")
+        ("browser.act", "{\"url\":\"https://a.test/b\",\"title\":\"B\"}"), ("browser.act", "\"words\"")
+    ]) } {
+        let out = explore.call("shop", "explore_act", click.clone().set("see", "Text"))?
+        assert out.get("url").as_str()? == "https://a.test/b" && out.get("text").as_str()? == "words" && out.get("network").is_null()
+        assert testing.Sent.args(0).get("fresh").as_bool()? && !testing.Sent.args(0).get("network").as_bool()?
+        assert testing.Sent.args(2).get("op").as_str()? == "click"
+    }
+    let defs = explore.tools()
+    assert defs[1].effect == .Read && defs[2].effect == .Destructive && defs[2].approval == .Always
+}
+test "a step that fails shows the page and stops there" {
+    let ask = obj().set("url", "/a").set("see", "Text").set("steps", list([obj().set("do", "Hover").set("selector", "#a"), obj().set("do", "Click").set("selector", "#x"), obj().set("do", "Click").set("selector", "#y")]))
+    provide { testing.Fake([
+        ("browser.open", "{\"page\":\"pg_1\",\"account\":\"acc_1\"}"), ("browser.act", "null"), ("browser.act", "null"), ("browser.act", "{\"error\":{\"code\":\"not_found\",\"message\":\"No element matches the selector.\"}}")
+        ("browser.act", "null"), ("browser.act", "{\"url\":\"https://a.test/b\",\"title\":\"B\"}"), ("browser.act", "\"words\""), ("browser.act", "{\"nodes\":[]}")
+    ]) } {
+        let out = explore.call("shop", "explore_act", ask)?
+        assert out.get("stopped").get("step").as_i64()? == 2 && out.get("stopped").get("code").as_str()? == "not_found"
+        assert out.get("text").as_str()? == "words" && !out.get("snapshot").is_null()
+    }
+}
+priv fn el(role: str, name: str) -> explore.Element { explore.Element { role: role.clone(), name: name.clone(), selector: "#$name" } }
+test "what a step changed is told by role and name" {
+    let before = explore.Taken { url: "https://a.test/", nodes: [el("button", "Add"), el("listitem", "One"), el("listitem", "One"), el("heading", "2 left")], lines: ["2 left", "One"] }
+    let after = explore.Taken { url: "https://a.test/b", nodes: [el("button", "Add"), el("listitem", "One"), el("heading", "3 left"), el("listitem", "Two")], lines: ["3 left", "One", "Added to cart", "Two", "Added to cart"] }
+    let x = explore.difference(4, before, after)
+    assert x.step == 4 && x.url == "https://a.test/b" && !x.truncated && x.added == [el("heading", "3 left"), el("listitem", "Two")]
+    assert [e.name.clone() for e in x.removed] == ["One", "2 left"] && x.removed[0].selector == ""
+    assert x.text == ["Added to cart"]
+    let same = explore.difference(1, before, before)
+    assert same.url == "" && same.added.is_empty() && same.removed.is_empty()
+    let many = explore.difference(1, explore.Taken {}, explore.Taken { nodes: [el("link", "$i") for i in 0u64..70] })
+    assert many.truncated && many.added.len() == 60
+}
+test "changes come for each step, also up to one that fails" {
+    let ask = obj().set("url", "/a").set("see", "Changes").set("steps", list([obj().set("do", "Hover").set("selector", "#a"), obj().set("do", "Hover").set("selector", "#x")]))
+    let at = "{\"url\":\"https://a.test/a\",\"title\":\"A\"}"
+    provide { testing.Fake([
+        ("browser.open", "{\"page\":\"pg_1\",\"account\":\"acc_1\"}"), ("browser.act", "null"), ("browser.act", "null"), ("browser.act", "{\"nodes\":[]}"), ("browser.act", at.clone()), ("browser.act", "\"A\"")
+        ("browser.act", "null"), ("browser.act", "null"), ("browser.act", "{\"nodes\":[{\"role\":\"menu\",\"name\":\"More\",\"selector\":\"#m\"}]}"), ("browser.act", at.clone()), ("browser.act", "\"A\\n Saved \"")
+        ("browser.act", "{\"error\":{\"code\":\"not_found\",\"message\":\"No element matches the selector.\"}}"), ("browser.act", "null"), ("browser.act", at), ("browser.act", "{\"nodes\":[]}")
+    ]) } {
+        let out = explore.call("shop", "explore_look", ask)?
+        assert out.get("changes").items().len() == 1 && out.get("changes").at(0).get("added").at(0).get("name").as_str()? == "More"
+        assert out.get("changes").at(0).get("text").at(0).as_str()? == "Saved"
+        assert out.get("stopped").get("step").as_i64()? == 2
+    }
+}
+test "a watched page is there to look at" {
+    let a = json(Activity { account: "acc_1", page: "pg_9", events: [Signal { id: "s1", source: "selector", at: "2026-01-02T00:00:00Z" }], gap: false }).read<Activity>()?
+    provide { testing.Fake([("browser.act", "\"new\"")]) } {
+        assert a.open_page().text("#list")? == "new" && testing.Sent.args(0).get("page").as_str()? == "pg_9"
+    }
+}
+priv fn why_not(method: str, url: str, body: str) -> str { explore.not_a_read(explore.Try { page: "https://a.test/", url: url.clone(), method: method.clone(), body: body.clone(), expect: "x" }) }
+test "only requests that read are tried" {
+    assert why_not("GET", "https://a.test/graphql?operationName=List&extensions=x", "") == "" && why_not("get", "https://a.test/list?page=2", "") == ""
+    assert why_not("GET", "https://a.test/graphql?query=mutation%20%7Blike%7D", "") != "" && why_not("DELETE", "https://a.test/x", "") != "" && why_not("PUT", "https://a.test/x", "{}") != ""
+    assert why_not("POST", "https://a.test/graphql", "{\"query\":\"query List { items { id } }\"}") == ""
+    assert why_not("POST", "https://a.test/graphql", "[{\"query\":\"{ a }\"},{\"query\":\"mutation { b }\"}]").contains("may change something")
+    // A stored query is only a number, so nobody can tell.
+    assert why_not("POST", "https://a.test/graphql", "{\"operationName\":\"List\",\"extensions\":{}}").contains("nobody can tell") && why_not("POST", "https://a.test/like", "id=3").contains("Only GET")
+}
+test "a query is told from a change by its text" {
+    for good in ["{ a }", "query A($$x: [ID!] = {a: 1}) { mutation(id: \"mutation\") { id } }", "# mutation\nquery { a }", "fragment F on T { subscription } query { ...F }"] { assert explore.only_queries(good) }
+    for bad in ["mutation { a }", "query { a } mutation B { b }", "subscription { a }", "", "query", "query { a", "} mutation {"] { assert !explore.only_queries(bad) }
+}
+test "the simplest way that works is tried first" {
+    let given = obj().set("page", "https://a.test/top").set("url", "https://a.test/api?day=1").set("expect", "Bun 4").set("headers", obj().set("x-app", "web").set("Cookie", "a=b").set("x-csrf", "<credential-1>"))
+    provide { testing.Fake([("http.fetch", "{\"status\":200,\"body\":\"[Bun 4]\"}")]) } {
+        let out = explore.call("site", "explore_try", given)?
+        assert out.get("way").as_str()? == "direct" && out.get("tries").items().len() == 1
+        assert testing.Sent.args(0).get("slot").as_str()? == "" && testing.Sent.args(0).get("headers").text == "{\"x-app\":\"web\"}"
+    }
+    // A block with status 200 doesn't count.
+    provide { testing.Fake([("http.fetch", "{\"status\":200,\"body\":\"Just a moment\"}"), ("site.fetch", "{\"status\":200,\"body\":\"[Bun 4]\"}")]) } {
+        let out = explore.call("site", "explore_try", given)?
+        assert out.get("way").as_str()? == "session" && out.get("tries").at(0).get("problem").as_str()?.contains("expected text")
+        assert testing.Sent.args(1).get("slot").as_str()? == "site"
+    }
+    provide { testing.Fake([]) } {
+        assert (try explore.call("site", "explore_try", given.clone().set("expect", ""))) is .Err(e) && e.code == "invalid"
+        assert (try explore.call("site", "explore_try", given.clone().set("method", "POST").set("body", "{\"query\":\"mutation { a }\"}"))) is .Err(e) && e.code == "denied"
+    }
+}

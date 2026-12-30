@@ -1,0 +1,62 @@
+/// Someone else's API behind an account: the fixture's notes with a bearer token, an API key or OAuth.
+namespace app
+
+const A: str = "SITE_A"
+const B: str = "SITE_B"
+const SLOT: str = "api"
+
+@derive(std.Json, sdk.Schema)
+pub struct TextInput { text: str }
+@derive(std.Json, sdk.Schema)
+pub struct SlowInput { ms: u64 }
+@derive(std.Json, sdk.Schema)
+pub struct PathInput {
+    /// Starts with a slash.
+    path: str
+}
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Remote", description: "Notes in a remote API."
+            accounts: [
+                sdk.SlotDef {
+                    name: SLOT, title: "Notes API", provider: "remote-notes", hosts: [A]
+                    methods: [
+                        sdk.auth.bearer(), sdk.auth.header("X-Api-Key", name: "key"), sdk.auth.query("api_key", name: "param")
+                        sdk.auth.oauth2("$A/oauth/authorize", "$A/oauth/token", "read write")
+                    ]
+                }
+            ]
+            tools: [
+                sdk.tool<sdk.Empty, sdk.Json>("list", "Lists notes with a token.", .Read)
+                sdk.tool<sdk.Empty, sdk.Json>("keyed", "Lists notes with a key.", .Read)
+                sdk.tool<TextInput, sdk.Json>("add", "Adds a note.", .Write)
+                sdk.tool<SlowInput, u64>("slow_add", "Posts to a page that takes its time.", .Write)
+                sdk.tool<PathInput, sdk.Json>("look", "Reads a path of the API's host.", .Read)
+                sdk.tool<PathInput, sdk.Json>("elsewhere", "Sends the credential to another host.", .Read)
+                sdk.tool<TextInput, sdk.Json>("echo", "Fails with the text it got.", .Read)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "list" => sdk.http.get_json("$A/api/notes", slot: SLOT)?
+            "keyed" => sdk.http.get_json("$A/api/keyed/notes", slot: SLOT)?
+            "add" => sdk.http.send_json("POST", "$A/api/notes", input, slot: SLOT)?
+            "slow_add" => {
+                let ms = input.read<SlowInput>()?.ms
+                sdk.json(sdk.http.fetch(sdk.http.Request { slot: SLOT, method: "POST", url: "$A/slow?ms=$ms" })?.status)
+            }
+            "look" => shown(sdk.http.get("$A${input.read<PathInput>()?.path}", slot: SLOT)?)
+            "elsewhere" => shown(sdk.http.get("$B${input.read<PathInput>()?.path}", slot: SLOT)?)
+            "echo" => fail sdk.invalid("got ${input.read<TextInput>()?.text}")
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+fn shown(r: sdk.http.Response) -> sdk.Json {
+    let headers = ""
+    for h in r.headers { headers.push("${h.name}: ${h.value}\n") }
+    sdk.obj().set("status", r.status).set("headers", headers).set("body", r.body)
+}

@@ -1,0 +1,5 @@
+/// Mail messages as mail servers and Gmail's API have them (RFC 5322 and MIME). For apps.
+Package {
+    name: "mail", caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

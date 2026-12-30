@@ -1,0 +1,111 @@
+/// Who has to say yes before a call runs. Two can ask: the app, which marks its tools or looks at each input, and the
+/// owner, who can be stricter for an app or a tool.
+namespace host
+
+/// `App` can be answered by a connection in automatic mode without anyone looking. `Someone` needs an answer, by the way that
+/// the connection's mode names.
+@derive(Copy, Eq, Show)
+priv enum Yes { Nobody, App, Someone }
+
+/// `marked`: the owner put this tool on the app's list. `direct`: the owner makes the call themselves.
+priv struct Weighed { policy: Policy, marked: bool = false, effect: Effect, rule: Rule = .Auto, direct: bool = false }
+priv fn yes_for(x: Weighed) -> Yes {
+    if !x.direct && (x.marked || wants(x.policy, x.effect)) { return .Someone }
+    if x.rule == .Always { .App } else { .Nobody }
+}
+
+/// Whether answers reach this host through the agent or its client.
+priv fn passes_on(m: Mode) -> bool { m is .Model | .Native | .Automatic }
+
+/// What becomes of a call that needs a yes. `Passed` is one that the connection's mode answers by itself.
+@derive(Copy, Eq, Show)
+priv enum Way { Runs, Passed, Waits, Refused }
+priv fn way_of(y: Yes, m: Mode) -> Way {
+    match y {
+        .Nobody => .Runs
+        .App => match m {
+            .Automatic => .Passed
+            .Deny => .Refused
+            .Model | .Native | .Browser => .Waits
+        }
+        .Someone => if m == .Deny { .Refused } else { .Waits }
+    }
+}
+/// Puts a decision on a run that is about to start. Fails when the connection may not ask.
+priv fn settle_asking(mut x: Draft, y: Yes, what: str) fails { core.Fault } {
+    match way_of(y, mode_of(x.caller)) {
+        .Runs => {}
+        .Passed => { x.passed = true }
+        .Waits => { x.ask = true }
+        .Refused => fail core.fault("denied", "$what needs approval, which this connection may not ask for")
+    }
+}
+
+/// The tools that the owner marked.
+priv fn asks_of(c: Core, uid: str) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT asks FROM apps WHERE uid=?", [txt(uid)])? else { return [] }
+    std.json.decode<Vec<str>>(r.s(0)) ?? []
+}
+priv fn ask_before(c: Core, slug: str, tools: Vec<str>) -> core.App needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    if tools.len() > 200 { fail core.fault("limit", "an app has at most 200 tools") }
+    for t in tools { if !item_name_ok(t) { fail core.fault("invalid", "bad tool name: ${core.cut(t, 60)}") } }
+    let _ = exec(c, "UPDATE apps SET asks=? WHERE uid=?", [txt(enc(tools)), txt(a.uid)])?
+    show_app(c, app_row(c, slug)?)?
+}
+
+// ---- Rules that look at the input ----
+
+priv enum Decided { Runs, Asks, Refuses }
+/// Runs the app's `approval` entry. It can't use the host, so it can only judge what it was given.
+priv fn judge_input(c: Core, r: RunRow) -> Decided needs { core.Vault, core.Runner } fails { core.Fault } {
+    let first = host.vault.plain("{\"entry\":\"approval\",\"name\":${core.quote(r.name)},\"input\":${raw_input(r)?.reveal()}}")
+    let p = start_process(c, r.id, r.module, first)?
+    let line = try core.Runner.next(p.handle)
+    end_process(c, move p)
+    let v = parse_json(line? ?? "null", "the approval rule's answer")?
+    let args = if v.get_view("args") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+    match gets(v, "op") {
+        "return" => match gets(args, "value") {
+            "approve" => .Runs
+            "ask" => .Asks
+            "deny" => .Refuses
+            other => fail core.fault("invalid", "the app's approval rule has to answer approve, ask or deny, not '${core.cut(other, 40)}'")
+        }
+        "fail" => fail core.fault("denied", "the app's approval rule failed: ${core.cut(gets(args, "message"), 1000)}")
+        other => fail core.fault("unsupported", "an approval rule can't use '${core.cut(other, 40)}'. It only sees the tool's name and input")
+    }
+}
+/// Decides about a run whose tool judges its input. Returns whether it may go on now. The answer isn't stored until it's acted
+/// on, so after a crash the rule runs again.
+priv fn decide_input(c: Core, r: RunRow) -> bool needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if row(c, "SELECT 1 FROM runs WHERE id=? AND undecided=1", [txt(r.id)])?.is_none() { return true }
+    let refused = match judge_input(c, r)? {
+        .Runs => {
+            let _ = exec(c, "UPDATE runs SET undecided=0 WHERE id=?", [txt(r.id)])?
+            return true
+        }
+        .Asks => if approved_already(c, r.id)? {
+            let _ = exec(c, "UPDATE runs SET undecided=0 WHERE id=?", [txt(r.id)])?
+            return true
+        } else if way_of(.Someone, mode_of(as_now(c, r.caller)?)) == .Refused { "${r.slug}.${r.name} needs approval for this input, which this connection may not ask for" } else { "" }
+        .Refuses => "the app's approval rule for ${r.slug}.${r.name} refuses this input"
+    }
+    if !refused.is_empty() {
+        settle(c, r.id, .Denied(refused))?
+        return false
+    }
+    let request = core.uid("apr")
+    let title = "${app_title(c, r.app)?}: ${r.name}"
+    let at = now_ms()
+    atomically(c) { d => try {
+        if run(mut d, "UPDATE runs SET status='waiting', approval=?, undecided=0 WHERE id=? AND status='running'", [txt(request), txt(r.id)])? == 0 { return .Ok(()) }
+        insert_approval(mut d, request, r.id, -1, .Approval, r.slug, r.name, title, r.input, "", at)?
+        mirror_up(mut d, r.id)?
+    } }?
+    false
+}
+/// The owner's stricter rule may have asked for this call before the app's rule saw it, or they said yes when they saved the
+/// schedule that makes it. One yes is enough.
+priv fn approved_already(c: Core, id: str) -> bool needs { std.sys.Fs } fails { core.Fault } { row(c, "SELECT 1 FROM approvals WHERE run=? AND seq=-1 AND status IN ('approved','automatic')", [txt(id)])?.is_some() }
+priv fn app_title(c: Core, uid: str) -> str needs { std.sys.Fs } fails { core.Fault } { if row(c, "SELECT title FROM apps WHERE uid=?", [txt(uid)])? is .Some(r) { r.s(0) } else { "" } }

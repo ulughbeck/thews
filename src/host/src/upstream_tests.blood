@@ -1,0 +1,75 @@
+namespace host
+
+/// An app as an import writes it, with the tool `list` of the fake server and whatever `list` says.
+priv fn imported_files(url: str, list: str) -> Vec<core.SourceFile> {
+    let marker = "$MARKER${enc(Origins { kind: "mcp", url: url.clone() })}"
+    [core.SourceFile { path: "app.blood", text: "echo\n{\"title\":\"R\",\"tools\":[{\"name\":\"list\"}],\"accounts\":[{\"name\":\"server\",\"provider\":\"a.test\",\"many\":true,\"optional\":true,\"hosts\":[\"https://a.test\"],\"methods\":[{\"name\":\"bearer\",\"kind\":\"bearer\"}]}]}" }, core.SourceFile { path: "tools.blood", text: "$marker\n$list" }]
+}
+priv fn tools_text(c: Core) -> str needs { std.sys.Fs } fails { core.Fault } {
+    for x in source_of(c, app_row(c, "remote")?, "")? { if x.path == "tools.blood" { return x.text.clone() } }
+    ""
+}
+priv fn made_versions(c: Core) -> u64 needs { std.sys.Fs } fails { core.Fault } { versions(c, "remote")?.len() }
+
+test "an imported app follows its server while somebody is here, and leaves the person's edits alone" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "remote", "", imported_files("https://a.test/mcp", ""))?
+        assert deploy(c, core.owner(), "remote", "")?.ok
+        // Nobody is here, so the server is left alone.
+        assert !work_upstream(c) && made_versions(c)? == 1
+        somebody(c)
+        assert work_upstream(c) && tools_text(c)?.contains("\"add_note\"") && made_versions(c)? == 2
+        assert versions(c, "remote")?[0].by == "thews" && !work_upstream(c)
+        // The next look is an hour later, because something changed. Then it's ten minutes, and nothing new makes no version.
+        advance(t, CHECK_MS + 1000)
+        somebody(c)
+        assert !work_upstream(c)
+        advance(t, CHANGED_MS)
+        somebody(c)
+        assert work_upstream(c) && made_versions(c)? == 2
+        with_fake(f) { x => x.grown = true }
+        advance(t, CHECK_MS + 1000)
+        somebody(c)
+        assert work_upstream(c) && made_versions(c)? == 3
+        assert !work_upstream(c)
+        // Asking for a tool that isn't there looks at once.
+        assert (try find_tool(c, Reach { who: agent() }, "remote.none")) is .Err(e) && e.code == "not_found"
+        assert work_upstream(c) && tools_text(c)?.contains("\"late\"") && made_versions(c)? == 3
+        // What isn't deployed stays that way.
+        let _ = save_source(c, "remote", imported_files("https://a.test/mcp", "// mine"), "", "")?
+        look_soon(c, app_row(c, "remote")?.uid)
+        assert work_upstream(c) && tools_text(c)?.ends_with("// mine") && made_versions(c)? == 3
+        delete_app(c, "remote")?
+        assert row(c, "SELECT 1 FROM upstreams", [])?.is_none()
+    }
+}
+test "what a server offers beside its tools is listed and read as its app's" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "remote", "", imported_files("https://a.test/mcp", ""))?
+        assert deploy(c, core.owner(), "remote", "")?.ok
+        let _ = add_account(c, "remote", "server", "bearer", "Ann", [core.Field { name: "token", value: "tok-secret-77" }])?
+        somebody(c)
+        assert work_upstream(c)
+        let prompts = offers(c, agent(), "prompt")?
+        assert prompts.len() == 1 && prompts[0].name == "sum.up" && prompts[0].item.contains("\"tone\"")
+        assert [x.name.clone() for x in offers(c, agent(), "resource")?] == ["notes://all"] && offers(c, agent(), "template")?.is_empty()
+        let said = ask_upstream(c, agent(), "remote", "prompts/get", "{\"name\":\"sum.up\"}")?
+        assert said.contains("sum.up") && said.contains("Bearer ") && !said.contains("tok-secret-77")
+        // Only what reads, only of apps that the caller sees, and not for a connection that has a part of it.
+        for who in [core.Caller { apps: ["other"], ..agent() }, core.Caller { apps: ["remote"], limits: [core.Limit { app: "remote", tools: .Some(["list"]) }], ..agent() }, core.Caller { apps: ["remote"], limits: [core.Limit { app: "remote", accounts: .Some(["acc_x"]) }], ..agent() }] {
+            assert offers(c, who, "prompt")?.is_empty()
+            assert (try ask_upstream(c, who, "remote", "prompts/get", "{}")) is .Err(e) && e.code == "not_found"
+        }
+        for method in ["tools/call", "initialize"] { assert (try ask_upstream(c, agent(), "remote", method, "{}")) is .Err(e) && e.code == "not_found" }
+    }
+}

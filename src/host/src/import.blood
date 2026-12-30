@@ -1,0 +1,487 @@
+/// Writes an app's source for a remote MCP server, an OpenAPI document or a GraphQL endpoint. The app has two kinds of files:
+/// `app.blood`, which is the person's to change, and the generated ones, which a refresh writes again. Everything that the other
+/// side sends is untrusted: it reaches the source only as names from `safe_name` and as literals from `lit` and `table_files`.
+namespace host
+
+const MAX_IMPORT: u64 = 2000
+/// Room for a list of tools, so that the person's own files still fit beside it.
+const MAX_TABLE: u64 = 900_000
+const MAX_CHUNK: u64 = 200_000
+const MARKER: str = "//! thews:import "
+
+@derive(Copy, Eq, Show)
+priv enum Origin { Mcp, OpenApi, Graphql }
+priv fn origin_from(s: str) -> Origin fails { core.Fault } {
+    match s { "mcp" => .Mcp, "openapi" => .OpenApi, "graphql" => .Graphql, _ => fail core.fault("invalid", "kind must be mcp, openapi or graphql") }
+}
+/// Where an app's tools come from. It's kept in the first line of `tools.blood`, for the next refresh.
+@derive(std.Json, Eq)
+priv struct Origins { kind: str, url: str, only: str = "" }
+/// An import that waits for a sign-in, as its connect link keeps it.
+@derive(std.Json)
+priv struct Waiting { kind: str, url: str, only: str = "", slug: str, title: str, slot: core.SlotDef, entry: str = "" }
+priv fn read_source(text: str) -> Waiting fails { core.Fault } { std.json.decode<Waiting>(text) catch { e => fail damaged("import") } }
+
+/// What an import found: the whole source, or that the server wants a sign-in first.
+priv enum Look { Files(Vec<core.SourceFile>), Locked(core.SlotDef) }
+
+priv fn import_app(c: Core, who: core.Caller, slug: str, title: str, kind: str, url: str) -> core.App needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let done = begin_import(c, who, slug, title, kind, url, "")?
+    if done.app is .Some(a) { return a.clone() }
+    fail core.fault("account_required", "${net.parse(url)?.host} wants a sign-in before it shows its tools. Give the owner this link. The app '$slug' appears by itself once they have signed in: ${done.link}")
+}
+priv fn begin_import(c: Core, who: core.Caller, slug: str, title: str, kind: str, url: str, only: str, entry: Option<core.CatalogEntry> = .None) -> core.Imported needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if kind == "program" { return core.Imported { app: .Some(import_program(c, who, slug, title, url)?) } }
+    let u = net.parse(url)?
+    need_secure(u, c.opt.out)?
+    let from = Origins { kind: kind.clone(), url: u.text(), only: only.trim() }
+    let origin = origin_from(kind)?
+    if !core.slug_ok(slug) { fail core.fault("invalid", "the app ID must use lowercase letters, digits, - and _, starting with a letter") }
+    if row(c, "SELECT 1 FROM apps WHERE slug=?", [txt(slug)])?.is_some() { fail core.fault("conflict", "there is already an app called $slug") }
+    let found = if who.kind != "owner" && c.opt.out.guards(u) {
+        // Reading it now would show an agent what's on a private network. The person decides, by opening the link.
+        if origin == .OpenApi { fail core.fault("denied", "${u.origin()} is a private address, so only the person can import from it: in the dashboard, under Apps, Add app") }
+        Look.Locked(open_slot(u, title, [bearer_method()], origin == .Mcp))
+    } else { look(c, from, u, title, entry)? }
+    let name = if title.trim().is_empty() { u.host.clone() } else { title.trim() }
+    let entry_id: str = if entry is .Some(e) { e.id.clone() } else { "" }
+    match found {
+        .Files(files) => core.Imported { app: .Some(add_app(c, slug, name, .App, files, "imported from ${hush(u.text())}", author(who), entry_id)?) }
+        .Locked(slot) => {
+            let source = enc(Waiting { kind: kind.clone(), url: from.url.clone(), only: from.only.clone(), slug: slug.clone(), title: title.trim(), slot: slot.clone(), entry: entry_id })
+            let link = new_link(c, LinkRow { id: "", by: author(who), app: "", slug: slug.clone(), slot: slot.name.clone(), account: "", state: "", result: "", error: "", source, expires: 0 })?
+            core.Imported { link }
+        }
+    }
+}
+/// Only the owner gets here with a private address, and only with one that the operator allows.
+priv fn look(c: Core, from: Origins, u: net.Url, title: str, entry: Option<core.CatalogEntry>) -> Look needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = open_sender(if c.opt.out.guards(u) { [u.origin()] } else { [] })
+    let shut: Option<core.SlotDef> = if c.opt.out.guards(u) { .Some(open_slot(u, title, [bearer_method()], false, true)) } else { .None }
+    match origin_from(from.kind)? {
+        .Mcp => {
+            let cat = mcp_catalog(c, mut s, from.url) catch { core.Fault { code, message } => {
+                if message.starts_with(MCP_LOCKED) { return .Locked(open_slot(u, title, sign_in_methods(c, u, entry), true)) }
+                fail core.Fault { code, message }
+            } }
+            .Files(mcp_files(from, u, title, cat, if shut.is_some() { shut } else { offered_slot(c, u, title, entry) }, icon_in(entry))?)
+        }
+        .OpenApi => .Files(openapi_files(c, mut s, from, u, title, entry)?)
+        .Graphql => {
+            let schema = graphql_schema(c, mut s, from.url) catch { core.Fault { code, message } => {
+                if message.starts_with(GRAPHQL_LOCKED) { return .Locked(open_slot(u, title, sign_in_methods(c, u, entry), false)) }
+                fail core.Fault { code, message }
+            } }
+            .Files(graphql_files(from, u, title, schema, shut, icon_in(entry))?)
+        }
+    }
+}
+/// The server's own OAuth when it publishes some, and always a pasted token.
+priv fn sign_in_methods(c: Core, u: net.Url, entry: Option<core.CatalogEntry>) -> Vec<core.AuthMethod> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let m = core.AuthMethod { name: "oauth", title: "Sign in", kind: "oauth2", oauth: core.OAuthDef { discover: u.text() } }
+    let all: Vec<core.AuthMethod> = [bearer_method()]
+    if (try find_service(c, m)) is .Ok(s) {
+        if s.server.issuer == "https://accounts.google.com" { m.oauth.params = google_params() }
+        // Where either will do, a token is less work than making a client by hand.
+        all = if s.register.is_empty() && entry is .Some(e) && e.auth == "mixed" { [bearer_method(), m] } else { [m, bearer_method()] }
+    }
+    if entry is .Some(e) { as_entry(all, e) } else { all }
+}
+/// Google lets a sign-in last longer than an hour only when it's asked like this.
+priv fn google_params() -> Vec<core.Field> { [core.Field { name: "access_type", value: "offline" }, core.Field { name: "prompt", value: "consent" }] }
+/// A slot for a server that shows its tools to anyone, but also lets people sign in, or needs that once a tool is called.
+priv fn offered_slot(c: Core, u: net.Url, title: str, entry: Option<core.CatalogEntry>) -> Option<core.SlotDef> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let needed = needs_sign_in(entry)
+    let methods = sign_in_methods(c, u, entry)
+    if !needed && methods.find_index({ m => m.kind == "oauth2" }).is_none() { return .None }
+    .Some(open_slot(u, title, methods, true, !needed))
+}
+/// The site whose logo an entry names, for the app's manifest.
+priv fn icon_in(entry: Option<core.CatalogEntry>) -> str { if entry is .Some(e) { e.site.clone() } else { "" } }
+priv fn bearer_method() -> core.AuthMethod { core.AuthMethod { name: "bearer", title: "Access token", kind: "bearer", fields: [core.FieldDef { name: "token", title: "Token" }] } }
+/// The slot of an imported server. Several accounts can be linked, and then a call picks one.
+priv fn open_slot(u: net.Url, title: str, methods: Vec<core.AuthMethod>, checked: bool, optional: bool = false) -> core.SlotDef {
+    core.SlotDef {
+        name: "server", title: if title.trim().is_empty() { u.host.clone() } else { core.cut(title.trim(), 100) }, provider: provider_name(u), hosts: [u.origin()], methods: methods.clone(), many: true
+        optional, check: if checked { core.CheckDef { url: u.text(), mcp: true } } else { core.CheckDef {} }
+    }
+}
+/// A manifest takes only a plain host name here.
+priv fn provider_name(u: net.Url) -> str { u.host.replace("[", "").replace("]", "").replace(":", ".") }
+
+/// Finishes an import whose server wanted a sign-in. The person who opened the link has read what it's for and signed in, and all
+/// of the source is written here. So the app goes live as if they had deployed it.
+priv fn finish_import(c: Core, x: LinkRow) needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let w = read_source(x.source)?
+    let a = account_row(c, x.result)?
+    let u = net.parse(w.url)?
+    let from = Origins { kind: w.kind.clone(), url: w.url.clone(), only: w.only.clone() }
+    let s = account_sender(c, w.slot, a)?
+    let slot = Option.Some(w.slot.clone())
+    let entry: Option<core.CatalogEntry> = if w.entry.is_empty() { .None } else if (try entry_of(c, w.entry)) is .Ok(e) { .Some(e) } else { .None }
+    let files = match origin_from(w.kind)? {
+        .Mcp => mcp_files(from, u, w.title, mcp_catalog(c, mut s, w.url)?, slot, icon_in(entry))?
+        .Graphql => graphql_files(from, u, w.title, graphql_schema(c, mut s, w.url)?, slot, icon_in(entry))?
+        .OpenApi => fail damaged("import")
+    }
+    let app = add_app(c, w.slug, if w.title.is_empty() { u.host.clone() } else { w.title.clone() }, .App, files, "imported from ${hush(w.url)}", x.by, w.entry)?
+    let uid = app_row(c, app.slug)?.uid
+    let built = deploy(c, core.owner(), app.slug, "")?
+    if !built.ok { fail core.fault("internal", "the app was added, but it doesn't build: ${core.cut(built.log, 500)}") }
+    atomically(c) { d => try { put_link(mut d, uid, w.slot, a.id)? } }?
+}
+/// Takes one import that is ready, if there is any, and finishes it. A worker calls this when it has nothing else to do.
+priv fn work_import(c: Core) -> bool needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let taken = try {
+        let .Some(r) = row(c, "SELECT $LINK_COLS FROM connects WHERE state='working' ORDER BY n LIMIT 1", [])? else { return false }
+        let x = link_of_row(r)
+        if exec(c, "UPDATE connects SET state='building' WHERE id=? AND state='working'", [txt(x.id)])? == 0 { return true }
+        x
+    }
+    let .Ok(x) = taken else { return false }
+    let (state, error) = match try finish_import(c, x) { .Ok(_) => ("done", ""), .Err(e) => ("failed", e.message.clone()) }
+    let _ = try exec(c, "UPDATE connects SET state=?, error=? WHERE id=?", [txt(state), txt(core.cut(error, 1000)), txt(x.id)])
+    true
+}
+/// A sender that carries an account's credentials outside of any run.
+priv fn account_sender(c: Core, s: core.SlotDef, a: AccountRow) -> Sender needs { core.Vault } fails { core.Fault } {
+    let x = creds_of(a)?
+    Sender { hosts: s.hosts.clone(), private: [o.clone() for o in c.opt.out.listed if net.allowed(o, s.hosts)], account: .Some(a.clone()), creds: x.clone(), jar: web.Jar.new(), use_jar: false, used: cred_secrets(a.method, x) }
+}
+
+// ---- Refreshing ----
+
+/// Reads the server or document again and writes the generated files anew. The person's own files stay as they are.
+priv fn refresh_tools(c: Core, who: core.Caller, slug: str) -> core.Refreshed needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = seen_app(c, who, slug)?
+    let files = source_of(c, a, "")?
+    let from = origins_of(files) ?? fail core.fault("unsupported", "$slug wasn't imported, or its tools.blood was changed by hand")
+    let fresh = if from.kind == "program" { local_again(c, who, a, from)? } else {
+        let u = net.parse(from.url)?
+        if who.kind != "owner" && c.opt.out.guards(u) { fail core.fault("denied", "${u.origin()} is a private address, so only the person can refresh this app") }
+        read_again(c, a, from, u)?
+    }
+    take_tools(c, who, a, files, fresh)?
+}
+/// Puts the generated files of `fresh` in place of the ones in `files`, and deploys that when it changes any tool.
+priv fn take_tools(c: Core, who: core.Caller, a: AppRow, files: Vec<core.SourceFile>, fresh: Vec<core.SourceFile>) -> core.Refreshed needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let next = [f.clone() for f in files if !is_generated(f.path)]
+    for f in fresh { if is_generated(f.path) { next.push(f.clone()) } }
+    let old = rows_of(files)
+    let new = rows_of(next)
+    let out = core.Refreshed {}
+    for r in new { if named_row(old, r.0) is .Some(was) { if was != r.1 { out.changed.push(r.0.clone()) } } else { out.added.push(r.0.clone()) } }
+    for r in old { if named_row(new, r.0).is_none() { out.removed.push(r.0.clone()) } }
+    if out.added.is_empty() && out.changed.is_empty() && out.removed.is_empty() { return out }
+    let saved = save_source(c, a.slug, next, "The server's tools changed", a.revision, author(who))?
+    out.built = .Some(deploy(c, who, a.slug, saved.id)?)
+    out
+}
+/// Who asks an app's server: one for each linked account, or `open` when there is none.
+priv struct Senders { slot: Option<core.SlotDef>, all: Vec<Sender>, open: Sender }
+priv fn senders_of(c: Core, a: AppRow, u: net.Url) -> Senders needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let slot: Option<core.SlotDef> = .None
+    if (try active_manifest(c, a)) is .Ok(m) { for s in m.accounts { if slot.is_none() { slot = .Some(s.clone()) } } }
+    let senders: Vec<Sender> = []
+    if slot is .Some(s) {
+        for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? ORDER BY a.n", [txt(a.uid), txt(s.name)])? {
+            let x = account_of(r)?
+            if mismatch(s, x).is_empty() { senders.push(account_sender(c, s, x)?) }
+        }
+    }
+    let open = open_sender(if c.opt.out.guards(u) { [u.origin()] } else { [] })
+    if senders.is_empty() { senders.push(open.clone()) }
+    Senders { slot, all: senders, open }
+}
+/// The tools as every linked account sees them, because a server can show different ones to different people.
+priv fn read_again(c: Core, a: AppRow, from: Origins, u: net.Url) -> Vec<core.SourceFile> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let Senders { slot, all: senders, open } = senders_of(c, a, u)?
+    match origin_from(from.kind)? {
+        .OpenApi => openapi_files(c, mut open, from, u, a.title)?
+        .Graphql => {
+            let first = senders[0].clone()
+            graphql_files(from, u, a.title, graphql_schema(c, mut first, from.url)?, slot)?
+        }
+        .Mcp => {
+            let all = Catalog { title: "" }
+            for i in 0..senders.len() {
+                let s = senders[i].clone()
+                let one = mcp_catalog(c, mut s, from.url)?
+                if all.instructions.is_empty() { all.instructions = one.instructions.clone() }
+                for t in one.tools { if all.tools.find_index({ x => gets(x, "name") == gets(t, "name") }).is_none() { all.tools.push(t.clone()) } }
+            }
+            mcp_files(from, u, a.title, all, slot)?
+        }
+    }
+}
+priv fn is_generated(path: str) -> bool { path == "tools.blood" || (path.starts_with("tools_") && path.ends_with(".blood")) || path == "skills/server/SKILL.md" }
+priv fn origins_of(files: Vec<core.SourceFile>) -> Option<Origins> {
+    for f in files {
+        if f.path == "tools.blood" && f.text.starts_with(MARKER) {
+            let end = f.text.find("\n") ?? f.text.len()
+            let o = std.json.decode<Origins>(f.text[MARKER.len()..end]) catch { std.json.Bad { .. } => return .None }
+            return .Some(o)
+        }
+    }
+    .None
+}
+/// The tools of the generated files, as name and line.
+priv fn rows_of(files: Vec<core.SourceFile>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in files {
+        if !is_generated(f.path) { continue }
+        for l in f.text.lines() { if l.starts_with("{\"name\":\"") { out.push((l[9..l.find_from("\"", 9) ?? l.len()].clone(), l.clone())) } }
+    }
+    out
+}
+priv fn named_row(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for r in all { if r.0 == name { return .Some(r.1.clone()) } }
+    .None
+}
+
+// ---- Safe pieces of source ----
+
+/// A Blood string literal for any text. Control characters become spaces.
+priv fn lit(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '$' { out.push("$$$$") }
+        else if c == '\n' { out.push("\\n") }
+        else if c < 32 || c == 127 || (c >= 0x80 && c < 0xA0) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) { out.push(" ") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+/// JSON that can stand in a raw literal: only ASCII, on one line, and no `#`, which could end the literal.
+priv fn plain_json(json: str) -> str {
+    let out = ""
+    for c in json.chars() {
+        let n = c.to_u64()
+        if n >= 0x10000 {
+            push_escape(mut out, 0xD800 + (n - 0x10000) / 1024)
+            push_escape(mut out, 0xDC00 + (n - 0x10000) % 1024)
+        } else if n < 32 || n >= 127 || c == '#' { push_escape(mut out, n) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+priv fn push_escape(mut out: str, n: u64) {
+    let hex = "0123456789abcdef"
+    out.push("\\u")
+    for shift in [4096u64, 256, 16, 1] {
+        let d = n / shift % 16
+        out.push(hex[d..d + 1])
+    }
+}
+/// The generated files for a list of tools, one JSON object on each line.
+priv fn table_files(from: Origins, about: str, lines: Vec<str>) -> Vec<core.SourceFile> fails { core.Fault } {
+    let parts: Vec<str> = []
+    let part = ""
+    let total = 0u64
+    for l in lines {
+        total += l.len()
+        if l.len() > MAX_CHUNK || total > MAX_TABLE { fail core.fault("limit", "this has too many tools for one app. Import a part of it, or write an app for the ones you need") }
+        if part.len() + l.len() > MAX_CHUNK {
+            parts.push(part)
+            part = ""
+        }
+        part.push("$l\n")
+    }
+    if !part.is_empty() { parts.push(part) }
+    let names = ["TOOLS_${i + 1}" for i in 0..parts.len()]
+    let out: Vec<core.SourceFile> = []
+    for i in 0..parts.len() {
+        let head = if i > 0 { "namespace app\n\n" } else {
+            """
+            $MARKER${plain_json(enc(from))}
+            // $about
+            // Thews writes this file, and writes it again when the list changes. Change tools in app.blood instead.
+            namespace app
+
+            fn table() -> Vec<str> { [${std.text.join(names, ", ")}] }
+
+
+            """
+        }
+        out.push(core.SourceFile { path: if i == 0 { "tools.blood" } else { "tools_${i + 1}.blood" }, text: "${head}const TOOLS_${i + 1}: str = r#\"\n${parts[i]}\"#\n" })
+    }
+    out
+}
+priv fn upto(ascii: str, n: u64) -> str { ascii[0..std.num.min(n, ascii.len())].clone() }
+/// Lowercase letters, digits and underscores, starting with a letter, and not in `used` yet.
+priv fn safe_name(raw: str, mut used: Set<str>) -> str {
+    let out = ""
+    let gap = false
+    let lower_before = false
+    for c in raw.chars() {
+        let upper = c >= 'A' && c <= 'Z'
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !upper && !plain {
+            gap = true
+            continue
+        }
+        if !out.is_empty() && (gap || (upper && lower_before)) { out.push("_") }
+        gap = false
+        lower_before = plain
+        std.text.push_scalar(mut out, if upper { c + 32 } else { c })
+        if out.len() >= 48 { break }
+    }
+    if out.is_empty() || !std.text.is_ascii_alpha(out.byte(0)) { out = upto("tool_$out", 48) }
+    out = upto(out, 48)
+    let name = out.clone()
+    let n = 2u64
+    while !used.insert(name.clone()) {
+        let mark = "_$n"
+        name = "${upto(out, 48 - mark.len())}$mark"
+        n += 1
+    }
+    name
+}
+priv fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+/// One line of a table. The order matters: the SDK finds a line by its start.
+priv struct Tool {
+    name: str, title: str = "", description: str = "", effect: str, always: bool = false, unchecked: bool = false, input: std.json.Value, output: Option<std.json.Value> = .None
+    call: std.json.Value
+}
+/// With `many`, the tool gets one more input, for choosing an account.
+priv fn tool_line(t: Tool, many: bool) -> str {
+    let o = std.json.object()
+    o.push("name", jstr(t.name))
+    if !t.title.is_empty() { o.push("title", jstr(core.cut(t.title, 100))) }
+    if !t.description.is_empty() { o.push("description", jstr(core.cut(t.description, 2000))) }
+    o.push("effect", jstr(t.effect))
+    if t.always { o.push("approval", jstr("always")) }
+    if t.unchecked { o.push("unchecked", .Bool(true)) }
+    if many {
+        let key = "account"
+        if t.input.get_view("properties") is .Some(p) { for other in ["account", "account_id", "thews_account"] { if p.get_view(key).is_some() { key = other.clone() } } }
+        o.push("input", with_property(t.input, key, "{\"type\":\"string\",\"description\":\"Which account to use, by name or ID. Needed only when several are linked.\"}"))
+        o.push("account", jstr(key))
+    } else { o.push("input", t.input.clone()) }
+    if t.output is .Some(x) { o.push("output", x.clone()) }
+    o.push("call", t.call.clone())
+    plain_json(std.json.ObjectBuilder.finish(move o).encode())
+}
+/// The same object schema with one more property.
+priv fn with_property(schema: std.json.Value, name: str, about: str) -> std.json.Value {
+    let props = std.json.object()
+    if schema.get_view("properties") is .Some(p) && p is .Object { keys, values } { for i in 0..keys.len() { props.push(keys.get(i), values.get(i).clone()) } }
+    props.push(name, std.json.Value.parse(about) ?? std.json.Value.Null)
+    let o = std.json.object()
+    if schema is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "properties" { o.push(keys.get(i), values.get(i).clone()) } } }
+    o.push("properties", std.json.ObjectBuilder.finish(move props))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// The person's own file. `consts` and `route` say how a call is made.
+priv fn app_file(what: str, title: str, about: str, consts: str, slot: Option<core.SlotDef>, route: str, icon: str) -> core.SourceFile {
+    let accounts = if slot is .Some(s) { "\n            accounts: [\n${slot_source(s)}            ]" } else { "" }
+    let picture = if icon.is_empty() { "" } else { ", icon: ${lit(icon)}" }
+    core.SourceFile { path: "app.blood", text: """
+    /// The tools of $what, one for one. Thews wrote `tools.blood` from its list, and writes it again when the list changes.
+    /// This file is yours and stays as it is. Tools of your own can go next to the imported ones.
+    namespace app
+
+    $consts
+
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest {
+            sdk.Manifest {
+                title: ${lit(core.cut(title, 100))}$picture, description: ${lit(core.cut(about, 1000))}$accounts
+                tools: [adjusted(t) for t in sdk.imported.tools(table())]
+            }
+        }
+        fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { $route? }
+    }
+
+    /// Every imported tool passes through here. To make one ask every time, for example:
+    /// `if t.name == "send" { return sdk.ToolDef { approval: .Always, ..t.clone() } }`
+    fn adjusted(t: sdk.ToolDef) -> sdk.ToolDef { t.clone() }
+    """ }
+}
+/// What a discovered sign-in needs beside the service's own documents.
+priv fn discover_source(o: core.OAuthDef) -> str {
+    let params = std.text.join(["(${lit(p.name)}, ${lit(p.value)})" for p in o.params], ", ")
+    "${if params.is_empty() { "" } else { ", params: [$params]" }}${if o.client_guide.is_empty() { "" } else { ", client_guide: ${lit(o.client_guide)}" }}"
+}
+/// A slot as an author would write it.
+priv fn slot_source(s: core.SlotDef) -> str {
+    let check = if s.check.mcp { ", check: sdk.mcp_check(${lit(s.check.url)})" } else if !s.check.url.is_empty() { ", check: sdk.check(${lit(s.check.url)}, ${lit(s.check.owner)})" } else { "" }
+    let hosts = std.text.join([lit(h) for h in s.hosts], ", ")
+    let methods = std.text.join(["                        ${method_source(m)}" for m in s.methods], "\n")
+    "                sdk.SlotDef {\n                    name: SLOT, title: ${lit(s.title)}, provider: ${lit(s.provider)}, hosts: [$hosts], many: ${s.many}, optional: ${s.optional}$check\n                    methods: [\n$methods\n                    ]\n                }\n"
+}
+priv fn method_source(m: core.AuthMethod) -> str {
+    let more = "name: ${lit(m.name)}, title: ${lit(m.title)}${if m.guide.is_empty() { "" } else { ", guide: ${lit(m.guide)}" }}"
+    match m.kind {
+        "header" => "sdk.auth.header(${lit(m.param)}, $more)"
+        "query" => "sdk.auth.query(${lit(m.param)}, $more)"
+        "basic" => "sdk.auth.basic($more)"
+        "oauth2" => if !m.oauth.discover.is_empty() { "sdk.auth.discover(${lit(m.oauth.discover)}, ${lit(m.scopes)}, $more${discover_source(m.oauth)})" }
+            else if m.oauth.grant == "client_credentials" { "sdk.auth.client_credentials(${lit(m.token_url)}, ${lit(m.scopes)}, $more)" }
+            else { "sdk.auth.oauth2(${lit(m.authorize_url)}, ${lit(m.token_url)}, ${lit(m.scopes)}, $more)" }
+        "custom" => {
+            let fields = std.text.join(["sdk.FieldDef { name: ${lit(f.name)}, title: ${lit(f.title)} }" for f in m.fields], ", ")
+            let places = std.text.join(["sdk.auth.${if p.place == "header" { "in_header" } else { "in_query" }}(${lit(p.name)}, ${lit(p.value)})" for p in m.places], ", ")
+            "sdk.auth.custom([$fields], [$places], $more)"
+        }
+        _ => "sdk.auth.bearer($more)"
+    }
+}
+
+// ---- MCP ----
+
+priv struct Catalog { title: str, instructions: str = "", tools: Vec<std.json.Value> = [] }
+priv fn mcp_catalog(c: Core, mut s: Sender, url: str) -> Catalog needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let r = mcp_open(c, mut s, url)?
+    let tools = mcp_list(c, mut s, mut r, "tools/list", "tools")?
+    if tools.is_empty() { fail core.fault("upstream", "the server has no tools") }
+    if tools.len() > MAX_IMPORT { fail core.fault("limit", "the server has more than $MAX_IMPORT tools. Write an app that calls the ones you need with `sdk.mcp.call`") }
+    Catalog { title: r.title.clone(), instructions: r.instructions.clone(), tools }
+}
+priv fn mcp_files(from: Origins, u: net.Url, title: str, cat: Catalog, slot: Option<core.SlotDef>, icon: str = "") -> Vec<core.SourceFile> fails { core.Fault } {
+    let name = if !title.trim().is_empty() { title.trim() } else if cat.title.is_empty() { u.host.clone() } else { core.cut(tidy(cat.title, 100), 100) }
+    let used = Set.new<str>()
+    let lines: Vec<str> = []
+    for t in cat.tools {
+        let remote = gets(t, "name")
+        if remote.is_empty() { continue }
+        lines.push(tool_line(mcp_tool(t, remote, mut used), slot.is_some()))
+    }
+    let out = table_files(from, "The tools of the MCP server at ${tidy(hush(u.text()), 200)}.", lines)?
+    let consts = "const SERVER: str = ${lit(from.url)}\n${if slot.is_some() { "const SLOT: str = \"server\"" } else { "// The server answers without a sign-in.\nconst SLOT: str = \"\"" }}"
+    out.push(app_file("the MCP server at ${u.host}", name, "Tools of the MCP server at ${u.host}.", consts, slot, "sdk.mcp.route(SERVER, table(), name, input, SLOT)", icon))
+    if !cat.instructions.trim().is_empty() {
+        out.push(core.SourceFile { path: "skills/server/SKILL.md", text: "---\nname: server\ndescription: How the server behind this app says its tools should be used.\n---\n\n${core.cut(cat.instructions.trim(), 30_000)}\n" })
+    }
+    out
+}
+/// What a tool may do is the server's own claim, which the host can't check. So one that says it only reads is `unchecked`, and
+/// one that says it destroys something asks every time.
+priv fn mcp_tool(t: std.json.Value, remote: str, mut used: Set<str>) -> Tool {
+    let hints = if t.get_view("annotations") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+    let reads = is_true(hints, "readOnlyHint")
+    let destroys = !reads && is_true(hints, "destructiveHint")
+    let call = std.json.object()
+    call.push("tool", jstr(remote))
+    Tool {
+        name: safe_name(remote, mut used), title: if gets(t, "title").is_empty() { gets(hints, "title") } else { gets(t, "title") }, description: gets(t, "description")
+        effect: if reads { "read" } else if destroys { "destructive" } else { "write" }, always: destroys, unchecked: reads
+        input: if t.get_view("inputSchema") is .Some(x) && gets(x, "type") == "object" { x.to_owned() } else { std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null }
+        output: if t.get_view("outputSchema") is .Some(x) && x.is_object() { .Some(answer_schema(x.to_owned())) } else { .None }
+        call: std.json.ObjectBuilder.finish(move call)
+    }
+}
+/// A tool answers with everything that the server sent, so its own schema is one level down.
+priv fn answer_schema(own: std.json.Value) -> std.json.Value {
+    let props = std.json.object()
+    props.push("structuredContent", own.clone())
+    props.push("content", std.json.Value.parse("{\"type\":\"array\",\"description\":\"Text, images and files beside the structured part\"}") ?? std.json.Value.Null)
+    let o = std.json.object()
+    o.push("type", jstr("object"))
+    o.push("properties", std.json.ObjectBuilder.finish(move props))
+    std.json.ObjectBuilder.finish(move o)
+}

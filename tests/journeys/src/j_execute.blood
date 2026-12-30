@@ -1,0 +1,52 @@
+namespace journeys
+
+const PROGRAM: str = """
+    @derive(std.Json) struct Entry { n: u64, text: str }
+    fn run() -> sdk.Json needs { sdk.Host } fails { sdk.Error } {
+        let before = sdk.call("ledger.list", sdk.obj())?.items().len()
+        let one = sdk.call("ledger.add", sdk.obj().set("text", "one"))?.read<Entry>()?
+        let two = sdk.call("ledger.add", sdk.obj().set("text", "two after $${one.text}"))?.read<Entry>()?
+        let after = sdk.call("ledger.list", sdk.obj())?.items().len()
+        sdk.obj().set("before", before).set("two", two.text).set("after", after)
+    }
+    """
+
+/// A program chains calls, stops for the person at each write and finishes where it left off.
+priv fn execute(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    let a = b.connect("laptop")?
+
+    let broken = a.ask("execute", "{\"code\":${quote("sdk.jsn(1u64)")}}")?
+    want(broken.failed, "a program that doesn't compile didn't fail: ${cut(broken.text, 300)}")?
+    has("the compile error", broken.text, "jsn")?
+
+    let code = "{\"code\":${quote(PROGRAM)}}"
+    let (run, first) = paused(a.ask("execute", code)?)?
+    has("the first request", b.open(first)?.main(), "one")?
+    same("the ledger before the first answer", w.lines()?, "")?
+    b.answer(first, "approve")?
+    let (same_run, second) = paused(a.resume(run)?)?
+    same("the program's run after the first approval", same_run, run)?
+    want(second != first, "the second write asks with the first request")?
+    same("the ledger between the answers", w.lines()?, "one")?
+    // Another process picks the program up again.
+    let _ = w.halt(9)?
+    w.serve()?
+    b.answer(second, "approve")?
+    let done = a.resume(run)?
+    same("the program's result", at(done.value, "value").encode(), "{\"before\":0,\"two\":\"two after one\",\"after\":2}")?
+    same("the ledger after the program", w.lines()?, "one,two after one")?
+
+    // A program sees a denial as an error it can handle.
+    let careful = "let r = try sdk.call(\"ledger.add\", sdk.obj().set(\"text\", \"no\"))\nif r is .Err(e) { return sdk.json(\"caught $${e.code}\") }\nsdk.json(\"written\")"
+    let (soft, link) = paused(a.ask("execute", "{\"code\":${quote(careful)}}")?)?
+    b.answer(link, "deny")?
+    same("a program that handles a denial", text(a.resume(soft)?.value, "value"), "caught denied")?
+    same("the ledger after the denial", w.lines()?, "one,two after one")?
+
+    // The program shows in Activity with its nested calls.
+    let page = b.open("/activity/$run")?
+    has("the program's page", page.body, "ledger.add")?
+}

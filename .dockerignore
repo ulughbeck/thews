@@ -1,0 +1,7 @@
+.git
+.tools
+.tmp
+.local
+bin
+**/.blood
+**/._*

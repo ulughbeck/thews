@@ -1,0 +1,44 @@
+#!/bin/sh
+# Looks for a newer Blood Browser than the one that Thews uses, tries it with Thews' browser tests, and says what to change to use it.
+# usage: scripts/blood-browser [--again]    --again tests the version that Thews uses now. It changes nothing in the project.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+file="$root/src/engine/src/bloodbrowser.blood"
+have=$(sed -n 's/^const BB_VERSION: str = "\(.*\)"$/\1/p' "$file")
+site="https://github.com/context-dot-dev/blood-browser/releases"
+case "$(uname -sm)" in
+  "Darwin arm64") system=macos-arm64;; "Linux x86_64") system=linux-x64;; "Linux aarch64") system=linux-arm64;;
+  *) echo "There is no Blood Browser for $(uname -sm)." >&2; exit 1;;
+esac
+dir="$root/.tmp/blood-browser"; mkdir -p "$dir"
+new=$have
+# The newest release's page has its version in its address.
+[ "${1:-}" = --again ] || new=$(curl -fsSI --proto =https -A thews "$site/latest" | tr -d '\r' | sed -n 's/^[Ll]ocation: .*\/tag\/v\([0-9][0-9.]*\)$/\1/p')
+[ -n "$new" ] || { echo "GitHub doesn't say which release is the newest." >&2; exit 1; }
+if [ "$new" = "$have" ] && [ "${1:-}" != --again ]; then echo "Blood Browser $have is still the newest."; exit 0; fi
+echo "Blood Browser $new. Thews uses $have."
+to="$dir/$new"; mkdir -p "$to"
+from="$site/download/v$new"
+curl -fsSL --proto =https -A thews "$from/SHA256SUMS" -o "$to/sums"
+sum=$(awk -v n="blood-browser-$system.gz" '$2==n{print $1}' "$to/sums")
+[ -n "$sum" ] || { echo "It has no build for $system." >&2; exit 1; }
+curl -fsSL --proto =https -A thews "$from/blood-browser-$system.gz" -o "$to/file.gz"
+got=$( (sha256sum "$to/file.gz" 2>/dev/null || shasum -a 256 "$to/file.gz") | cut -d' ' -f1)
+[ "$got" = "$sum" ] || { echo "The download isn't what its checksum says." >&2; exit 1; }
+gzip -dc "$to/file.gz" > "$to/blood-browser"; chmod 755 "$to/blood-browser"
+bad=0
+for part in actions requests looks hosts keeping sharing person watching trouble real; do
+  if THEWS_TEST_BROWSER="$to/blood-browser" THEWS_TEST_ONLY=$part THEWS_TEST_LOCK="${THEWS_TEST_LOCK:-$root/bin/thews-confine}" BUILD_AS=blood-browser \
+    "$root/scripts/b" engine test engine -k "in the browser" --timeout 90 > "$to/$part.log" 2>&1
+  then echo "ok    $part"; else echo "FAIL  $part: $(grep -A1 -m1 'fail cases' "$to/$part.log" | tail -1 | cut -c1-200)  ($to/$part.log)"; bad=1; fi
+done
+if [ "$new" != "$have" ]; then
+  printf '\nTo use it, put this version and these hashes and sizes into src/engine/src/bloodbrowser.blood:\n%s\n' "$new"
+  for s in macos-arm64 linux-arm64 linux-x64; do
+    n="blood-browser-$s.gz"
+    size=$(curl -fsSIL --proto =https -A thews "$from/$n" | tr -d '\r' | awk 'tolower($1)=="content-length:"{x=$2} END{print x}')
+    echo "$s $(awk -v n="$n" '$2==n{print $1}' "$to/sums") $size"
+  done
+fi
+echo "If keeping fails because IndexedDB is kept now, that's good news."
+exit $bad

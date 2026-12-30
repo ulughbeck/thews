@@ -1,0 +1,111 @@
+/// A page's elements as bytes, in the order they are written. A subtree that didn't change has the same bytes, so most of a
+/// page is compared without looking inside.
+///
+/// element = 1, size of the element, tag, key, then its attributes, listeners and children in any order
+/// attribute = 2, name, value.  listener = 3, event.  text = 4, text.
+/// A size is 4 bytes, and a string is its length and its bytes.
+namespace ui.tree
+
+pub const ELEMENT: u8 = 1
+pub const ATTR: u8 = 2
+pub const LISTEN: u8 = 3
+pub const TEXT: u8 = 4
+
+pub fn put_num(mut b: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest > 127 {
+        b.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    b.push_byte(rest.to_u8())
+}
+pub fn get_num(b: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while b[at] > 127 {
+        n = n | (b[at].to_u64() & 127) << shift
+        shift += 7
+        at += 1
+    }
+    n = n | b[at].to_u64() << shift
+    at += 1
+    n
+}
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    put_num(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Where a string is.
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+pub fn get_span(b: [u8], mut at: u64) -> Span {
+    let n = get_num(b, mut at)
+    let from = at
+    at += n
+    Span { from, to: at }
+}
+pub fn text_at(b: [u8], s: Span) -> str { std.text.from_utf8_lossy(b[s.from..s.to]) }
+pub fn same(a: [u8], x: Span, b: [u8], y: Span) -> bool { std.bytes.eq(a[x.from..x.to], b[y.from..y.to]) }
+
+/// Starts an element and returns where, for `close`.
+pub fn open(mut b: std.bytes.Bytes, tag: str, key: str) -> u64 {
+    let at = b.len()
+    b.push_byte(ELEMENT)
+    b.push_u32_le(0)
+    put_str(mut b, tag)
+    put_str(mut b, key)
+    at
+}
+pub fn close(mut b: std.bytes.Bytes, at: u64) { b.put_u32_le(at + 1, (b.len() - at).to_u32()) }
+pub fn put_attr(mut b: std.bytes.Bytes, name: str, value: str) {
+    b.push_byte(ATTR)
+    put_str(mut b, name)
+    put_str(mut b, value)
+}
+pub fn put_listener(mut b: std.bytes.Bytes, event: str) {
+    b.push_byte(LISTEN)
+    put_str(mut b, event)
+}
+pub fn put_text(mut b: std.bytes.Bytes, text: str) {
+    b.push_byte(TEXT)
+    put_str(mut b, text)
+}
+
+/// One part of an element. `name` is an attribute's name, a listener's event, a child's tag or a text's own text, and `value`
+/// an attribute's value or a child's key.
+@derive(Copy)
+pub struct Part { kind: u8, from: u64, to: u64, name: Span, value: Span }
+priv fn part(b: [u8], mut at: u64) -> Part {
+    let from = at
+    let kind = b[at]
+    at += 1
+    if kind == ELEMENT {
+        let size = b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24
+        at += 4
+        let name = get_span(b, mut at)
+        let value = get_span(b, mut at)
+        at = from + size
+        return Part { kind, from, to: at, name, value }
+    }
+    let name = get_span(b, mut at)
+    let value = if kind == ATTR { get_span(b, mut at) } else { Span { from: at, to: at } }
+    Part { kind, from, to: at, name, value }
+}
+/// An element's own part.
+pub fn element(b: [u8], from: u64) -> Part {
+    let at = from
+    part(b, mut at)
+}
+/// What an element has, in two lists: its attributes and listeners, and its children.
+pub fn parts(b: [u8], e: Part) -> (Vec<Part>, Vec<Part>) {
+    let own: Vec<Part> = []
+    let kids: Vec<Part> = []
+    // After the key comes the first part.
+    let at = e.value.to
+    while at < e.to {
+        let p = part(b, mut at)
+        if p.kind == ATTR || p.kind == LISTEN { own.push(p) } else { kids.push(p) }
+    }
+    (own, kids)
+}

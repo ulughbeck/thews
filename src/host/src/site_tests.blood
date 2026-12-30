@@ -1,0 +1,98 @@
+namespace host
+
+const SITE_APP: str = "{\"title\":\"Site\",\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"}],\"accounts\":[{\"name\":\"site\",\"provider\":\"site\",\"many\":true,\"hosts\":[\"https://site.test\"],\"methods\":[{\"name\":\"me\",\"kind\":\"browser\"}]}]}"
+priv fn site(op: str, account: str, url: str, more: str) -> str { say(op, "{\"slot\":\"site\",\"account\":\"$account\",\"url\":\"$url\"$more}") }
+priv fn pages(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> { std.sync.Shared.with_mutex(f) { x => x.pages.clone() } }
+const LOGIN: str = ",\"form\":0,\"fields\":{\"user\":\"ann\"},\"button\":\"\""
+
+test "a form signs a profile in without an engine, and profiles stay apart" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        std.sync.Shared.with_mutex(f) { x => x.engine = "none" }
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let b = add_account(c, "site", "site", "me", "Bob", [])?
+        assert a.site == "https://site.test"
+        assert a.state == "signin"
+        let vague = ask_for(c, core.owner(), "site.write", ops_input([site("site.get", "", "https://site.test/home", "")]))?
+        assert vague.result.contains("several accounts")
+        let r = ask_for(c, core.owner(), "site.write", ops_input([site("site.submit", a.id, "https://site.test/login", LOGIN), site("site.get", a.id, "https://site.test/home", ""), site("site.get", b.id, "https://site.test/home", ""), site("site.fetch", a.id, "https://site.test/echo", ",\"method\":\"\",\"headers\":{\"X-Mine\":\"1\"},\"body\":\"\""), site("site.fetch", a.id, "https://site.test/echo", ",\"method\":\"\",\"headers\":{\"Cookie\":\"sid=forged\"},\"body\":\"\"")]))?
+        let out = parse_json(r.result, "result")?
+        let at = [(out.at_view(i) ?? std.json.Value.Null).to_owned() for i in 0u64..5]
+        assert at[4].encode().contains("cookies go along by themselves")
+        assert gets(at[0], "title") == "Home"
+        assert gets(at[0], "url") == "https://site.test/home"
+        assert gets(at[1], "text").contains("sid=[redacted]")
+        assert gets(at[2], "text").trim() == "cookie is"
+        assert gets(parse_json(gets(at[3], "body"), "body")?, "cookie") == "sid=[redacted]"
+        assert !r.result.contains("cookie-value-0123456789")
+        assert !r.result.contains("tok-12345678901234567890")
+        assert sent(f)[1].contains("csrf=tok-12345678901234567890&user=ann")
+        assert pages(f).is_empty()
+        for x in rows(c, "SELECT jar FROM accounts", [])? { assert !x.s(0).contains("cookie-value") }
+    }
+}
+test "a password is the person's to enter, behind a link that opens the browser" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let r = ask_for(c, core.owner(), "site.write", ops_input([site("site.submit", a.id, "https://site.test/login", ",\"form\":0,\"fields\":{\"user\":\"ann\",\"pass\":\"hunter2\"},\"button\":\"\"")]))?
+        assert r.result.contains("reconnect_required: only the person may enter passwords") && r.result.contains("/connect/link_")
+        for l in sent(f) { assert !l.contains("hunter2") }
+        let link = row(c, "SELECT id,account FROM connects", [])?
+        assert link is .Some(x) && x.s(1) == a.id
+        // It opens where the app stopped, once.
+        for at in ["login", ""] {
+            signin_start(c, a.id)?
+            let _ = signin_look(c, a.id, 0, 0)?
+            assert last(f).starts_with("person ${a.id} https://site.test/$at ")
+            let _ = signin_finish(c, a.id)?
+        }
+        // The same for a step in a page, which names only the account.
+        std.sync.Shared.with_mutex(f) { x => x.secret_field = true }
+        let page = "page-${a.id}"
+        let steps = ask_for(c, core.owner(), "site.write", ops_input([site("browser.open", "", "/", ""), page_step_of(a.id, page, "fill", ",\"selector\":\"#pw\",\"text\":\"hunter2\"")]))?
+        assert steps.result.contains("reconnect_required: only the person") && steps.result.contains("/connect/link_")
+    }
+}
+test "site ops stay on the slot's hosts and say when a page needs scripts" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let r = ask_for(c, core.owner(), "site.write", ops_input([site("site.get", a.id, "https://site.test/js", ""), site("site.get", a.id, "https://evil.test/home", ""), site("site.submit", a.id, "https://site.test/offsite", ",\"form\":0,\"fields\":{\"a\":\"1\"},\"button\":\"\""), site("site.get", "acc_other", "https://site.test/home", "")]))?
+        let out = parse_json(r.result, "result")?
+        assert (out.at_view(0) ?? std.json.Value.Null).get_view("needs_js") is .Some(x) && x.as_bool() == .Some(true)
+        assert r.result.contains("denied: https://evil.test isn't")
+        assert r.result.contains("denied: the form goes to https://evil.test")
+        assert r.result.contains("is linked to")
+        for l in sent(f) { assert !l.contains("evil.test") }
+        assert pages(f).is_empty()
+    }
+}
+test "remote MCP tools" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let _ = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?
+        let r = ask_for(c, core.owner(), "net.write", ops_input([say("mcp.list", "{\"slot\":\"api\",\"url\":\"https://api.test/mcp\"}"), say("mcp.call", "{\"slot\":\"api\",\"url\":\"https://api.test/mcp\",\"tool\":\"list\",\"input\":{\"a\":1}}")]))?
+        assert r.result.contains("\"name\":\"add-note\"")
+        assert r.result.contains("{\\\"name\\\":\\\"list\\\",\\\"arguments\\\":{\\\"a\\\":1}}")
+        assert sent(f)[5].contains("mcp-session-id=s1")
+        assert sent(f)[5].contains("authorization=Bearer tok-secret-1")
+    }
+}
+

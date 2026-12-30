@@ -1,0 +1,325 @@
+/// The only way out of a browser: a proxy on this computer that connects it to the profile's hosts and refuses the rest. So the rule
+/// also holds for frames, workers, WebSockets, redirects and pages that open by themselves, whatever Chromium does. TLS goes through
+/// unopened. It looks names up itself and connects to the addresses that it checked, so a name can't change in between.
+namespace engine
+
+const MAX_LINES: u64 = 256
+const MAX_HEAD: u64 = 65536
+/// How much may wait for a side that reads slowly before the other side has to wait too.
+const HIGH: u64 = 1_048_576
+const DIAL_S: i64 = 10
+
+/// One end of a connection, as its socket's number. `out` is what it still has to get, `ended` says that it sends nothing more, `shut`
+/// that it's to be closed once it has `out`, and `mask` what the poller watches: 1 for reading, 2 for writing.
+priv struct End { fd: i32, out: std.bytes.Bytes = std.bytes.Bytes.new(), ended: bool = false, shut: bool = false, mask: u8 = 0 }
+/// A connection of the browser's, `near`, and the site's side, `far`, whose number is -1 until there is one. `head` collects the request until it's whole.
+/// `goal` is where it goes, and `checked` that this has to be a public address.
+priv struct Line { near: End, far: End = End { fd: -1 }, head: std.bytes.Bytes = std.bytes.Bytes.new(), dialing: bool = false, goal: Option<Goal> = .None, checked: bool = false }
+/// A site to connect to. With `checks`, only at a public address.
+priv struct Dial { line: u64, host: str, port: u16, checks: bool }
+/// What a dial ended with: a connected socket's number, or -1.
+priv struct Dialed { line: u64, fd: i32 }
+/// Where a request wants to go. `first` is what the site gets first.
+priv struct Goal { url: net.Url, tunnel: bool, first: std.bytes.Bytes }
+
+priv fn keep_to_hosts(b: Browsers, profile: str, listener: std.os.Fd, over: std.sync.Atomic<bool>)
+needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: 1 })?
+        let goals = std.sync.Channel.unbounded<Dial>()
+        let dialed = std.sync.Channel.unbounded<Dialed>()
+        relay(b, profile, listener, mut poll, waker, goals, dialed, over)
+        while dialed.try_recv() is .Ok(d) { drop_fd(d.fd) }
+        std.sync.Channel.release(move dialed)
+        std.sync.Channel.release(move goals)
+        std.sys.Waker.release(move waker)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+priv fn relay(b: Browsers, profile: str, listener: std.os.Fd, mut poll: std.sys.Poller, waker: std.sys.Waker, goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<Dialed>, over: std.sync.Atomic<bool>)
+needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    scope {
+        let lines: Map<u64, Line> = Map.new()
+        let dials = Vec.new_linear<Errand>()
+        let next = 1u64
+        let events: Vec<std.sys.PollEvent> = []
+        let rules = rules_of(b, profile)
+        while !over.load(.SeqCst) {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(200_000_000)) ?? 0
+            let now = rules_of(b, profile)
+            if now.changed != rules.changed {
+                rules = now
+                // What was fine under the old hosts may not be now. The rest goes on.
+                for id in lines.keys() {
+                    let .Some(l) = lines.lookup(id) else { continue }
+                    if l.goal is .Some(g) && !(permits(rules, g) && (l.checked || trusted(rules, g))) { if lines.remove(id) is .Some(x) { hang(mut poll, x) } }
+                }
+            }
+            for e in events.clone() {
+                if e.token.raw == 0 {
+                    while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                        let raw = std.os.into_raw(move fd)
+                        if lines.len() >= MAX_LINES { drop_fd(raw); continue }
+                        let l = Line { near: End { fd: raw } }
+                        tune(mut poll, mut l, next)
+                        lines.insert(next, l)
+                        next += 1
+                    }
+                    continue
+                }
+                if e.token.raw == 1 { continue }
+                let id = e.token.raw / 2
+                let .Some(l) = lines.remove(id) else { continue }
+                let from_near = e.token.raw % 2 == 0
+                let ok = !e.error && (!e.readable || take_in(mut l, from_near)) && give_out(mut l)
+                if ok && l.far.fd < 0 && !l.dialing && !l.near.shut {
+                    match goal_of(l.head) {
+                        .None => ok = l.head.len() < MAX_HEAD && !l.near.ended
+                        .Some(.Err(_)) => refuse(mut l, "400 Bad Request", "Thews' proxy didn't understand this request.")
+                        .Some(.Ok(g)) => {
+                            let origin = g.url.origin()
+                            if !permits(rules, g) {
+                                note_refused(b, profile, origin)
+                                refuse(mut l, "403 Forbidden", "$origin isn't one of the hosts that this profile may reach.")
+                            } else {
+                                l.dialing = true
+                                l.checked = !trusted(rules, g)
+                                l.head = g.first.clone()
+                                l.goal = .Some(Goal { url: g.url.clone(), tunnel: g.tunnel, first: std.bytes.Bytes.new() })
+                                let _ = goals.try_send(Dial { line: id, host: g.url.host.clone(), port: g.url.port, checks: l.checked })
+                                dials.push_linear(Errand { line: id, task: fork { dial_next(goals, dialed, waker) } })
+                            }
+                        }
+                    }
+                }
+                settle_line(mut poll, mut lines, id, move l, ok)
+            }
+            while dialed.try_recv() is .Ok(d) {
+                finish_errand(mut dials, d.line)
+                let .Some(l) = lines.remove(d.line) else { drop_fd(d.fd); continue }
+                l.dialing = false
+                if d.fd < 0 { refuse(mut l, "502 Bad Gateway", "The site couldn't be reached.") } else {
+                    l.far = End { fd: d.fd }
+                    if l.goal is .Some(g) && g.tunnel { l.near.out.push_str("HTTP/1.1 200 Connection Established\r\n\r\n") }
+                    l.far.out.push_bytes(l.head)
+                    l.head.clear()
+                }
+                let ok = give_out(mut l)
+                settle_line(mut poll, mut lines, d.line, move l, ok)
+            }
+        }
+        for id in lines.keys() { if lines.remove(id) is .Some(l) { hang(mut poll, l) } }
+        Vec.drain_with(move dials) { move d => join_errand(move d) }
+    }
+}
+/// A task of its own with a number, to join it once it says that it is done.
+linear struct Errand { line: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+priv fn join_errand(move d: Errand) needs { std.tasks.Tasks } {
+    let Errand { task, .. } = move d
+    std.tasks.Task.join_ok(move task)
+}
+/// Its answer was the last thing it did.
+priv fn finish_errand(mut dials: Vec<Errand>, line: u64) needs { std.tasks.Tasks } {
+    for i in 0..dials.len() { if dials.view_linear()[i].line == line {
+        if (try dials.swap_remove(i)) is .Ok(d) { join_errand(move d) }
+        return
+    } }
+}
+/// Keeps the line for its next event, or ends it.
+priv fn settle_line(mut poll: std.sys.Poller, mut lines: Map<u64, Line>, id: u64, move l: Line, ok: bool) needs { std.sys.Net, std.sys.Poll } {
+    // The browser never closes only half of a connection.
+    let done = (l.near.out.is_empty() && (l.far.ended || l.near.shut)) || (l.near.ended && l.far.out.is_empty())
+    if !ok || done { hang(mut poll, l); return }
+    tune(mut poll, mut l, id)
+    lines.insert(id, move l)
+}
+/// Answers the browser itself and then closes.
+priv fn refuse(mut l: Line, status: str, why: str) {
+    l.near.out.push_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${why.len()}\r\nConnection: close\r\n\r\n$why")
+    l.near.shut = true
+}
+
+// ---- Sockets ----
+
+priv fn drop_fd(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(move (std.os.from_raw(raw))) } }
+priv fn hang(mut poll: std.sys.Poller, l: Line) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, l.near.fd) ?? ()
+    drop_fd(l.near.fd)
+    if l.far.fd >= 0 {
+        std.sys.Poll.deregister(mut poll, l.far.fd) ?? ()
+        drop_fd(l.far.fd)
+    }
+}
+/// Watches each end for what the other one can take.
+priv fn tune(mut poll: std.sys.Poller, mut l: Line, id: u64) needs { std.sys.Poll } {
+    let reads = !l.near.ended && !l.dialing && !l.near.shut && l.far.out.len() < HIGH
+    let answers = !l.far.ended && l.near.out.len() < HIGH
+    watch(mut poll, mut l.near, id * 2, reads)
+    if l.far.fd >= 0 { watch(mut poll, mut l.far, id * 2 + 1, answers) }
+}
+priv fn watch(mut poll: std.sys.Poller, mut e: End, token: u64, reads: bool) needs { std.sys.Poll } {
+    let mask: u8 = (if reads { 1u8 } else { 0 }) + (if e.out.is_empty() { 0u8 } else { 2 })
+    if mask == e.mask { return }
+    let t = std.sys.Token { raw: token }
+    let what = match mask { 1 => std.sys.Interest.of(.Readable), 2 => std.sys.Interest.of(.Writable), _ => std.sys.Interest.of(.Readable).with(.Writable) }
+    if mask == 0 { std.sys.Poll.deregister(mut poll, e.fd) ?? () }
+    else if e.mask == 0 { std.sys.Poll.register(mut poll, e.fd, t, what) ?? () }
+    else { std.sys.Poll.modify(mut poll, e.fd, t, what) ?? () }
+    e.mask = mask
+}
+/// Reads what one end has for the other. False when the connection broke.
+priv fn take_in(mut l: Line, from_near: bool) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    let fd = if from_near { l.near.fd } else { l.far.fd }
+    if fd < 0 { return true }
+    let s = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(s, mut into, 65536)
+    let _ = std.os.into_raw(move s)
+    let n = match got {
+        .Ok(n) => n
+        .Err(e) => return e.kind is .WouldBlock
+    }
+    if from_near {
+        if n == 0 { l.near.ended = true }
+        if l.far.fd >= 0 { l.far.out.push_bytes(into) } else { l.head.push_bytes(into) }
+    } else {
+        l.near.out.push_bytes(into)
+        if n == 0 { l.far.ended = true }
+    }
+    true
+}
+/// Writes what the sockets take now. False when the connection broke.
+priv fn give_out(mut l: Line) -> bool needs { std.sys.Net } {
+    flush(mut l.near) && flush(mut l.far)
+}
+priv fn flush(mut e: End) -> bool needs { std.sys.Net } {
+    while !e.out.is_empty() && e.fd >= 0 {
+        let s = std.os.from_raw(e.fd)
+        let sent = try std.sys.Net.send_from(s, e.out, 0)
+        let _ = std.os.into_raw(move s)
+        match sent {
+            .Ok(n) => e.out.consume(n)
+            .Err(x) => return x.kind is .WouldBlock
+        }
+    }
+    true
+}
+/// Runs as a task of its own, since looking up a name and connecting take their time.
+priv fn dial_next(goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<Dialed>, waker: std.sys.Waker) needs { std.sys.Dns, std.sys.Net } {
+    let .Ok(d) = goals.try_recv() else { return }
+    let _ = dialed.try_send(Dialed { line: d.line, fd: dial(d.host, d.port, d.checks) })
+    waker.wake()
+}
+/// A connected socket's number, or -1.
+priv fn dial(host: str, port: u16, checks: bool) -> i32 needs { std.sys.Dns, std.sys.Net } {
+    let name = host.replace("[", "").replace("]", "")
+    let found = std.sys.Dns.resolve(name) catch { _ => return -1 }
+    // Networks with only IPv6 can add translated addresses of their own beside the real ones.
+    let ips = if checks { [ip.clone() for ip in found if net.public_address(ip)] } else { found.clone() }
+    if checks && found.any({ ip => !ip.contains(":") && !net.public_address(ip) }) { return -1 }
+    for at in std.sys.SocketAddr.from_dns(ips, port) ?? [] {
+        if (try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: DIAL_S, nsec: 0 }))) is .Ok(fd) {
+            if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return std.os.into_raw(move fd) }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    -1
+}
+
+// ---- What a request asks for ----
+
+/// The first request of a connection, once its head is whole. `CONNECT host:port` asks for a tunnel, which is how HTTPS and every
+/// WebSocket go. A plain request names its whole address, and gets a connection of its own, so the next one is checked again.
+priv fn goal_of(head: std.bytes.Bytes) -> Option<Result<Goal, core.Fault>> {
+    let end = std.bytes.find(head, 0, head.len(), "\r\n\r\n")
+    if end >= head.len() { return .None }
+    .Some(try read_goal(head.to_str_range(0, end) ?? "", head.view_of()[end + 4..]))
+}
+priv fn read_goal(text: str, rest: [u8]) -> Goal fails { core.Fault } {
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { fail core.fault("invalid", "bad request") }
+    let first = std.bytes.Bytes.new()
+    if words[0] == "CONNECT" {
+        let url = net.parse("https://${words[1]}/")?
+        first.push_bytes(rest)
+        return Goal { url, tunnel: true, first }
+    }
+    let url = net.parse(words[1])?
+    if url.scheme != "http" { fail core.fault("invalid", "bad scheme") }
+    let whole = words[1].clone()
+    // As the browser wrote it, without the origin.
+    let from = whole.find("://") ?? 0
+    let path = if (try whole.find_from("/", from + 3)) is .Ok(at) { whole[at..].clone() } else { "/" }
+    first.push_str("${words[0]} $path HTTP/1.1\r\n")
+    for i in 1..lines.len() {
+        let name = core.lower(lines[i].split(":")[0]).trim()
+        if name != "connection" && !name.starts_with("proxy-") { first.push_str("${lines[i]}\r\n") }
+    }
+    first.push_str("Connection: close\r\n\r\n")
+    first.push_bytes(rest)
+    Goal { url, tunnel: false, first }
+}
+
+// ---- Rules ----
+
+/// What a profile may reach. With `open`, any public site as well, which is for a person who signs in.
+priv struct Rules { hosts: Vec<str>, home: str = "", open: bool = false, any: bool = false, listed: Vec<str> = [], changed: u64 = 0 }
+priv fn rules_of(b: Browsers, profile: str) -> Rules {
+    with(b) { s =>
+        let r = Rules { hosts: [], any: b.setup.config.any, listed: b.setup.config.listed.clone() }
+        if s.find(profile) is .Some(i) {
+            let c: view Chrome = s.chromes[i]
+            r = Rules { hosts: c.hosts.clone(), home: c.home.clone(), open: c.open, changed: c.changed, ..r }
+            // Thews names itself here, and nobody else can.
+            if profile == core.LOOKS { r.listed = c.hosts.clone() }
+        }
+        r
+    }
+}
+/// The same for what one page may show, which goes by the app that opened it.
+priv fn page_rules(b: Browsers, profile: str, page: str) -> Rules {
+    let r = rules_of(b, profile)
+    let (persons, hosts) = with(b) { s => if s.place(page) is .Some((i, k)) { (s.chromes[i].tabs[k].is_persons(), s.chromes[i].tabs[k].hosts.clone()) } else { (false, Vec<str>.new()) } }
+    if persons { return Rules { home: "", ..r } }
+    if hosts.is_empty() { return r }
+    Rules { open: hosts.contains(core.ANYWHERE), hosts, ..r }
+}
+/// A tunnel doesn't say whether TLS or a plain WebSocket goes through it, so either form may be listed.
+priv fn forms(g: Goal) -> Vec<str> {
+    let plain = net.Url { scheme: "http", ..g.url.clone() }
+    if g.tunnel { [g.url.text(), plain.text()] } else { [plain.text()] }
+}
+priv fn named(hosts: Vec<str>, g: Goal) -> bool {
+    for f in forms(g) { if net.allowed(f, hosts) { return true } }
+    false
+}
+priv fn permits(r: Rules, g: Goal) -> bool { named(r.hosts, g) || (r.open && g.tunnel && public_site(g.url)) }
+/// Whether the address may also be a private one.
+priv fn trusted(r: Rules, g: Goal) -> bool { named(r.hosts, g) && (r.any || named(r.listed, g)) }
+/// A name that a public HTTPS site can have, on any port: WhatsApp's page also uses 5222. What it stands for is checked when it's looked up.
+priv fn public_site(u: net.Url) -> bool {
+    let labels = u.host.split(".")
+    let last = labels[labels.len() - 1].clone()
+    if labels.len() < 2 || (try std.sys.IpAddr.parse(u.host)).is_ok() { return false }
+    !(last is "localhost" | "local" | "internal" | "home" | "lan" | "arpa" | "onion" | "test" | "invalid")
+}
+/// Whether an address may be asked for at all, by whatever part of a page.
+priv fn may_ask(r: Rules, url: str) -> bool {
+    if net.allowed(url, r.hosts) { return true }
+    let u = net.parse(url) catch { core.Fault { .. } => return false }
+    r.open && u.scheme == "https" && public_site(u)
+}
+/// Whether a page at this address may be shown and used. A profile can also be signed in elsewhere, such as at the provider that the
+/// person signed in with, so an app gets no page there, even when it names that host.
+priv fn may_show(r: Rules, url: str) -> bool { may_ask(r, url) && (r.home == "" || core.same_site(net_host(r.home), net_host(url))) }
+priv fn net_host(url: str) -> str { (net.parse(url) ?? net.Url { scheme: "", host: "", port: 0 }).host }
+priv fn note_refused(b: Browsers, profile: str, origin: str) {
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        if !s.chromes[i].refused.contains(origin) && s.chromes[i].refused.len() < 100 { s.chromes[i].refused.push(origin.clone()) }
+    }
+}

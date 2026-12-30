@@ -1,0 +1,127 @@
+namespace journeys
+
+/// Things that happen without anyone calling a tool: schedules, workflows, events and webhooks.
+priv fn background(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("listener", w.source("listener")?)?
+    b.make("flow", w.source("flow")?)?
+
+    // A schedule starts paused, runs on request and, once enabled, on the clock.
+    let (sched, list) = ("/apps/flow/schedules", "/apps/flow/automation")
+    has("the schedule before enabling", b.open(list)?.main(), "Paused")?
+    let ran = b.settled(b.submit(b.open(list)?, sched, [], "run")?.url)?
+    has("a schedule run by hand", ran.main(), "Succeeded")?
+    same("ticks after one run", w.call("flow.ticks")?.encode(), "1")?
+    b.submit(b.open(list)?, sched, [], "enable")?
+    let enabled = now_ms()
+    has("the schedule after enabling", b.open(list)?.main(), "Enabled")?
+
+    // Events reach the app that subscribed, and only for the names it asked for.
+    w.call("flow.shout", "{\"text\":\"hello\"}")?
+    w.call("flow.whisper", "{\"text\":\"secret\"}")?
+    w.hears("[\"flow: hello\"]")?
+    // An agent that can't see the listener doesn't reach it through an event either.
+    let (quiet, quietlink) = paused(b.connect("flow only", ["flow"])?.call("flow.shout", "{\"text\":\"psst\"}")?)?
+    b.answer(quietlink, "approve")?
+    same("an event from an agent limited to one app", text(w.settled(quiet)?, "status"), "done")?
+    nap(1000)
+    w.hears("[\"flow: hello\"]")?
+
+    // A workflow sleeps, asks, and goes on with the answer. It survives a restart in both states.
+    let flows = "/apps/flow/workflows"
+    let started = b.submit(b.open("$flows?name=brew")?, flows, [head("json", "{\"ms\":3000,\"what\":\"tea\"}")])?
+    want(started.url.starts_with("/activity/"), "starting a workflow led to ${started.url}: ${cut(started.main(), 300)}")?
+    let run = started.url["/activity/".len()..started.url.find("?") ?? started.url.len()].clone()
+    w.reaches(run, "sleeping", 10_000)?
+    let _ = w.halt(9)?
+    w.serve()?
+    w.reaches(run, "waiting", 20_000)?
+    let _ = w.halt(15)?
+    w.serve()?
+    let link = b.waiting()?
+    let ask = b.open(link)?
+    has("the question", ask.main(), "How much tea?")?
+    let wrong_kind = b.submit(ask, link, [head("in/cups", "many")], "send")?
+    want(wrong_kind.status >= 400, "a question about a number took a word (${wrong_kind.status})")?
+    b.answer(link, "send", [head("in/cups", "3")])?
+    same("the workflow's result", text(w.reaches(run, "done")?, "result"), "\"3 cups of tea\"")?
+    same("how often the workflow began", w.call("flow.begun")?.encode(), "1")?
+    // Declining is an answer the workflow can handle or fail with, and never leaves it hanging.
+    let other = text(w.api("POST", "/api/workflows", "{\"app\":\"flow\",\"name\":\"brew\",\"input\":{\"ms\":10,\"what\":\"mud\"}}")?, "id")
+    w.reaches(other, "waiting")?
+    b.answer(b.waiting()?, "deny")?
+    same("a workflow whose question was declined", text(w.settled(other)?, "status"), "failed")?
+    // Cancelling one that sleeps.
+    let long = text(w.api("POST", "/api/workflows", "{\"app\":\"flow\",\"name\":\"brew\",\"input\":{\"ms\":600000,\"what\":\"x\"}}")?, "id")
+    w.reaches(long, "sleeping")?
+    b.submit(b.open("/activity/$long?ask=cancel")?, "/activity/$long/cancel")?
+    same("a cancelled workflow", text(w.settled(long)?, "status"), "failed")?
+
+    hooks(w, b)?
+
+    // The clock's own run, a minute after enabling. The restarts in between must not have lost it.
+    let end = enabled + 75_000
+    while w.call("flow.ticks")?.encode() == "1" {
+        want(now_ms() < end, "an enabled schedule didn't run within 75 seconds")?
+        nap(1000)
+    }
+    same("ticks after a minute", w.call("flow.ticks")?.encode(), "2")?
+    b.submit(b.open(list)?, sched, [], "pause")?
+    has("the schedule after pausing", b.open(list)?.main(), "Paused")?
+}
+/// Waits until the listener has heard exactly this.
+pub fn World.hears(w: World, expected: str) needs { Outside } fails { Bad } {
+    let end = now_ms() + 15_000
+    loop {
+        let got = w.call("listener.heard")?.encode()
+        if got == expected { return }
+        if now_ms() > end { fail wrong("the listener should have heard $expected but heard ${cut(got, 400)}") }
+        nap(150)
+    }
+}
+
+priv fn hooks(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let tab = "/apps/flow/webhooks"
+    let p = b.open("/apps/flow/automation")?
+    let from = p.main().find("http://127.0.0.1:${w.port}/hooks/") ?? fail wrong("the Automation tab has no address: ${cut(p.main(), 500)}")
+    let rest = p.main()[from..].clone()
+    let url = rest[0..rest.find(" ") ?? rest.len()].clone()
+    want(url.len() > "http://127.0.0.1:65535/hooks/".len() + 20, "the webhook's address is easy to guess: $url")?
+
+    // Off, then on without a secret: nothing gets in.
+    want(w.deliver(url, "a", "")? >= 400, "a webhook that is off took a delivery")?
+    let set = "$tab/incoming"
+    want(b.submit(b.open(set)?, set, [], "on")?.status == 400, "a webhook without its secret could be turned on")?
+    want(w.deliver(url, "b", "")? >= 400, "a webhook without its secret took a delivery")?
+    b.submit(b.open(set)?, set, [head("secret", "fixture-hook-secret")], "secret")?
+    b.submit(b.open(set)?, set, [], "on")?
+    lacks("the webhook's page", b.open(set)?.body, "fixture-hook-secret")?
+
+    same("a signed delivery", "${w.deliver(url, "one", "")?}", "200")?
+    w.gets("[\"one\"]")?
+    want(w.deliver(url, "two", "&tamper=1")? >= 400, "a delivery with a bad signature got in")?
+    want(send(Ask { port: w.port, method: "POST", path: url["http://127.0.0.1:${w.port}".len()..].clone(), headers: [head("Content-Type", "application/json")], body: "{\"delivery\":\"three\"}" })?.status >= 400, "a delivery without a signature got in")?
+    want(w.deliver("http://127.0.0.1:${w.port}/hooks/0000000000000000000000000000000000000000", "four", "")? >= 400, "a made-up webhook address took a delivery")?
+    // The sender repeats itself. The app stores a delivery once.
+    let again = w.deliver(url, "one", "")?
+    want(again == 200, "a repeated delivery answered $again")?
+    same("another delivery", "${w.deliver(url, "five", "")?}", "200")?
+    w.gets("[\"one\",\"five\"]")?
+    w.not_on_disk("fixture-hook-secret")?
+}
+/// Has the fixture send a webhook and returns what the receiver answered.
+pub fn World.deliver(w: World, url: str, id: str, more: str) -> u64 needs { Outside } fails { Bad } {
+    let r = w.fixture_get("/send-hook?url=${enc(url)}&event=ping&delivery=$id&secret=fixture-hook-secret$more")?
+    want(r.status == 200, "/send-hook answered ${r.status}: ${cut(r.body, 300)}")?
+    at(parse("/send-hook", r.body)?, "status").as_u64() ?? 0
+}
+pub fn World.gets(w: World, expected: str) needs { Outside } fails { Bad } {
+    let end = now_ms() + 15_000
+    loop {
+        let got = w.call("flow.deliveries")?.encode()
+        if got == expected { return }
+        if now_ms() > end { fail wrong("the app should have stored $expected but has ${cut(got, 400)}") }
+        nap(150)
+    }
+}

@@ -1,0 +1,15 @@
+namespace app
+
+test "a question goes to the server with the repository's short name" {
+    provide { sdk.testing.Fake([("mcp.call", r#"{"content":[{"type":"text","text":"It renders."}],"structuredContent":{"result":"It renders."}}"#)]) } {
+        assert ask(AskInput { repo: "https://github.com/facebook/react", question: "What does it do?" })? == "It renders."
+        let sent = sdk.testing.Sent.args(0)
+        assert sent.get("tool").as_str()? == "ask_wiki_question" && sent.get("input").get("repoName").as_str()? == "facebook/react"
+    }
+}
+test "the server's own failures and bad names are errors" {
+    provide { sdk.testing.Fake([("mcp.call", r#"{"content":[{"type":"text","text":"Repository not found"}],"isError":true}"#)]) } {
+        assert (try topics(RepoInput { repo: "a/b" })).err() is .Some(e) && e.message.contains("Repository not found")
+        for bad in ["react", "a/b/c", "/b", ""] { assert (try checked(bad)).is_err() }
+    }
+}

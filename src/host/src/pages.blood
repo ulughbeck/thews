@@ -1,0 +1,234 @@
+/// Apps' own pages. A page has a token and nothing else. With it, the page calls the tools of its own app as the owner, by the same
+/// rules as the dashboard, and hears when what it shows has changed.
+namespace host
+
+/// How long a page may be closed, or its computer asleep, before it has to be opened again.
+const PAGE_MS: i64 = 43_200_000
+/// A request for live queries is answered after this time even when nothing changed.
+const LISTEN_MS: i64 = 25_000
+/// How long a call holds up the ones after it.
+const QUICK_MS: u64 = 2500
+const MAX_QUERIES: u64 = 50
+
+/// What an open page was told, by query. `turn` counts its requests, so that an older one that still waits gives up.
+pub struct OpenPage { used: i64 = 0, turn: u64 = 0, told: Map<str, Told> = Map.new() }
+/// `since` is the number of the last change before the query was run.
+priv struct Told { hash: str, reads: Vec<Touch>, since: u64, at: i64 }
+
+@derive(std.Json) priv struct PageQuery { tool: str, input: str = "{}", every: u64 = 0, known: bool = false }
+@derive(std.Json) priv struct LiveAsk { version: str = "", live: Vec<PageQuery> = [] }
+/// `touched` says that a person has used the page since it was opened. The loader knows, and only the loader can ask.
+@derive(std.Json) priv struct CallAsk { tool: str, input: str = "{}", live: Vec<PageQuery> = [], touched: bool = false }
+@derive(std.Json) priv struct WaitAsk { run: str, link: str = "" }
+
+priv fn page_token(c: Core, app: str, session: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, app)?
+    if !active_manifest(c, a)?.ui { fail core.fault("unsupported", "$app has no page of its own") }
+    let token = secret_token("")
+    let now = now_ms()
+    let _ = exec(c, "DELETE FROM pages WHERE expires<=?", [int(now)])?
+    let _ = exec(c, "INSERT INTO pages(token,app,session,expires) VALUES(?,?,?,?)", [txt(core.Vault.sha256(token)), txt(a.uid), txt(core.Vault.sha256(session)), int(now + PAGE_MS)])?
+    token
+}
+/// The app that a token is for. Using it keeps it alive, but not longer than the session that it came from.
+priv fn page_app(c: Core, token: str) -> AppRow needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if look_of(c, token) is .Some(l) { return app_by(c, l.app)? }
+    let now = now_ms()
+    let hash = core.Vault.sha256(token)
+    let gone = core.fault("denied", "this page has expired. Open it from the dashboard again")
+    let .Some(r) = row(c, "SELECT p.app,p.expires FROM pages p JOIN sessions s ON s.token=p.session WHERE p.token=? AND p.expires>? AND s.expires>?", [txt(hash), int(now), int(now)])? else { fail gone }
+    if r.i(1) < now + PAGE_MS / 2 { let _ = exec(c, "UPDATE pages SET expires=? WHERE token=?", [int(now + PAGE_MS), txt(hash)])? }
+    app_by(c, r.s(0))?
+}
+priv fn app_by(c: Core, uid: str) -> AppRow needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(a) = row(c, "SELECT $APP_COLS FROM apps WHERE uid=?", [txt(uid)])? else { fail core.fault("not_found", "the app was deleted") }
+    app_of(a)
+}
+priv fn page(c: Core, token: str) -> (str, core.PageFiles) needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = page_app(c, token)?
+    if !active_manifest(c, a)?.ui { fail core.fault("unsupported", "${a.slug} has no page of its own any more") }
+    (a.active.clone(), core.Runner.page(module_of(c, a.active)?)?)
+}
+priv fn app_page(c: Core, who: core.Caller, slug: str) -> core.PageFiles needs { core.Runner, std.sys.Fs } fails { core.Fault } {
+    let none = core.fault("not_found", "there is no such page")
+    if !who.sees(slug) { fail none }
+    let a = app_row(c, slug) catch { _ => fail none }
+    if a.active.is_empty() || !active_manifest(c, a)?.ui { fail none }
+    core.Runner.page(module_of(c, a.active)?)?
+}
+/// The largest file that a page can show. It's read as a whole.
+const MAX_SHOWN: u64 = 67_108_864
+priv fn page_file(c: Core, token: str, name: str) -> (str, Vec<u8>) needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    shown_file(c, page_app(c, token)?, name)?
+}
+/// A file of an app, for the owner.
+priv fn owned_file(c: Core, slug: str, name: str) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } { shown_file(c, app_row(c, slug)?, name)? }
+priv fn shown_file(c: Core, a: AppRow, name: str) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let f = with_store(c, a.uid, .Keys, false) { d => need_file(mut d, name)? }?
+    if f.size > MAX_SHOWN { fail core.fault("limit", "a page can show files of up to ${MAX_SHOWN / 1_048_576} MB") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(blob_path(c, a.uid, f.blob), f.size) catch { std.sys.IoError { .. } => fail core.fault("not_found", "the file is gone") }
+    (f.kind.clone(), std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn page_ask(c: Core, token: str, what: str, body: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = page_app(c, token) catch { core.Fault { code, message } => {
+        if what == "live" { return "{\"gone\":${core.quote(message)}}" }
+        fail core.fault(code, message)
+    } }
+    if body.len() > MAX_INPUT * 2 { fail core.fault("limit", "the page asked for too much at once") }
+    match what {
+        "call" => page_call(c, a, token, asked<CallAsk>(body)?)?
+        "wait" => {
+            let x: WaitAsk = asked(body)?
+            let r = run_row(c, x.run)?
+            if r.app != a.uid || r.via != page_via(c, token) { fail core.fault("not_found", "there is no such run") }
+            let known = if x.link.is_empty() { "" } else { x.link[(x.link.find("/approvals/") ?? 0) + 11..].clone() }
+            outcome(c, wait_run(c, x.run, LISTEN_MS.to_u64(), .Some(known))?, "[]")
+        }
+        "live" => live(c, a, token, asked<LiveAsk>(body)?)?
+        _ => fail core.fault("not_found", "pages can't ask that")
+    }
+}
+priv fn asked<T: std.Json>(body: str) -> T fails { core.Fault } { std.json.decode<T>(body) catch { b => fail core.fault("invalid", "the page's request can't be read: ${b.format_in(body)}") } }
+
+// ---- Calls ----
+
+/// Opening a page only looks, whatever its code would like to do. So a tool that changes something needs a person who has
+/// clicked or typed in the page before.
+priv fn page_call(c: Core, a: AppRow, token: str, x: CallAsk) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let _ = next_turn(c, token)
+    let answer = try {
+        let f = find_tool(c, page_reach(c, a, token), "${a.slug}.${x.tool}")?
+        if effect_of(f.tool) != .Read && !(if look_of(c, token) is .Some(l) { l.acts } else { x.touched }) { fail core.fault("denied", "a page can only change something after you have used it") }
+        let id = core.uid("run")
+        start_run(c, id, page_draft(c, a, token, x.tool, x.input, .Free)?)?
+        looks_for(c, token, id)
+        wait_run(c, id, QUICK_MS, .None)?
+    }
+    match answer {
+        .Err(e) => failed_json(e, "[]")
+        // The new answers come along, so that the page can drop what it expected without flickering.
+        .Ok(r) => if is_final(run_row(c, r.id)?.status) { outcome(c, r, news(c, a, token, x.live)?) } else { outcome(c, r, "[]") }
+    }
+}
+/// A page calls as the person who opened it, or as the agent that looks at it.
+priv fn page_reach(c: Core, a: AppRow, token: str) -> Reach { Reach { who: if look_of(c, token) is .Some(l) { l.who } else { core.owner() }, from: a.slug.clone() } }
+priv fn page_draft(c: Core, a: AppRow, token: str, tool: str, input: str, leash: Leash) -> Draft needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let reach = page_reach(c, a, token)
+    let direct = reach.who.kind == "owner"
+    draft_call(c, reach, "${a.slug}.$tool", input, page_via(c, token), direct, leash)?
+}
+/// Where its calls come from, for the history.
+priv fn page_via(c: Core, token: str) -> str { if look_of(c, token) is .Some(l) && l.who.kind == "agent" { l.who.id.clone() } else { "page" } }
+priv fn failed_json(e: core.Fault, live: str) -> str { "{\"error\":${enc(e)},\"live\":$live}" }
+priv fn outcome(c: Core, r: core.Run, live: str) -> str {
+    match r.status {
+        "done" => "{\"value\":${r.result},\"live\":$live}"
+        "queued" | "running" | "sleeping" => "{\"run\":${core.quote(r.id)}}"
+        "waiting" => "{\"run\":${core.quote(r.id)},\"link\":${core.quote("${c.opt.address}/approvals/${r.approval}")}}"
+        _ => failed_json(core.fault(if r.code.is_empty() { "failed" } else { r.code }, r.error), live)
+    }
+}
+
+// ---- Live queries ----
+
+priv fn next_turn(c: Core, token: str) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    with_live(c) { l => {
+        if !l.pages.contains(token) { l.pages.insert(token.clone(), OpenPage {}) }
+        let _ = l.looks.modify(token) { mut k => k.still = 0 }
+        let turn: u64 = 0
+        let _ = l.pages.modify(token) { mut p => {
+            p.used = now
+            p.turn += 1
+            turn = p.turn
+        } }
+        turn
+    } }
+}
+/// Answers when one of the queries has a new answer, or after a while with none.
+priv fn live(c: Core, a: AppRow, token: str, x: LiveAsk) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if x.live.len() > MAX_QUERIES { fail core.fault("limit", "a page can have up to $MAX_QUERIES live queries") }
+    let turn = next_turn(c, token)
+    let end = now_ms() + LISTEN_MS
+    let seen: Option<u64> = .None
+    let look: i64 = 0
+    loop {
+        let (n, mine, closing) = with_live(c) { l => (l.changes.n, l.pages.get_view(token) is .Some(p) && p.turn == turn, l.closing) }
+        if !mine || closing { return "{\"live\":[]}" }
+        let now = now_ms()
+        // Something changed, or it's time to look at the version and at queries that come back by the clock.
+        if seen != .Some(n) || now >= look {
+            if app_row(c, a.slug)?.active != x.version { return "{\"reload\":true,\"live\":[]}" }
+            let got = news(c, a, token, x.live)?
+            if got != "[]" { return "{\"live\":$got}" }
+            seen = .Some(n)
+            look = now + 1000
+            with_live(c) { l => { let _ = l.looks.modify(token) { mut k => if k.still == 0 { k.still = now } } } }
+        }
+        if now >= end { return "{\"live\":[]}" }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+priv fn keep_told(mut p: OpenPage, kept: Vec<str>) { p.told.retain { k, _t => kept.contains(k) } }
+/// Drops what is only remembered for pages that nobody has open. One that comes back asks its queries again.
+priv fn forget_pages(mut l: Memory, now: i64) { l.pages.retain { _token, p => p.used > now - 3_600_000 } }
+priv fn query_key(q: PageQuery) -> str { "${q.tool} ${q.input}" }
+/// Runs the queries that the page doesn't know, or whose answer may have changed, and returns the answers that did, as JSON.
+priv fn news(c: Core, a: AppRow, token: str, queries: Vec<PageQuery>) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let out: Vec<str> = []
+    let now = now_ms()
+    for q in queries {
+        let key = query_key(q)
+        let (told, stale) = with_live(c) { l => {
+            let t: Option<Told> = if l.pages.get_view(token) is .Some(p) { p.told.lookup(key) } else { .None }
+            let stale = t is .Some(x) && is_stale(l.changes, x.reads, x.since)
+            (t, stale)
+        } }
+        let due = told is .Some(t) && q.every > 0 && now >= t.at + std.num.min(q.every, 86_400).to_i64() * 1000
+        if q.known && told.is_some() && !stale && !due { continue }
+        let (answer, new) = ask_query(c, a, token, q)
+        let same = q.known && told is .Some(t) && t.hash == new.hash
+        with_live(c) { l => { let _ = l.pages.modify(token) { mut p => p.told.insert(key.clone(), new.clone()) } } }
+        if !same { out.push("{\"tool\":${core.quote(q.tool)},\"input\":${core.quote(q.input)},$answer}") }
+    }
+    let kept = [query_key(q) for q in queries]
+    with_live(c) { l => { let _ = l.pages.modify(token) { mut p => keep_told(mut p, kept) } } }
+    "[${std.text.join(out, ",")}]"
+}
+/// Runs a query to its end. A failure is an answer too.
+priv fn ask_query(c: Core, a: AppRow, token: str, q: PageQuery) -> (str, Told) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id = core.uid("run")
+    let since = begin_watch(c, id)
+    let r = try {
+        let x = page_draft(c, a, token, q.tool, q.input, .Read)?
+        if x.ask { fail core.fault("denied", "${q.tool} asks you first, so a page can't show its answer by itself. Call it from a button") }
+        x.running = true
+        start_run(c, id, x)?
+        drive(c, id)
+        let done = run_row(c, id)?
+        match done.status {
+            .Done => {}
+            .Queued | .Running | .Waiting | .Sleeping => {
+                stop_run(c, id, "conflict", "a page can't wait for this")?
+                fail core.fault("conflict", "${q.tool} has to ask or wait, so a page can't show its answer by itself")
+            }
+            .Failed | .Denied | .Unknown => fail core.fault(done.code, done.error)
+        }
+        // Looking at a page isn't worth a place in the history, unless something went wrong.
+        forget_run(c, id)?
+        done.result
+    }
+    let reads = end_watch(c, id)
+    let text = match r { .Ok(value) => "\"value\":$value", .Err(e) => "\"error\":${enc(e)}" }
+    let hash = std.enc.hex_str(std.hash.blake3(text))
+    (text, Told { hash, reads, since, at: now_ms() })
+}
+/// Together with the runs that it started. All of them only read.
+priv fn forget_run(c: Core, id: str) needs { std.sys.Fs } fails { core.Fault } {
+    for r in rows(c, "SELECT id FROM runs WHERE parent=?", [txt(id)])? { forget_run(c, r.s(0))? }
+    drop_replies(c, id)
+    atomically(c) { d => try {
+        for sql in ["DELETE FROM steps WHERE run=?", "DELETE FROM runs WHERE id=?"] { let _ = run(mut d, sql, [txt(id)])? }
+    } }?
+}

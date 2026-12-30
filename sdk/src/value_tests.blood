@@ -1,0 +1,38 @@
+namespace sdk
+
+@derive(std.Json, Eq, sdk.Schema) struct TOut { title: str, n: u64 = 3 }
+/// A note.
+@derive(std.Json, sdk.Schema)
+struct TIn {
+    /// What it's "about".
+    title: str
+    body: str = "x"
+    n: u64 = 3
+    tags: Vec<str> = []
+    due: Option<str>
+    kind: TKind = .Low
+}
+@derive(std.Json, sdk.Schema) enum TKind { Low, High }
+
+test "json building and reading" {
+    let again = obj().set("a", 1u64).set("b", "a").set("a", "x")
+    assert again.text == "{\"b\":\"a\",\"a\":\"x\"}" && obj().set("b", "a").set("a", 1u64).text == "{\"b\":\"a\",\"a\":1}" && obj().set("a", 1u64).set("a", 2u64).text == "{\"a\":2}"
+    let j = obj().set("title", "a\"b").set("n", 2u64)
+    assert j.text == "{\"title\":\"a\\\"b\",\"n\":2}"
+    assert j.read<TOut>()? == TOut { title: "a\"b", n: 2 }
+    assert j.get("title").as_str()? == "a\"b"
+    assert j.get("nope").get("x").is_null()
+    let v = raw("[1, {\"a\":[2]}]")?
+    assert v.at(1).get("a").at(0).as_u64()? == 2
+    assert v.items().len() == 2
+    assert list([j.clone(), null()]).text == "[${j.text},null]"
+    assert (try raw("{} x")).is_err()
+    assert (try raw("{")).is_err()
+    let e = (try j.read<Vec<u64>>()).err()
+    assert e is .Some(_)
+}
+test "derived schemas" {
+    let s = raw(schema<TIn>())?
+    assert s.get("properties").get("title").get("description").as_str()? == "What it's \"about\"."
+    assert s.get("required").text == "[\"title\"]"
+}

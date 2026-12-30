@@ -1,0 +1,93 @@
+namespace core
+
+test "slugs" {
+    assert slug_ok("notes-2")
+    assert !slug_ok("2notes")
+    assert !slug_ok("../x")
+    assert !slug_ok("")
+}
+test "html escapes" { assert html("<a b=\"'&\">") == "&lt;a b=&quot;&#39;&amp;&quot;&gt;" }
+test "manifest round trip" {
+    let m = std.json.decode<Manifest>("{\"title\":\"T\",\"tools\":[{\"name\":\"a\"}]}")?
+    assert m.tools[0].effect == "read"
+    assert m.tools[0].approval == "auto"
+    assert std.json.decode<Manifest>(std.json.encode(m))?.title == "T"
+}
+test "a script's policy names its hash" {
+    // printf '%s' 'alert(1)' | openssl dgst -sha256 -binary | base64
+    assert script_tag("alert(1)") == "<script>alert(1)</script>"
+    assert script_source("alert(1)") == "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='"
+}
+
+fn sample(icon: str, host: str, kind: str) -> App {
+    let s = SlotDef { name: "s", provider: "p", hosts: [host.clone()], methods: [AuthMethod { name: "m", kind: kind.clone() }] }
+    App { slug: "a", title: "A", manifest: .Some(Manifest { title: "A", icon: icon.clone(), accounts: [s] }) }
+}
+test "an app has the logo of its site, and private names stay here" {
+    for x in ["notion.so", "web.whatsapp.com", "a-b.co.uk"] { assert site_name_ok(x) }
+    for x in ["", "localhost", "box", "10.0.0.1", "git.corp", "nas.local", "a.test", "x y.com", "a.com:8443", "a..com", "a.com/x", "https://a.com", "a'.com", "-a.com"] { assert !site_name_ok(x) }
+    assert sample("", "https://mcp.linear.app", "bearer").logo() == logo_url("linear.app") && sample("", "https://*.example.com", "bearer").logo() == logo_url("example.com")
+    assert sample("", "https://mail.google.com", "browser").logo() == logo_url("mail.google.com") && sample("notion.so", "https://a.com", "bearer").logo() == logo_url("notion.so")
+    for h in [ANYWHERE, "http://a.com", "https://git.corp", "https://10.0.0.1", "https://a.com:8443"] { assert sample("", h, "browser").logo() == "" }
+    let own = sample("data:image/png;base64,AA", "https://a.com", "bearer")
+    assert own.logo() == "" && own.manifest is .Some(m) && m.drawn() && App { slug: "a", title: "A" }.logo() == ""
+    let a = Account { id: "x", provider: "p", method: "m", label: "l", hosts: ["https://api.github.com"] }
+    assert a.logo() == logo_url("github.com") && Account { site: "https://web.telegram.org", ..a.clone() }.logo() == logo_url("web.telegram.org")
+}
+test "without a logo there's the first letter" {
+    for (name, first) in [("notes", "N"), ("Élan", "É"), ("(my) app", "M"), ("7 wonders", "7"), ("", "X"), ("<b>&", "B")] { assert letter_of("x", name).0 == first }
+    assert letter_of("a", "Notes") == letter_of("a", "notes") && letter_svg("a", "Notes").contains(">N</text>")
+}
+test "what a caller may use" {
+    let who = Caller { kind: "agent", id: "a", apps: ["mail", "notes"], limits: [Limit { app: "mail", accounts: .Some(["acc_1"]) }, Limit { app: "notes", tools: .Some(["add"]) }] }
+    let (read, write) = (ToolDef { name: "list" }, ToolDef { name: "add", effect: "write" })
+    assert who.permits("mail", read) && who.permits("mail", write) && !who.permits("notes", read) && who.permits("notes", write) && !who.permits("other", read)
+    assert who.uses("mail", "acc_1") && !who.uses("mail", "acc_2") && who.uses("notes", "acc_2") && owner().uses("mail", "acc_2")
+    // Less than all of an app is not enough to change it, and its events don't say whose they are.
+    assert !who.has_all("mail") && !who.has_all("notes") && !who.has_all("other") && Caller { limits: [], ..who.clone() }.has_all("mail")
+    assert !who.hears("mail") && who.hears("notes") && !who.hears("other")
+    assert !who.manages() && owner().manages() && owner().permits("other", write)
+    // The built-in app goes by the right to manage, whatever apps are listed.
+    assert !who.sees(BUILT_IN) && Caller { manage: true, ..who.clone() }.sees(BUILT_IN) && !Caller { kind: "agent" }.sees(BUILT_IN) && owner().sees(BUILT_IN)
+}
+
+fn an_entry(id: str, title: str, about: str) -> CatalogEntry { CatalogEntry { id: id.clone(), slug: id.clone(), title: title.clone(), description: about.clone(), site: "$id.com", kind: "mcp", url: "https://a.test/mcp" } }
+fn found_ids(q: str) -> str {
+    let all: Vec<CatalogEntry> = [an_entry("gmail", "Gmail", "Read your email."), an_entry("resend", "Resend", "Send email."), an_entry("send-later", "Later", "Notes."), an_entry("notion", "Notion", "Pages and databases.")]
+    std.text.join([e.id.clone() for e in find_entries(all, q)], " ")
+}
+test "the catalog's search" {
+    assert found_ids("") == "gmail resend send-later notion" && found_ids("NOTION") == "notion" && found_ids("notion.com") == "notion"
+    // Names come before sites and descriptions, and every word counts.
+    assert found_ids("send") == "resend send-later" && found_ids("send email") == "resend"
+    // With no entry for all the words, those that have some still help.
+    assert found_ids("email whale") == "gmail resend" && found_ids("whale") == ""
+}
+test "names become IDs" {
+    for (name, id) in [("Google Calendar", "google-calendar"), ("googleapis.com – bigquery", "googleapis-com-bigquery"), ("123 Piano!", "piano"), ("猫", "")] { assert slugify(name) == id }
+}
+test "how an entry signs in, in words" {
+    let said = [CatalogEntry { auth: a.clone(), ..an_entry("a", "A", "A") }.signing() for a in ["none", "oauth", "token", "mixed", ""]]
+    assert said == ["No account needed", "Sign in", "Access token", "Sign in or access token", ""]
+}
+
+test "SKILL.md follows the Agent Skills standard" {
+    for ok in ["quakes", "how-to", "2fa"] { assert skill_name_ok(ok) }
+    for bad in ["", "-a", "a-", "a--b", "a_b", "Ab", std.text.repeat("a", 65)] { assert !skill_name_ok(bad) }
+    assert skill_problem("a", "---\nname: a\ndescription: About a\n---\nText") == ""
+    assert skill_problem("a", "---\r\nname: \"a\"\r\ndescription: >\r\n  Two\r\n  lines\r\nmetadata:\r\n  by: me\r\n---\r\nText") == ""
+    let bad = [
+        ("Just text", "front matter"), ("---\nname: a\ndescription: x", "front matter"), ("---\nname: b\ndescription: x\n---\n", "name: a")
+        ("---\nname: a\n---\nText", "needs a description"), ("---\nname: a\ndescription: Use: this\n---\nText", "quotes"), ("---\n---\n", "name: a")
+    ]
+    for b in bad { assert skill_problem("a", b.0).contains(b.1) }
+    let s = read_skill("---\ndescription: >\n  Two\n  lines\nmetadata:\n  by: me\nname: a\n---\n\nText\n")
+    assert s.name == "a" && s.description == "Two lines" && s.more == ["metadata:", "  by: me"] && s.text == "Text"
+    assert write_skill(s) == "---\nname: a\ndescription: Two lines\nmetadata:\n  by: me\n---\n\nText\n"
+    for about in ["Use: this", "\"Quoted\" #1", "- a", "yes", "12:30", "2026-12-29", "12", "a # b", "It's {x}"] {
+        s.description = about.clone()
+        assert skill_problem("a", write_skill(s)) == "" && read_skill(write_skill(s)).description == about
+        assert skill_front("a", write_skill(s)) is .Some(j) && j.contains("\"description\":${std.json.encode(about)}")
+    }
+    assert write_skill(SkillText { name: "404", description: "Plain words", more: [], text: "T" }).starts_with("---\nname: \"404\"\ndescription: Plain words\n---")
+}

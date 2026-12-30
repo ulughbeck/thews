@@ -1,0 +1,80 @@
+/// A host for tests: a real key-value store and scripted replies for everything else.
+namespace runner.fake
+
+/// How a run ended. `ops` are the guest's lines before the last. `value` is the returned JSON.
+pub struct Seen { value: str = "", code: str = "", message: str = "", ops: Vec<str> = [] }
+
+pub fn root() -> str needs { std.sys.Fs } { std.sys.Fs.resolve("../../..") ?? "" }
+pub fn config() -> runner.Config needs { std.sys.Fs } {
+    let r = root()
+    runner.Config { tools: "$r/.tools", sdk: "$r/sdk", data: "$r/.tmp/runner-data", confine: "$r/bin/thews-confine", shared: true }
+}
+pub fn app(text: str) -> Vec<core.SourceFile> { [core.SourceFile { path: "app.blood", text: text.clone() }] }
+/// The files of `tests/apps/NAME`.
+pub fn example(name: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "${root()}/tests/apps/$name"
+    let out: Vec<core.SourceFile> = []
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.starts_with(".") && e.name.ends_with(".blood") { out.push(core.SourceFile { path: e.name.clone(), text: std.sys.Fs.read_text("$dir/${e.name}")? }) }
+    }
+    if std.sys.Fs.exists("$dir/skills")? {
+        for e in std.sys.Fs.list("$dir/skills")? {
+            out.push(core.SourceFile { path: "skills/${e.name}/SKILL.md", text: std.sys.Fs.read_text("$dir/skills/${e.name}/SKILL.md")? })
+        }
+    }
+    out
+}
+
+/// Runs an entry to its end. Each scripted reply is an op name and the JSON after `ok`, or a whole `{"error":..}` line.
+pub fn play(module: str, first: str, script: Vec<(str, str)>) -> Seen needs { core.Runner } {
+    let seen = Seen {}
+    let used: u64 = 0
+    let kv: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let h = core.Runner.start(module, first) catch { core.Fault { code, message } => return Seen { code, message } }
+    while true {
+        let got = core.Runner.next(h) catch { core.Fault { code, message } => return Seen { code, message, ..seen } }
+        let .Some(line) = got else { break }
+        let c = std.json.Cursor.new(line)
+        let op = c.str_or("op", "") ?? ""
+        let args = c.field("args") ?? break
+        if op == "return" {
+            seen.value = value_of(args)
+            continue
+        }
+        if op == "fail" {
+            seen.code = args.str_or("code", "") ?? ""
+            seen.message = args.str_or("message", "") ?? ""
+            continue
+        }
+        seen.ops.push(line.clone())
+        let reply = "{\"error\":{\"code\":\"unsupported\",\"message\":\"unscripted $op\"}}"
+        let key = args.str_or("key", "") ?? ""
+        if used < script.len() && script[used].0 == op {
+            let r = script[used].1.clone()
+            reply = if r.starts_with("{\"error\"") { move r } else { "{\"ok\":$r}" }
+            used += 1
+        }
+        else if op == "kv.get" { reply = "{\"ok\":${kv.get_cloned(key) ?? "null"}}" }
+        else if op == "kv.set" { kv.insert(key, value_of(args)); reply = "{\"ok\":null}" }
+        else if op == "kv.delete" { let _ = kv.remove(key); reply = "{\"ok\":null}" }
+        else if op == "kv.list" { reply = "{\"ok\":${listing(kv, args.str_or("prefix", "") ?? "", args.u64_or("limit", 100) ?? 100)}}" }
+        else if op == "now" { reply = "{\"ok\":\"2026-01-02T03:04:05Z\"}" }
+        else if op == "random" { reply = "{\"ok\":\"0123456789abcdef\"}" }
+        else if op == "log" || op == "sleep" || op == "event.publish" { reply = "{\"ok\":null}" }
+        core.Runner.reply(h, reply) catch { core.Fault { .. } => {} }
+    }
+    core.Runner.stop(h)
+    seen
+}
+priv fn listing(kv: std.OrderedMap<str, str>, prefix: str, limit: u64) -> str {
+    let keys: Vec<str> = []
+    kv.for_each { k, _ => if k.starts_with(prefix) { keys.push(k.clone()) } }
+    keys.sort()
+    let out: Vec<str> = []
+    for k in keys { if out.len() < limit { out.push("{\"key\":${core.quote(k)},\"value\":${kv.get_cloned(k) ?? "null"}}") } }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn value_of(args: std.json.Cursor) -> str {
+    let v = args.field("value") ?? return "null"
+    std.text.from_utf8_lossy(v.raw() ?? return "null")
+}

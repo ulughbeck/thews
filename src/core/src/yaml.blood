@@ -1,0 +1,68 @@
+/// Reads YAML into JSON values, because many API descriptions are written in it.
+namespace core
+
+const YAML_DEPTH: u64 = 100
+/// Aliases can make a small text stand for a huge one. So what they stand for counts each time: values, and the bytes of all texts.
+const YAML_NODES: u64 = 4_000_000
+const YAML_BYTES: u64 = 134_217_728
+
+priv struct Room { nodes: u64, bytes: u64 = YAML_BYTES }
+priv fn yaml_fault(what: str) -> Fault { fault("invalid", "the YAML can't be read: $what") }
+
+pub fn parse_yaml(text: str, most: u64 = YAML_NODES) -> std.json.Value fails { Fault } {
+    let o = yaml.Options { max_depth: YAML_DEPTH, max_nodes: YAML_NODES, allow_duplicate_keys: false, ..yaml.Options.default() }
+    let d = yaml.parse_with(text, o) catch { yaml.Error { line, msg, .. } => fail yaml_fault("${cut(msg, 200)} in line $line") }
+    let .Some(root) = d.root_id() else { return .Null }
+    let room = Room { nodes: most }
+    yaml_value(d, root, mut room, 0)?
+}
+/// A value and everything in it. An alias inside of what it stands for would go on forever, and ends at the depth.
+priv fn yaml_value(d: yaml.Doc, at: yaml.NodeId, mut room: Room, depth: u64) -> std.json.Value fails { Fault } {
+    if depth > YAML_DEPTH { fail yaml_fault("too much nesting") }
+    if room.nodes == 0 { fail fault("limit", "the YAML has too many values") }
+    room.nodes -= 1
+    let id = d.resolve(at) ?? fail yaml_fault("an unknown alias")
+    if d.kind(id) is .Seq {
+        let out: buf<std.json.Value> = std.buf.new()
+        let next = d.first_child(id)
+        while next is .Some(x) {
+            out.push(yaml_value(d, x, mut room, depth + 1)?)
+            next = d.next_child(id, x)
+        }
+        return .List(out)
+    }
+    if !(d.kind(id) is .Map) { return yaml_scalar(d, id, mut room)? }
+    let o = std.json.object()
+    let seen = Set.new<str>()
+    let merged: Vec<std.json.Value> = []
+    let next = d.first_child(id)
+    while next is .Some(k) {
+        let v = d.next_child(id, k) ?? break
+        next = d.next_child(id, v)
+        let name = d.resolve(k) ?? fail yaml_fault("an unknown alias")
+        if d.kind(name) is .Seq | .Map { fail yaml_fault("a key that isn't text") }
+        let key = d.as_str(name) ?? ""
+        let value = yaml_value(d, v, mut room, depth + 1)?
+        if key == "<<" && d.scalar_style(name) is .Plain { merged.push(value) } else if seen.insert(key.clone()) { o.push(key, value) }
+    }
+    // What the object says itself comes before what it takes over, wherever it says it.
+    for m in merged {
+        let parts: Vec<std.json.Value> = []
+        if m is .List(items) { for i in 0..items.len() { parts.push(items.get(i).clone()) } } else { parts.push(m.clone()) }
+        for p in parts {
+            let .Object { keys, values } = p else { fail yaml_fault("a << that names no object") }
+            for i in 0..keys.len() { if seen.insert(keys.get(i).clone()) { o.push(keys.get(i), values.get(i).clone()) } }
+        }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+/// A number stays as it's written when JSON writes it the same way. Anything else, such as a date or `0x1f`, is text.
+priv fn yaml_scalar(d: yaml.Doc, id: yaml.NodeId, mut room: Room) -> std.json.Value fails { Fault } {
+    if d.is_null(id) { return .Null }
+    if d.as_bool(id) is .Some(b) { return .Bool(b) }
+    let s = d.as_str(id) ?? ""
+    if s.len() > room.bytes { fail fault("limit", "the YAML has too much text") }
+    room.bytes -= s.len()
+    if d.as_i64(id).is_some() || d.as_u64(id).is_some() || d.as_f64(id).is_some() { if (try std.json.Value.parse(s)) is .Ok(n) && n.is_number() { return n.clone() } }
+    .Str(s)
+}

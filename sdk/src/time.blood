@@ -1,0 +1,93 @@
+/// Dates and times as people in one place read them. Everything else in the SDK has times as RFC 3339 text in UTC, and so do these.
+///
+///     let home = sdk.time.zone("Europe/Berlin")?
+///     let start = home.instant("2026-07-01T09:00")?                  // "2026-07-01T07:00:00Z"
+///     home.show(start, "%A, %-d %B %Y, %H:%M")?                      // "Wednesday, 1 July 2026, 09:00"
+///     home.day(sdk.now()?, 1)?                                       // when tomorrow starts there
+namespace sdk.time
+
+pub struct Zone { name: str, priv rules: time.TimeZone }
+
+/// The time zone with this IANA name, such as `Asia/Tashkent`, or UTC. It follows summer time and past changes.
+pub fn zone(name: str) -> Zone needs { sdk.Read } fails { sdk.Error } {
+    if name.is_empty() || name == "UTC" { utc() } else { load(name)? }
+}
+/// The zone that the computer with Thews is set to, which is usually where the person is. Use it for what "today" means.
+pub fn home() -> Zone needs { sdk.Read } fails { sdk.Error } { load("local")? }
+priv fn utc() -> Zone { Zone { name: "UTC", rules: time.TimeZone.utc() } }
+priv fn load(name: str) -> Zone needs { sdk.Read } fails { sdk.Error } {
+    let got = sdk.Read.op("zone.get", sdk.obj().set("name", name))?
+    let its = got.get("name").as_str() ?? name.clone()
+    if its == "UTC" { return utc() }
+    let raw = std.enc.base64_decode_vec(got.get("base64").as_str()?, .Standard) ?? fail unreadable(its)
+    Zone { name: its.clone(), rules: time.TimeZone.parse(raw) catch { _ => fail unreadable(its) } }
+}
+priv fn unreadable(name: str) -> sdk.Error { sdk.error("internal", "the time zone $name can't be read") }
+
+/// A time as RFC 3339 text with the zone's own offset: `2026-07-01T09:00:00+02:00`.
+pub fn Zone.local(z: Zone, at: str) -> str fails { sdk.Error } {
+    let t = read(at)?
+    let off = z.rules.offset_at_timestamp(t).offset_secs.to_i64()
+    if off == 0 { return z.show(at, "%Y-%m-%dT%H:%M:%SZ")? }
+    let away = if off < 0 { -off } else { off }
+    "${z.show(at, "%Y-%m-%dT%H:%M:%S")?}${if off < 0 { "-" } else { "+" }}${two(away / 3600)}:${two(away % 3600 / 60)}"
+}
+/// A time in words. `%Y %m %d %H %M %S` are numbers, `%A` and `%B` the names of the day and the month, and `%a` and `%b` short ones.
+/// `%-d`, `%-m` and `%-H` have no zero in front.
+pub fn Zone.show(z: Zone, at: str, format: str) -> str fails { sdk.Error } {
+    let t = z.rules.date_time_at(read(at)?)
+    std.time.format_civil(t, format.replace("%-d", "${t.date.day.to_u64()}").replace("%-m", "${t.date.month.to_u64()}").replace("%-H", "${t.time.hour.to_u64()}"))
+}
+/// The date there: `2026-07-01`.
+pub fn Zone.date(z: Zone, at: str) -> str fails { sdk.Error } { std.time.format_date(z.rules.date_time_at(read(at)?).date) }
+/// When the clocks there show `wall`, such as `2026-07-01T09:00`, `2026-07-01 09:00:30` or `2026-07-01` for its start. A time that the
+/// clocks skip is the moment they jump, and of one that comes twice this is the first.
+pub fn Zone.instant(z: Zone, wall: str) -> str fails { sdk.Error } {
+    let w = wall.trim()
+    let bad = sdk.invalid("`$wall` isn't a local time like 2026-07-01T09:00")
+    if w.len() < 10 || !w.is_char_boundary(10) { fail bad }
+    let day = std.time.parse_date(w[0..10]) catch { std.Malformed { .. } => fail bad }
+    let clock: str = if w.len() == 10 { "00:00:00" } else if w.len() == 16 { "${w[11..]}:00" } else { w[11..].clone() }
+    if clock.len() != 8 || (w.len() > 10 && w.byte(10) != 'T' && w.byte(10) != ' ') { fail bad }
+    let t = std.time.parse_rfc3339("${std.time.format_date(day)}T${clock}Z") catch { std.Malformed { .. } => fail bad }
+    z.find(t.ns / SECOND)?
+}
+/// When the day of `at` starts there, or one that is `days` later or earlier.
+pub fn Zone.day(z: Zone, at: str, days: i64 = 0) -> str fails { sdk.Error } {
+    let date = std.time.add_days_checked(z.rules.date_time_at(read(at)?).date, days) ?? fail far()
+    z.find(std.time.days_from_civil(date) * 86_400)?
+}
+/// The same time on the clock, `days` and `months` later or earlier. A month that lacks the day gives its last one.
+pub fn Zone.shift(z: Zone, at: str, days: i64, months: i64 = 0) -> str fails { sdk.Error } {
+    let now = z.rules.date_time_at(read(at)?)
+    let date = std.time.add_days_checked(std.time.add_months_checked(now.date, months) ?? fail far(), days) ?? fail far()
+    z.find(std.time.days_from_civil(date) * 86_400 + now.time.hour.to_i64() * 3600 + now.time.minute.to_i64() * 60 + now.time.second.to_i64())?
+}
+/// Seconds from one time to another, less than 0 when `to` is earlier.
+pub fn between(from: str, to: str) -> i64 fails { sdk.Error } { (read(to)?.ns - read(from)?.ns) / SECOND }
+
+const SECOND: i64 = 1_000_000_000
+priv fn read(at: str) -> std.time.Timestamp fails { sdk.Error } {
+    std.time.parse_rfc3339(at) catch { std.Malformed { .. } => fail sdk.invalid("`$at` isn't a time like 2026-07-01T07:00:00Z") }
+}
+priv fn far() -> sdk.Error { sdk.invalid("that date is too far away") }
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// `wall` is what the clocks show, in seconds as if it were UTC.
+priv fn Zone.find(z: Zone, wall: i64) -> str fails { sdk.Error } {
+    let secs = match z.rules.resolve_local(wall) {
+        .Unique(i) => wall - i.offset_secs.to_i64()
+        .Ambiguous { earlier, later: _ } => wall - earlier.offset_secs.to_i64()
+        .Gap { before, after, .. } => {
+            // Somewhere between the two readings of it, the offset changes.
+            let low = wall - after.offset_secs.to_i64()
+            let high = wall - before.offset_secs.to_i64()
+            while high - low > 1 {
+                let mid = low + (high - low) / 2
+                if z.rules.offset_at(mid).offset_secs == before.offset_secs { low = mid } else { high = mid }
+            }
+            high
+        }
+    }
+    if secs > 9_000_000_000 || secs < -9_000_000_000 { fail far() }
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs * SECOND })
+}

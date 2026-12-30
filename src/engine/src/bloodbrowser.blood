@@ -1,0 +1,116 @@
+/// The second browser: Blood Browser, a whole browser in Blood by Context.dev, under the MIT license. It speaks the same protocol as
+/// Chromium, so only what differs is here: its release, how it starts, and the lock around it.
+namespace engine
+
+const BB_VERSION: str = "0.1.12"
+/// The Chrome that it says it's like, and has the features of.
+const BB_LIKE: str = "151.0.0.0"
+
+priv fn blood_release(os: std.os.Os, arm: bool) -> Option<Release> {
+    let (name, sha256, size): (str, str, u64) = match os {
+        .MacOs => if arm { ("macos-arm64", "e8fdd3185fa9eb95e19add2e6353cba49a078b5eebcf002f58f352f638d185bd", 12935967) } else { return .None }
+        .Linux => if arm { ("linux-arm64", "8280d911ca4b123d770bdae730066028b949377da358ce9e8a40d217397af449", 13329727) }
+            else { ("linux-x64", "8671c280575f8b568869f02c2dc51c84338bcbe4a8cd6ff359641ea9d3a6fd2c", 13585295) }
+        _ => return .None
+    }
+    let url = "https://github.com/context-dot-dev/blood-browser/releases/download/v$BB_VERSION/blood-browser-$name.gz"
+    .Some(Release { name: "Blood Browser", version: BB_VERSION.clone(), chromium: BB_LIKE.clone(), url, sha256, size, folder: "blood-browser-$BB_VERSION", inside: "blood-browser" })
+}
+
+/// What it's told at its start. It reads a profile, `localStorage` and lasting cookies, from the data folder and saves them there as it ends.
+priv fn blood_arguments(dir: str, port: u16) -> Vec<str> {
+    [
+        // More than its own flags allow a page: they stop it at 768 MB, which is what WhatsApp's QR code takes. `--shared` saves the profile.
+        "serve", "--cdp", "--shared", "--page-memory-mb=1536"
+        "--remote-debugging-pipe", "--user-data-dir=$dir/data", "--no-startup-window", "--disable-extensions", "--enable-features=WebMCP"
+        // Without this, a page may start from a prepared window that lacks WebMCP.
+        "--process-per-page"
+        "--user-agent=${user_agent(BB_LIKE.split(".")[0])}"
+        "--proxy-server=http://127.0.0.1:$port", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"
+    ]
+}
+
+/// It has no sandbox of its own, and says so. So Thews puts it into one: a page that breaks out finds the system's programs and fonts, the
+/// folder of its own profile, and no way to the network but the proxy. On macOS that's `sandbox-exec`, on Linux our `thews-confine`.
+priv fn locked(s: Setup, path: str, dir: str, port: u16) -> Vec<str> needs { std.sys.Fs } {
+    if !s.blood || !s.config.sandbox { return [path.clone()] }
+    let own = std.sys.Fs.resolve(path) ?? path
+    let home = std.sys.Fs.resolve(dir) ?? dir
+    if std.os.target() is .MacOs { return [MAC_LOCK.clone(), "-p", mac_lock(own, home, port), own] }
+    let a: Vec<str> = [s.config.lock.clone(), "--connect", "$port"]
+    for p in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/etc/fonts", "/etc/ssl", "/etc/hosts", "/etc/resolv.conf", "/etc/localtime", "/var/cache/fontconfig", "/proc", "/dev/urandom", own.clone()] {
+        a.push("--read")
+        a.push(p.clone())
+    }
+    for p in [home, "/dev/null"] {
+        a.push("--write")
+        a.push(p.clone())
+    }
+    a.push("--")
+    a.push(own)
+    a
+}
+/// The SecurityServer says which certificates the Mac trusts, and without it every https page is refused. The files with a person's
+/// passwords stay out of reach, so it can't give those.
+const MAC_LOCK: str = "/usr/bin/sandbox-exec"
+priv fn sb(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn mac_lock(program: str, dir: str, port: u16) -> str {
+    """
+    (version 1)
+    (deny default)
+    (import "bsd.sb")
+    (deny network*)
+    (allow network-outbound (remote tcp "localhost:$port"))
+    (allow mach-lookup (global-name "com.apple.SecurityServer"))
+    (allow process-fork)
+    (allow process-exec* (literal ${sb(program)}))
+    (allow signal (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-metadata)
+    (allow file-read* (literal "/") (literal ${sb(program)}) (subpath "/usr") (subpath "/System") (subpath "/Library/Fonts") (subpath "/private/etc/ssl") (subpath ${sb(dir)}))
+    (allow file-write* (subpath ${sb(dir)}))
+    (allow file-read* file-write* (literal "/dev/null"))
+    """
+}
+/// Why it can't be locked in here, or empty.
+priv fn why_no_lock(s: Setup) -> str needs { std.sys.Process, std.sys.Fs } {
+    if !s.blood || !s.config.sandbox { return "" }
+    let here = if std.os.target() is .MacOs { std.sys.Fs.exists(MAC_LOCK) ?? false } else { s.config.lock != "" && works(s.config.lock, ["--check"]) }
+    if here { "" } else { "This computer can't lock Blood Browser in: on Linux that needs 5.13 or later with Landlock turned on. Use Helium instead (THEWS_BROWSER=auto)." }
+}
+
+const BB_STORE: str = "blood-storage.json"
+/// What it saved, without the cookies: Thews keeps those itself, and an old one must not come back.
+priv fn without_cookies(saved: Vec<u8>) -> Vec<u8> {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(saved)) ?? return []
+    let sites = v.get("storage") ?? return []
+    std.bytes.of_str("{\"cookies\":[],\"storage\":${sites.encode()}}")
+}
+
+const FONTS: str = "blood-browser/fonts.idx"
+/// Its list of the system's fonts, made once for each version and day, and copied for every start. Making it takes so much memory that the
+/// first script of a page that comes with it can fail. Without the list the browser works too.
+priv fn blood_fonts(b: Browsers, path: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let day = std.sys.Clock.wall().ns / 86_400_000_000_000
+    let kept = "${b.setup.config.data_dir}/fonts-$BB_VERSION.idx"
+    let fresh = if (try std.sys.Fs.stat(kept)) is .Ok(st) { st.modified.ns / 86_400_000_000_000 == day } else { false }
+    if !fresh {
+        let work = "${b.setup.config.data_dir}/live/${core.uid("fonts")}"
+        if (try std.sys.Fs.create_dir_mode(work, 0o700)).is_ok() {
+            let all = locked(b.setup, path, work, 1)
+            let cmd = std.sys.command(all[0])
+            cmd.args = [all[i].clone() for i in 1..all.len()]
+            for a in ["render", "about:blank", "--outputs", "screenshot"] { cmd.args.push(a.clone()) }
+            let env = b.setup.env.clone()
+            for v in ["HOME=$work", "TMPDIR=$work", "XDG_CACHE_HOME=$work"] { env.push(v.clone()) }
+            cmd.env = .Some(env)
+            cmd.cwd = work.clone()
+            cmd.timeout_ns = 20_000_000_000
+            let _ = try std.sys.Process.run_status(cmd)
+            let _ = try std.sys.Fs.rename("$work/$FONTS", kept)
+        }
+        remove_soon(work)
+    }
+    std.sys.Fs.make_dir_all("$dir/blood-browser") ?? ()
+    let _ = try std.sys.Fs.copy_file(kept, "$dir/$FONTS")
+}

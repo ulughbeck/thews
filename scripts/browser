@@ -1,0 +1,7 @@
+#!/bin/sh
+# Downloads the browser for pages into .tools, for the Docker image and the journeys. Thews gets its own when an app first needs one.
+# usage: [THEWS_BROWSER=blood] scripts/browser [FOLDER]
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$root/.tmp/fetch"
+exec "$root/scripts/b" server run server.fetch.main -- "${1:-$root/.tools}" "$root/.tmp/fetch"

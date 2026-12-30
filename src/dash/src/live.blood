@@ -1,0 +1,124 @@
+/// The dashboard's one script. Every page works without it. With it, pages show what changed by themselves, commands get a copy
+/// button, filters apply at once, times are the person's own, and an app with a page can be installed where the browser offers that.
+namespace dash
+
+/// It only ever reads the page's own address again. New content is worked into the old one, so that the keyboard's place, open
+/// fold-outs and what is typed stay. It waits while the tab is hidden or the mouse is down.
+priv const LIVE: str = r#"(()=>{
+const d=document,all=(q,r=d)=>[...r.querySelectorAll(q)],main=d.getElementById('main');
+if(d.querySelector('.door'))try{sessionStorage.setItem('door','1')}catch{}
+let last=main&&main.innerHTML,down=false,install=null;
+const morph=(a,b)=>{
+  if(a.nodeName!==b.nodeName||a.nodeType===1&&a.type!==b.type)return a.replaceWith(b);
+  if(a.nodeType!==1){if(a.data!==b.data)a.data=b.data;return}
+  for(const x of [...a.attributes])if(x.name!=='open'&&!b.hasAttribute(x.name))a.removeAttribute(x.name);
+  for(const x of b.attributes)if(x.name!=='open'&&a.getAttribute(x.name)!==x.value)a.setAttribute(x.name,x.value);
+  const old=[...a.childNodes],now=[...b.childNodes];
+  now.forEach((y,i)=>old[i]?morph(old[i],y):a.append(y));
+  old.slice(now.length).forEach(x=>x.remove());
+};
+// The request over the page can be put off, until the tab closes or another one comes.
+const ask=()=>{const a=d.getElementById('ask');if(a)a.classList.toggle('put',a.dataset.id&&store('later')===a.dataset.id)};
+const store=(k,v)=>{try{return v===undefined?sessionStorage.getItem(k):sessionStorage.setItem(k,v)}catch{return null}};
+const say=t=>{const p=d.createElement('p');p.className='toast';p.role='status';p.textContent=t;main.append(p);setTimeout(()=>p.remove(),3000)};
+const dress=()=>{
+  all('.icon.web img').forEach(i=>i.complete&&!i.naturalWidth&&i.remove());
+  all('time').forEach(t=>{
+    const at=new Date(t.dateTime);
+    if(isNaN(at))return;
+    t.title=at.toLocaleString([],{dateStyle:'medium',timeStyle:'short'});
+    if(t.textContent.endsWith(' UTC'))t.textContent=t.title;
+  });
+  if(navigator.clipboard)all('pre.copy').forEach(p=>{
+    const text=p.textContent,b=d.createElement('button');
+    b.type='button';b.className='cp';b.textContent='Copy';
+    b.onclick=()=>navigator.clipboard.writeText(text).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)});
+    p.append(b);
+  });
+};
+const offer=e=>{install=e;const b=d.getElementById('install');if(b)b.hidden=!e};
+const look=async(once)=>{
+  if(!d.hidden&&!down)try{
+    const r=await fetch(location.href);
+    if(r.status===401)return location.reload();
+    if(r.ok&&!r.redirected){
+      const page=new DOMParser().parseFromString(await r.text(),'text/html'),now=page.getElementById('main'),html=now&&now.innerHTML;
+      if(html&&html!==last&&!down){last=html;morph(main,now);dress()}
+      const navs=all('.nav',page),want=page.getElementById('ask');
+      all('.nav').forEach((n,i)=>navs[i]&&morph(n,navs[i]));
+      if(want)morph(d.getElementById('ask'),want);
+      ask();
+    }
+  }catch{}
+  if(once!==true)again();
+};
+const again=()=>{if(main&&main.dataset.live)setTimeout(look,main.dataset.live*1000)};
+addEventListener('error',e=>e.target.matches?.('.icon.web img')&&e.target.remove(),true);
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();offer(e)});
+addEventListener('appinstalled',()=>offer(null));
+d.addEventListener('click',e=>install&&e.target.closest('#install')&&install.prompt());
+addEventListener('pointerdown',()=>down=true);
+for(const e of ['pointerup','pointercancel'])addEventListener(e,()=>down=false);
+d.addEventListener('click',e=>{const b=e.target.closest('.cpy');if(!b)return;const t=b.dataset.text||d.getElementById(b.dataset.copy).textContent,was=b.textContent;navigator.clipboard.writeText(t).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent=was,1500)})});
+d.addEventListener('click',e=>all('.drop[open]').forEach(x=>x.contains(e.target)||(x.open=false)));
+d.addEventListener('change',e=>{const f=e.target.form;if(f&&f.classList.contains('auto')&&e.target.matches('select'))f.requestSubmit()});
+d.addEventListener('click',e=>{if(!e.target.closest('.later'))return;store('later',d.getElementById('ask').dataset.id);ask()});
+// Answering from the frame leaves the page alone, with all that is typed in it.
+d.addEventListener('submit',async e=>{
+  const f=e.target;
+  if(!f.matches('#ask form')||!main||!main.dataset.live)return;
+  e.preventDefault();
+  const b=new URLSearchParams(new FormData(f,e.submitter)),to=f.getAttribute('action');
+  all('button',f).forEach(x=>x.disabled=true);
+  const r=await fetch(to,{method:'POST',body:b}).catch(()=>null);
+  if(r&&r.ok)say(b.get('action')==='deny'?'Denied':'Approved');else return location.assign(to);
+  down=false;look(true);
+});
+// The way out from behind an app leads to where the person was.
+const own=location.pathname.match(/^\/apps\/[^/]+/);
+if(own&&d.querySelector('.frame.front'))store('front:'+own[0],location.pathname+location.search);
+all('[data-front]').forEach(a=>{const to=store('front:'+a.dataset.front);if(to)a.href=to});
+// Scrolling happens inside the frame, where a browser doesn't remember it for the way back.
+const rolls=()=>all('.main,.fill');
+addEventListener('pagehide',()=>{try{history.replaceState({y:rolls().map(e=>e.scrollTop)},'')}catch{}});
+if(history.state&&history.state.y)rolls().forEach((e,i)=>e.scrollTop=history.state.y[i]||0);
+addEventListener('keydown',e=>{if(e.key!=='Escape')return;const o=d.querySelector('.drop[open]'),x=d.querySelector('[data-front]');if(o)o.open=false;else if(x&&!e.target.matches('input,textarea,select'))x.click()});
+d.addEventListener('submit',e=>{const to=e.target.dataset.back;if(to)setTimeout(()=>location.assign(to),500)});
+d.documentElement.classList.add('js');ask();if(navigator.clipboard)d.documentElement.classList.add('clip');
+dress();again();
+})()"#
+
+/// Tells the style how one page turns into the next: going behind an app and back, or a change of its color from where the person
+/// pressed. It has to be there before the page is first drawn, so it's in the head.
+priv const MOVES: str = r#"(()=>{
+const look=p=>/^\/apps\/[^/]+\/draft$/.test(p)?'draft':/^\/apps\/[^/]+\/(versions|source|history|activity)(\/|$)/.test(p)?'behind':'front';
+addEventListener('pointerdown',e=>{try{sessionStorage.setItem('spot',e.clientX+' '+e.clientY)}catch{}},true);
+// After a page that is all frame, such as signing in, the paper slides in from below.
+try{if(sessionStorage.getItem('door')){sessionStorage.removeItem('door');document.documentElement.dataset.move='up'}}catch{}
+let going=null;
+// While one page turns into the next, the browser gives clicks to nobody. End that, and pass the click on to what lies under it.
+addEventListener('click',e=>{
+  if(!going||e.target!==document.documentElement||!e.detail)return;
+  const x=e.clientX,y=e.clientY,t=going;
+  t.skipTransition();
+  t.finished.finally(()=>requestAnimationFrame(()=>{const a=document.elementFromPoint(x,y),b=a&&a.closest('a,button,summary,input,select,textarea');if(b){b.focus();b.click()}}));
+},true);
+addEventListener('pageswap',e=>{const t=e.viewTransition;if(t){t.ready.catch(()=>{});t.finished.catch(()=>{})}});
+addEventListener('pagereveal',e=>{
+  if(e.viewTransition){going=e.viewTransition;going.ready.catch(()=>{});going.finished.catch(()=>{}).finally(()=>going=null)}
+  const from=self.navigation&&navigation.activation&&navigation.activation.from;
+  if(!e.viewTransition||!from||!from.url)return;
+  const a=look(new URL(from.url).pathname),b=look(location.pathname),r=document.documentElement;
+  const how=a===b?'':a==='behind'?'back':b==='behind'?'behind':'wave';
+  if(!how||r.dataset.move)return;
+  let x=innerWidth/2,y=innerHeight/2;
+  try{const s=(sessionStorage.getItem('spot')||'').split(' ').map(Number);if(s.length===2&&s.every(isFinite))[x,y]=s}catch{}
+  r.style.setProperty('--x',x+'px');r.style.setProperty('--y',y+'px');
+  r.style.setProperty('--far',Math.hypot(Math.max(x,innerWidth-x),Math.max(y,innerHeight-y))+140+'px');
+  r.dataset.move=how;
+  e.viewTransition.finished.catch(()=>{}).finally(()=>delete r.dataset.move);
+});
+})()"#
+
+/// The policy of every page with the script.
+priv fn page_csp() -> str { "$PAGE_CSP; script-src ${core.script_source(LIVE)} ${core.script_source(MOVES)}; connect-src 'self'" }

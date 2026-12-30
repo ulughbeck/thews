@@ -1,0 +1,275 @@
+namespace host
+
+/// One line for the run's page. Every op has its own, so that a new one can't show arguments by accident.
+priv fn step_detail(op: Op, args: std.json.Value) -> str {
+    let text = match op {
+        .HttpFetch | .SiteFetch => "${if gets(args, "method").is_empty() { "GET" } else { gets(args, "method") }} ${hush(gets(args, "url"))}"
+        .SiteGet | .SiteSubmit | .BrowserOpen => hush(gets(args, "url"))
+        .McpList | .McpCall => "${hush(gets(args, "url"))} ${gets(args, "tool")}"
+        .KvGet | .KvSet | .KvDelete | .SiteStorage => gets(args, "key")
+        .KvList | .FileList => gets(args, "prefix")
+        .SqlQuery | .SqlExec => gets(args, "sql")
+        .SqlBatch => std.text.join([gets(x, "sql") for x in list_of(args, "statements")], "; ")
+        .FilePut | .FileGet | .FileInfo | .FileDelete => gets(args, "name")
+        .FileCopy => "${gets(args, "from")} to ${gets(args, "to")}"
+        .CacheGet | .CacheSet | .CacheDelete => gets(args, "key")
+        .ToolsCall | .ToolsDescribe => gets(args, "path")
+        .ToolsSearch => gets(args, "query")
+        .Desk => gets(args, "tool")
+        .ToolsAll => std.text.join([gets(x, "path") for x in requests_of(args)], ", ")
+        .StepBegin => if getn(args, "attempt", 1) > 1 { "${gets(args, "name")}, attempt ${getn(args, "attempt", 1)}" } else { gets(args, "name") }
+        .HttpAll => std.text.join([step_detail(.HttpFetch, x) for x in requests_of(args)], ", ")
+        .LocalList | .LocalCall => "${gets(args, "command")} ${std.text.join(texts_of(args, "args"), " ")} ${gets(args, "tool")}"
+        .BrowserAct => page_detail(args)
+        .Log => gets(args, "text")
+        .ProgramRun | .ProgramStart => "${gets(args, "command")} ${std.text.join(texts_of(args, "args"), " ")}"
+        .ProgramWrite | .ProgramRead | .ProgramKill => getj(args, "id")
+        .SocketOpen => socket_detail("socket.open", args)
+        .SocketSend => socket_detail("socket.send", args)
+        .SocketReceive | .SocketClose => getj(args, "id")
+        .Ask => gets(args, "title")
+        .EventPublish | .WorkflowStart | .WorkflowList | .SettingGet | .SettingSign | .ZoneGet => gets(args, "name")
+        .StepEnd => if gets(args, "failed").is_empty() { gets(args, "name") } else { "${gets(args, "name")} failed: ${core.cut(gets(args, "failed"), 300)}" }
+        .WorkflowGet | .WorkflowStop => gets(args, "run")
+        .AccountsList => gets(args, "slot")
+        .Sleep => if gets(args, "until").is_empty() { "${getn(args, "ms", 0)} ms" } else { "until ${gets(args, "until")}" }
+        .BrowserClose | .Now | .Random | .Capabilities => ""
+    }
+    core.cut(text, 1000)
+}
+
+/// What a step in a page does, without what it types.
+priv fn page_detail(args: std.json.Value) -> str {
+    let on = gets(args, "selector")
+    let more = match gets(args, "op") { "goto" => hush(gets(args, "url")), "press" => gets(args, "key"), "drag" => "${gets(args, "from")} to ${gets(args, "to")}", "fetch" | "wait_response" => "${gets(args, "method")} ${gets(args, "path")}", "eval" => core.cut(gets(args, "script"), 300), "webmcp.call" => gets(args, "name"), _ => "" }
+    "${gets(args, "op")} $on $more".trim()
+}
+
+/// One host operation as the journal has it. `began` is the time on the wall when the host got it, in microseconds, and `clock` what
+/// this process' own clock said then.
+priv struct Step { seq: u64, op: str, hash: str, detail: str, began: i64 = 0, clock: u64 = 0 }
+/// What a step's row is to say. `parts` has the times of each request of a list. `unsure` is the host's own word that a change in the
+/// step may have gone through: from the failure itself, or from the run or request inside that ended so. What an answer says in
+/// its text never counts.
+priv struct Note { status: StepState, reply: str = "", child: str = "", parts: str = "", unsure: bool = false }
+/// The code of a failure after which nobody knows whether the change went through.
+const UNSURE: str = "outcome_unknown"
+/// The moment of a write: for the row's `at`, on the wall in microseconds, and how long the step has taken by this process' clock.
+@derive(Copy)
+priv struct Moment { at: i64, wall: i64, lap: i64 }
+
+priv fn now_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+priv fn moment(s: Step) -> Moment needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Moment { at: now_ms(), wall: now_us(), lap: if now > s.clock { ((now - s.clock) / 1000).to_i64() } else { 0 } }
+}
+priv fn mark_step(c: Core, run_id: str, s: Step, status: StepState, child: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let t = moment(s)
+    atomically(c) { d => try { put_step(mut d, run_id, s, Note { status, child: child.clone() }, t)? } }?
+}
+priv fn begin_step(c: Core, run_id: str, s: Step) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let t = moment(s)
+    atomically(c) { d => try {
+        still_running(mut d, run_id)?
+        put_step(mut d, run_id, s, Note { status: .Started }, t)?
+    } }?
+}
+/// Inside the transaction that begins a change or makes a run for this one. Whoever stopped the run has ended what it had started
+/// until then, and wouldn't find what comes after.
+priv fn still_running(mut d: bsqlite.Database, run_id: str) needs { std.sys.Fs } fails { core.Fault } {
+    if one(mut d, "SELECT 1 FROM runs WHERE id=? AND status='running'", [txt(run_id)])?.is_none() { fail core.fault("conflict", "the run was stopped") }
+}
+priv fn journal_end(c: Core, run_id: str, s: Step, n: Note) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let kept = Note { reply: keep_reply(c, run_id, s.seq, n.reply)?, ..n.clone() }
+    let t = moment(s)
+    atomically(c) { d => try { put_step(mut d, run_id, s, kept, t)? } }?
+}
+/// A step keeps the start that its row was first written with. How long it took is this process' own measure when the same call
+/// wrote that row, and the time on the wall otherwise: across a pause, a nested run that paused, or a restart.
+priv fn put_step(mut d: bsqlite.Database, run_id: str, s: Step, n: Note, t: Moment) needs { std.sys.Fs } fails { core.Fault } {
+    let seq = int(s.seq.to_i64())
+    let ended = n.status is .Done | .Failed
+    let changed = run(mut d, "UPDATE steps SET status=?1, reply=?2, child=CASE WHEN ?3='' THEN child ELSE ?3 END, parts=?4, unsure=?11, took=CASE WHEN ?5=0 OR began=0 THEN took WHEN began=?6 THEN ?7 ELSE max(0,?8-began) END WHERE run=?9 AND seq=?10",
+        [txt(step_text(n.status)), txt(n.reply), txt(n.child), txt(n.parts), flag(ended), int(s.began), int(t.lap), int(t.wall), txt(run_id), seq.clone(), flag(n.unsure)])?
+    if changed == 0 {
+        let _ = run(mut d, "INSERT INTO steps(run,seq,op,hash,detail,status,reply,child,at,began,took,parts,unsure) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            txt(run_id), seq, txt(s.op), txt(s.hash), txt(s.detail), txt(step_text(n.status)), txt(n.reply), txt(n.child), int(s.began / 1000), int(s.began), int(if ended { t.lap } else { 0 }), txt(n.parts)
+            flag(n.unsure)
+        ])?
+    }
+}
+/// Ends the step that a run is paused in. The answer came from outside, so the time is the wall's.
+priv fn end_paused(mut d: bsqlite.Database, run_id: str, reply: str, wall: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "UPDATE steps SET status='done', reply=?, took=CASE WHEN began=0 THEN 0 ELSE max(0,?-began) END WHERE run=? AND status='paused'", [txt(reply), int(wall), txt(run_id)])?
+}
+
+priv fn ok_reply(json: str) -> str { "{\"ok\":$json}" }
+priv fn error_reply(code: str, message: str) -> str { "{\"error\":{\"code\":${core.quote(code)},\"message\":${core.quote(message)}}}" }
+
+/// Answers one op, from the journal when it has the answer. Then nothing is written, so a replay changes no times.
+priv fn step(c: Core, ctx: Ctx, seq: u64, op: str, args: std.json.Value) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let id = ctx.run.id.clone()
+    let known = op_from(op)
+    // An op that the host doesn't know shows none of its arguments.
+    let detail = if known is .Some(k) { redact(step_detail(k, args), slot_forms(c, ctx, op, args)) } else { "" }
+    let s = Step { seq, op: core.cut(op, 60), hash: core.Vault.sha256("$op\n${args.encode()}"), detail, began: now_us(), clock: std.sys.Clock.now() }
+    if row(c, "SELECT hash,status,reply,child FROM steps WHERE run=? AND seq=?", [txt(id), int(seq.to_i64())])? is .Some(old) {
+        if old.s(0) != s.hash { fail core.fault("conflict", "the app didn't repeat the same steps when it was resumed") }
+        match step_from(old.s(1))? {
+            .Done | .Failed => return .Reply(kept_reply(c, id, seq, old.s(2))?)
+            .Started => return .Unknown
+            .Child => return if known is .Some(.ToolsAll) { follow_children(c, id, s, old.s(3))? } else { follow_child(c, id, s, old.s(3))? }
+            // The host died before it had saved the pause itself, so nobody was asked yet. Pause again.
+            .Paused => {}
+        }
+    }
+    // The journal compares what the app wrote. What goes out is this.
+    let args = tame(ctx.run.leash, args)
+    let harm = Harm.None
+    let first = false
+    try {
+        let .Some(kind) = known else { fail unknown_op(op) }
+        if ctx.run.app.is_empty() && !for_programs(kind) { fail core.fault("unsupported", "$op works only inside an app. A program reaches other systems through tools") }
+        if is_program(kind) { check_programs(c, ctx)? }
+        harm = harm_of(kind, args)
+        first = starts_first(kind, harm)
+        if harm != .Callee {
+            let why = forbidden(ctx.run.leash, harm, .None)
+            if !why.is_empty() { fail core.fault("denied", why) }
+        }
+        if ctx.until > 0 && now_ms() >= ctx.until && kind != .StepEnd { fail core.fault("limit", "the step ran out of time") }
+        match kind {
+            .ToolsCall => return start_child(c, ctx, s, args)?
+            .ToolsAll => return start_children(c, ctx, s, args)?
+            .EventPublish => return publish(c, ctx, s, args)?
+            .WorkflowStart => return spawn_workflow(c, ctx, s, args)?
+            .Ask => return ask_owner(c, ctx, s, args)?
+            .Sleep => {
+                let ms = sleep_ms(args)?
+                if ms > 1000 {
+                    mark_step(c, id, s, .Paused, "")?
+                    return .Sleep { ms, seq }
+                }
+                std.sys.Clock.sleep(std.time.millis(ms))
+            }
+            _ => {}
+        }
+    } catch {
+        core.Fault { code, message } => {
+            let reply = error_reply(code, message)
+            journal_end(c, id, s, Note { status: .Failed, reply: reply.clone() })?
+            return .Reply(reply)
+        }
+    }
+    let .Some(kind) = known else { fail unknown_op(op) }
+    let entry = open_entry(c, id, s, first)?
+    if harm == .None { note_read(c, ctx, kind, args) }
+    let n = Note { status: .Done }
+    n.reply = try {
+        if kind == .HttpAll {
+            let all = http_list(c, ctx, args)?
+            n.parts = all.parts.clone()
+            n.unsure = all.unsure
+            ok_reply(all.reply)
+        } else { ok_reply(perform(c, ctx, kind, op, args)?) }
+    } catch {
+        core.Fault { code, message } => {
+            n.status = .Failed
+            n.unsure = code == UNSURE
+            error_reply(code, with_link(c, ctx, args, code, message, if code == "reconnect_required" { stopped_at(ctx, args) } else { "" }))
+        }
+    }
+    if harm == .Host { note_write(c, ctx, kind, args) }
+    if n.reply.len() > MAX_REPLY {
+        n.status = .Failed
+        n.reply = error_reply("limit", "the answer is over ${MAX_REPLY / 1_048_576} MB")
+    }
+    let reply = n.reply.clone()
+    close_entry(c, move entry, n)?
+    .Reply(reply)
+}
+priv fn unknown_op(op: str) -> core.Fault { core.fault("unsupported", "there is no host call named ${core.cut(op, 60)}") }
+
+/// What an agent's program may use besides tools.
+priv fn for_programs(op: Op) -> bool { op is .ToolsSearch | .ToolsDescribe | .ToolsCall | .ToolsAll | .Ask | .Sleep | .Now | .Random | .Log | .Capabilities | .StepBegin | .StepEnd | .ZoneGet }
+
+priv fn ask_owner(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if mode_of(as_now(c, ctx.run.caller)?) == .Deny { fail core.fault("denied", "this connection may not ask the owner") }
+    // The schema may come as an object or as text.
+    let text = gets(args, "schema")
+    let schema = if !text.is_empty() { text } else { getj(args, "schema") }
+    if schema == "null" || schema == "\"\"" { schema = "{}" }
+    if schema.len() > 65_536 { fail core.fault("limit", "the schema is too long") }
+    let _ = parse_json(schema, "the schema")?
+    mark_step(c, ctx.run.id, s, .Paused, "")?
+    .Ask { title: core.cut(gets(args, "title"), 200), detail: core.cut(gets(args, "detail"), 10_000), schema, seq: s.seq }
+}
+
+/// Does an op that the host answers at once. `op` is the same as text, for the parts that take several ops.
+priv fn perform(c: Core, ctx: Ctx, kind: Op, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let app = ctx.run.app.clone()
+    match kind {
+        .Sleep | .StepBegin | .StepEnd | .Log => "null"
+        .Now => core.quote(core.now())
+        .Random => {
+            let bytes = std.sys.Random.bytes(std.num.clamp(getn(args, "bytes", 16), 1, 1024)) catch { e => fail core.fault("internal", "no randomness") }
+            core.quote(std.enc.hex_str(bytes))
+        }
+        .Capabilities => enc(capabilities(c))
+        .ZoneGet => {
+            // The one that this computer is set to has no name yet.
+            let name = if gets(args, "name") == "local" { local_zone() } else { gets(args, "name") }
+            if name == "UTC" { return "{\"name\":\"UTC\"}" }
+            "{\"name\":${core.quote(name)},\"base64\":\"${std.enc.base64_str(zone_file(name)?, .Standard)}\"}"
+        }
+        .KvGet => kv_get(c, app, gets(args, "key"))?
+        .KvSet => kv_set(c, app, gets(args, "key"), getj(args, "value"))?
+        .KvDelete => kv_delete(c, app, gets(args, "key"))?
+        .KvList => kv_list(c, app, gets(args, "prefix"), getn(args, "limit", 100), gets(args, "after"))?
+        .SqlQuery | .SqlExec | .SqlBatch => data_op(c, app, op, args)?
+        .FilePut | .FileGet | .FileInfo | .FileList | .FileDelete | .FileCopy => file_op(c, app, op, args)?
+        .CacheGet | .CacheSet | .CacheDelete => cache_op(c, ctx, op, args)?
+        .HttpFetch => http_fetch(c, ctx, args)?
+        .HttpAll => http_all(c, ctx, args)?
+        .SocketOpen | .SocketSend | .SocketReceive | .SocketClose => socket_op(c, ctx, op, args)?
+        .WorkflowGet => enc(flow_view(c, own_flow(c, ctx, gets(args, "run"))?)?)
+        .WorkflowList => flow_list(c, ctx, args)?
+        .WorkflowStop => {
+            flow_stop(c, ctx, gets(args, "run"))?
+            "null"
+        }
+        .SettingGet => setting_get(c, ctx, gets(args, "name"))?
+        .SettingSign => setting_sign(c, ctx, args)?
+        .LocalList => local_tools(c, ctx, args)?
+        .LocalCall => local_call(c, ctx, args)?
+        .Desk => desk(c, ctx, args)?
+        .AccountsList => slot_accounts(c, ctx, gets(args, "slot"))?
+        .SiteGet | .SiteSubmit | .SiteFetch | .SiteStorage => site_op(c, ctx, op, args)?
+        .BrowserOpen => browser_open(c, ctx, args)?
+        .BrowserAct => browser_act(c, ctx, args)?
+        .BrowserClose => {
+            core.Engine.close(ctx.run.id, gets(args, "page"))
+            "null"
+        }
+        .McpList | .McpCall => mcp_op(c, ctx, op, args)?
+        .ProgramRun => run_program(c, ctx, args)?
+        .ProgramStart => "{\"id\":${core.Runner.start_program(ctx.run.id, with_variables(c, ctx, program_of(args)?)?.0)?}}"
+        .ProgramWrite => {
+            core.Runner.write_program(ctx.run.id, getn(args, "id", 0), input_of(args, "text")?, is_true(args, "close"))?
+            "null"
+        }
+        .ProgramRead => {
+            let binary = is_true(args, "binary")
+            let out = core.Runner.read_program(ctx.run.id, getn(args, "id", 0), std.num.min(getn(args, "wait_ms", 10_000), 60_000), !binary)?
+            redact_json(enc(program_reply(out, binary)), variables_of(c, ctx)?.hide)
+        }
+        .ProgramKill => {
+            core.Runner.signal_program(ctx.run.id, getn(args, "id", 0), getn(args, "signal", 15))?
+            "null"
+        }
+        .ToolsSearch => enc(search(c, reach_of(c, ctx)?, gets(args, "query"), getn(args, "limit", 20))?)
+        .ToolsDescribe => enc(describe(c, reach_of(c, ctx)?, gets(args, "path"))?)
+        // `step` answers these itself, because they start runs or pause this one.
+        .ToolsCall | .ToolsAll | .EventPublish | .WorkflowStart | .Ask => fail unknown_op(op)
+    }
+}

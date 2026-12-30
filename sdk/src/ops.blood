@@ -1,0 +1,615 @@
+/// Typed wrappers for the operations a host answers. Each needs `sdk.Read`, `sdk.Send` or `sdk.Write` and fails with `sdk.Error`.
+namespace sdk
+
+/// Operations that look: they read, wait, ask or log. A function that says only `needs { sdk.Read }` can't change
+/// anything, and the compiler checks that.
+pub service Read {
+    /// For operations this SDK doesn't know yet, like `Send.send` and `Write.change`. Use the wrappers.
+    fn op(name: str, args: Json) -> Json fails { Error }
+}
+/// Requests to others that may change something there: POST and the like, site forms, remote MCP tools and acting in a
+/// browser. A `.Read` tool may use these only when it's declared `unchecked: true`.
+pub service Send { fn send(name: str, args: Json) -> Json fails { Error } }
+/// Changes here: the app's own data, events and workflows. Never allowed in a `.Read` tool.
+pub service Write { fn change(name: str, args: Json) -> Json fails { Error } }
+/// All three.
+pub bundle Host = { Read, Send, Write }
+
+/// Fails for operations that belong to `Send` or `Write`.
+pub fn only_reads(op: str) fails { Error } {
+    match op {
+        "kv.set" | "kv.delete" | "sql.exec" | "sql.batch" | "file.put" | "file.delete" | "file.copy" | "event.publish" | "workflow.start" | "workflow.stop" =>
+            fail error("denied", "$op changes something: call it with sdk.Write.change"),
+        "site.submit" | "mcp.call" | "mcp.local.list" | "mcp.local.call" | "program.run" | "program.start" | "program.write" | "program.kill" | "socket.open" | "socket.send" => fail error("denied", "$op may change something: call it with sdk.Send.send"),
+        _ => {},
+    }
+}
+
+priv fn run<A: std.Json, T: std.Json>(name: str, args: A) -> T needs { Read } fails { Error } {
+    let r = Read.op(name, json(args))?
+    std.json.decode<T>(r.text) catch { b => fail error("internal", "Unexpected reply to $name: ${explain(b, r.text)}") }
+}
+
+/// The current time as RFC 3339 text in UTC.
+pub fn now() -> str needs { Read } fails { Error } { run("now", Empty {})? }
+/// Random bytes as hex. The host picks them, so a resumed run sees the same ones.
+pub fn random(bytes: u64 = 16) -> str needs { Read } fails { Error } { run("random", ABytes { bytes })? }
+/// Adds a line to the run's log.
+pub fn log(text: str) needs { Read } fails { Error } { let _ = Read.op("log", json(AText { text: text.clone() }))? }
+/// Pauses the run. Long sleeps survive a restart of the host.
+pub fn sleep(ms: u64) needs { Read } fails { Error } { let _ = Read.op("sleep", json(AMs { ms }))? }
+
+/// Asks the owner a question and waits for the answer. `T` is the form: its fields and their `///` comments.
+pub fn ask<T: std.Json + Schema>(title: str, detail: str = "") -> T needs { Read } fails { Error } {
+    run("ask", AAsk { title: title.clone(), detail: detail.clone(), schema: raw(schema<T>())? })?
+}
+/// Publishes an event listed in the manifest's `events`. Subscribed apps get it.
+pub fn publish<T: std.Json>(name: str, payload: T) needs { Write } fails { Error } {
+    let _ = Write.change("event.publish", json(APublish { name: name.clone(), payload: json(payload) }))?
+}
+/// Starts one of this app's workflows and returns its run ID. It goes on after this run ends. `sdk.workflows` has more.
+pub fn start_workflow<T: std.Json>(name: str, input: T) -> str needs { Write } fails { Error } {
+    sdk.workflows.start(name, input)?.run
+}
+
+/// One thing the host can do. `state`: available or unavailable. `path`: browser-free or engine.
+@derive(std.Json)
+pub struct Capability { name: str, path: str = "", state: str, note: str = "" }
+pub fn capabilities() -> Vec<Capability> needs { Read } fails { Error } { run("capabilities", Empty {})? }
+/// Whether the host has a capability right now.
+pub fn can(name: str) -> bool needs { Read } fails { Error } {
+    for c in capabilities()? { if c.name == name { return c.state == "available" } }
+    false
+}
+
+/// An account linked to a slot. `state`: ready, refused (the last request got a 401), expired, signin or error.
+@derive(std.Json)
+pub struct Account { id: str, label: str = "", state: str = "" }
+/// The accounts linked to a slot.
+pub fn accounts(slot: str) -> Vec<Account> needs { Read } fails { Error } { run("accounts.list", ASlot { slot: slot.clone() })? }
+
+/// Calls another app's tool, by its `app.tool` path. It follows the same approval rules as any other call. From a `.Read`
+/// tool, the host refuses tools that aren't `.Read` too.
+pub fn call<T: std.Json>(path: str, input: T) -> Json needs { Read } fails { Error } { sdk.tools.call(path, input)? }
+
+/// Calls several tools at the same time. Each has its own answer or error, in the order of the calls:
+/// `sdk.call_all([("notes.find", sdk.json(q)), ("tasks.list", sdk.obj())])?`.
+pub fn call_all(calls: Vec<(str, Json)>) -> Vec<Result<Json, Error>> needs { Read } fails { Error } {
+    let out: Vec<Result<Json, Error>> = []
+    let from: u64 = 0
+    while from < calls.len() {
+        let to = if calls.len() - from > 16 { from + 16 } else { calls.len() }
+        let r = Read.op("tools.all", json(ACalls { calls: [ACallOne { path: calls[i].0.clone(), input: calls[i].1.clone() } for i in from..to] }))?
+        for x in r.items() { out.push(answer_of("tools.call", x)) }
+        from = to
+    }
+    out
+}
+/// One of several answers: `{"ok":..}` or `{"error":..}`.
+priv fn answer_of(name: str, x: Json) -> Result<Json, Error> { try reply_value(name, x.text) }
+@derive(std.Json) priv struct ACallOne { path: str, input: Json }
+@derive(std.Json) priv struct ACalls { calls: Vec<ACallOne> }
+
+@derive(std.Json) priv struct ABytes { bytes: u64 }
+@derive(std.Json) priv struct AText { text: str }
+@derive(std.Json) priv struct AMs { ms: u64 }
+@derive(std.Json) priv struct AAsk { title: str, detail: str, schema: Json }
+@derive(std.Json) priv struct APublish { name: str, payload: Json }
+@derive(std.Json) priv struct ASlot { slot: str }
+
+/// The app's own key-value data. Values are any JSON type.
+namespace sdk.kv
+
+@derive(std.Json)
+pub struct Entry { key: str, value: sdk.Json }
+@derive(std.Json) priv struct AKey { key: str }
+@derive(std.Json) priv struct ASet { key: str, value: sdk.Json }
+@derive(std.Json) priv struct AList { prefix: str, limit: u64, after: str }
+
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { sdk.Read } fails { sdk.Error } {
+    let v = sdk.Read.op("kv.get", sdk.json(AKey { key: key.clone() }))?
+    if v.is_null() { return .None }
+    .Some(v.read<T>()?)
+}
+pub fn set<T: std.Json>(key: str, value: T) needs { sdk.Write } fails { sdk.Error } {
+    let _ = sdk.Write.change("kv.set", sdk.json(ASet { key: key.clone(), value: sdk.json(value) }))?
+}
+pub fn delete(key: str) needs { sdk.Write } fails { sdk.Error } {
+    let _ = sdk.Write.change("kv.delete", sdk.json(AKey { key: key.clone() }))?
+}
+/// Entries whose key starts with `prefix`, in key order, at most 1000. Read one with `e.value.read<T>()?`. To go on, pass the last
+/// key as `after`, until there are none.
+pub fn list(prefix: str = "", limit: u64 = 1000, after: str = "") -> Vec<Entry> needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("kv.list", sdk.json(AList { prefix: prefix.clone(), limit, after: after.clone() }))?.read<Vec<Entry>>()?
+}
+
+/// The app's own SQLite database. Always pass values as `?` parameters: `[sdk.json(id), sdk.json(title)]`. Its tables come from the
+/// files in `migrations/`.
+namespace sdk.sql
+
+@derive(std.Json) priv struct ASql { sql: str, params: Vec<sdk.Json> }
+@derive(std.Json) priv struct ABatch { statements: Vec<sdk.Json> }
+
+/// What a statement did. `rows` has those of its RETURNING, or of a SELECT in a batch.
+@derive(std.Json)
+pub struct Done { changes: u64 = 0, last_insert_rowid: i64 = 0, rows: Vec<sdk.Json> = [] }
+/// The rows as structs whose fields are named after the columns.
+pub fn Done.read<T: std.Json>(d: Done) -> Vec<T> fails { sdk.Error } {
+    let out: Vec<T> = []
+    for r in d.rows { out.push(r.read<T>()?) }
+    out
+}
+priv fn change(sql: str, params: Vec<sdk.Json>) -> Done needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("sql.exec", sdk.json(ASql { sql: sql.clone(), params: params.clone() }))?.read<Done>()?
+}
+
+/// Rows as structs whose fields are named after the columns. SQLite has no booleans: select them as integers. Bytes arrive as Base64.
+pub fn query<T: std.Json>(sql: str, params: Vec<sdk.Json> = []) -> Vec<T> needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("sql.query", sdk.json(ASql { sql: sql.clone(), params: params.clone() }))?.read<Vec<T>>()?
+}
+/// The first row, if there is one.
+pub fn one<T: std.Json>(sql: str, params: Vec<sdk.Json> = []) -> Option<T> needs { sdk.Read } fails { sdk.Error } {
+    let r = sdk.Read.op("sql.query", sdk.json(ASql { sql: sql.clone(), params: params.clone() }))?
+    let row = r.at(0)
+    if row.is_null() { return .None }
+    .Some(row.read<T>()?)
+}
+/// Whether a table exists.
+pub fn has_table(name: str) -> bool needs { sdk.Read } fails { sdk.Error } {
+    query<sdk.Json>("select name from sqlite_master where type = 'table' and name = ?", [sdk.json(name)])?.len() > 0
+}
+/// Runs a statement and returns how many rows it changed.
+pub fn exec(sql: str, params: Vec<sdk.Json> = []) -> u64 needs { sdk.Write } fails { sdk.Error } { change(sql, params)?.changes }
+/// Runs an INSERT and returns the ID of the new row.
+pub fn insert(sql: str, params: Vec<sdk.Json> = []) -> i64 needs { sdk.Write } fails { sdk.Error } { change(sql, params)?.last_insert_rowid }
+/// Runs a statement that ends in `returning ..` and returns those rows.
+pub fn returning<T: std.Json>(sql: str, params: Vec<sdk.Json> = []) -> Vec<T> needs { sdk.Write } fails { sdk.Error } { change(sql, params)?.read<T>()? }
+
+/// One statement of a batch.
+pub struct Statement { json: sdk.Json }
+pub fn run(sql: str, params: Vec<sdk.Json> = []) -> Statement { Statement { json: sdk.obj().set("sql", sql).set("params", params) } }
+/// One that has to change exactly `rows` rows. If it doesn't, the batch fails with `conflict` and nothing is changed.
+pub fn must(rows: u64, sql: str, params: Vec<sdk.Json> = []) -> Statement { Statement { json: run(sql, params).json.set("changes", rows) } }
+/// Runs several statements in one transaction: all of them or, when one fails, none. A later one can use `last_insert_rowid()`.
+pub fn batch(statements: Vec<Statement>) -> Vec<Done> needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("sql.batch", sdk.json(ABatch { statements: [s.json.clone() for s in statements] }))?.read<Vec<Done>>()?
+}
+/// Bytes as a parameter, for a BLOB.
+pub fn blob(data: [u8]) -> sdk.Json { sdk.obj().set("base64", std.enc.base64_str(data, .Standard)) }
+
+/// Files that the app keeps, up to 1 GB each and 5 GB together. A name can have slashes, such as `reports/2026.pdf`. What goes
+/// through the app, goes in parts of up to 24 MB. `sdk.http` can also send and save files without that.
+namespace sdk.files
+
+/// `changed` is an RFC 3339 time. `url` is where the person downloads the file, signed in to the dashboard. Return an `Info` from a tool
+/// that makes a file, so that an agent can hand it over.
+@derive(std.Json, sdk.Schema)
+pub struct Info { name: str, size: u64, @std.Json(rename: "type") kind: str = "", changed: str = "", url: str = "" }
+@derive(std.Json) priv struct APut { name: str, base64: str, @std.Json(rename: "type") kind: str, append: bool }
+@derive(std.Json) priv struct AGet { name: str, offset: u64, length: u64 }
+@derive(std.Json) priv struct RGet { body: str = "", base64: str = "" }
+@derive(std.Json) priv struct AName { name: str }
+@derive(std.Json) priv struct AList { prefix: str, limit: u64, after: str }
+@derive(std.Json) priv struct ACopy { from: str, to: str, rename: bool }
+
+/// Stores a file, in place of one with the same name: `sdk.files.put("notes.txt", "Hi", "text/plain")?`. `data` is text or bytes.
+pub fn put(name: str, data: [u8], kind: str = "") -> Info needs { sdk.Write } fails { sdk.Error } { write(name, data, kind, false)? }
+/// Adds to the end of a file, or starts it.
+pub fn append(name: str, data: [u8]) -> Info needs { sdk.Write } fails { sdk.Error } { write(name, data, "", true)? }
+priv fn write(name: str, data: [u8], kind: str, append: bool) -> Info needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("file.put", sdk.json(APut { name: name.clone(), base64: std.enc.base64_str(data, .Standard), kind: kind.clone(), append }))?.read<Info>()?
+}
+/// Up to `length` bytes from `offset`, and fewer or none at the end. Fails `not_found` when there's no such file.
+pub fn read(name: str, offset: u64 = 0, length: u64 = 25165824) -> Vec<u8> needs { sdk.Read } fails { sdk.Error } {
+    let r = sdk.Read.op("file.get", sdk.json(AGet { name: name.clone(), offset, length }))?.read<RGet>()?
+    sdk.http.bytes_of(r.body, r.base64)?
+}
+/// A file of up to 24 MB as text.
+pub fn text(name: str) -> str needs { sdk.Read } fails { sdk.Error } {
+    let data = read(name)?
+    std.text.from_utf8(data) catch { std.Malformed { .. } => fail sdk.invalid("$name isn't text") }
+}
+pub fn info(name: str) -> Option<Info> needs { sdk.Read } fails { sdk.Error } {
+    let r = sdk.Read.op("file.info", sdk.json(AName { name: name.clone() }))?
+    if r.is_null() { .None } else { .Some(r.read<Info>()?) }
+}
+/// Files whose name starts with `prefix`, in order, at most 1000. To go on, pass the last name as `after`, until there are none.
+pub fn list(prefix: str = "", limit: u64 = 1000, after: str = "") -> Vec<Info> needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("file.list", sdk.json(AList { prefix: prefix.clone(), limit, after: after.clone() }))?.read<Vec<Info>>()?
+}
+/// Deletes a file. It's fine when there is none.
+pub fn delete(name: str) needs { sdk.Write } fails { sdk.Error } { let _ = sdk.Write.change("file.delete", sdk.json(AName { name: name.clone() }))? }
+pub fn copy(from: str, to: str) -> Info needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("file.copy", sdk.json(ACopy { from: from.clone(), to: to.clone(), rename: false }))?.read<Info>()?
+}
+pub fn rename(from: str, to: str) -> Info needs { sdk.Write } fails { sdk.Error } {
+    sdk.Write.change("file.copy", sdk.json(ACopy { from: from.clone(), to: to.clone(), rename: true }))?.read<Info>()?
+}
+
+/// Values kept for a while, so that a slow request isn't repeated. A `.Read` tool may use it. Anything in it can be gone at any time,
+/// and a new version of the app starts with an empty one.
+namespace sdk.cache
+
+/// With `stale_ms`, an old value is still given for that long after `fresh_ms`, while one caller loads a new one. `slot` keeps what
+/// belongs to an account apart from that of others, and `account` picks one of a `many` slot.
+pub struct Options { stale_ms: u64 = 0, slot: str = "", account: str = "" }
+@derive(std.Json) priv struct AGet { key: str, load: bool, slot: str, account: str }
+@derive(std.Json) priv struct RGet { value: sdk.Json, found: bool, load: bool }
+@derive(std.Json) priv struct ASet { key: str, value: sdk.Json, fresh_ms: u64, stale_ms: u64, slot: str, account: str }
+@derive(std.Json) priv struct AKey { key: str, slot: str, account: str }
+
+priv fn look(key: str, load: bool, o: Options) -> RGet needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("cache.get", sdk.json(AGet { key: key.clone(), load, slot: o.slot.clone(), account: o.account.clone() }))?.read<RGet>()?
+}
+/// The value, also when it's an old one that may still be served.
+pub fn get<T: std.Json>(key: str, o: Options = Options {}) -> Option<T> needs { sdk.Read } fails { sdk.Error } {
+    let r = look(key, false, o)?
+    if r.found { .Some(r.value.read<T>()?) } else { .None }
+}
+/// Keeps a value of up to 2 MB for `fresh_ms`, and for `stale_ms` after that. Together that is a week at most.
+pub fn set<T: std.Json>(key: str, value: T, fresh_ms: u64, o: Options = Options {}) needs { sdk.Read } fails { sdk.Error } {
+    let _ = sdk.Read.op("cache.set", sdk.json(ASet { key: key.clone(), value: sdk.json(value), fresh_ms, stale_ms: o.stale_ms, slot: o.slot.clone(), account: o.account.clone() }))?
+}
+pub fn delete(key: str, o: Options = Options {}) needs { sdk.Read } fails { sdk.Error } {
+    let _ = sdk.Read.op("cache.delete", sdk.json(AKey { key: key.clone(), slot: o.slot.clone(), account: o.account.clone() }))?
+}
+/// The value for `key`, or what `load` returns, which is then kept for `fresh_ms`. Only one caller loads at a time. When it fails and
+/// there's still an old value, that one is given: `sdk.cache.through("top", 60000, sdk.cache.Options {}) { try load_top() }?`.
+pub fn through<T: std.Json>(key: str, fresh_ms: u64, o: Options, load: () -> Result<T, sdk.Error>) -> T needs { sdk.Read } fails { sdk.Error } {
+    let r = look(key, true, o)?
+    if !r.load { return r.value.read<T>()? }
+    match load() {
+        .Ok(v) => {
+            set(key, v, fresh_ms, o)?
+            v
+        }
+        .Err(e) => {
+            // Lets the next caller try at once.
+            let _ = sdk.Read.op("cache.set", sdk.json(AKey { key: key.clone(), slot: o.slot.clone(), account: o.account.clone() }))?
+            if !r.found { fail e.clone() }
+            r.value.read<T>()?
+        }
+    }
+}
+
+/// HTTP through the host, which adds the slot's credential and checks the URL against the slot's hosts.
+namespace sdk.http
+
+/// `slot` is empty for public URLs. `account` picks one account of a `many` slot. The request carries one of these: `body` for text,
+/// `bytes`, `form` for a multipart form, or `file` for the name of a stored file. `save` is the name of a file that gets the body
+/// of a successful answer.
+pub struct Request {
+    slot: str = "", account: str = "", method: str = "GET", url: str, headers: Map<str, str> = Map.new(), body: str = "",
+    bytes: Vec<u8> = [], form: Vec<Part> = [], file: str = "", save: str = ""
+    /// Gives back a redirect as it is instead of following it, for its `Location` and the cookies that it sets.
+    stay: bool = false
+}
+/// Text is in `body`. Anything that isn't UTF-8 is in `bytes`, and `body` is empty then. `file` is what `save` stored.
+pub struct Response {
+    status: u64, headers: Vec<Header>, body: str, bytes: Vec<u8> = [], file: Option<sdk.files.Info> = .None
+    /// What to do about it when the service didn't take the slot's account. `check` fails with it.
+    refused: str = ""
+}
+@derive(std.Json)
+pub struct Header { name: str, value: str }
+
+/// A field of a multipart form. Make one with `field`, `attach` or `stored`.
+@derive(std.Json)
+pub struct Part { name: str, value: str = "", base64: str = "", file: str = "", filename: str = "", @std.Json(rename: "type") kind: str = "" }
+pub fn field(name: str, value: str) -> Part { Part { name: name.clone(), value: value.clone() } }
+/// A file for the other side, from text or bytes.
+pub fn attach(name: str, filename: str, data: [u8], kind: str = "application/octet-stream") -> Part {
+    Part { name: name.clone(), base64: std.enc.base64_str(data, .Standard), filename: filename.clone(), kind: kind.clone() }
+}
+/// A file that the app has stored. It can be large, because it doesn't pass through the app.
+pub fn stored(name: str, file: str, filename: str = "", kind: str = "") -> Part { Part { name: name.clone(), file: file.clone(), filename: filename.clone(), kind: kind.clone() } }
+
+@derive(std.Json) priv struct AFetch {
+    slot: str, account: str, method: str, url: str, headers: Map<str, str>, body: str, base64: str, form: Vec<Part>, file: str, save: str, stay: bool
+}
+@derive(std.Json) priv struct RFetch { status: u64, headers: Vec<Header> = [], body: str = "", base64: str = "", file: Option<sdk.files.Info> = .None, refused: str = "" }
+
+fn args(req: Request) -> sdk.Json {
+    sdk.json(AFetch {
+        slot: req.slot.clone(), account: req.account.clone(), method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.body.clone(),
+        base64: if req.bytes.is_empty() { "" } else { std.enc.base64_str(req.bytes, .Standard) }, form: req.form.clone(), file: req.file.clone(), save: req.save.clone(), stay: req.stay
+    })
+}
+fn bytes_of(body: str, base64: str) -> Vec<u8> fails { sdk.Error } {
+    if base64 == "" { return std.bytes.of_str(body) }
+    std.enc.base64_decode_vec(base64, .Standard) catch { std.Malformed { .. } => fail sdk.error("internal", "The host sent bad Base64") }
+}
+pub struct Options { slot: str = "", account: str = "", headers: Map<str, str> = Map.new() }
+priv fn plain(url: str, o: Options) -> Request {
+    Request { slot: o.slot.clone(), account: o.account.clone(), url: url.clone(), headers: o.headers.clone() }
+}
+/// A GET: `sdk.http.get(url, slot: "github")`. A status of 400 or more isn't a failure here. Use `Response.check` for that.
+pub fn get(url: str, o: Options = Options {}) -> Response needs { sdk.Read } fails { sdk.Error } {
+    response(sdk.Read.op("http.fetch", args(plain(url, o)))?)?
+}
+/// GETs a URL and reads the JSON reply. Fails as `Response.check` does on a status of 400 or more.
+pub fn get_json<T: std.Json>(url: str, o: Options = Options {}) -> T needs { sdk.Read } fails { sdk.Error } {
+    get(url, o)?.check()?.json<T>()?
+}
+/// Any request.
+pub fn fetch(req: Request) -> Response needs { sdk.Send } fails { sdk.Error } {
+    response(sdk.Send.send("http.fetch", args(req))?)?
+}
+/// GETs a URL straight into the stored file `name`: `sdk.http.download(url, "report.pdf", slot: "drive")?`. It doesn't pass through
+/// the app, so it can have up to 1 GB. Fails as `Response.check` does on a status of 400 or more, and then keeps what `name` had.
+pub fn download(url: str, name: str, o: Options = Options {}) -> sdk.files.Info needs { sdk.Write } fails { sdk.Error } {
+    let r = response(sdk.Write.change("http.fetch", args(Request { save: name.clone(), ..plain(url, o) }))?)?.check()?
+    r.file ?? fail sdk.error("upstream", "The server answered ${r.status} without a file")
+}
+/// Sends `body` as JSON with `method` and reads the JSON reply. Fails as `Response.check` does on a status of 400 or more. An empty
+/// reply reads as null, so take `sdk.Json` for a service that may answer nothing.
+pub fn send_json<B: std.Json, T: std.Json>(method: str, url: str, body: B, o: Options = Options {}) -> T needs { sdk.Send } fails { sdk.Error } {
+    let headers = o.headers.clone()
+    headers.insert("content-type", "application/json")
+    let req = Request { method: method.clone(), headers: move headers, body: std.json.encode(body), ..plain(url, o) }
+    let r = fetch(req)?.check()?
+    // It went through, so an answer that can't be read mustn't look like something to try again.
+    std.json.decode<T>(if r.body.trim() == "" { "null" } else { r.body }) catch { b => fail sdk.error("outcome_unknown", "The server took it and answered ${r.status}, but not as expected: ${sdk.explain(b, r.body)}") }
+}
+
+pub fn response(r: sdk.Json) -> Response fails { sdk.Error } {
+    let got = r.read<RFetch>()?
+    let bytes: Vec<u8> = if got.base64 == "" { [] } else { bytes_of("", got.base64)? }
+    let out = Response { status: got.status, headers: got.headers.clone(), body: got.body.clone(), file: got.file.clone(), refused: got.refused.clone() }
+    // The host also uses Base64 for text where that is shorter.
+    if (try std.bytes.validate_utf8(bytes)).is_ok() { if got.base64 != "" { out.body = std.text.from_utf8(bytes) ?? "" } } else { out.bytes = move bytes }
+    out
+}
+/// The body as bytes, whether it is text or not.
+pub fn Response.data(r: Response) -> Vec<u8> { if r.bytes.is_empty() { std.bytes.of_str(r.body) } else { r.bytes.clone() } }
+/// Fails when the status is 400 or more, with the start of the body: `invalid` for 400 and 422, `denied` for 401 and 403, `not_found`
+/// for 404 and 410, `conflict` for 409, `busy` for 429 or a used-up rate limit, and `upstream` for the rest. `sdk.step` tries only the last two again.
+pub fn Response.check(move r: Response) -> Response fails { sdk.Error } {
+    if r.refused != "" { fail sdk.error("reconnect_required", r.refused) }
+    if r.status < 400 { return r }
+    let code = match r.status {
+        400 | 422 => "invalid",
+        // GitHub and others say so when someone asked too often.
+        403 if r.header("x-ratelimit-remaining") == "0" => "busy",
+        401 | 403 => "denied",
+        404 | 410 => "not_found",
+        409 => "conflict",
+        429 => "busy",
+        _ => "upstream",
+    }
+    let wait = r.header("retry-after")
+    let when = if wait == "" { "" } else { " (retry-after: ${sdk.cut(wait, 40)})" }
+    fail sdk.error(code, "The server answered ${r.status}$when: ${sdk.cut(r.body, 300)}")
+}
+/// Reads the body as JSON.
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { sdk.Error } {
+    std.json.decode<T>(r.body) catch { b => fail sdk.error("upstream", "The server's JSON isn't as expected: ${sdk.explain(b, r.body)}") }
+}
+/// The first reply header with this name in any case, or "".
+pub fn Response.header(r: Response, name: str) -> str {
+    let want = sdk.lower(name)
+    for h in r.headers { if sdk.lower(h.name) == want { return h.value.clone() } }
+    ""
+}
+
+/// Browser-free reads and form posts on a site, signed in with the slot's profile. Never starts a browser.
+/// Every function takes an optional `account: id` at the end, to pick a profile of a `many` slot.
+namespace sdk.site
+
+/// `text` is the readable text. `needs_js` means the page probably needs scripts to show its content, and `js_reason`
+/// says why. `truncated` lists the parts that were cut.
+@derive(std.Json)
+pub struct Page {
+    url: str = "", status: u64 = 0, title: str = "", text: str = "", nodes: Vec<Node> = [], links: Vec<Link> = [],
+    forms: Vec<Form> = [], needs_js: bool = false, js_reason: str = "", truncated: Vec<str> = []
+}
+/// `selector` finds the same element in `sdk.browser` steps.
+@derive(std.Json)
+pub struct Node { role: str = "", name: str = "", selector: str = "" }
+@derive(std.Json)
+pub struct Link { text: str = "", url: str = "" }
+@derive(std.Json)
+pub struct Form { index: u64 = 0, name: str = "", method: str = "", action: str = "", fields: Vec<Field> = [], buttons: Vec<Button> = [] }
+/// A `secret` field's value is withheld. `present` says whether it has one.
+@derive(std.Json)
+pub struct Field {
+    name: str = "", @std.Json(rename: "type") kind: str = "", value: str = "", options: Vec<Choice> = [], label: str = "",
+    required: bool = false, present: bool = false, secret: bool = false
+}
+@derive(std.Json)
+pub struct Choice { value: str = "", label: str = "", selected: bool = false }
+@derive(std.Json)
+pub struct Button { name: str = "", value: str = "", label: str = "" }
+
+pub struct Options { account: str = "" }
+/// `button` is the name of the submit button to press, when the form has several.
+pub struct SubmitOptions { button: str = "", account: str = "" }
+@derive(std.Json) priv struct AGet { slot: str, account: str, url: str }
+@derive(std.Json) priv struct ASubmit { slot: str, account: str, url: str, form: sdk.Json, fields: Map<str, str>, button: str }
+@derive(std.Json) priv struct AStorage { slot: str, account: str, key: str, origin: str }
+/// `origin` is another host of the slot's, such as `https://id.example.com`.
+pub struct StorageOptions { account: str = "", origin: str = "" }
+
+pub fn get(slot: str, url: str, o: Options = Options {}) -> Page needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("site.get", sdk.json(AGet { slot: slot.clone(), account: o.account.clone(), url: url.clone() }))?.read<Page>()?
+}
+/// Fills and sends a form of the page at `url`, keeping its hidden fields, and returns the page it leads to.
+/// `form` is its index (`0u64`) or its name.
+pub fn submit<F: std.Json>(slot: str, url: str, form: F, fields: Map<str, str>, o: SubmitOptions = SubmitOptions {}) -> Page needs { sdk.Send } fails { sdk.Error } {
+    let a = ASubmit {
+        slot: slot.clone(), account: o.account.clone(), url: url.clone(), form: sdk.json(form), fields: fields.clone(), button: o.button.clone()
+    }
+    sdk.Send.send("site.submit", sdk.json(a))?.read<Page>()?
+}
+/// GETs one of the site's own JSON endpoints with the profile's cookies.
+pub fn get_json<T: std.Json>(slot: str, url: str, o: Options = Options {}) -> T needs { sdk.Read } fails { sdk.Error } {
+    let req = sdk.http.Request { slot: slot.clone(), account: o.account.clone(), url: url.clone() }
+    sdk.http.response(sdk.Read.op("site.fetch", sdk.http.args(req))?)?.check()?.json<T>()?
+}
+/// Any request with the profile's cookies.
+pub fn fetch(req: sdk.http.Request) -> sdk.http.Response needs { sdk.Send } fails { sdk.Error } {
+    sdk.http.response(sdk.Send.send("site.fetch", sdk.http.args(req))?)?
+}
+/// A `localStorage` value that the site had when a page of the profile was open last. Sites often keep a token there.
+pub fn storage(slot: str, key: str, o: StorageOptions = StorageOptions {}) -> Option<str> needs { sdk.Read } fails { sdk.Error } {
+    let v = sdk.Read.op("site.storage", sdk.json(AStorage { slot: slot.clone(), account: o.account.clone(), key: key.clone(), origin: o.origin.clone() }))?
+    if v.is_null() { .None } else { .Some(v.as_str()?) }
+}
+
+/// Tools of remote MCP servers.
+namespace sdk.mcp
+
+@derive(std.Json)
+pub struct Tool {
+    name: str, title: str = "", description: str = "", @std.Json(alias: "inputSchema") input_schema: sdk.Json = sdk.null()
+}
+@derive(std.Json) priv struct AList { slot: str, url: str, account: str }
+@derive(std.Json) priv struct ACall { slot: str, url: str, tool: str, input: sdk.Json, account: str }
+
+/// `slot` is empty for servers without sign-in. `account` picks one account of a `many` slot, by ID or name.
+pub fn list(url: str, slot: str = "", account: str = "") -> Vec<Tool> needs { sdk.Read } fails { sdk.Error } {
+    let r = sdk.Read.op("mcp.list", sdk.json(AList { slot: slot.clone(), url: url.clone(), account: account.clone() }))?
+    let inner = r.get("tools")
+    if inner.is_null() { r.read<Vec<Tool>>()? } else { inner.read<Vec<Tool>>()? }
+}
+pub fn call<T: std.Json>(url: str, tool: str, input: T, slot: str = "", account: str = "") -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    sdk.Send.send("mcp.call", sdk.json(ACall { slot: slot.clone(), url: url.clone(), tool: tool.clone(), input: sdk.json(input), account: account.clone() }))?
+}
+
+/// Other apps' tools, as far as this run's caller can see them.
+namespace sdk.tools
+
+@derive(std.Json)
+pub struct Spec { name: str, title: str = "", description: str = "", input: str = "", output: str = "", effect: str = "read", approval: str = "auto" }
+/// `path` is what `sdk.call` takes. `tool.input` is JSON Schema text.
+@derive(std.Json)
+pub struct Info { path: str, app: str = "", tool: Spec }
+@derive(std.Json) priv struct ASearch { query: str, limit: u64 }
+@derive(std.Json) priv struct APath { path: str }
+@derive(std.Json) priv struct ACall { path: str, input: sdk.Json }
+
+pub fn search(query: str, limit: u64 = 20) -> Vec<Info> needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("tools.search", sdk.json(ASearch { query: query.clone(), limit }))?.read<Vec<Info>>()?
+}
+pub fn describe(path: str) -> Info needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("tools.describe", sdk.json(APath { path: path.clone() }))?.read<Info>()?
+}
+pub fn call<T: std.Json>(path: str, input: T) -> sdk.Json needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("tools.call", sdk.json(ACall { path: path.clone(), input: sdk.json(input) }))?
+}
+
+/// Programs of this computer, run as the user that Thews runs as. They can do anything that user can. The manifest needs
+/// `programs: true`, and the tool has to be a `.Write` or `.Destructive` one, or `unchecked`.
+namespace sdk.program
+
+/// `env` adds variables to the server's own, or gives all of them with `clean`. An empty `cwd` is the home folder. Without
+/// `timeout_ms` the program may take as long as it wants. `binary` gives output as Base64, for anything that isn't text.
+pub struct Options { stdin: str = "", cwd: str = "", env: Map<str, str> = Map.new(), clean: bool = false, timeout_ms: u64 = 0, binary: bool = false }
+/// `code` is the exit code, and -1 when a signal ended the program.
+@derive(std.Json)
+pub struct Output { stdout: str, stderr: str, running: bool = false, code: i64 = 0, signal: u64 = 0 }
+
+@derive(std.Json) priv struct AStart { command: str, args: Vec<str>, stdin: str, cwd: str, env: Map<str, str>, clean: bool, timeout_ms: u64, binary: bool }
+@derive(std.Json) priv struct RStart { id: u64 }
+@derive(std.Json) priv struct AWrite { id: u64, text: str, base64: str, close: bool }
+@derive(std.Json) priv struct ARead { id: u64, wait_ms: u64, binary: bool }
+@derive(std.Json) priv struct AKill { id: u64, signal: u64 }
+
+priv fn args_of(command: str, args: Vec<str>, o: Options) -> sdk.Json {
+    sdk.json(AStart { command: command.clone(), args: args.clone(), stdin: o.stdin.clone(), cwd: o.cwd.clone(), env: o.env.clone(), clean: o.clean, timeout_ms: o.timeout_ms, binary: o.binary })
+}
+/// Runs a program to its end: `sdk.program.run("git", ["log", "-1"], cwd: "/src/app")?`. `command` is a path, or a name to
+/// look for in PATH. No shell is involved, so nothing in `args` is special. Fails when the program can't start, and not when
+/// its exit code isn't 0: use `Output.check` for that. It can print about 1.5 MB. For more, use `start`.
+pub fn run(command: str, args: Vec<str> = [], o: Options = Options {}) -> Output needs { sdk.Send } fails { sdk.Error } {
+    sdk.Send.send("program.run", args_of(command, args, o))?.read<Output>()?
+}
+/// Fails `failed` with the end of what the program said when its exit code isn't 0.
+pub fn Output.check(move o: Output) -> Output fails { sdk.Error } {
+    if o.code != 0 {
+        let said = (if o.stderr.trim().is_empty() { o.stdout.clone() } else { o.stderr.clone() }).trim().clone()
+        let from = if said.len() > 500 { said.floor_char_boundary(said.len() - 500) } else { 0 }
+        fail sdk.error("failed", "The program ended with ${if o.signal > 0 { "signal ${o.signal}" } else { "code ${o.code}" }}: ${said[from..]}")
+    }
+    o
+}
+
+/// A program that keeps running while the app talks to it. It ends with the run at the latest, together with everything it
+/// started. After a restart of Thews it's gone, and its operations fail `not_found`.
+@derive(std.Json)
+pub struct Program { id: u64 }
+/// Starts a program and returns at once. `stdin` and `timeout_ms` are for `run` only.
+pub fn start(command: str, args: Vec<str> = [], o: Options = Options {}) -> Program needs { sdk.Send } fails { sdk.Error } {
+    let r = sdk.Send.send("program.start", args_of(command, args, o))?.read<RStart>()?
+    Program { id: r.id }
+}
+/// Writes to its standard input. `close` says that this was all.
+pub fn Program.write(p: Program, text: str, close: bool = false) needs { sdk.Send } fails { sdk.Error } {
+    let _ = sdk.Send.send("program.write", sdk.json(AWrite { id: p.id, text: text.clone(), base64: "", close }))?
+}
+pub fn Program.write_base64(p: Program, data: str, close: bool = false) needs { sdk.Send } fails { sdk.Error } {
+    let _ = sdk.Send.send("program.write", sdk.json(AWrite { id: p.id, text: "", base64: data.clone(), close }))?
+}
+/// What it printed since the last read, up to 1 MB of each. Returns as soon as there is something, when it ends, or after
+/// `wait_ms`, which can be up to a minute. Read until `running` is false.
+pub fn Program.read(p: Program, wait_ms: u64 = 10000, binary: bool = false) -> Output needs { sdk.Read } fails { sdk.Error } {
+    sdk.Read.op("program.read", sdk.json(ARead { id: p.id, wait_ms, binary }))?.read<Output>()?
+}
+/// Sends a signal to it and to everything it started. 15 asks it to end, 9 ends it at once and 2 is Ctrl-C.
+pub fn Program.kill(p: Program, signal: u64 = 15) needs { sdk.Send } fails { sdk.Error } {
+    let _ = sdk.Send.send("program.kill", sdk.json(AKill { id: p.id, signal }))?
+}
+
+/// WebSockets to services. The host opens one like a request: it adds the slot's credential, checks the address against the slot's
+/// hosts and answers pings. Any message may change something at the other side, so the tool has to be a `.Write` or `.Destructive`
+/// one, or `unchecked`. Receiving only looks.
+namespace sdk.socket
+
+/// `slot` is empty for a service that anyone may use, and `account` picks one of a `many` slot. `protocols` are offered in this order.
+pub struct Options { slot: str = "", account: str = "", headers: Map<str, str> = Map.new(), protocols: Vec<str> = [] }
+/// An open socket. `protocol` is the one that the service chose, or empty. It ends with the run at the latest. After a restart of
+/// Thews it's gone, and its operations fail `not_found`.
+@derive(std.Json)
+pub struct Socket { id: u64, protocol: str = "" }
+/// `.Closed` is the last one, and then the socket is gone. Its code is 1000 for a normal end, 1005 for one without a code, 1006 for a
+/// lost connection, and from 4000 on what the service means by it.
+@derive(Eq)
+pub enum Message { Text(str), Bytes(Vec<u8>), Closed { code: u64, reason: str } }
+
+@derive(std.Json) priv struct AOpen { slot: str, account: str, url: str, headers: Map<str, str>, protocols: Vec<str> }
+@derive(std.Json) priv struct ASend { id: u64, kind: str, body: str, base64: str }
+@derive(std.Json) priv struct AReceive { id: u64, wait_ms: u64 }
+@derive(std.Json) priv struct AClose { id: u64, code: u64, reason: str }
+@derive(std.Json) priv struct RMessage { kind: str, body: str = "", base64: str = "", code: u64 = 0, reason: str = "" }
+
+/// Opens a socket: `sdk.socket.open("wss://stream.example.com/v1", slot: "example")?`. It fails when the service answers with anything
+/// but a WebSocket. A redirect isn't followed.
+pub fn open(url: str, o: Options = Options {}) -> Socket needs { sdk.Send } fails { sdk.Error } {
+    let a = AOpen { slot: o.slot.clone(), account: o.account.clone(), url: url.clone(), headers: o.headers.clone(), protocols: o.protocols.clone() }
+    sdk.Send.send("socket.open", sdk.json(a))?.read<Socket>()?
+}
+/// Sends a text of up to 8 MB, and returns when it's on its way. That the service has read it, only its answer can tell.
+pub fn Socket.send(s: Socket, text: str) needs { sdk.Send } fails { sdk.Error } {
+    let _ = sdk.Send.send("socket.send", sdk.json(ASend { id: s.id, kind: "text", body: text.clone(), base64: "" }))?
+}
+/// Sends a value as JSON text.
+pub fn Socket.send_json<T: std.Json>(s: Socket, value: T) needs { sdk.Send } fails { sdk.Error } { s.send(std.json.encode(value))? }
+pub fn Socket.send_bytes(s: Socket, data: [u8]) needs { sdk.Send } fails { sdk.Error } {
+    let _ = sdk.Send.send("socket.send", sdk.json(ASend { id: s.id, kind: "bytes", body: "", base64: std.enc.base64_str(data, .Standard) }))?
+}
+/// The next message, in the order in which they came. `.None` means that there was none within `wait_ms`, which can be up to a
+/// minute, and that the socket is still open.
+pub fn Socket.receive(s: Socket, wait_ms: u64 = 10000) -> Option<Message> needs { sdk.Read } fails { sdk.Error } {
+    let r = sdk.Read.op("socket.receive", sdk.json(AReceive { id: s.id, wait_ms }))?
+    if r.is_null() { return .None }
+    let m = r.read<RMessage>()?
+    if m.kind == "closed" { return .Some(Message.Closed { code: m.code, reason: m.reason.clone() }) }
+    let data = sdk.http.bytes_of(m.body, m.base64)?
+    if m.kind == "bytes" { return .Some(.Bytes(data)) }
+    .Some(.Text(std.text.from_utf8(data) catch { std.Malformed { .. } => fail sdk.error("internal", "The host sent a text that isn't one") }))
+}
+/// Says goodbye and ends it. Messages that weren't received are lost. Closing one that has ended is fine. `code` is 1000 or from 3000
+/// to 4999.
+pub fn Socket.close(s: Socket, code: u64 = 1000, reason: str = "") needs { sdk.Read } fails { sdk.Error } {
+    let _ = sdk.Read.op("socket.close", sdk.json(AClose { id: s.id, code, reason: reason.clone() }))?
+}

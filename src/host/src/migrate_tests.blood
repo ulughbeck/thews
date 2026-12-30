@@ -1,0 +1,128 @@
+namespace host
+
+priv fn with_sql(list: Vec<(str, str)>) -> Vec<core.SourceFile> {
+    let out = app_files("ops", PLAIN_APP)
+    for f in list { out.push(core.SourceFile { path: "migrations/${f.0}.sql", text: f.1.clone() }) }
+    out
+}
+const FIRST: (str, str) = ("0001_notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, t TEXT)")
+const SECOND: (str, str) = ("0002_done", "ALTER TABLE notes ADD COLUMN done INTEGER NOT NULL DEFAULT 0")
+const THIRD: (str, str) = ("0003_clean", "DELETE FROM notes")
+priv fn ship(c: Core, who: core.Caller, list: Vec<(str, str)>) -> core.Built needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let _ = save_source(c, "one", with_sql(list), "", "")?
+    deploy(c, who, "one", "")?
+}
+priv fn sql(c: Core, text: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    ask_for(c, core.owner(), "one.write", ops_input([say(if text.starts_with("SELECT") { "sql.query" } else { "sql.exec" }, "{\"sql\":${core.quote(text)}}")]))?.result
+}
+
+test "a deploy applies migrations, and one that fails changes nothing" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "one", "", with_sql([FIRST]))?
+        let first = deploy(c, core.owner(), "one", "")?
+        assert first.ok && sql(c, "INSERT INTO notes(t) VALUES('a')")?.contains("\"changes\":1")
+        assert ship(c, core.owner(), [FIRST, SECOND])?.ok && sql(c, "SELECT * FROM notes")? == "[[{\"id\":1,\"t\":\"a\",\"done\":0}]]"
+        let live = app_row(c, "one")?.active
+        let bad = ship(c, core.owner(), [FIRST, SECOND, ("0003_bad", "CREATE TABLE x(y); INSERT INTO nowhere VALUES(1)")])?
+        assert !bad.ok && bad.log.starts_with("migrations/0003_bad.sql: the database refused") && bad.log.ends_with("the version from before is still active.")
+        assert ship(c, core.owner(), [FIRST, ("0002_done", "SELECT 1")])?.log.contains("can't change")
+        assert ship(c, core.owner(), [FIRST])?.log.starts_with("migrations/0002_done.sql was applied already and is missing")
+        assert ship(c, core.owner(), [FIRST, SECOND, ("notes", "SELECT 1")])?.log.contains("isn't a migration")
+        assert app_row(c, "one")?.active == live && versions(c, "one")?.len() == 2
+        assert sql(c, "SELECT name FROM sqlite_master WHERE name='x'")? == "[[]]"
+        // Going back keeps the data as it is, and coming again finds everything applied.
+        let _ = activate(c, core.owner(), "one", first.version)?
+        assert app_row(c, "one")?.active == first.version && sql(c, "SELECT done FROM notes")? == "[[{\"done\":0}]]"
+        let _ = activate(c, core.owner(), "one", live)?
+        assert ship(c, core.owner(), [FIRST, SECOND, THIRD])?.ok && sql(c, "SELECT count(*) AS n FROM notes")? == "[[{\"n\":0}]]"
+    }
+}
+test "an agent's migration that could lose data waits for the owner" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "one", "", with_sql([FIRST]))?
+        let _ = deploy(c, core.owner(), "one", "")?
+        let early = ship(c, agent(), [FIRST, ("0002_again", "DROP TABLE notes; CREATE TABLE notes(id INTEGER PRIMARY KEY, t TEXT)")])?
+        assert early.ok
+        let _ = sql(c, "INSERT INTO notes(t) VALUES('a')")?
+        let more: Vec<(str, str)> = [FIRST, ("0002_again", "DROP TABLE notes; CREATE TABLE notes(id INTEGER PRIMARY KEY, t TEXT)"), ("0003_more", "CREATE TABLE more(x)")]
+        assert ship(c, agent(), more)?.ok
+        let list = more.clone()
+        list.push(("0004_clean", "DELETE FROM notes"))
+        let b = ship(c, agent(), list)?
+        assert app_row(c, "one")?.active == b.version && sql(c, "SELECT t FROM notes")? == "[[]]"
+    }
+}
+test "the app's data and its version change together" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "one", "", with_sql([FIRST]))?
+        let v = deploy(c, core.owner(), "one", "")?.version
+        let a = app_row(c, "one")?
+        let todo = appdb.migrations(with_sql([FIRST, SECOND]))?.slice(1, 2)
+        // The switch fails after the migration ran.
+        assert (try switching(c, a, "ver_x", todo) { d => .Err(core.fault("x", "no")) }).is_err()
+        assert !sql(c, "SELECT * FROM notes")?.contains("done")
+        let n = with_store(c, a.uid, .Data, false) { d => appdb.pending(mut d, todo)?.len() }?
+        assert n == 1 && todo_of(c, a, v)?.is_empty()
+        switching(c, a, "ver_x", todo) { d => .Ok(()) }?
+        assert with_store(c, a.uid, .Data, false) { d => appdb.pending(mut d, todo)?.len() }? == 0
+    }
+}
+test "a version that removes data can be undone" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "one", "", with_sql([FIRST]))?
+        let v1 = deploy(c, core.owner(), "one", "")?.version
+        let uid = app_row(c, "one")?.uid
+        // Nothing is there yet, so there's nothing to keep.
+        let v2 = ship(c, core.owner(), [FIRST, ("0002_a", "DELETE FROM notes")])?.version
+        assert versions(c, "one")?.all({ v => v.copied.is_empty() })
+        let _ = sql(c, "INSERT INTO notes(t) VALUES('a')")?
+        let list: Vec<(str, str)> = [FIRST, ("0002_a", "DELETE FROM notes"), ("0003_b", "ALTER TABLE notes ADD COLUMN done INTEGER")]
+        // Adding something doesn't need a copy.
+        let v3 = ship(c, core.owner(), list)?.version
+        assert !(std.sys.Fs.exists(copy_path(c, uid, v3)) ?? false)
+        list.push(("0004_c", "DELETE FROM notes"))
+        let v4 = ship(c, core.owner(), list)?.version
+        assert sql(c, "SELECT t FROM notes")? == "[[]]" && !versions(c, "one")?[0].copied.is_empty() && (std.sys.Fs.exists(copy_path(c, uid, v4)) ?? false)
+        let _ = sql(c, "INSERT INTO notes(t) VALUES('later')")?
+        list.push(("0005_d", "DROP TABLE notes"))
+        let v5 = ship(c, core.owner(), list)?.version
+        assert (try undo_version(c, "one", v3)) is .Err(e) && e.code == "not_found"
+        undo_version(c, "one", v5)?
+        assert app_row(c, "one")?.active == v4 && sql(c, "SELECT t FROM notes")? == "[[{\"t\":\"later\"}]]"
+        undo_version(c, "one", v4)?
+        assert app_row(c, "one")?.active == v3 && sql(c, "SELECT t,done FROM notes")? == "[[{\"t\":\"a\",\"done\":null}]]"
+        assert versions(c, "one")?.all({ v => v.copied.is_empty() })
+        // The undone version can come again, and removes the data again.
+        activate(c, core.owner(), "one", v4)?
+        assert sql(c, "SELECT t FROM notes")? == "[[]]"
+        // A failed one leaves no copy behind, and only the newest are kept.
+        let _ = sql(c, "INSERT INTO notes(t) VALUES('b')")?
+        assert !ship(c, core.owner(), [("0009_x", "DELETE FROM nowhere")])?.ok
+        for i in 5u64..10 {
+            let _ = sql(c, "INSERT INTO notes(t) VALUES('b')")?
+            if i > 5 { list.push(("000${i}_more", "DELETE FROM notes WHERE id > 1000")) } else { list[4] = ("0005_d", "DELETE FROM notes WHERE id > 1000") }
+            assert ship(c, core.owner(), list)?.ok
+        }
+        let files = [e.name.clone() for e in std.sys.Fs.list(app_dir(c, uid)) ?? [] if e.name.starts_with("before-")]
+        assert files.len() == 3 && rows(c, "SELECT 1 FROM copies", [])?.len() == 3
+        assert v1 != v2
+        delete_app(c, "one")?
+        assert rows(c, "SELECT 1 FROM copies", [])?.is_empty()
+    }
+}

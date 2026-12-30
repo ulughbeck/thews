@@ -1,0 +1,40 @@
+#!/bin/sh
+# Runs Blood on one package in its own workspace, so packages can be worked on separately.
+# usage: scripts/b PACKAGE check|test|build|run|lint|map|show|pkg [ARGS...]
+# Copies PACKAGE and its .Path dependencies to .tmp/ws/PACKAGE first. Edit the originals, never the copies.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+pkg=$1; shift
+# BUILD_AS keeps the builds of several people or agents apart, in the same checkout.
+ws="$root/.tmp/ws/${BUILD_AS:+$BUILD_AS-}$pkg"
+export PATH="$root/.tools:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$root/.tmp/t" XDG_CACHE_HOME="$root/.tmp/cache"
+# Only OpenSSL's own folder. Blood looks at everything in a folder that it links from before it reuses a test's result.
+[ "$(uname -s)" != Darwin ] || export LIBRARY_PATH="/opt/homebrew/opt/openssl/lib:/usr/local/opt/openssl/lib"
+mkdir -p "$ws" "$TMPDIR"
+# Where a package lives. The SDK's package is called guest, because that's what an app is to the server.
+home() { for d in "src/$1" "tests/$1" "sdk/$1" "sdk/libs/$1" ".tools/libs/$1" "$1"; do [ ! -f "$root/$d/package.blood" ] || { echo "$root/$d"; return; }; done
+  [ "$1" != guest ] || { echo "$root/sdk"; return; }; echo "There is no package called $1." >&2; exit 2; }
+home "$pkg" >/dev/null
+members=""; todo="$pkg"
+while [ -n "$todo" ]; do
+  set_next=""
+  for p in $todo; do
+    case " $members " in *" $p "*) continue;; esac
+    members="$members $p"
+    set_next="$set_next $(sed -n 's/.*path: "\.\.\/\([a-z_]*\)".*/\1/p' "$(home "$p")/package.blood" | tr '\n' ' ')"
+  done
+  todo=$(echo $set_next)
+done
+list=""
+for p in $members; do rsync -a --delete --exclude .blood --exclude package.lock --exclude /ui --exclude /libs "$(home "$p")/" "$ws/$p/"; list="$list\"$p\","; done
+{ echo "Workspace { members: [$list], toolchain: \"0.0.25\","
+  # A package that one of ours uses itself has its rights there, and Blood refuses them a second time.
+  uses() { (cd "$ws" && grep -q "name: \"$1\"" $(printf '%s/package.blood ' $members)); }
+  if uses http; then if uses schedule; then grep -v '"schedule"' "$root/scripts/grants"; else cat "$root/scripts/grants"; fi; fi; echo "}"; } > "$ws/workspace.blood.new"
+cmp -s "$ws/workspace.blood.new" "$ws/workspace.blood" 2>/dev/null || mv "$ws/workspace.blood.new" "$ws/workspace.blood"
+rm -f "$ws/workspace.blood.new"
+cd "$ws"
+stamp=$(cat workspace.blood */package.blood | cksum | tr " " -)
+[ "$(cat .stamp 2>/dev/null)" = "$stamp" ] || { blood pkg lock >&2; echo "$stamp" > .stamp; }
+[ $# -gt 0 ] || exit 0
+exec blood "$@"

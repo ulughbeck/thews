@@ -1,0 +1,184 @@
+namespace runner
+
+priv const MAX_SCHEMA: u64 = 65536
+/// Enough for an API with a thousand operations. It has to fit in one line of the protocol.
+priv const MAX_MANIFEST: u64 = 3_145_728
+
+/// Everything wrong with a manifest, one sentence each. Empty means it's fine. The host checks what depends on its own rules, such
+/// as schedules, webhooks and settings.
+pub fn problems(m: core.Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    text(mut out, "title", m.title, 1, 120)
+    text(mut out, "description", m.description, 0, 4000)
+    many(mut out, "tools", m.tools.len(), 2000)
+    many(mut out, "accounts", m.accounts.len(), 16)
+    many(mut out, "skills", m.skills.len(), 32)
+    many(mut out, "schedules", m.schedules.len(), 16)
+    many(mut out, "workflows", m.workflows.len(), 32)
+    many(mut out, "webhooks", m.webhooks.len(), 16)
+    many(mut out, "events", m.events.len(), 32)
+    many(mut out, "subscriptions", m.subscriptions.len(), 32)
+    many(mut out, "calls", m.calls.len(), 32)
+
+    let seen = Set.new<str>()
+    for t in m.tools {
+        let at = "tool '${core.cut(t.name, 60)}'"
+        named(mut out, mut seen, "tool", t.name)
+        text(mut out, "$at title", t.title, 0, 120)
+        text(mut out, "$at description", t.description, 0, 8000)
+        schema(mut out, "$at input", t.input, true)
+        if t.output != "" { schema(mut out, "$at output", t.output, false) }
+        one_of(mut out, "$at effect", t.effect, ["read", "write", "destructive"])
+        one_of(mut out, "$at approval", t.approval, ["auto", "always", "input"])
+    }
+    seen = Set.new<str>()
+    for s in m.accounts { slot(mut out, mut seen, s) }
+    seen = Set.new<str>()
+    for s in m.skills {
+        if !core.skill_name_ok(s.name) || !seen.insert(s.name.clone()) { out.push("The skill name '${core.cut(s.name, 70)}' isn't usable, or it's there twice") }
+        text(mut out, "skill '${core.cut(s.name, 60)}' description", s.description, 0, 1024)
+        text(mut out, "skill '${core.cut(s.name, 60)}' text", s.text, 1, 65536)
+    }
+    seen = Set.new<str>()
+    for s in m.schedules {
+        let at = "schedule '${core.cut(s.name, 60)}'"
+        named(mut out, mut seen, "schedule", s.name)
+        text(mut out, "$at title", s.title, 0, 120)
+        if s.input.len() > MAX_SCHEMA || !is_json(s.input) { out.push("$at: `input` must be JSON text of at most 64 KiB") }
+    }
+    seen = Set.new<str>()
+    for w in m.workflows {
+        named(mut out, mut seen, "workflow", w.name)
+        text(mut out, "workflow '${core.cut(w.name, 60)}' description", w.description, 0, 4000)
+        one_of(mut out, "workflow '${core.cut(w.name, 60)}' effect", w.effect, ["read", "write", "destructive"])
+    }
+    seen = Set.new<str>()
+    for w in m.webhooks {
+        named(mut out, mut seen, "webhook", w.name)
+    }
+    seen = Set.new<str>()
+    for w in m.watchers { named(mut out, mut seen, "watcher", w.name) }
+    seen = Set.new<str>()
+    for e in m.events { named(mut out, mut seen, "event", e) }
+    seen = Set.new<str>()
+    for s in m.subscriptions {
+        if !core.slug_ok(s.source) || !core.slug_ok(s.name) { out.push("A subscription needs an app slug as `source` and an event `name`") }
+        else if !seen.insert("${s.source} ${s.name}") { out.push("There are two subscriptions to '${s.source}' '${s.name}'") }
+    }
+    for s in m.calls { if !core.slug_ok(s) { out.push("`calls` takes app slugs, not '${core.cut(s, 60)}'") } }
+    if out.is_empty() && std.json.encode(m).len() > MAX_MANIFEST { out.push("The manifest is larger than 3 MiB") }
+    out
+}
+
+priv fn slot(mut out: Vec<str>, mut seen: Set<str>, s: core.SlotDef) {
+    let at = "account slot '${core.cut(s.name, 60)}'"
+    named(mut out, mut seen, "account slot", s.name)
+    text(mut out, "$at title", s.title, 0, 120)
+    if !provider_ok(s.provider) { out.push("$at: `provider` takes lowercase letters, digits, dots and hyphens") }
+    if s.hosts.is_empty() || s.hosts.len() > 32 { out.push("$at needs 1 to 32 `hosts`") }
+    for h in s.hosts {
+        if h == core.ANYWHERE {
+            for m in s.methods { if m.kind != "browser" { out.push("$at: only a browser profile can be for every site") } }
+        } else if !origin_ok(h) { out.push("$at: '${core.cut(h, 100)}' isn't an origin such as https://api.example.com or https://*.example.com") }
+    }
+    if s.methods.is_empty() || s.methods.len() > 8 { out.push("$at needs 1 to 8 `methods`") }
+    let names = Set.new<str>()
+    for m in s.methods {
+        let of = "$at method '${core.cut(m.name, 60)}'"
+        named(mut out, mut names, "$at method", m.name)
+        text(mut out, "$of guide", m.guide, 0, 4000)
+        one_of(mut out, "$of kind", m.kind, ["bearer", "header", "query", "basic", "oauth2", "browser", "custom", "aws"])
+        if (m.kind == "header" || m.kind == "query") && !token_ok(m.param) { out.push("$of needs a header or query name in `param`") }
+        if m.prefix.len() > 40 || !printable(m.prefix) { out.push("$of: `prefix` must be at most 40 printable characters") }
+        if m.kind == "oauth2" { oauth(mut out, of, m) }
+        if m.kind == "custom" && (m.fields.is_empty() || m.places.is_empty()) { out.push("$of needs `fields` and `places`") }
+        for p in m.places {
+            one_of(mut out, "$of place", p.place, ["header", "query", "path", "body"])
+            if p.name == "" || p.value == "" || p.value.len() > 1000 { out.push("$of: a place needs a name and a value of at most 1000 bytes") }
+        }
+        if m.kind == "aws" && m.param == "" { out.push("$of needs the name of the AWS service") }
+        if m.fields.len() > 8 { out.push("$of has more than 8 fields") }
+        let fields = Set.new<str>()
+        for f in m.fields { named(mut out, mut fields, "$of field", f.name) }
+    }
+}
+
+/// Either the addresses, or one where the service describes them.
+priv fn oauth(mut out: Vec<str>, of: str, m: core.AuthMethod) {
+    let o = m.oauth.clone()
+    if o.discover != "" {
+        if !url_ok(o.discover) { out.push("$of: `discover` must be a web address") }
+        if m.authorize_url != "" || m.token_url != "" { out.push("$of has both `discover` and addresses. Use one of them") }
+    } else if !url_ok(m.token_url) || (o.grant != "client_credentials" && !url_ok(m.authorize_url)) { out.push("$of needs `authorize_url` and `token_url`") }
+    for u in [o.issuer.clone(), o.revoke_url.clone()] { if u != "" && !url_ok(u) { out.push("$of: '${core.cut(u, 100)}' isn't a web address") } }
+    one_of(mut out, "$of client_auth", o.client_auth, ["", "none", "post", "basic", "basic_raw"])
+    one_of(mut out, "$of grant", o.grant, ["", "client_credentials"])
+    one_of(mut out, "$of tokens", o.tokens, ["", "form", "json"])
+    if o.no_pkce && (o.client_auth == "" || o.client_auth == "none") { out.push("$of: only a client with a secret can go without PKCE, so `client_auth` has to say how it's sent") }
+}
+
+priv fn many(mut out: Vec<str>, what: str, n: u64, max: u64) { if n > max { out.push("There are $n $what, more than $max") } }
+priv fn text(mut out: Vec<str>, what: str, s: str, min: u64, max: u64) {
+    if s.len() < min { out.push("The $what is empty") }
+    if s.len() > max { out.push("The $what is longer than $max bytes") }
+}
+priv fn named(mut out: Vec<str>, mut seen: Set<str>, what: str, name: str) {
+    if !core.slug_ok(name) {
+        out.push("The $what name '${core.cut(name, 60)}' must start with a lowercase letter and use only lowercase letters, digits, - and _, up to 48")
+    }
+    else if !seen.insert(name.clone()) { out.push("There are two entries for $what '$name'") }
+}
+priv fn one_of(mut out: Vec<str>, what: str, got: str, known: Vec<str>) {
+    if !known.contains(got) { out.push("The $what '${core.cut(got, 40)}' isn't one of ${std.text.join(known, ", ")}") }
+}
+priv fn is_json(s: str) -> bool {
+    let at: u64 = 0
+    (try std.json.skip_value(s, mut at)).is_ok() && s[at..].trim() == ""
+}
+priv fn schema(mut out: Vec<str>, what: str, s: str, object: bool) {
+    if s.len() > MAX_SCHEMA { out.push("The $what schema is larger than 64 KiB"); return }
+    if !is_json(s) || !s.trim().starts_with("{") { out.push("The $what schema isn't a JSON object"); return }
+    if object && (std.json.Cursor.new(s).str_or("type", "") ?? "") != "object" { out.push("The $what schema must have \"type\":\"object\"") }
+}
+priv fn printable(s: str) -> bool {
+    for c in s.chars() { if c < ' ' || c > '~' { return false } }
+    true
+}
+/// A header or query name.
+priv fn token_ok(s: str) -> bool {
+    for c in s.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    s != "" && s.len() <= 100
+}
+priv fn provider_ok(s: str) -> bool { s.len() <= 100 && host_ok(s.replace("_", "-")) }
+/// Dot-separated labels of lowercase letters, digits and inner hyphens.
+priv fn host_ok(s: str) -> bool {
+    if s == "" || s.len() > 253 { return false }
+    for label in s.split(".") {
+        if label == "" || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    }
+    true
+}
+/// Whether HTTP is allowed at all is the host's decision, so plain origins pass here.
+fn origin_ok(s: str) -> bool {
+    let rest = if s.starts_with("https://") { s[8..].clone() } else if s.starts_with("http://") { s[7..].clone() } else { return false }
+    if rest.starts_with("*.") {
+        let zone = rest[2..].clone()
+        return s.starts_with("https://") && zone.contains(".") && host_ok(zone)
+    }
+    let host = rest.clone()
+    if (try rest.find(":")).ok() is .Some(at) {
+        let port = std.num.parse_u64(rest[at + 1..]) ?? 0
+        if port == 0 || port > 65535 || "$port" != rest[at + 1..] { return false }
+        host = rest[0..at].clone()
+    }
+    host_ok(host)
+}
+priv fn url_ok(s: str) -> bool {
+    if s.len() > 2000 || s.contains("#") || s.contains("@") || !printable(s) || s.contains(" ") { return false }
+    let start: u64 = if s.starts_with("https://") { 8 } else { 7 }
+    let end = s.find_from("/", start) ?? s.len()
+    !s.contains("*") && origin_ok(s[0..end])
+}

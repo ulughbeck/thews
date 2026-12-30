@@ -1,0 +1,455 @@
+namespace host
+
+priv fn started(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> u64 { std.sync.Shared.with_mutex(f) { x => x.next - 1 } }
+priv fn alive(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> u64 { std.sync.Shared.with_mutex(f) { x => x.next - 1 - x.stopped } }
+priv fn ref_id(r: core.Run) -> str { r.id.clone() }
+priv fn shown(c: Core, id: str) -> core.Run needs { std.sys.Fs } fails { core.Fault } { show_run(run_row(c, id)?) }
+priv fn tool_call(path: str, input: str) -> str { say("tools.call", "{\"path\":\"$path\",\"input\":$input}") }
+const SAVE: str = "{\"op\":\"kv.set\",\"args\":{\"key\":\"a\",\"value\":1}}"
+const LOAD: str = "{\"op\":\"kv.get\",\"args\":{\"key\":\"a\"}}"
+const QUESTION: str = "{\"op\":\"ask\",\"args\":{\"title\":\"Which?\",\"detail\":\"\",\"schema\":{\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"type\":\"integer\"}}}}}"
+
+test "a call validates, runs, journals and returns" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([SAVE, LOAD, say("log", "{\"text\":\"hello\"}")]))?
+        assert r.error == ""
+        assert r.result == "[null,1,null]"
+        assert run_steps(c, r.id)?.len() == 3
+        assert run_steps(c, r.id)?[2].detail == "hello"
+        assert code_of(try call(c, agent(), "ops.read", "[]", 0)) == "invalid"
+        assert code_of(try call(c, agent(), "ops.none", "{}", 0)) == "not_found"
+        install(c, "sad", "boom", OPS_APP)?
+        let bad = ask_for(c, core.owner(), "sad.read", "{}")?
+        assert bad.status == "failed"
+        assert bad.error == "no luck"
+        assert bad.code == "sad"
+        assert alive(f) == 0
+    }
+}
+test "a read tool is held to reading, also through nested calls" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, core.owner(), "ops.read", ops_input([SAVE, LOAD, tool_call("ops.write", "{}"), tool_call("ops.read", ops_input([SAVE]))]))?
+        assert r.result.contains("a read tool can't store data")
+        assert r.result.contains("a read tool can only call other read tools")
+        assert r.result.contains(",null,")
+        assert run_steps(c, r.id)?.len() == 4
+        // The nested read tool was refused as well.
+        assert runs(c, core.RunFilter { via: r.id.clone(), limit: 10 })?[0].result.contains("a read tool can't store data")
+    }
+}
+priv fn found(c: Core, q: str) -> str needs { std.sys.Fs, std.sys.Clock } { std.text.join([r.id.clone() for r in runs(c, core.RunFilter { q: q.clone() }) ?? []], " ") }
+test "runs are found by name, caller, account, kind and age" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let read = ask_for(c, core.owner(), "ops.read", ops_input([LOAD]))?.id
+        let write = ask_for(c, core.owner(), "ops.write", ops_input([SAVE]))?.id
+        let _ = exec(c, "UPDATE apps SET title='Notes 100%' WHERE slug='ops'", [])?
+        let _ = exec(c, "INSERT INTO connections(id,name) VALUES('con_9','Pi laptop')", [])?
+        let _ = exec(c, "INSERT INTO accounts(id,label) VALUES('acc_9','ann@work.test')", [])?
+        let _ = exec(c, "UPDATE runs SET via='con_9', accounts='acc_9 ', created=? WHERE id=?", [int(now_ms() - 30 * 3_600_000), txt(write)])?
+        assert runs(c, core.RunFilter { q: "ops.wri" })?.len() == 1
+        assert found(c, "OPS.WRI") == write
+        assert found(c, "pi lap") == write
+        assert found(c, "ann@") == write
+        assert found(c, "dashboard") == read && found(c, "nothing") == ""
+        assert found(c, "100%") == "$write $read" || found(c, "100%") == "$read $write"
+        // A whole run ID is found whatever the filters say.
+        assert runs(c, core.RunFilter { q: write.clone(), status: "failed", hours: 1 })?.len() == 1
+        assert [r.id.clone() for r in runs(c, core.RunFilter { effect: "reads" })?] == [read.clone()] && [r.id.clone() for r in runs(c, core.RunFilter { effect: "changes" })?] == [write.clone()]
+        assert [r.id.clone() for r in runs(c, core.RunFilter { hours: 24 })?] == [read.clone()] && runs(c, core.RunFilter { hours: 48 })?.len() == 2
+        assert runs(c, core.RunFilter { q: write })?[0].accounts == ["acc_9"]
+    }
+}
+test "an approval starts the call once and only one answer wins" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, agent(), "ops.write", ops_input([SAVE, LOAD]))?
+        assert r.status == "waiting"
+        assert started(f) == 0
+        assert code_of(try answer_request(c, core.Caller { approvals: "browser", ..agent() }, r.approval, "approve")) == "denied"
+        assert code_of(try answer_request(c, core.owner(), r.approval, "maybe")) == "invalid"
+        assert answer_request(c, core.owner(), r.approval, "approve")?.status == "queued"
+        assert code_of(try answer_request(c, core.owner(), r.approval, "approve")) == "conflict"
+        assert code_of(try answer_request(c, core.owner(), r.approval, "deny")) == "conflict"
+        pump(c)?
+        assert shown(c, r.id)?.result == "[null,1]"
+        assert started(f) == 1
+        assert approval(c, r.approval)?.status == "approved"
+    }
+}
+test "a denied call never runs" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, agent(), "ops.write", ops_input([SAVE]))?
+        assert answer_request(c, core.owner(), r.approval, "deny")?.status == "denied"
+        assert shown(c, r.id)?.code == "denied"
+        assert code_of(try answer_request(c, core.owner(), r.approval, "approve")) == "conflict"
+        pump(c)?
+        assert started(f) == 0
+        let strict = core.Caller { kind: "agent", id: "con_2", approvals: "deny" }
+        assert code_of(try call(c, strict, "ops.write", "{}", 0)) == "denied"
+        assert code_of(try call(c, strict, "ops.read", "{}", 0)) == "ok queued"
+        assert runs(c, core.RunFilter { via: "con_2", limit: 10 })?.len() == 1
+    }
+}
+test "a nested call pauses its caller and wakes it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "outer", "ops", OPS_APP)?
+        install(c, "inner", "ops", OPS_APP)?
+        let _ = update_app(c, "outer", "", "destructive")?
+        let input = ops_input([SAVE, tool_call("inner.write", ops_input([SAVE, LOAD])), LOAD])
+        let r = ask_for(c, agent(), "outer.write", input)?
+        assert r.status == "waiting"
+        assert alive(f) == 0
+        let a = approval(c, r.approval)?
+        assert a.app == "inner"
+        assert a.run != r.id
+        let _ = answer_request(c, core.owner(), a.id, "approve")?
+        assert shown(c, r.id)?.status == "running"
+        pump(c)?
+        assert shown(c, r.id)?.result == "[null,[null,1],1]"
+        assert run_steps(c, r.id)?.len() == 3
+        let again = ask_for(c, agent(), "outer.write", input)?
+        let _ = answer_request(c, core.owner(), again.approval, "deny")?
+        pump(c)?
+        assert shown(c, again.id)?.result.contains("denied: the owner denied this")
+    }
+}
+test "a caller's scope and approval setting hold through every nested call" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "open", "ops", OPS_APP)?
+        install(c, "closed", "ops", OPS_APP)?
+        let who = core.Caller { kind: "agent", id: "con_3", apps: ["open"], approvals: "deny" }
+        assert code_of(try call(c, who, "closed.read", "{}", 0)) == "not_found"
+        assert search(c, Reach { who: who.clone() }, "", 0)?.len() == 4
+        let deep = tool_call("open.read", ops_input([tool_call("closed.read", "{}"), say("tools.search", "{\"query\":\"\",\"limit\":\"\"}"), say("tools.describe", "{\"path\":\"closed.read\"}")]))
+        let r = ask_for(c, who, "open.read", ops_input([deep]))?
+        assert r.result.contains("not_found: there is no tool called closed.read")
+        assert !r.result.contains("\"app\":\"closed\"")
+        let _ = update_app(c, "open", "", "destructive")?
+        let w = ask_for(c, who, "open.write", ops_input([tool_call("open.wipe", "{}"), QUESTION]))?
+        assert w.result.contains("denied: open.wipe needs approval, which this connection may not ask for")
+        assert w.result.contains("denied: this connection may not ask")
+    }
+}
+test "nesting has a limit" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let input = "{}"
+        for i in 0u64..12 { input = ops_input([tool_call("ops.read", input)]) }
+        let r = ask_for(c, agent(), "ops.read", input)?
+        assert r.status == "done"
+        assert r.result.contains("nested too deeply")
+        assert alive(f) == 0
+        assert started(f) == 9
+    }
+}
+test "a question takes one valid answer" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, agent(), "ops.read", ops_input([say("now", "{}"), QUESTION, say("now", "{}")]))?
+        assert r.status == "waiting"
+        assert alive(f) == 0
+        let a = approval(c, r.approval)?
+        assert a.kind == "input"
+        assert code_of(try answer_request(c, core.owner(), a.id, "{\"n\":\"x\"}")) == "invalid"
+        assert code_of(try answer_request(c, core.owner(), a.id, "nonsense")) == "invalid"
+        assert approval(c, a.id)?.status == "pending"
+        let before = rows(c, "SELECT reply FROM steps WHERE run=? AND seq=0", [txt(r.id)])?[0].s(0)
+        let _ = answer_request(c, core.owner(), a.id, "{\"n\":4}")?
+        assert code_of(try answer_request(c, core.owner(), a.id, "{\"n\":5}")) == "conflict"
+        pump(c)?
+        let done = shown(c, r.id)?
+        assert done.status == "done"
+        assert done.result.contains("{\"n\":4}")
+        // The first answer came from the journal, not from the clock again.
+        assert done.result.contains(before[6..before.len() - 1])
+        let no = ask_for(c, agent(), "ops.read", ops_input([QUESTION]))?
+        let _ = answer_request(c, core.owner(), no.approval, "deny")?
+        pump(c)?
+        assert shown(c, no.id)?.result.contains("denied: the owner declined")
+    }
+}
+test "paused, queued and interrupted runs survive a restart" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let ids: Vec<str> = []
+        {
+            let c = open(options())?
+        defer close(move c)
+            install(c, "ops", "ops", OPS_APP)?
+            ids.push(ref_id(ask_for(c, agent(), "ops.write", ops_input([SAVE]))?))
+            ids.push(ref_id(ask_for(c, agent(), "ops.read", ops_input([say("sleep", "{\"ms\":60000}"), LOAD]))?))
+            ids.push(ref_id(call(c, agent(), "ops.read", "{\"ops\":[]}", 0)?))
+            // Two runs die while they are being executed: one between steps, one inside a change.
+            ids.push(ref_id(call(c, core.owner(), "ops.write", ops_input([SAVE]), 0)?))
+            ids.push(ref_id(call(c, core.owner(), "ops.write", ops_input([SAVE]), 0)?))
+            let _ = exec(c, "UPDATE runs SET status='running' WHERE id IN (?,?)", [txt(ids[3]), txt(ids[4])])?
+            mark_step(c, ids[4], Step { seq: 0, op: "kv.set", hash: core.Vault.sha256("x"), detail: "a" }, .Started, "")?
+            assert code_of(try reopen()) == "busy"
+        }
+        let c = open(options())?
+        defer close(move c)
+        assert shown(c, ids[0])?.status == "waiting"
+        assert shown(c, ids[1])?.status == "sleeping"
+        assert shown(c, ids[2])?.status == "queued"
+        assert shown(c, ids[3])?.status == "queued"
+        assert shown(c, ids[4])?.status == "unknown"
+        pump(c)?
+        assert shown(c, ids[2])?.status == "done"
+        assert shown(c, ids[3])?.status == "done"
+        assert shown(c, ids[4])?.status == "unknown"
+        tick(c)?
+        pump(c)?
+        assert shown(c, ids[1])?.status == "sleeping"
+        advance(t, 61_000)
+        tick(c)?
+        pump(c)?
+        assert shown(c, ids[1])?.result == "[null,1]"
+        let _ = answer_request(c, core.owner(), shown(c, ids[0])?.approval, "approve")?
+        pump(c)?
+        assert shown(c, ids[0])?.status == "done"
+    }
+}
+priv fn reopen() -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let c = open(options())?
+    close(move c)
+    core.Run { id: "", kind: "" }
+}
+test "a nested run survives a restart with its caller" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let id = ""
+        let request = ""
+        {
+            let c = open(options())?
+        defer close(move c)
+            install(c, "ops", "ops", OPS_APP)?
+            let _ = update_app(c, "ops", "", "destructive")?
+            let r = ask_for(c, agent(), "ops.write", ops_input([SAVE, tool_call("ops.wipe", ops_input([LOAD]))]))?
+            id = r.id.clone()
+            request = r.approval.clone()
+        }
+        let c = open(options())?
+        defer close(move c)
+        assert shown(c, id)?.status == "waiting"
+        let _ = answer_request(c, core.owner(), request, "approve")?
+        pump(c)?
+        assert shown(c, id)?.result == "[null,[1]]"
+    }
+}
+test "a resumed app must repeat its steps" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let r = ask_for(c, agent(), "ops.read", ops_input([say("now", "{}"), QUESTION]))?
+        let _ = exec(c, "UPDATE steps SET hash='other' WHERE run=? AND seq=0", [txt(r.id)])?
+        let _ = answer_request(c, core.owner(), r.approval, "{\"n\":4}")?
+        pump(c)?
+        assert shown(c, r.id)?.status == "failed"
+        assert shown(c, r.id)?.error.contains("didn't repeat")
+    }
+}
+test "versions change under a paused run, and data stays" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let first = app_row(c, "ops")?.active
+        let r = ask_for(c, agent(), "ops.write", ops_input([SAVE, LOAD]))?
+        let _ = save_source(c, "ops", app_files("boom", OPS_APP), "v2", app_row(c, "ops")?.revision)?
+        assert code_of(try resave(c, "stale")) == "conflict"
+        assert deploy(c, core.owner(), "ops", "")?.ok
+        let _ = answer_request(c, core.owner(), r.approval, "approve")?
+        pump(c)?
+        assert shown(c, r.id)?.result == "[null,1]"
+        assert ask_for(c, agent(), "ops.read", "{}")?.status == "failed"
+        let _ = activate(c, core.owner(), "ops", first)?
+        assert ask_for(c, agent(), "ops.read", ops_input([LOAD]))?.result == "[1]"
+        assert versions(c, "ops")?.len() == 2
+        assert modules(c)?.len() == 2
+        let _ = save_source(c, "ops", [core.SourceFile { path: "app.blood", text: "BROKEN" }], "", "")?
+        assert !deploy(c, core.owner(), "ops", "")?.ok
+        assert app_row(c, "ops")?.active == first
+    }
+}
+priv fn resave(c: Core, base: str) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let _ = save_source(c, "ops", app_files("x", "{}"), "", base)?
+    core.Run { id: "", kind: "" }
+}
+test "deleting an app ends its runs and removes its data" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let uid = app_row(c, "ops")?.uid
+        let _ = ask_for(c, core.owner(), "ops.write", ops_input([SAVE]))?
+        let r = ask_for(c, agent(), "ops.write", ops_input([SAVE]))?
+        assert std.sys.Fs.exists(app_dir(c, uid))?
+        delete_app(c, "ops")?
+        assert !std.sys.Fs.exists(app_dir(c, uid))?
+        assert shown(c, r.id)?.status == "failed"
+        assert approval(c, r.approval)?.status == "cancelled"
+        assert code_of(try answer_request(c, core.owner(), r.approval, "approve")) == "conflict"
+        install(c, "ops", "ops", OPS_APP)?
+        assert ask_for(c, agent(), "ops.read", ops_input([LOAD]))?.result == "[null]"
+    }
+}
+test "cancelling reaches nested runs and belongs to the caller" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let _ = update_app(c, "ops", "", "destructive")?
+        let r = ask_for(c, agent(), "ops.write", ops_input([tool_call("ops.wipe", "{}")]))?
+        assert code_of(try stop_as(c, core.Caller { kind: "agent", id: "con_9" }, r.id)) == "not_found"
+        assert code_of(try stop_as(c, agent(), r.id)) == "ok failed"
+        assert code_of(try stop_as(c, agent(), r.id)) == "conflict"
+        assert approval(c, r.approval)?.status == "cancelled"
+        pump(c)?
+        assert runs(c, core.RunFilter { status: "waiting", limit: 10 })?.is_empty()
+        assert runs(c, core.RunFilter { status: "queued", limit: 10 })?.is_empty()
+        let q = call(c, agent(), "ops.read", "{}", 0)?
+        let _ = stop_as(c, core.owner(), q.id)?
+        pump(c)?
+        assert started(f) == 1
+    }
+}
+priv fn stop_as(c: Core, who: core.Caller, id: str) -> core.Run needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    cancel(c, who, id)?
+    shown(c, id)?
+}
+test "an agent's program follows the same rules" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let program = "${tool_call("ops.read", ops_input([LOAD]))};${say("http.fetch", "{\"slot\":\"\",\"url\":\"https://a.test/echo\"}")};${tool_call("ops.write", "{}")}"
+        let r = execute(c, agent(), program, 0)?
+        pump(c)?
+        assert shown(c, r.id)?.status == "waiting"
+        let _ = answer_request(c, core.owner(), shown(c, r.id)?.approval, "approve")?
+        pump(c)?
+        let out = shown(c, r.id)?.result
+        assert out.starts_with("[[null],\"unsupported: http.fetch works only inside an app")
+        assert out.ends_with(",[]]")
+        assert code_of(try execute(c, agent(), "BROKEN", 0)) == "invalid"
+    }
+}
+test "workers finish calls while others pause" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let _ = update_app(c, "ops", "", "destructive")?
+        scope {
+            let a = fork { work(c) }
+            let b = fork { work(c) }
+            let odd = busy_day(c) catch { core.Fault { .. } => 100 }
+            stop(c)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            assert odd == 0
+        }
+    }
+}
+test "sleeping workers wake for a signal sent before the wait, and stop at once" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        // Nobody waits yet, so the signal has to keep.
+        nudge(c)
+        let begun = std.sys.Clock.now()
+        assert await_work(c, IDLE_MS)
+        assert std.sys.Clock.now() - begun < 1_000_000_000
+        scope {
+            let one = fork { work(c) }
+            let two = fork { work(c) }
+            let three = fork { work(c) }
+            // Give them time to find nothing and go to sleep.
+            std.sys.Clock.sleep(std.time.millis(100))
+            let status = (call(c, agent(), "ops.read", "{}", 10_000) catch { core.Fault { code, message } => core.Run { id: "", kind: "", status: message } }).status
+            std.sys.Clock.sleep(std.time.millis(100))
+            let from = std.sys.Clock.now()
+            stop(c)
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+            std.tasks.Task.join_ok(move three)
+            assert status == "done"
+            assert std.sys.Clock.now() - from < 2_000_000_000
+        }
+    }
+}
+/// More paused callers than workers, each with a nested call. Returns how many runs didn't end up as they should.
+priv fn busy_day(c: Core) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let odd = 0u64
+    for i in 0u64..6 { if call(c, agent(), "ops.write", ops_input([tool_call("ops.wipe", "{}")]), 10_000)?.status != "waiting" { odd += 1 } }
+    if call(c, agent(), "ops.read", ops_input([LOAD]), 10_000)?.status != "done" { odd += 1 }
+    // Nesting to the limit on a worker's own stack.
+    let deep = "{}"
+    for i in 0u64..12 { deep = ops_input([tool_call("ops.read", deep)]) }
+    if !call(c, agent(), "ops.read", deep, 10_000)?.result.contains("nested too deeply") { odd += 1 }
+    let pending = approvals(c, "pending")?
+    if pending.len() != 6 { odd += 1 }
+    for x in pending { let _ = answer_request(c, core.owner(), x.id, "approve")? }
+    for x in runs(c, core.RunFilter { via: "con_1", limit: 100 })? { if wait(c, agent(), x.id, 10_000)?.status != "done" { odd += 1 } }
+    odd
+}

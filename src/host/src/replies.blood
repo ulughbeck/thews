@@ -1,0 +1,36 @@
+/// Large answers in a run's journal. They're only needed until the run ends, in case it has to be replayed, so they are files
+/// beside the database instead of rows in it: writing one doesn't hold up everyone else.
+namespace host
+
+const LARGE_REPLY: u64 = 262_144
+/// Starts what the journal has instead of a reply that's in a file. A reply itself starts with `{`.
+const IN_FILE: str = "@file"
+
+priv fn replies_dir(c: Core, run_id: str) -> str { "${c.opt.data_dir}/replies/$run_id" }
+priv fn reply_path(c: Core, run_id: str, seq: u64) -> str { "${replies_dir(c, run_id)}/$seq" }
+
+/// What to write in the journal for a reply.
+priv fn keep_reply(c: Core, run_id: str, seq: u64, reply: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    if reply.len() <= LARGE_REPLY { return reply.clone() }
+    try {
+        std.sys.Fs.make_dir_all(replies_dir(c, run_id))?
+        std.sys.Fs.write_atomic(reply_path(c, run_id, seq), std.bytes.of_str(reply))?
+    } catch { std.sys.IoError { .. } => fail core.fault("internal", "can't save a large answer. Is the disk full?") }
+    IN_FILE.clone()
+}
+priv fn kept_reply(c: Core, run_id: str, seq: u64, kept: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    if !kept.starts_with(IN_FILE) { return kept.clone() }
+    std.sys.Fs.read_text(reply_path(c, run_id, seq)) catch { _ => fail core.fault("internal", "a saved answer of this run is gone") }
+}
+
+/// Removes the answers of runs that have ended.
+priv fn sweep_replies(c: Core) needs { std.sys.Fs } fails { core.Fault } {
+    let found = std.sys.Fs.list("${c.opt.data_dir}/replies") ?? []
+    if found.is_empty() { return }
+    let live = [r.s(0) for r in rows(c, "SELECT id FROM runs WHERE status IN ($LIVE_STATES)", [])?]
+    for e in found { if !live.contains(e.name) { drop_replies(c, e.name) } }
+}
+priv fn drop_replies(c: Core, run_id: str) needs { std.sys.Fs } {
+    let dir = replies_dir(c, run_id)
+    if std.sys.Fs.exists(dir) ?? false { std.sys.Fs.remove_tree(dir) ?? () }
+}

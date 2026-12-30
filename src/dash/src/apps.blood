@@ -1,0 +1,45 @@
+namespace dash
+
+priv fn apps_page(c: Ctx) -> core.Res needs { core.Host } {
+    let q = val(c.query, "q")
+    let all = core.Host.apps()
+    let accounts = core.Host.accounts()
+    let cards = html""
+    // The one that comes with Thews goes first.
+    all.sort_by { a, b => (b.slug == core.BUILT_IN).cmp(a.slug == core.BUILT_IN) }
+    for a in all { if q.trim().is_empty() || core.lower("${a.title} ${a.slug}").contains(core.lower(q.trim())) { cards.add(app_card(a, accounts)) } }
+    let add = button("/add", "Add app", "")
+    if all.is_empty() {
+        let head = heading("Apps", "", html"")
+        let none = empty("No apps yet", "Pick one from the catalog, or connect your agent and ask it to build one.", html"$add${button("/connections", "Connect an agent", "o")}")
+        return show(c, Page { title: "Apps", nav: .Apps, body: frame(html"$head$none") })
+    }
+    let search = if all.len() < 9 && q.is_empty() { html"" } else { html"<form class='bar' role='search' action='/'><input type='search' name='q' value='${html.raw(q)}' aria-label='Search apps' placeholder='Search apps…'>${submit("Search", "o")}</form>" }
+    let list = if cards.is_empty() { empty("No matching apps", "Try another name.", button("/", "Clear search", "o")) } else { html"<div class='cards'>$cards</div>" }
+    show(c, Page { title: "Apps", nav: .Apps, body: frame(html"${heading("Apps", "", add)}$search$list") })
+}
+priv fn app_card(a: core.App, accounts: Vec<core.Account>) -> html.Html needs { core.Host } {
+    let links = core.Host.links(a.slug) catch { core.Fault { .. } => [] }
+    let names: Vec<str> = []
+    let signin = false
+    for x in accounts {
+        for l in links { if l.account == x.id {
+            if !names.contains(x.label) { names.push(x.label.clone()) }
+            if account_state(x) != .Ready { signin = true }
+        } }
+    }
+    let state = if a.slug == core.BUILT_IN { html"<span class='muted'>Comes with Thews</span>" } else if a.active.is_empty() { html"<span class='muted'>No version yet</span>" } else if needs_account(a, links) { html"<span class='warn'>Needs account</span>" } else if names.is_empty() { html"<span class='muted'>No account needed</span>" } else { html"<span>${std.text.join(names, ", ")}</span>" }
+    let warn = if signin { html"<span class='pill hm'>Needs sign-in</span>" } else if a.slug != core.BUILT_IN && !a.active.is_empty() && !a.revision.is_empty() && !(core.Host.versions(a.slug) ?? []).any({ x => x.revision == a.revision }) { html"<span class='pill'>1 draft</span>" } else { html"" }
+    html"<a class='card' href='/apps/${enc(a.slug)}'><div class='cell'>${app_picture(a, false)}<div><strong>${a.title}</strong><span class='muted small mono'>${a.slug}</span></div></div><div class='row sp'>$state$warn</div></a>"
+}
+/// Whether a required account slot has nothing linked.
+priv fn needs_account(a: core.App, links: Vec<core.Link>) -> bool {
+    let .Some(m) = a.manifest else { return false }
+    for s in m.accounts {
+        if s.optional { continue }
+        let found = false
+        for l in links { if l.slot == s.name { found = true } }
+        if !found { return true }
+    }
+    false
+}

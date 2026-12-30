@@ -1,0 +1,114 @@
+namespace journeys
+
+/// What the loader of an open page asks, as it asks it: from an origin called `null`, without any cookie.
+priv fn asks(w: World, token: str, what: str, body: str) -> std.json.Value needs { Outside } fails { Bad } {
+    let r = send(Ask { port: w.port, method: "POST", path: "/ui/$token/$what", headers: [head("Content-Type", "text/plain;charset=UTF-8"), head("Origin", "null"), head("Sec-Fetch-Site", "cross-site")], body: body.clone(), wait_ms: 40_000 })?
+    same("the page's '$what'", "${r.status}", "200")?
+    same("who may read the answer", r.header("access-control-allow-origin"), "null")?
+    parse("the page's '$what'", r.body)?
+}
+priv fn query(input: str, known: bool) -> str { "[{\"tool\":\"find\",\"input\":${quote(input)},\"known\":$known}]" }
+priv const ALL: str = "{\"query\":\"\",\"limit\":50}"
+
+/// An app's own page: its document and module, live queries, calls and approvals, a new version, and its end. Then the same page in
+/// a real browser.
+priv fn pages(mut w: World) needs { Outside } fails { Bad } {
+    w.engine = w.setup.engine.clone()
+    w.serve()?
+    let b = w.sign_in()?
+    let files = ["{\"path\":${quote(f)},\"text\":${quote(read_file("${w.setup.root}/tests/apps/notes/$f"))}}" for f in ["app.blood", "page.blood"]]
+    let _ = w.api("POST", "/api/apps", "{\"slug\":\"notes\",\"title\":\"Notes\",\"files\":[${std.text.join(files, ",")}]}")?
+    let built = b.deploy("notes")?
+    want(built.main().contains("Deployed"), "deploying the app: ${built.compile_error()}")?
+    has("the app's page", b.open("/apps/notes")?.body, "href='/apps/notes/window'")?
+    let window = b.open("/apps/notes/window")?
+    let from = window.body.find("data-at='/ui/") ?? fail wrong("the window shows no page (${window.status}): ${cut(window.body, 400)}")
+    let rest = window.body[from + "data-at='/ui/".len()..].clone()
+    let token = rest[0..rest.find("/") ?? 0].clone()
+    let open = b.open("/ui/$token/")?
+    want(open.status == 200, "the page answered ${open.status}")?
+    same("the installed window", text(std.json.Value.parse(b.open("/apps/notes/manifest")?.body) ?? .Null, "start_url"), "/apps/notes/window")?
+    same("the window for a stranger", "${Browser { port: w.port }.open("/apps/notes/window")?.status}", "401")?
+    confined(w, open, token)?
+
+    // What the page shows comes from the app's own tools.
+    let version = w.active("notes")?
+    let first = asks(w, token, "live", "{\"version\":\"$version\",\"live\":${query(ALL, false)}}")?
+    same("the notes of a new app", at(first, "live.0.value").encode(), "[]")?
+    let quiet = asks(w, token, "call", "{\"tool\":\"add\",\"input\":\"{\\\"title\\\":\\\"Sneaky\\\"}\"}")?
+    same("a change that nobody clicked for", text(quiet, "error.code"), "denied")?
+    let added = asks(w, token, "call", "{\"tool\":\"add\",\"input\":\"{\\\"title\\\":\\\"Milk\\\"}\",\"touched\":true,\"live\":${query(ALL, true)}}")?
+    same("a note added by the page", text(added, "value.title"), "Milk")?
+    same("the list that came along", text(added, "live.0.value.0.title"), "Milk")?
+    let refused = asks(w, token, "call", "{\"tool\":\"add\",\"input\":\"{\\\"title\\\":\\\" \\\"}\",\"touched\":true}")?
+    has("a refused note", text(refused, "error.message"), "Give the note a title")?
+
+    // Someone else's change reaches the page, and an unchanged list doesn't.
+    let _ = w.call("notes.add", "{\"title\":\"Bread\"}")?
+    let news = asks(w, token, "live", "{\"version\":\"$version\",\"live\":${query(ALL, true)}}")?
+    same("the page after somebody else's change", text(news, "live.0.value.0.title"), "Bread")?
+    let runs = w.api("GET", "/api/runs?app=notes&limit=50")?.encode()
+    lacks("the history after looking", runs, "\"name\":\"find\"")?
+    has("the history after the page's call", runs, "\"via\":\"page\"")?
+
+    // An open page starts again with the new version.
+    let again = b.deploy("notes", w.working("notes")?.replace("Write short notes", "Keep short notes"))?
+    want(again.main().contains("Deployed"), "deploying it again: ${again.compile_error()}")?
+    let old = asks(w, token, "live", "{\"version\":\"$version\",\"live\":${query(ALL, true)}}")?
+    same("an old page after a deploy", text(old, "reload"), "true")?
+
+    seen_in_a_browser(w, b, token)?
+
+    // Signing out ends the page, whoever still has its address.
+    let _ = b.submit(b.open("/settings")?, "/signout")?
+    want(text(asks(w, token, "live", "{}")?, "gone") != "", "the page goes on after signing out")?
+    same("the page's address after signing out", "${Browser { port: w.port }.open("/ui/$token/")?.status}", "403")?
+}
+
+/// A page is one app's and can do nothing else, also for someone who has its address.
+priv fn confined(w: World, page: Page, token: str) needs { Outside } fails { Bad } {
+    let policy = page.reply.header("content-security-policy")
+    has("the page's policy", policy, "sandbox allow-scripts")?
+    for part in ["allow-same-origin", "allow-top-navigation", "'unsafe-eval'", "'self'", "script-src 'unsafe-inline'"] { lacks("the page's policy", policy, part)? }
+    has("the page's policy", policy, "connect-src http://127.0.0.1:${w.port}/ui/$token/;")?
+    same("what the page tells other sites", page.reply.header("referrer-policy"), "no-referrer")?
+
+    let nobody = Browser { port: w.port }
+    let at_ = page.body.find("\"module\":\"") ?? fail wrong("the page names no module")
+    let name = page.body[at_ + 10..page.body.find_from("\"", at_ + 10) ?? at_ + 10].clone()
+    let module = send(Ask { port: w.port, path: "/ui/$token/$name" })?
+    same("the page's module", "${module.status} ${module.header("content-type")} ${module.header("content-encoding")}", "200 application/wasm deflate")?
+    has("how long the module may be kept", module.header("cache-control"), "immutable")?
+    for path in ["/ui/$token/../../apps", "/ui/$token/..%2F..%2Fapps", "/ui/${token}0/", "/ui/notes/"] {
+        lacks("GET $path", nobody.open(path)?.body, "View all")?
+        lacks("GET $path", nobody.open(path)?.body, "id=\"boot\"")?
+    }
+    same("a page token as an API token", "${w.api_as(token, "GET", "/api/apps")?.status}", "401")?
+    same("a page token as a session", "${Browser { port: w.port, cookie: "thews_session=$token" }.open("/")?.status}", "401")?
+    let other = asks(w, token, "call", "{\"tool\":\"ledger.add\",\"touched\":true}")?
+    same("another app's tool", text(other, "error.code"), "not_found")?
+    same("a page's question from another site", "${send(Ask { port: w.port, method: "POST", path: "/ui/$token/live", headers: [head("Origin", "https://evil.test")], body: "{}" })?.status}", "403")?
+}
+
+/// The same page with its scripts, in whatever engine this computer has.
+priv fn seen_in_a_browser(w: World, b: Browser, token: str) needs { Outside } fails { Bad } {
+    if text(w.api("GET", "/api/status")?, "engine") == "none" { return }
+    b.make("lens", w.source("lab")?.replace(w.a, "http://127.0.0.1:${w.port}"))?
+    let here = "/apps/lens/accounts/site"
+    let p = b.submit(b.open(here)?, here, [head("label", "Me")])?
+    let steps = "{\"op\":\"wait\",\"selector\":\".card\"},{\"op\":\"snapshot\"},{\"op\":\"click\",\"selector\":\"main > header button\"},{\"op\":\"wait\",\"selector\":\"dialog[open]\"},{\"op\":\"fill\",\"selector\":\"dialog input[name=title]\",\"text\":\"Tea <b>\"},{\"op\":\"click\",\"selector\":\"dialog button[type=submit]\"},{\"op\":\"wait\",\"selector\":\"main:not(:has(dialog)) .card:nth-of-type(3)\"},{\"op\":\"snapshot\"}"
+    let shown = w.call("lens.act", "{\"account\":${quote(opened(p)?)},\"path\":\"/ui/$token/\",\"steps\":[$steps]}")?
+    has("the page in a browser", at(shown, "1").encode(), "Bread")?
+    has("the page after a new note", at(shown, "7").encode(), "Tea <b>")?
+    has("the notes afterwards", w.call("notes.find")?.encode(), "Tea <b>")?
+
+    // An agent looks at it by itself, and uses it by the names that it reads there.
+    let agent = b.connect("looker", [], "deny")?
+    let made = agent.manage("apps_look", "{\"slug\":\"notes\",\"phone\":true,\"steps\":[{\"do\":\"Click\",\"on\":\"New note\"},{\"do\":\"Fill\",\"on\":\"title\",\"value\":\"Eggs\"},{\"do\":\"Click\",\"on\":\"Save\"},{\"do\":\"Wait\",\"value\":\"Eggs\"}]}")?
+    has("what the agent sees", made.text, "button Delete Eggs")?
+    lacks("what the agent sees", made.text, "stopped")?
+    lacks("what the agent sees", made.text, "/ui/")?
+    has("the note that the agent added", w.call("notes.find")?.encode(), "Eggs")?
+    let wrong = agent.manage("apps_look", "{\"slug\":\"notes\",\"picture\":false,\"steps\":[{\"do\":\"Click\",\"on\":\"Nowhere\"}]}")?
+    has("a step that can't work", wrong.text, "nothing to click is called 'Nowhere'. There are: 'New note'")?
+}

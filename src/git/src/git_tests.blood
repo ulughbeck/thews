@@ -1,0 +1,148 @@
+namespace git
+
+/// Two packs that `git pack-objects` made from the same two commits. The second commit changes `app.blood`, which is packed as a
+/// change to the first one: by its place in the pack, and by its name.
+const BY_PLACE: str = "UEFDSwAAAAIAAAAIlgp4nH3KMQ5CIQyA4Z1TsLvQwqOQGOMhvEApJTo8MaQvXt+YOPsP3/TbUvUVmkbpWosU5T5Ga0OiZC6sjA1jDFvEDdyLlz7NQ6oVkahTzV0TAAdKhNgbAjPkoUOIgBwfdp/L3/zZrnbxQOGXP311Mvf9YaZ/Fmfv6T6yTC12lgd4nCspSk1VSEuxNDRKtkiySE5MNDBMTDFPSkk1TDIxS7M0TbFMtrA0MzJNtTQyNeBKLC3JyC9SCFGwKXEosVMwNDeAAgVtEMmVnJ+bm1lSkopHCVd+XioXANf3H5qmBHicMzQwMDMxUUgsKNBLysnPT2HYvaHj9YMjolVmls/f3Xkd5Phy69zDJgZAoFCcnZmTU8xw/ssP5t0lqTszvpyQmySudoZnx/laACkFIBqxN3icPVLJjVtRDLunCpWgfSnIhwCTCZAAqT/0fGl8MqH3SYrUx8/PFzGJc4/8+HgjoZjssAcpdXdMP8ioXdTiQU7N3LUoKFNKH5CkWR7zoL+vf6/P529TyASv1lBNjeYqM3mJ6RKKkE9IH1TKNnVfaGTTHDeFGS22owpSZbktJGngfLeQggmJOKYmndJDQ2NZwrs/U1daXhzwhJXPhCp5WPXuqUZ4Ot9Tx3pjvLIayMtdjyrfFm9WVDppN2vyLNZNUwcPEFNtC0wVGadqgla4rgdT+Bh4XAhPMp332GlGpK/QQOols0KGnDxUjqrwubbftw1y/taBKXPewJ2xUPb26oKuhO9sXCmySlbFjSbjgL+rqfPnQaPOvvF7QgflHC9iwjJ2UzSnoD04YNO8x4GYUvBbKAjO4xAsBU5tZcOwjHouU3yddp3/CPgaiYNf11S9dcT7nKZnkwicOK76MgzE5P7O6dfvP68f/wGqTNUsoAJ4nDM0MDAzMVFI1MtNYSj7WP5x0hy2GyddTtzwTr4tYr728BwAwsgOGDV4nFNW8MjkAgAC6AD/pgR4nDM0MDAzMVFILCjQS8rJz09hYN3ldUjPL/7u3IXnixTav85feW23kIkBECgUZ2fm5BQznP/yg3l3SerOjC8n5CaJq53h2XG+FgDExh324wGCeXic+8j2nm1CGoe5gqGRsZmJ2cZsRmYAQg8FmBnCzOcEoA+QivsCzW6oHvvtPQDp"
+const BY_NAME: str = "UEFDSwAAAAIAAAAIlgp4nH3KMQ5CIQyA4Z1TsLvQwqOQGOMhvEApJTo8MaQvXt+YOPsP3/TbUvUVmkbpWosU5T5Ga0OiZC6sjA1jDFvEDdyLlz7NQ6oVkahTzV0TAAdKhNgbAjPkoUOIgBwfdp/L3/zZrnbxQOGXP311Mvf9YaZ/Fmfv6T6yTC12lgd4nCspSk1VSEuxNDRKtkiySE5MNDBMTDFPSkk1TDIxS7M0TbFMtrA0MzJNtTQyNeBKLC3JyC9SCFGwKXEosVMwNDeAAgVtEMmVnJ+bm1lSkopHCVd+XioXANf3H5qmBHicMzQwMDMxUUgsKNBLysnPT2HYvaHj9YMjolVmls/f3Xkd5Phy69zDJgZAoFCcnZmTU8xw/ssP5t0lqTszvpyQmySudoZnx/laACkFIBqxN3icPVLJjVtRDLunCpWgfSnIhwCTCZAAqT/0fGl8MqH3SYrUx8/PFzGJc4/8+HgjoZjssAcpdXdMP8ioXdTiQU7N3LUoKFNKH5CkWR7zoL+vf6/P529TyASv1lBNjeYqM3mJ6RKKkE9IH1TKNnVfaGTTHDeFGS22owpSZbktJGngfLeQggmJOKYmndJDQ2NZwrs/U1daXhzwhJXPhCp5WPXuqUZ4Ot9Tx3pjvLIayMtdjyrfFm9WVDppN2vyLNZNUwcPEFNtC0wVGadqgla4rgdT+Bh4XAhPMp332GlGpK/QQOols0KGnDxUjqrwubbftw1y/taBKXPewJ2xUPb26oKuhO9sXCmySlbFjSbjgL+rqfPnQaPOvvF7QgflHC9iwjJ2UzSnoD04YNO8x4GYUvBbKAjO4xAsBU5tZcOwjHouU3yddp3/CPgaiYNf11S9dcT7nKZnkwicOK76MgzE5P7O6dfvP68f/wGqTNUsoAJ4nDM0MDAzMVFI1MtNYSj7WP5x0hy2GyddTtzwTr4tYr728BwAwsgOGDV4nFNW8MjkAgAC6AD/pgR4nDM0MDAzMVFILCjQS8rJz09hYN3ldUjPL/7u3IXnixTav85feW23kIkBECgUZ2fm5BQznP/yg3l3SerOjC8n5CaJq53h2XG+FgDExh328wG7sIjr4MQVejY55+7c61JB6bWdw3ic+8j2nm1CGoe5gqGRsZmJ2cZsRmYAQg8FmO+n2MdiNWl0228r+Kcyac1D3K99"
+const FIRST: str = "14992277d796de411a074722db21aa16fefc7717"
+const SECOND: str = "f1edc3f708ed2630ca20494ccc80fb13f2306baf"
+
+fn bytes_of(b64: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(b64, .Standard)? }
+fn find(all: Vec<Object>, id: str) -> Vec<u8> {
+    for o in all { if o.id() == id { return o.view().to_vec() } }
+    []
+}
+/// Every file below a folder, as `path=text`.
+fn files_in(all: Vec<Object>, id: str, prefix: str) -> Vec<core.SourceFile> fails { core.Fault } {
+    let out: Vec<core.SourceFile> = []
+    for e in entries(find(all, id))? {
+        if e.folder { for f in files_in(all, e.id, "$prefix${e.name}/")? { out.push(f.clone()) } } else {
+            out.push(core.SourceFile { path: "$prefix${e.name}", text: std.text.from_utf8_lossy(find(all, e.id)) })
+        }
+    }
+    out
+}
+
+test "objects get the names that git gives them" {
+    assert object(.Blob, std.bytes.of_str("hello\n")).id() == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert object(.Tree, []).id() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    // `a.b` comes before the folder `a`, and `a0` after it.
+    let out: Vec<Object> = []
+    let id = tree([
+        core.SourceFile { path: "a/x", text: "1" }, core.SourceFile { path: "a0", text: "2" }, core.SourceFile { path: "a.b", text: "3" },
+    ], mut out)
+    assert std.text.join([e.name.clone() for e in entries(find(out, id))?], " ") == "a.b a a0"
+}
+
+test "packs from git" {
+    for b64 in [BY_PLACE, BY_NAME] {
+        let all = unpack(bytes_of(b64)?, Limits {})?
+        assert all.len() == 8
+        let c = read_commit(find(all, SECOND))?
+        assert c.message == "two" && c.parents == [FIRST]
+        let now = files_in(all, c.tree, "")?
+        assert [f.path.clone() for f in now] == ["app.blood", "skills/a.md"]
+        assert now[0].text.contains("\nline seven\n") && now[0].text.ends_with("\nmore\n") && now[1].text == "# Hi\n"
+        // The same files make the same folder.
+        let again: Vec<Object> = []
+        assert tree(now, mut again) == c.tree
+    }
+}
+
+test "commits keep their lines apart" {
+    let o = commit(Commit { tree: FIRST, parents: [SECOND], message: "Fix it\n\nparent x" }, "Eve <x>\nparent y", "", 5)
+    assert std.text.from_utf8_slice(o.view())? == "tree $FIRST\nparent $SECOND\nauthor Eve xparent y <thews> 5 +0000\ncommitter Eve xparent y <thews> 5 +0000\n\nFix it\n\nparent x\n"
+    assert read_commit(o.view())?.parents == [SECOND]
+}
+
+fn some_files(mut t: std.Tape) -> Vec<core.SourceFile> {
+    let out: Vec<core.SourceFile> = []
+    for p in ["app.blood", "app", "lib/a.blood", "lib/b/c.blood", "lib.md", "skills/x.md"] {
+        // `app` and `app.blood` sort differently as a file and as a folder.
+        if t.bool() { out.push(core.SourceFile { path: p.clone(), text: t.utf8(200) }) }
+    }
+    out
+}
+test "what goes into a pack comes out of it" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let files = some_files(mut t)
+        let all: Vec<Object> = []
+        let id = tree(files, mut all)
+        let back = unpack(pack([o.packed() for o in all]), Limits {}) catch { core.Fault { .. } => return false }
+        let got = files_in(back, id, "") catch { core.Fault { .. } => return false }
+        got.sort_by { a, b => std.text.cmp(a.path, b.path) }
+        files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+        got == files
+    }
+}
+
+/// With the checksum put right, or that would be the only thing tested.
+fn sealed(move p: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(p[0..p.len() - 20])
+    let sum = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    out.into_vec()
+}
+test "a damaged pack is refused and never crashes" {
+    let whole = [bytes_of(BY_PLACE)?, bytes_of(BY_NAME)?]
+    assert (try unpack([], Limits {})).is_err()
+    verify.property(seed: 22, trials: 600) { mut t =>
+        let p = whole[t.pick(2)].clone()
+        for _ in 0..t.uint_span(1, 3) {
+            let at = t.uint_span(4, p.len() - 21)
+            p[at] = t.draw<u8>()
+        }
+        if t.bool() { p = p[0..t.uint_span(32, p.len())].to_vec() }
+        // Either it's refused or everything in it still has the name of its content.
+        let all = unpack(sealed(move p), Limits {}) catch { core.Fault { code, .. } => return code == "invalid" || code == "limit" }
+        for o in all {
+            match o.kind() {
+                .Tree => { let _ = try entries(o.view()) }
+                .Commit => { let _ = try read_commit(o.view()) }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+fn refused(p: Vec<u8>, lim: Limits) -> str { try { "read ${unpack(p, lim)?.len()}" } catch { core.Fault { code, .. } => code.clone() } }
+test "a small pack can't fill the memory" {
+    let zeros = std.Vec.zeroed_u8(2000000)
+    let one = object(.Blob, move zeros).packed()
+    let many = pack([Packed { kind: one.kind, size: one.size, data: one.data.clone() } for i in 0..40])
+    assert many.len() < 200000
+    assert refused(many, Limits {}) == "limit"
+    assert refused(many, Limits { objects: 39 }) == "limit"
+    assert refused(many, Limits { object_bytes: 1000 }) == "limit"
+}
+
+test "folders that an app can't have" {
+    let id = "ce013625030ba8dba906f756967f9e9ca394464a"
+    for (mode, name, why) in [("120000", "a", "link"), ("160000", "a", "repository"), ("100644", "..", "name"), ("100644", "a/b", "name"), ("100600", "a", "mode")] {
+        let b = std.bytes.Bytes.new()
+        b.push_str("$mode $name")
+        b.push_byte(0)
+        b.push_bytes(std.enc.hex_decode_vec(id)?)
+        let said = try { "read ${entries(b)?.len()}" } catch { core.Fault { message, .. } => message.clone() }
+        assert said.contains(why)
+    }
+}
+
+test "protocol lines" {
+    let out = std.bytes.Bytes.new()
+    line(mut out, "want x\n")
+    flush(mut out)
+    band(mut out, 2, std.bytes.of_str("hi"))
+    assert out.to_str()? == "000bwant x\n00000007\u{2}hi"
+    let at: u64 = 0
+    assert next(out, mut at)? == .Text("want x")
+    assert next(out, mut at)? == .Flush
+    assert next(out, mut at)? == .Text("\u{2}hi")
+    assert next(out, mut at)? == .End
+    for bad in ["0", "0003", "0001", "00zz", "0009ab", "fff"] {
+        let k: u64 = 0
+        assert (try next(std.bytes.of_str(bad), mut k)).is_err()
+    }
+}

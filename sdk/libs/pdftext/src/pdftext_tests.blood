@@ -1,0 +1,122 @@
+namespace pdftext
+
+/// A file with these objects, from 1 on. The first is the catalog, and the second has the pages.
+priv fn file(objects: Vec<str>, trailer: str = "") -> Vec<u8> {
+    let out = "%PDF-1.7\n"
+    let table = "xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n"
+    for i in 0..objects.len() {
+        let at = "${out.len()}"
+        table.push("${"0".repeat(10 - at.len())}$at 00000 n \n")
+        out.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let start = out.len()
+    out.push("${table}trailer\n<</Size ${objects.len() + 1}/Root 1 0 R$trailer>>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+priv fn packed(s: str, more: str = "") -> str { "<<$more/Length ${s.len()}>>stream\n$s\nendstream" }
+/// One page that draws `s`. Its fonts are objects from 5 on, as F5, F6 and so on. X5 and so on are the same objects as forms.
+priv fn drawn(s: str, others: Vec<str> = []) -> Vec<u8> {
+    let names = std.text.join(["/F$i $i 0 R/X$i $i 0 R" for i in 5..5 + others.len()], "")
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1/Resources<</Font<<$names>>/XObject<<$names>>>>>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R>>", packed(s)]
+    for o in others { objects.push(o.clone()) }
+    file(objects)
+}
+const HELVETICA: str = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
+priv fn shown(s: str, font: str = HELVETICA) -> str fails { BadFile } { read(drawn("BT /F5 10 Tf $s ET", [font.clone()]))?[0].clone() }
+
+test "lines and spaces come from places" {
+    assert shown("12 TL (Hello, ) Tj (you) Tj 0 -12 Td (new) Tj 0 0 Td (new) Tj T* (line) Tj")? == "Hello, you\nnew\nline"
+    assert shown("[(W) 80 (ord) -300 (two) -20 (.)] TJ 14 TL (a\\(b\\)\\\\\\n\\101\\)) ' 1 2 (c) \"")? == "Word two.\na(b)\\ A)\nc"
+    assert shown("1 0 0 1 50 700 Tm (Tea) Tj 1 0 0 1 200 700 Tm (5.00) Tj 1 0 0 1 50 650 Tm <43 61 6B 65> Tj 0 -40 TD T* (x) Tj")? == "Tea 5.00\nCake\nx"
+    // A raised number stays in its line. Turned text is a line of its own.
+    assert shown("(x) Tj 5 4 Td (2) Tj 9 -4 Td (= 4) Tj 0 1 -1 0 9 9 Tm (up) Tj")? == "x2 = 4\nup"
+    // Links are often drawn after the text around them.
+    assert shown("1 0 0 1 0 0 Tm (See \\() Tj 1 0 0 1 67 0 Tm (\\) for more) Tj 1 0 0 1 0 -20 Tm (End) Tj 1 0 0 1 23 0 Tm (Chapter 1) Tj")? == "See (Chapter 1) for more\nEnd"
+}
+test "letters by encodings and names" {
+    assert shown("(\\200 \\223caf\\351\\224 \\225) Tj")? == "€ “café” •"
+    let own = "<</Type/Font/Subtype/Type1/BaseFont/X/Encoding<</BaseEncoding/MacRomanEncoding/Differences[1/fi/eacute/uni20AC/uni00410042/u1F600/f_i/a.small/Zcaron/afii10017 65/A65/g12/.notdef]>>>>"
+    assert shown("9 TL <010203040506070809> Tj T* (\\216ABC) Tj", own)? == "fié€AB😀fiaŽА\né\u{fffd}\u{fffd}C"
+    assert shown("(`a' \\256\\341) Tj", "<</Type/Font/Subtype/Type1/BaseFont/X>>")? == "‘a’ fiÆ"
+    // As TeX has it: the letters are only in the font's file, and accents are drawn on their own.
+    let font = packed("%!PS\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 7 /dieresis put\ndup 8 /ff put\ndup 9 /o put\nreadonly def\ncurrentfile eexec \u{1}\u{2}")
+    let tex = "<</Type/Font/Subtype/Type1/BaseFont/CMR10/FirstChar 7/Widths[500 583 500]/FontDescriptor 6 0 R>>"
+    assert read(drawn("BT /F5 10 Tf [<0809> <07> 500 <09>] TJ ET", [tex, "<</Type/FontDescriptor/FontFile 7 0 R>>", font]))? == ["ffoö"]
+    // A letter without a meaning, and a font that isn't there.
+    assert shown("/None 9 Tf (ab) Tj")? == "\u{fffd}\u{fffd}"
+}
+const WIDE: str = "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[<</Subtype/CIDFontType2/DW 500/W[1[600 700] 5 6 1000]>>]/ToUnicode 6 0 R>>"
+test "tables from codes to text" {
+    let map = packed("/CIDInit /ProcSet findresource begin 1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0048> <0002> <D83DDE00> endbfchar 3 beginbfrange <0005> <0007> <0061> <0010> <0012> [<0066006C> <00E9> <65E5>] <0020> <0021> <00410030> endbfrange endcmap")
+    assert read(drawn("BT /F5 10 Tf <00010002000500060007> Tj <001000110012> Tj <002000210099> Tj ET", [WIDE, map]))? == ["H😀abcflé日A0A1\u{fffd}"]
+    // Codes of one and of two bytes together.
+    let mixed = "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/90ms-RKSJ-H/DescendantFonts[<<>>]/ToUnicode 6 0 R>>"
+    let both = packed("2 begincodespacerange <00> <80> <8140> <9FFC> endcodespacerange 1 beginbfchar <8140> <3042> endbfchar 1 beginbfrange <41> <5A> <0041> endbfrange")
+    assert read(drawn("BT /F5 10 Tf <4181404281> Tj ET", [mixed, both]))? == ["AあB\u{fffd}"]
+    // In a font of one byte the table goes before the encoding, which has the rest.
+    let one = "<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R>>"
+    assert read(drawn("BT /F5 10 Tf (AB) Tj ET", [one, packed("1 beginbfchar <41> <03B1> endbfchar")]))? == ["αB"]
+}
+test "forms, pictures and what was filled in" {
+    let form = packed("BT /F5 10 Tf (inside) Tj ET /X6 Do", "/Type/XObject/Subtype/Form/BBox[0 0 9 9]/Matrix[1 0 0 1 0 -50]")
+    assert read(drawn("q BT /F5 10 Tf (before) Tj ET /X6 Do Q BI /W 2 /H 1 ID \u{1}(EI) EI \u{2} EI BT /F5 10 Tf 0 -900 Td (after) Tj ET", [HELVETICA, form]))?[0].starts_with("before\ninside\ninside")
+    assert read(drawn("BI /W 2 /H 1 ID \u{1}( EI \u{2}\u{3} EI BT /F5 10 Tf (after) Tj ET", [HELVETICA]))? == ["after"]
+    let look = packed("BT /F5 10 Tf (Ann) Tj ET", "/Subtype/Form/BBox[0 0 50 10]/Resources<</Font<</F5 5 0 R>>>>")
+    let page = "<</Type/Page/Parent 2 0 R/Contents[4 0 R 9 0 R]/Resources<</Font<</F5 5 0 R>>>>/Annots[<</Rect[50 0 90 10]/AP<</N 6 0 R>>>> <</F 2/Rect[50 0 90 10]/AP<</N 6 0 R>>>>]>>"
+    assert read(file(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", page, packed("BT /F5 10 Tf (Name:) Tj ET"), HELVETICA, look]))? == ["Name: Ann"]
+}
+priv fn hex(s: [u8]) -> str {
+    let out = ""
+    for b in s { out.push("0123456789abcdef"[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]); out.push("0123456789abcdef"[(b & 15).to_u64()..(b & 15).to_u64() + 1]) }
+    out
+}
+priv fn zlib(s: [u8]) -> str { "7801${hex(std.compress.deflate.deflate(s))}>" }
+test "packed streams" {
+    let text = "BT /F5 10 Tf (packed) Tj ET     "
+    // The same in rows of eight bytes, each with a byte in front that says how it was made.
+    let rows = std.bytes.of_str(std.text.join(["\u{0}${text[i * 8..i * 8 + 8]}" for i in 0u64..4], ""))
+    let set = "/DecodeParms[null<</Predictor 12/Columns 8>>]"
+    for (body, filter) in [(hex(std.bytes.of_str(text)), "/AHx"), (zlib(std.bytes.of_str(text)), "[/AHx/FlateDecode]"), (zlib(rows), "[/AHx/Fl]$set")] {
+        assert read(file(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F5 5 0 R>>>>>>", packed(body, "/Filter$filter"), HELVETICA]))? == ["packed"]
+    }
+    assert ascii85(std.bytes.of_str("87cUR D]i,\"Ebo80~>junk")) == .Some(std.bytes.of_str("Hello World!")) && ascii85(std.bytes.of_str("z")) == .Some([0, 0, 0, 0])
+    assert lzw([0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01], 1, 100) == .Some([45, 45, 45, 45, 45, 65, 45, 45, 45, 66])
+    // Rows of three bytes: as they are, from the left, from above, from both, and from the nearest.
+    assert unpredicted([0, 1, 2, 3, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 4, 1, 1, 1], [15, 1, 8, 3]) == .Some([1, 2, 3, 1, 2, 3, 2, 3, 4, 2, 3, 4, 3, 4, 5])
+    assert unpredicted([1, 1, 1, 5, 1], [2, 1, 8, 3]) == .Some([1, 2, 3, 5, 6])
+}
+priv fn why(data: [u8]) -> str { match try read(data) { .Ok(_) => "", .Err(e) => "$e" } }
+test "damaged files are repaired or say why" {
+    let whole = drawn("BT /F5 10 Tf (still here) Tj ET", [HELVETICA])
+    let s = std.text.from_utf8_lossy(whole)
+    for (a, b) in [("startxref\n", "startxref\n9"), ("%PDF-1.7", "%PDF-1.7\n\n%x"), ("/Length 31", "/Length 30000"), ("/Length 31", "/Length 3"), ("trailer", "trailr"), ("%%EOF", "")] { assert s.contains(a) && read(std.bytes.of_str(s.replace(a, b)))? == ["still here"] }
+    assert why([]) == "this isn't a PDF" && why(std.bytes.of_str("<html>not a PDF at all</html>")) == "this isn't a PDF"
+    assert why(file(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[]/Count 0>>"], "/Encrypt<</Filter/Standard>>")).contains("encrypted")
+    // Objects that are packed in another, in a file without a table.
+    let (one, two) = ("<</Type/Catalog/Pages 2 0 R>> ", "<</Type/Pages/Kids[3 0 R]/Count 1>> ")
+    let places = "1 0 2 ${one.len()} 3 ${one.len() + two.len()} "
+    let pack = "$places$one$two<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F5 5 0 R>>>>>>"
+    let loose = "%PDF-1.5\n4 0 obj ${packed("BT /F5 9 Tf (loose) Tj ET")} endobj 5 0 obj $HELVETICA endobj 6 0 obj ${packed(pack, "/Type/ObjStm/N 3/First ${places.len()}")} endobj 7 0 obj <</Type/XRef/Root 1 0 R>> endobj"
+    assert read(std.bytes.of_str(loose))? == ["loose"]
+    // One of three pages is damaged.
+    let pages = file(["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 8 0 R 6 0 R]/Count 3>>", "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F5 5 0 R>>>>>>", packed("BT /F5 9 Tf (ok) Tj ET"), HELVETICA, "<</Type/Page/Parent 2 0 R/Contents 7 0 R>>", packed("xxxx", "/Filter/FlateDecode"), "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F5 5 0 R>>>>>>"])
+    assert read(pages)? == ["ok", "ok", "\u{fffd}"]
+}
+test "any bytes are read or refused" {
+    let whole = drawn("q 1 0 0 1 9 9 cm BT /F5 10 Tf 1 0 0 1 5 5 Tm [<00010002> -300 (a)] TJ /X7 Do ET Q", [WIDE, packed("1 beginbfrange <0000> <FFFF> <0041> endbfrange"), packed("/X7 Do", "/Subtype/Form/BBox[0 0 1 1]")])
+    let parts = ["<<", ">>", "[", "]", "(", ")", "<", "/", "-", "9", "99999999999999999999", " ", "\n", "R", "obj", "endobj", "stream", "0", ".", "%", "BI ID"]
+    verify.property(seed: 81, trials: 400) { mut t =>
+        let data = whole.clone()
+        for _ in 0..1 + t.pick(6) {
+            let at = t.pick(data.len())
+            let p = parts[t.pick(parts.len())]
+            for i in 0..p.len() { if at + i < data.len() { data[at + i] = p.byte(i) } }
+        }
+        let _ = try read(data)
+        let _ = try read(data.view_of()[0..t.pick(data.len())])
+        true
+    }
+    // A form that draws itself twice.
+    let again = packed("/X5 Do /X5 Do", "/Subtype/Form/BBox[0 0 1 1]")
+    let _ = try read(drawn("/X5 Do", [again]))
+}

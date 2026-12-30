@@ -1,0 +1,30 @@
+/// Bytes to download, and a place to send bytes to.
+namespace fixture
+
+/// `size` bytes in which every value comes up. The same size gives the same bytes.
+pub fn blob_of(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { out.push(((i * 31 + i / 256) % 256).to_u8()) }
+    out
+}
+@derive(std.Json)
+priv struct BlobSeen { size: u64, sha256: str, @std.Json(rename: "type") kind: str, parts: u64 }
+
+/// GET gives `size` bytes, with their SHA-256 in `X-Sha256`. Anything else says what arrived.
+pub fn blob(req: Req) -> Res {
+    if req.method == "GET" {
+        let bytes = blob_of(std.num.min(std.num.parse_u64(req.q("size")) ?? 256, MAX_BLOB))
+        let r = Res { content_type: "image/png", bytes }
+        r.add("X-Sha256", std.enc.hex_str(std.crypto.sha256(r.bytes)))
+        return r
+    }
+    let parts: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(req.bytes, at, req.bytes.len(), "Content-Disposition: form-data")
+        if at == req.bytes.len() { break }
+        parts += 1
+        at += 1
+    }
+    json(200, std.json.encode(BlobSeen { size: req.bytes.len(), sha256: std.enc.hex_str(std.crypto.sha256(req.bytes)), kind: req.header("content-type"), parts }))
+}

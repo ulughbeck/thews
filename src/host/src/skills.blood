@@ -1,0 +1,32 @@
+/// Instructions that an app ships for agents: a `SKILL.md` for each skill, and files beside it that are read when they're needed.
+/// Also the app's icon, which is a file of its source too.
+namespace host
+
+priv fn skills(c: Core, who: core.Caller) -> Vec<core.AppSkill> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.AppSkill> = []
+    for f in visible_apps(c, Reach { who: who.clone() })? { for s in f.manifest.skills { out.push(core.AppSkill { app: f.app.slug.clone(), skill: s.clone() }) } }
+    out
+}
+priv fn skill_problems(mut out: Vec<str>, s: core.SkillDef) {
+    if s.files.len() > 40 { out.push("skill ${s.name}: at most 40 files beside its SKILL.md") }
+    let seen: Vec<str> = []
+    for f in s.files {
+        if !path_ok(f.path) || f.path == "SKILL.md" || seen.contains(f.path) { out.push("skill ${s.name}: bad file name '${core.cut(f.path, 60)}'") }
+        if f.text.len() > 262_144 { out.push("skill ${s.name}: ${core.cut(f.path, 60)} is over 256 KB") }
+        seen.push(f.path.clone())
+    }
+}
+
+const MAX_ICON: u64 = 65_536
+priv const SVG_ICON: str = "data:image/svg+xml;base64,"
+priv const PNG_ICON: str = "data:image/png;base64,"
+/// An icon is only ever shown as a picture, where no browser runs scripts or loads anything. Only the two known types get that far.
+priv fn icon_ok(x: str) -> bool {
+    if x.is_empty() { return true }
+    let raw = if x.starts_with(SVG_ICON) { x[SVG_ICON.len()..x.len()].clone() } else if x.starts_with(PNG_ICON) { x[PNG_ICON.len()..x.len()].clone() } else { return false }
+    let b = std.enc.base64_decode_vec(raw, .Standard) catch { std.Malformed { .. } => return false }
+    if b.is_empty() || b.len() > MAX_ICON { return false }
+    if x.starts_with(PNG_ICON) { return b.len() > 8 && b.slice(0, 8) == [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] }
+    let text = std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => return false }
+    text.contains("<svg")
+}

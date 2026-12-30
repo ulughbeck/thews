@@ -1,0 +1,106 @@
+#!/bin/sh
+# Downloads the pinned Blood and Wasmtime into .tools and checks their SHA-256 hashes. Then it gets the packages that apps can use.
+# usage: scripts/setup [--dry-run] [--dir DIR] [--platform macos-arm64|linux-x86_64|linux-arm64]
+# What's already there is left alone, so it's safe to run again. Hashes are from the projects' release metadata.
+set -eu
+blood=0.0.25 wasmtime=52.0.1
+root=$(cd "$(dirname "$0")/.." && pwd)
+dir="$root/.tools" dry="" platform=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1; shift;;
+    --dir) dir=${2:?--dir needs a value}; shift 2;;
+    --platform) platform=${2:?--platform needs a value}; shift 2;;
+    *) echo "usage: scripts/setup [--dry-run] [--dir DIR] [--platform macos-arm64|linux-x86_64|linux-arm64]" >&2; exit 2;;
+  esac
+done
+if [ -z "$platform" ]; then
+  case "$(uname -sm)" in
+    "Darwin arm64") platform=macos-arm64;;
+    "Linux x86_64") platform=linux-x86_64;;
+    "Linux aarch64") platform=linux-arm64;;
+    *) echo "There are no pinned tools for $(uname -sm)." >&2; exit 1;;
+  esac
+fi
+case "$platform" in
+  macos-arm64) w=aarch64-macos
+    blood_sum=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+    wasmtime_sum=3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3;;
+  linux-x86_64) w=x86_64-linux
+    blood_sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+    wasmtime_sum=d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b;;
+  linux-arm64) w=aarch64-linux
+    blood_sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    wasmtime_sum=58149ae79333e859908004dfeeac34648bf47b69a82e255a7971693365f829ca;;
+  *) echo "Unknown platform $platform." >&2; exit 2;;
+esac
+blood_url="https://github.com/anomalyco/blood/releases/download/v$blood/blood-$blood-$platform.tar.gz"
+wasmtime_url="https://github.com/bytecodealliance/wasmtime/releases/download/v$wasmtime/wasmtime-v$wasmtime-$w.tar.xz"
+
+if [ -z "$dry" ]; then
+  mkdir -p "$dir"
+  tmp=$(mktemp -d "$dir/.setup.XXXXXX")
+  # Blood's std-store has read-only folders.
+  trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT TERM
+fi
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# get NAME URL SHA256: downloads, checks and unpacks into $tmp/NAME.
+get() {
+  echo "$1: $2"
+  curl -fL --proto '=https' --proto-redir '=https' --retry 2 -sS -o "$tmp/$1.archive" "$2"
+  got=$(sum "$tmp/$1.archive")
+  [ "$got" = "$3" ] || { echo "$1 has the wrong SHA-256: $got, not $3. It was not installed." >&2; exit 1; }
+  mkdir "$tmp/$1"
+  tar -xf "$tmp/$1.archive" -C "$tmp/$1"
+  rm "$tmp/$1.archive"
+}
+want() { [ -n "$dry" ] || return 0; if [ -e "$dir/$4" ]; then echo "$1: already in $dir"; else echo "$1: would download $2 ($3)"; fi; return 1; }
+
+if want blood "$blood_url" "$blood_sum" blood && [ ! -e "$dir/blood" ]; then
+  get blood "$blood_url" "$blood_sum"
+  [ -x "$tmp/blood/blood" ] && [ -s "$tmp/blood/std-store/sysroot.k2" ] || { echo "The Blood archive isn't laid out as expected." >&2; exit 1; }
+  # `blood` goes last, because it marks the install as complete.
+  for f in "$tmp"/blood/*; do case "$f" in */blood) ;; *) n=$(basename "$f"); [ -e "$dir/$n" ] || mv "$f" "$dir/$n";; esac; done
+  mv "$tmp/blood/blood" "$dir/blood"
+fi
+wd="wasmtime-v$wasmtime-$w"
+if want wasmtime "$wasmtime_url" "$wasmtime_sum" "$wd" && [ ! -e "$dir/$wd" ]; then
+  get wasmtime "$wasmtime_url" "$wasmtime_sum"
+  mv "$tmp/wasmtime/$wd" "$dir/$wd"
+fi
+[ -z "$dry" ] || exit 0
+[ -e "$dir/wasmtime" ] || ln -s "$wd/wasmtime" "$dir/wasmtime"
+# The packages of scripts/libs, without their tests. Blood checks their hashes. An app may use what's here as it is, so nothing in it has rights:
+# `time` loses the part that reads files.
+lock=$(cat "$0" "$root/scripts/libs/package.lock" | cksum)
+if [ "$(cat "$dir/libs/.lock" 2>/dev/null)" != "$lock" ]; then
+  echo "libs: Blood's packages for apps"
+  mkdir -p "$tmp/from" "$tmp/libs"
+  cp "$root/scripts/libs/package.blood" "$root/scripts/libs/package.lock" "$tmp/from/"
+  (cd "$tmp/from" && PATH="$dir:$PATH" BLOOD_TOOLCHAIN=local TMPDIR="$tmp" XDG_CACHE_HOME="$tmp/cache" blood pkg fetch >&2)
+  sed -n 's/^ *name: "\(.*\)"/\1/p;s/^ *hash: "blake3:\(.*\)"/\1/p' "$root/scripts/libs/package.lock" | while read -r n && read -r hash; do
+    mkdir "$tmp/libs/$n"
+    (cd "$tmp/cache/blood/v1/pkgs/$hash" && find . -name '*.blood' ! -name '*_tests.blood' ! -name package.blood ! -path '*/tests/*' | tar -cf - -T -) | tar -xf - -C "$tmp/libs/$n"
+    deps=""; [ "$n" != md ] || deps='
+    deps: [
+        Dep { name: "ansi", source: .Path { path: "../ansi" } }
+        Dep { name: "html", source: .Path { path: "../html" } }
+    ]'
+    chmod -R u+w "$tmp/libs/$n"
+    printf 'Package {\n    name: "%s", src: ".", caps: []%s\n}\n' "$n" "$deps" > "$tmp/libs/$n/package.blood"
+  done
+  rm "$tmp/libs/time/load.blood"
+  echo "$lock" > "$tmp/libs/.lock"
+  rm -rf "$dir/libs"; mv "$tmp/libs" "$dir/libs"
+fi
+command -v "${BLOOD_CC:-clang}" >/dev/null || echo "Blood also needs Clang 16 or newer to build. Install it, or set BLOOD_CC." >&2
+missing=""
+for t in git rsync; do command -v "$t" >/dev/null || missing="$missing $t"; done
+if [ "$(uname -s)" = Linux ] && command -v "${BLOOD_CC:-clang}" >/dev/null; then
+  for h in curl/curl.h:libcurl4-openssl-dev openssl/evp.h:libssl-dev; do
+    echo "#include <${h%%:*}>" | "${BLOOD_CC:-clang}" -E -x c - >/dev/null 2>&1 || missing="$missing ${h#*:}"
+  done
+fi
+[ -z "$missing" ] || echo "scripts/build also needs:$missing. On Debian or Ubuntu: sudo apt install$missing" >&2
+echo "The tools are in $dir."

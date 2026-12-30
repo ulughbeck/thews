@@ -1,0 +1,35 @@
+/// Pages that an app watches, with each account that they stay open for.
+namespace dash
+
+/// Nothing for an app that watches no pages.
+priv fn watched(c: Ctx, v: AppView) -> html.Html needs { core.Host } fails { core.Fault } {
+    if v.m.watchers.is_empty() { return html"" }
+    let all = core.Host.watches(v.app.slug)?
+    let out = html""
+    for w in v.m.watchers {
+        let rows = html""
+        for x in all { if x.watcher == w.name { rows.add(watch_row(c, v, x)) } }
+        let list = if rows.is_empty() { html"<p class='muted small gapup'>No account is linked. Link one under <a class='u' href='${v.base}/accounts'>Accounts</a>, and it starts by itself.</p>" } else { html"<ul class='box list tight gapup'>$rows</ul>" }
+        out.add(html"<section class='box p'><h2>${titled(w.title, w.name)}</h2><p class='meta'><span>Watches <span class='mono wrap'>${if w.url.is_empty() { "the site's first page" } else { w.url }}</span></span><span>${watch_words(w)}</span></p>$list</section>")
+    }
+    html"<section><h2>Watched pages</h2><p class='hint gapdown'>Each page stays open in the browser on the server, and the app runs when something changes there.</p>$out</section>"
+}
+priv fn watch_words(w: core.WatcherDef) -> str {
+    let out: Vec<str> = []
+    if !w.selector.is_empty() { out.push("Changes in ${w.selector}") }
+    if w.notifications { out.push("Notifications") }
+    if !w.response_path.is_empty() { out.push("Replies from ${w.response_path}") }
+    if !w.socket_path.is_empty() { out.push("Messages at ${w.socket_path}") }
+    std.text.join(out, ", ")
+}
+priv fn watch_row(c: Ctx, v: AppView, x: core.Watch) -> html.Html {
+    let (tone, words): (Tone, str) = match x.state {
+        "watching" => (.Good, "Watching"), "starting" => (.Plain, "Starting…"), "signin" => (.Warn, "Needs you to sign in")
+        "off" => (.Plain, "Off"), _ => (.Bad, "Trying again")
+    }
+    let why = if x.error.is_empty() { html"" } else { html"<p class='bad small wrap'>${x.error}</p>" }
+    let run = if x.run.is_empty() { html"" } else { html"<a class='u small' href='/activity/${enc(x.run)}'>Last run</a>" }
+    let (to, label) = if x.state == "off" { ("watch", "Turn on") } else { ("unwatch", "Turn off") }
+    let press = form(c, "${v.base}/webhooks/${enc(x.watcher)}", "row", html"${hidden("account", x.account)}<button class='btn o s' name='action' value='$to'>$label<span class='sr'> for ${x.label}</span></button>")
+    html"<li><div><a class='name' href='/accounts/${enc(x.account)}'>${x.label}</a> ${pill(tone, words)}$why$run</div>$press</li>"
+}

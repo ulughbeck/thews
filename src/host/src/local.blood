@@ -1,0 +1,360 @@
+/// MCP servers that are programs on this computer and speak over their input and output, such as `npx -y @scope/server`. Starting one
+/// takes seconds, so an app's program keeps running between calls. It answers one call at a time, ends after ten quiet minutes, and is
+/// started again by the next call, also when it died.
+namespace host
+
+/// Marks the programs that belong to an app and not to a run.
+const LOCAL: str = "mcp:"
+const LOCAL_IDLE_MS: i64 = 600_000
+/// The first start may have to download the server.
+const LOCAL_START_MS: i64 = 300_000
+const MAX_LINE: u64 = 8_388_608
+
+pub struct Local { id: u64, app: str, command: str, started: i64, used: i64, next: u64 = 1, buffer: Vec<u8> = [], noise: str = "", can: Vec<str> = [] }
+
+/// Who asks: the run, so that stopping it stops the wait, and until when.
+priv struct Asker { run: str = "", until: i64 = 0 }
+
+priv fn local_key(uid: str, p: core.Program) -> str needs { core.Vault } {
+    "$LOCAL$uid:${core.Vault.sha256(enc([p.command.clone(), p.cwd.clone(), enc(p.args), enc(p.env)].to_vec()))[0..24]}"
+}
+priv fn local_tools(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let (p, hide) = with_variables(c, ctx, program_of(args)?)?
+    let cat = local_catalog(c, ctx.run.app, p, Asker { run: ctx.run.id.clone(), until: ctx.until }, hide)?
+    redact_json("[${std.text.join([t.encode() for t in cat.tools], ",")}]", hide)
+}
+priv fn local_call(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let (p, hide) = with_variables(c, ctx, program_of(args)?)?
+    let input = getj(args, "input")
+    if input == "null" || input == "\"\"" { input = "{}" }
+    let key = local_key(ctx.run.app, p)
+    let held = lease(c, key, 600_000)?
+    defer release(c, move held)
+    let who = Asker { run: ctx.run.id.clone(), until: ctx.until }
+    let _ = local_open(c, ctx.run.app, key, p, who, hide)?
+    let out = local_ask(c, key, "tools/call", "{\"name\":${core.quote(gets(args, "tool"))},\"arguments\":$input}", who, true, hide)?
+    check_keys(out, hide)?
+    redact_json(out, hide)
+}
+/// The server's name and instructions, and its tools.
+priv fn local_catalog(c: Core, uid: str, p: core.Program, who: Asker, hide: Vec<str>) -> Catalog needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let key = local_key(uid, p)
+    let held = lease(c, key, 600_000)?
+    defer release(c, move held)
+    // A program that already runs has introduced itself before, and only a fresh import needs that.
+    let hello = local_open(c, uid, key, p, who, hide)?
+    let info = if hello.get_view("serverInfo") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    let cat = Catalog { title: if gets(info, "title").is_empty() { gets(info, "name") } else { gets(info, "title") }, instructions: gets(hello, "instructions") }
+    local_list(c, key, mut cat, who, hide)?
+    cat
+}
+/// Adds the tools of a program that runs. The caller holds its lease.
+priv fn local_list(c: Core, key: str, mut cat: Catalog, who: Asker, hide: Vec<str>) needs { core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let cursor = ""
+    for _ in 0u64..20 {
+        let v = parse_json(local_ask(c, key, "tools/list", if cursor.is_empty() { "{}" } else { "{\"cursor\":${core.quote(cursor)}}" }, who, false, hide)?, "the tool list")?
+        if v.get_view("tools") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { cat.tools.push(t.to_owned()) } } }
+        cursor = gets(v, "nextCursor")
+        if cursor.is_empty() || cat.tools.len() > MAX_IMPORT { break }
+    }
+}
+
+/// The program that an app keeps running, if it does.
+priv fn local_running(c: Core, uid: str) -> str {
+    let keys = with_live(c) { l => l.locals.keys() }
+    for k in keys { if k.starts_with("$LOCAL$uid:") { return k.clone() } }
+    ""
+}
+priv fn local_of(c: Core, key: str) -> Option<Local> { with_live(c) { l => l.locals.lookup(key) } }
+priv fn keep_local(c: Core, key: str, x: Local) { with_live(c) { l => l.locals.insert(key.clone(), x.clone()) } }
+/// Starts the program unless it runs already, and introduces this host. Returns its answer to that, or null.
+priv fn local_open(c: Core, uid: str, key: str, p: core.Program, who: Asker, hide: Vec<str>) -> std.json.Value needs { core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if local_of(c, key) is .Some(old) {
+        if local_alive(c, key, old) { return .Null }
+        end_local(c, key)
+    }
+    let at = now_ms()
+    let id = core.Runner.start_program(key, p)?
+    keep_local(c, key, Local { id, app: uid.clone(), command: core.cut(redact("${p.command} ${std.text.join(p.args, " ")}", hide), 200), started: at, used: at })
+    let r = try {
+        let hello = local_ask(c, key, "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"thews\",\"version\":${core.quote(c.opt.version)}}}", Asker { run: who.run.clone(), until: at + LOCAL_START_MS }, false, hide)?
+        core.Runner.write_program(key, id, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"), false)?
+        let v = parse_json(hello, "the MCP server's greeting")?
+        if local_of(c, key) is .Some(x) {
+            x.can = abilities(v)
+            keep_local(c, key, x)
+        }
+        v
+    }
+    if r is .Err(_) { end_local(c, key) } else { look_soon(c, uid) }
+    r?
+}
+priv fn local_alive(c: Core, key: str, x: Local) -> bool needs { core.Runner } {
+    let o = core.Runner.read_program(key, x.id, 0, false) catch { core.Fault { .. } => return false }
+    let next = x.clone()
+    hear(mut next, o)
+    keep_local(c, key, next)
+    o.running
+}
+priv fn hear(mut x: Local, o: core.ProgramOutput) {
+    for b in o.stdout { x.buffer.push(b) }
+    x.noise.push(std.text.from_utf8_lossy(o.stderr))
+    if x.noise.len() > 2000 { x.noise = x.noise[x.noise.floor_char_boundary(x.noise.len() - 2000)..x.noise.len()].clone() }
+}
+/// The next whole line, if there is one.
+priv fn next_line(mut x: Local) -> Option<str> {
+    let at = std.bytes.find_byte(x.buffer, 0, x.buffer.len(), '\n')
+    if at >= x.buffer.len() { return .None }
+    let line = std.text.from_utf8_lossy(x.buffer.slice(0, at))
+    x.buffer = x.buffer.slice(at + 1, x.buffer.len())
+    .Some(line)
+}
+/// Sends one request and waits for its answer. `acts` says that it may change something, so an answer that got lost leaves the outcome
+/// unknown. The caller holds the program's lease.
+priv fn local_ask(c: Core, key: str, method: str, params: str, who: Asker, acts: bool, hide: Vec<str>) -> str needs { core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let x = local_of(c, key) ?? fail core.fault("conflict", "the program was stopped")
+    let id = x.next
+    x.next += 1
+    x.used = now_ms()
+    keep_local(c, key, x)
+    let lost = if acts { "outcome_unknown" } else { "upstream" }
+    core.Runner.write_program(key, x.id, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${core.quote(method)},\"params\":${params.replace("\n", " ")}}\n"), false) catch { core.Fault { .. } => {
+        end_local(c, key)
+        fail core.fault("upstream", "the program ended${last_words(x, hide)}")
+    } }
+    loop {
+        while next_line(mut x) is .Some(line) {
+            // Some print more than the protocol there.
+            let v = std.json.Value.parse(line) catch { e => continue }
+            if !gets(v, "method").is_empty() {
+                if v.get_view("id") is .Some(theirs) {
+                    let answer = if gets(v, "method") == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Thews doesn't offer this\"}" }
+                    let _ = try core.Runner.write_program(key, x.id, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":${theirs.encode()},$answer}\n"), false)
+                } else if gets(v, "method").ends_with("/list_changed") { look_soon(c, x.app) }
+                continue
+            }
+            if getn(v, "id", id + 1) != id { continue }
+            x.used = now_ms()
+            keep_local(c, key, x)
+            if v.get_view("error") is .Some(e) { fail core.fault("upstream", "the MCP server refused: ${redact(core.cut(gets(e, "message"), 500), hide)}") }
+            return getj(v, "result")
+        }
+        if x.buffer.len() > MAX_LINE {
+            end_local(c, key)
+            fail core.fault("limit", "the program answered with more than ${MAX_LINE / 1_048_576} MB")
+        }
+        let o = core.Runner.read_program(key, x.id, 500, false) catch { core.Fault { .. } => core.ProgramOutput { running: false } }
+        hear(mut x, o)
+        if !o.running && !x.buffer.contains('\n') {
+            end_local(c, key)
+            fail core.fault(lost, "the program ended before it answered${last_words(x, hide)}")
+        }
+        let stopped = !who.run.is_empty() && (run_row(c, who.run)?).status != .Running
+        if stopped || (who.until > 0 && now_ms() >= who.until) || is_closing(c) {
+            // It may still be working on this, and nobody would hear the answer.
+            end_local(c, key)
+            fail core.fault(if stopped { "conflict" } else { lost }, if stopped { "the run was stopped" } else { "the program didn't answer in time${last_words(x, hide)}" })
+        }
+    }
+}
+/// The end of what it wrote to its error output, which usually says what's missing.
+priv fn last_words(x: Local, hide: Vec<str>) -> str {
+    let t = redact(x.noise, hide).trim()
+    if t.is_empty() { "" } else { ". It said: $t" }
+}
+
+priv fn end_local(c: Core, key: str) needs { core.Runner } {
+    with_live(c) { l => let _ = l.locals.remove(key) }
+    core.Runner.end_programs(key, .None)
+}
+/// Ends all programs that an app keeps running.
+priv fn end_locals(c: Core, uid: str) needs { core.Runner } {
+    let keys = with_live(c) { l => l.locals.keys() }
+    for k in keys { if k.starts_with("$LOCAL$uid:") { end_local(c, k) } }
+}
+/// Ends the ones that nobody has used for a while. One with a call under way isn't idle, however long that takes.
+priv fn rest_locals(c: Core) needs { core.Runner, std.sys.Clock } {
+    let now = now_ms()
+    let idle: Vec<str> = with_live(c) { l =>
+        let out: Vec<str> = []
+        for k in l.locals.keys() { if l.locals.lookup(k) is .Some(x) && now - x.used > LOCAL_IDLE_MS && !l.leases.contains(k) { out.push(k.clone()) } }
+        out
+    }
+    for k in idle { end_local(c, k) }
+}
+priv fn app_programs(c: Core, app: str) -> Vec<core.AppProgram> needs { std.sys.Fs } fails { core.Fault } {
+    let uid = app_row(c, app)?.uid
+    let out: Vec<core.AppProgram> = []
+    let all = with_live(c) { l => l.locals.keys() }
+    for k in all { if local_of(c, k) is .Some(x) && x.app == uid { out.push(core.AppProgram { id: k.clone(), command: x.command.clone(), started: iso(x.started), used: iso(x.used) }) } }
+    out
+}
+priv fn stop_app_program(c: Core, app: str, id: str) needs { core.Runner, std.sys.Fs } fails { core.Fault } {
+    let uid = app_row(c, app)?.uid
+    if !id.starts_with("$LOCAL$uid:") || local_of(c, id).is_none() { fail core.fault("not_found", "that program doesn't run") }
+    end_local(c, id)
+}
+
+// ---- Import ----
+
+/// A command as someone pasted it, with the variables it was given.
+priv struct Pasted { vars: Vec<core.Field>, words: Vec<str> }
+/// Reads `TOKEN=abc npx -y @scope/server`, or the JSON that most servers' instructions have for other clients.
+priv fn read_command(text: str) -> Pasted fails { core.Fault } {
+    let t = text.trim()
+    let out = Pasted { vars: [], words: [] }
+    if t.starts_with("{") {
+        let v = parse_json(t, "the command")?
+        if v.get_view("mcpServers") is .Some(x) { v = x.to_owned() }
+        // The server may sit under its name.
+        if v.get_view("command").is_none() && v is .Object { keys, values } && keys.len() > 0 { v = values.get(0).clone() }
+        out.words = [gets(v, "command")]
+        for a in texts_of(v, "args") { out.words.push(a.clone()) }
+        if v.get_view("env") is .Some(e) && e is .Object { keys, values } { for i in 0..keys.len() { out.vars.push(core.Field { name: keys.get(i).clone(), value: values.get(i).as_str() ?? values.get(i).encode() }) } }
+    } else {
+        for w in shell_words(t)? {
+            let eq = w.find("=") ?? 0
+            if out.words.is_empty() && eq > 0 && env_shape(w[0..eq]) { out.vars.push(core.Field { name: w[0..eq].clone(), value: w[eq + 1..w.len()].clone() }) } else { out.words.push(w.clone()) }
+        }
+    }
+    if out.words.is_empty() || out.words[0].is_empty() { fail core.fault("invalid", "enter the command that starts the server, such as npx -y @scope/server") }
+    for f in out.vars { if !env_name_ok(f.name) { fail core.fault("invalid", "the variable ${core.cut(f.name, 60)} can't be set for a server") } }
+    out
+}
+priv fn env_shape(s: str) -> bool {
+    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { return false } }
+    true
+}
+/// Splits a line as a shell would, with quotes and backslashes. Nothing else means anything, and what a shell would do more with is
+/// refused, because it wouldn't happen.
+priv fn shell_words(text: str) -> Vec<str> fails { core.Fault } {
+    let out: Vec<str> = []
+    let word = ""
+    let open = false
+    let quote: std.text.Char = std.text.Char(0)
+    let slash = false
+    for c in text.chars() {
+        if slash {
+            std.text.push_scalar(mut word, c)
+            slash = false
+        } else if c == '\\' && quote != '\'' { slash = true } else if quote != 0 {
+            if c == quote { quote = std.text.Char(0) } else { std.text.push_scalar(mut word, c) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            open = true
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if open || !word.is_empty() { out.push(word) }
+            word = ""
+            open = false
+        } else {
+            if c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '`' { fail core.fault("invalid", "this is one program with its arguments, not a shell line. Put special characters in quotes") }
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    if quote != 0 || slash { fail core.fault("invalid", "a quote in the command isn't closed") }
+    if open || !word.is_empty() { out.push(word) }
+    out
+}
+/// Makes an app of a local MCP server. The variables become secret settings of the app.
+priv fn import_program(c: Core, who: core.Caller, slug: str, title: str, text: str) -> core.App needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if !c.opt.programs { fail core.fault("unsupported", "apps can't start programs on this server, because other computers can reach it. Its owner can set THEWS_PROGRAMS=on") }
+    if host.permit.owner(who).is_none() { fail core.fault("denied", "this would start a program on the computer, so only the person can do it: in the dashboard, under Apps, Add app") }
+    if !core.slug_ok(slug) { fail core.fault("invalid", "the app ID must use lowercase letters, digits, - and _, starting with a letter") }
+    if row(c, "SELECT 1 FROM apps WHERE slug=?", [txt(slug)])?.is_some() { fail core.fault("conflict", "there is already an app called $slug") }
+    let cmd = read_command(text)?
+    let files = local_files(c, "import", title, cmd.words, [("${v.name}=${v.value}") for v in cmd.vars], [v.name.clone() for v in cmd.vars])?
+    let a = add_app(c, slug, if title.trim().is_empty() { slug } else { title.trim() }, .App, files, "imported from ${core.cut(cmd.words[0], 100)}")?
+    let uid = app_row(c, slug)?.uid
+    for v in cmd.vars { if !v.value.is_empty() { put_secret(c, uid, core.SettingDef { name: v.name.clone() }, host.vault.plain(v.value), true)? } }
+    a
+}
+/// Starts the server, asks it for its tools and writes the app.
+priv fn local_files(c: Core, uid: str, title: str, words: Vec<str>, env: Vec<str>, names: Vec<str>) -> Vec<core.SourceFile> needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let p = core.Program { command: words[0].clone(), args: words.slice(1, words.len()), env: env.clone() }
+    let hide = forms([e[(e.find("=") ?? 0) + 1..e.len()].clone() for e in env])
+    let got = try local_catalog(c, uid, p, Asker { until: now_ms() + LOCAL_START_MS }, hide)
+    if uid == "import" { end_local(c, local_key(uid, p)) }
+    let cat = got?
+    if cat.tools.is_empty() { fail core.fault("upstream", "the server has no tools") }
+    program_files(words, title, cat, names, hide)?
+}
+priv fn program_files(words: Vec<str>, title: str, cat: Catalog, names: Vec<str>, hide: Vec<str>) -> Vec<core.SourceFile> fails { core.Fault } {
+    if words.is_empty() { fail damaged("import") }
+    let used = Set.new<str>()
+    let lines: Vec<str> = []
+    for t in cat.tools { if !gets(t, "name").is_empty() { lines.push(tool_line(mcp_tool(t, gets(t, "name"), mut used), false)) } }
+    let shown = core.cut(tidy(std.text.join(words, " "), 200), 200)
+    let out = table_files(Origins { kind: "program", url: enc(words), only: "" }, "The tools of the local MCP server `$shown`.", lines)?
+    let name = if !title.trim().is_empty() { title.trim() } else if cat.title.is_empty() { words[0].clone() } else { core.cut(tidy(cat.title, 100), 100) }
+    out.push(local_app(name, shown, words, names))
+    if !cat.instructions.trim().is_empty() {
+        out.push(core.SourceFile { path: "skills/server/SKILL.md", text: "---\nname: server\ndescription: How the server behind this app says its tools should be used.\n---\n\n${core.cut(redact(cat.instructions.trim(), hide), 30_000)}\n" })
+    }
+    out
+}
+priv fn local_app(name: str, shown: str, words: Vec<str>, names: Vec<str>) -> core.SourceFile {
+    let settings = std.text.join([("sdk.settings.secret(${lit(n)}, env: ${lit(n)})") for n in names], ", ")
+    core.SourceFile { path: "app.blood", text: """
+    /// The tools of an MCP server that runs as a program on this computer, one for one. Thews starts it when a tool is called and ends it
+    /// when it hasn't been used for ten minutes. Thews wrote `tools.blood` from its list, and writes it again when the list changes.
+    /// This file is yours and stays as it is.
+    namespace app
+
+    fn server() -> sdk.mcp.Local { sdk.mcp.local(${lit(words[0])}, [${std.text.join([lit(w) for w in words.slice(1, words.len())], ", ")}]) }
+
+    pub layer Main: sdk.App needs { sdk.Host } {
+        fn manifest() -> sdk.Manifest {
+            sdk.Manifest {
+                title: ${lit(core.cut(name, 100))}, description: ${lit("Tools of the local MCP server $shown.")}, programs: true
+                settings: [$settings], tools: [adjusted(t) for t in sdk.imported.tools(table())]
+            }
+        }
+        fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { server().route(table(), name, input)? }
+    }
+
+    /// Every imported tool passes through here. To make one ask every time, for example:
+    /// `if t.name == "send" { return sdk.ToolDef { approval: .Always, ..t.clone() } }`
+    fn adjusted(t: sdk.ToolDef) -> sdk.ToolDef { t.clone() }
+    """ }
+}
+/// The files of an imported program with its tools as they are now. Its variables come from the app's settings.
+priv fn local_again(c: Core, who: core.Caller, a: AppRow, from: Origins) -> Vec<core.SourceFile> needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if host.permit.owner(who).is_none() { fail core.fault("denied", "this would start a program on the computer, so only the person can refresh this app") }
+    if !c.opt.programs { fail core.fault("unsupported", "apps can't start programs on this server") }
+    // An old copy of the program would only repeat what it said before.
+    end_locals(c, a.uid)
+    let (p, _) = program_from(c, a, from)?
+    let words: Vec<str> = [p.command.clone()]
+    for w in p.args { words.push(w.clone()) }
+    local_files(c, a.uid, a.title, words, p.env, [])?
+}
+/// The program behind an imported app, with the variables from its settings, and what to hide of those.
+priv fn program_from(c: Core, a: AppRow, from: Origins) -> (core.Program, Vec<str>) needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let words = std.json.decode<Vec<str>>(from.url) catch { e => fail damaged("import") }
+    if words.is_empty() { fail damaged("import") }
+    let env: Vec<str> = []
+    for d in active_manifest(c, a)?.settings {
+        if d.env.is_empty() { continue }
+        if is_secret(d) { if secret_value(c, a.uid, d)? is .Some(v) { env.push("${d.env}=${v.reveal()}") } } else if setting_text(c, a.uid, d)? is .Some(v) { env.push("${d.env}=$v") }
+    }
+    let hide = secrets_of(c, a)?
+    (core.Program { command: words[0].clone(), args: words.slice(1, words.len()), env }, hide)
+}
+priv fn secrets_of(c: Core, a: AppRow) -> Vec<str> needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let all: Vec<str> = []
+    for d in active_manifest(c, a)?.settings { if is_secret(d) && secret_value(c, a.uid, d)? is .Some(v) { all.push(v.reveal()) } }
+    forms(all)
+}
+/// The files of an imported program with the tools that it has now, asked while it runs.
+priv fn local_listed(c: Core, a: AppRow, from: Origins, key: str) -> Vec<core.SourceFile> needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let hide = secrets_of(c, a)?
+    let cat = Catalog { title: "" }
+    {
+        let held = lease(c, key, 600_000)?
+        defer release(c, move held)
+        if local_of(c, key).is_none() { fail core.fault("conflict", "the program ended") }
+        local_list(c, key, mut cat, Asker { until: now_ms() + 60_000 }, hide)?
+    }
+    if cat.tools.is_empty() { fail core.fault("upstream", "the server has no tools") }
+    program_files(std.json.decode<Vec<str>>(from.url) ?? [], a.title, cat, [], hide)?
+}

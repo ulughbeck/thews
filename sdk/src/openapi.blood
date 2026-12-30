@@ -1,0 +1,141 @@
+/// Calls to an API that an OpenAPI or Swagger document describes. Thews writes the list of operations when it imports one.
+namespace sdk.openapi
+
+/// `arg` is the input that holds the value when it isn't called like the parameter.
+@derive(std.Json) priv struct Param { name: str, @std.Json(alias: "in") place: str, arg: str = "", style: str = "", explode: bool = false }
+/// `body` is json, form, multipart, text or binary, or empty. `files` are the fields of a multipart body that come as Base64.
+@derive(std.Json) priv struct Call {
+    method: str, path: str, base: str = "", args: Vec<Param> = [], body: str = "", media: str = "", files: Vec<str> = [], accept: str = ""
+}
+/// Calls the operation `name` of a list. Returns the JSON or text of the answer, and `{"base64","contentType"}` for anything else.
+pub fn route(base: str, table: Vec<str>, name: str, input: sdk.Json, slot: str = "") -> sdk.Json needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let r = sdk.imported.find(table, name)?
+    let (account, rest) = sdk.imported.account_of(r, input)
+    let c = r.call.read<Call>()?
+    let req = sdk.http.Request { slot: slot.clone(), account, method: c.method.clone(), url: address(if c.base == "" { base.clone() } else { c.base.clone() }, c, rest)? }
+    if c.accept != "" { req.headers.insert("accept", c.accept.clone()) }
+    for p in c.args {
+        let v = value_of(p, rest)
+        if p.place == "header" && !v.is_null() { req.headers.insert(p.name.clone(), joined(v, ",", p.explode)) }
+    }
+    if c.body != "" && !rest.get("body").is_null() { fill(c, rest.get("body"), mut req)? }
+    let looks = c.method == "GET" || c.method == "HEAD"
+    let args = sdk.http.args(req)
+    answer(sdk.http.response(if looks { sdk.Read.op("http.fetch", args)? } else { sdk.Send.send("http.fetch", args)? })?)?
+}
+priv fn value_of(p: Param, input: sdk.Json) -> sdk.Json { input.get(if p.arg == "" { p.name.clone() } else { p.arg.clone() }) }
+/// Text for a URL, a header or a form field.
+priv fn plain(v: sdk.Json) -> str { v.as_str() ?? v.text }
+/// A list or an object in one text: `a,b`, and `k,v` or `k=v` for an object.
+priv fn joined(v: sdk.Json, between: str, pairs: bool) -> str {
+    if v.text.trim().starts_with("[") { return std.text.join([plain(x) for x in v.items()], between) }
+    if v.text.trim().starts_with("{") { return std.text.join(["${f.name}${if pairs { "=" } else { "," }}${plain(f.value)}" for f in v.fields()], between) }
+    plain(v)
+}
+
+/// Fills `{name}` in the path and adds the query parameters that were given, in the style that the document asks for.
+priv fn address(base: str, c: Call, input: sdk.Json) -> str fails { sdk.Error } {
+    // A path in a document may bring a query of its own, and a fragment that is never sent.
+    let whole = c.path[0..c.path.find("#") ?? c.path.len()].clone()
+    let cut = whole.find("?") ?? whole.len()
+    let path = whole[0..cut].clone()
+    let query: Vec<str> = []
+    if cut < whole.len() { query.push(whole[cut + 1..].clone()) }
+    for p in c.args {
+        let v = value_of(p, input)
+        if p.place == "path" {
+            let part = escaped(joined(v, ",", p.explode))
+            if v.is_null() || part == "" || part == "." || part == ".." { fail sdk.invalid("`${p.name}` can't be empty") }
+            path = path.replace("{${p.name}}", part)
+        }
+        if p.place == "query" && !v.is_null() { push_query(mut query, p, v) }
+    }
+    "$base$path${if query.is_empty() { "" } else { "?${std.text.join(query, "&")}" }}"
+}
+priv fn escaped(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+priv fn push_query(mut out: Vec<str>, p: Param, v: sdk.Json) {
+    let is_list = v.text.trim().starts_with("[")
+    let is_object = v.text.trim().starts_with("{")
+    let name = escaped(p.name)
+    if p.style == "json" {
+        out.push("$name=${escaped(v.text)}")
+        return
+    }
+    if p.style == "deepObject" {
+        nested(mut out, p.name, v)
+        return
+    }
+    if p.explode && is_list {
+        for x in v.items() { out.push("$name=${escaped(plain(x))}") }
+        return
+    }
+    if p.explode && is_object {
+        for f in v.fields() { out.push("${escaped(f.name)}=${escaped(plain(f.value))}") }
+        return
+    }
+    let between = match p.style { "spaceDelimited" => " ", "pipeDelimited" => "|", _ => "," }
+    // The commas between values stay as they are, and those inside a value don't.
+    if is_list && between == "," { out.push("$name=${std.text.join([escaped(plain(x)) for x in v.items()], ",")}") } else { out.push("$name=${escaped(joined(v, between, false))}") }
+}
+/// `filter[a][b]=c`, and `ids[]=1` for a list.
+priv fn nested(mut out: Vec<str>, name: str, v: sdk.Json) {
+    if v.text.trim().starts_with("{") {
+        for f in v.fields() { nested(mut out, "$name[${f.name}]", f.value) }
+        return
+    }
+    if v.text.trim().starts_with("[") {
+        for x in v.items() { nested(mut out, "$name[]", x) }
+        return
+    }
+    out.push("${escaped(name)}=${escaped(plain(v))}")
+}
+
+/// Puts the body on a request.
+priv fn fill(c: Call, body: sdk.Json, mut req: sdk.http.Request) fails { sdk.Error } {
+    // The host picks the boundary of a multipart form, so it also writes the type.
+    if c.body != "multipart" { req.headers.insert("content-type", c.media.clone()) }
+    match c.body {
+        "json" => req.body = body.text.clone()
+        "text" => req.body = plain(body)
+        "binary" => req.bytes = bytes_of(body, "body")?
+        "form" => {
+            let out: Vec<str> = []
+            for f in body.fields() {
+                if f.value.is_null() { continue }
+                // Objects inside a form have no standard, and brackets are what services that take them read.
+                if f.value.text.trim().starts_with("[") && !f.value.items().is_empty() && !f.value.at(0).text.starts_with("{") {
+                    for x in f.value.items() { out.push("${escaped(f.name)}=${escaped(plain(x))}") }
+                } else { nested(mut out, f.name, f.value) }
+            }
+            req.body = std.text.join(out, "&")
+        }
+        _ => for f in body.fields() {
+            if f.value.is_null() { continue }
+            let all: Vec<sdk.Json> = if f.value.text.trim().starts_with("[") { f.value.items() } else { [f.value.clone()] }
+            for v in all { req.form.push(if c.files.contains(f.name) { sdk.http.attach(f.name, f.name, bytes_of(v, f.name)?) } else { sdk.http.field(f.name, plain(v)) }) }
+        }
+    }
+}
+priv fn bytes_of(v: sdk.Json, what: str) -> Vec<u8> fails { sdk.Error } {
+    std.enc.base64_decode_vec(plain(v), .Standard) catch { _ => fail sdk.invalid("`$what` takes a file as Base64") }
+}
+
+priv fn is_file(kind: str) -> bool {
+    let k = sdk.lower(kind)
+    if k.contains("svg") { return false }
+    for x in ["image/", "audio/", "video/", "font/", "application/octet-stream", "application/pdf", "application/zip"] { if k.starts_with(x) { return true } }
+    false
+}
+/// Fails with what the API says when it answers with an error.
+priv fn answer(move r: sdk.http.Response) -> sdk.Json fails { sdk.Error } {
+    let got = sdk.http.Response.check(move r)?
+    if !got.bytes.is_empty() { return sdk.obj().set("base64", std.enc.base64_str(got.bytes, .Standard)).set("contentType", got.header("content-type")) }
+    // The bytes of a small file can happen to be text.
+    if is_file(got.header("content-type")) { return sdk.obj().set("base64", std.enc.base64_str(std.bytes.of_str(got.body), .Standard)).set("contentType", got.header("content-type")) }
+    if got.body.trim() == "" { return sdk.null() }
+    sdk.raw(got.body) catch { sdk.Error { .. } => sdk.json(got.body) }
+}

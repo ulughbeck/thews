@@ -1,0 +1,188 @@
+/// Turns a GraphQL endpoint into a list of tools, one for each query and mutation. The endpoint describes itself when it's asked.
+namespace host
+
+/// How the fault for an endpoint that wants an account starts.
+const GRAPHQL_LOCKED: str = "the GraphQL endpoint wants a sign-in"
+const INTROSPECTION: str = "query { __schema { queryType { name } mutationType { name } types { kind name fields { name description args { name description defaultValue type { ...T } } type { ...T } } inputFields { name description defaultValue type { ...T } } enumValues { name } } } } fragment T on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }"
+
+priv fn graphql_schema(c: Core, mut s: Sender, url: str) -> std.json.Value needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }, core.Field { name: "Accept", value: "application/json" }]
+    s.most = MAX_DOCUMENT
+    let res = send(c, mut s, core.HttpReq { method: "POST", url: url.clone(), headers, body: "{\"query\":${core.quote(INTROSPECTION)}}" })?
+    s.most = MAX_BODY
+    let v = std.json.Value.parse(res.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if follow(v, ["data", "__schema"], 0) is .Some(x) && x.is_object() { return x }
+    let why = redact(tidy(gets(follow(v, ["errors", "0"], 0) ?? .Null, "message"), 300), sender_forms(s))
+    if s.account.is_none() && (res.status == 401 || res.status == 403 || blames_credentials(why)) { fail core.fault("denied", "$GRAPHQL_LOCKED (${res.status})") }
+    fail core.fault("upstream", "the endpoint didn't describe its schema (${res.status}${if why.is_empty() { "" } else { ", $why" }})")
+}
+priv fn blames_credentials(why: str) -> bool {
+    let w = core.lower(why)
+    for part in ["authoriz", "authenticat", "forbidden", "permission", "credential", "api key", "access denied", "access token", "logged in", "sign in"] { if w.contains(part) { return true } }
+    false
+}
+
+/// The schema's types by name, for looking them up often.
+priv struct Types { at: Map<str, u64>, all: std.json.Value }
+priv fn Types.find(t: Types, name: str) -> std.json.Value {
+    let i = t.at.lookup(name) ?? return .Null
+    if t.all.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+priv fn graphql_files(from: Origins, u: net.Url, title: str, schema: std.json.Value, slot: Option<core.SlotDef>, icon: str = "") -> Vec<core.SourceFile> fails { core.Fault } {
+    let all = follow(schema, ["types"], 0) ?? .Null
+    let at: Map<str, u64> = Map.new()
+    for i in 0..all.len() { if all.at_view(i) is .Some(x) { at.insert(gets(x, "name"), i) } }
+    let t = Types { at, all: all.clone() }
+    let tools: Vec<(str, std.json.Value)> = []
+    for (op, root) in [("query", "queryType"), ("mutation", "mutationType")] {
+        let named = follow(schema, [root.clone(), "name"], 0) ?? .Null
+        let fields = follow(t.find(named.as_str() ?? ""), ["fields"], 0) ?? .Null
+        for i in 0..fields.len() { if fields.at_view(i) is .Some(f) { tools.push((op.clone(), f.to_owned())) } }
+    }
+    if tools.is_empty() { fail core.fault("upstream", "the endpoint has no queries or mutations") }
+    if tools.len() > MAX_IMPORT { fail core.fault("limit", "the endpoint has more than $MAX_IMPORT operations. Write an app for the ones you need") }
+    let lines: Vec<str> = []
+    for detail in DETAILS {
+        let used = Set.new<str>()
+        lines = [graphql_line(t, x.0, x.1, slot.is_some(), detail.0, mut used) for x in tools]
+        let total = 0u64
+        for l in lines { total += l.len() }
+        if total <= MAX_TABLE { break }
+    }
+    let name = if title.trim().is_empty() { u.host.clone() } else { title.trim() }
+    let out = table_files(from, "The queries and mutations of ${tidy(hush(u.text()), 200)}.", lines)?
+    let consts = "const ENDPOINT: str = ${lit(from.url)}\nconst SLOT: str = ${if slot.is_some() { "\"server\"" } else { "\"\"" }}"
+    out.push(app_file("the GraphQL endpoint at ${u.host}", name, "Queries and mutations of the GraphQL endpoint at ${u.host}.", consts, slot, "sdk.graphql.route(ENDPOINT, table(), name, input, SLOT)", icon))
+    out
+}
+priv fn graphql_line(t: Types, op: str, f: std.json.Value, many: bool, room: u64, mut used: Set<str>) -> str {
+    let name = safe_name("$op ${gets(f, "name")}", mut used)
+    let line = ""
+    for depth in [6u64, 4, 2, 1, 0] {
+        line = tool_line(graphql_tool(t, name, op, f, depth), many)
+        if line.len() <= room { break }
+    }
+    line
+}
+/// The endpoint decides what a query does, and it's sent with POST. So a query is `unchecked`, like other claims from outside.
+priv fn graphql_tool(t: Types, name: str, op: str, f: std.json.Value, depth: u64) -> Tool {
+    let own = follow(f, ["args"], 0) ?? .Null
+    let args: buf<std.json.Value> = std.buf.new()
+    for i in 0..own.len() {
+        let .Some(a) = own.at_view(i) else { continue }
+        let o = std.json.object()
+        o.push("name", jstr(gets(a, "name")))
+        o.push("of", jstr(type_text(follow(a, ["type"], 0) ?? .Null)))
+        args.push(std.json.ObjectBuilder.finish(move o))
+    }
+    let inner = args_schema(t, own, depth)
+    let must = inner.get_view("required").is_some()
+    let result = named_type(follow(f, ["type"], 0) ?? .Null)
+    let whole = among(gets(result, "kind"), ["OBJECT", "INTERFACE", "UNION"])
+    let props = std.json.object()
+    props.push("arguments", inner)
+    if whole { props.push("select", std.json.Value.parse("{\"type\":\"string\",\"description\":\"Fields to return, like: id name items { id title }. Without it, the plain fields come back.\"}") ?? .Null) }
+    let input = std.json.object()
+    input.push("type", jstr("object"))
+    input.push("properties", std.json.ObjectBuilder.finish(move props))
+    if must { input.push("required", json_list(["arguments"])) }
+    input.push("additionalProperties", .Bool(false))
+    let call = std.json.object()
+    call.push("op", jstr(op))
+    call.push("field", jstr(gets(f, "name")))
+    if own.len() > 0 { call.push("args", .List(args)) }
+    if whole { call.push("select", jstr(plain_fields(t.find(gets(result, "name"))))) }
+    let about = gets(f, "description")
+    Tool {
+        name: name.clone(), description: if about.is_empty() { gets(f, "name") } else { core.cut(about, if depth > 1 { 1000 } else { 200 }) }
+        effect: if op == "query" { "read" } else { "write" }, always: op != "query", unchecked: op == "query"
+        input: std.json.ObjectBuilder.finish(move input), call: std.json.ObjectBuilder.finish(move call)
+    }
+}
+/// The type as GraphQL writes it, such as `[ID!]!`.
+priv fn type_text(v: std.json.Value) -> str {
+    let inner = follow(v, ["ofType"], 0) ?? .Null
+    match gets(v, "kind") {
+        "NON_NULL" => "${type_text(inner)}!"
+        "LIST" => "[${type_text(inner)}]"
+        _ => gets(v, "name")
+    }
+}
+priv fn named_type(v: std.json.Value) -> std.json.Value {
+    let inner = follow(v, ["ofType"], 0) ?? .Null
+    if among(gets(v, "kind"), ["NON_NULL", "LIST"]) && inner.is_object() { named_type(inner) } else { v.clone() }
+}
+/// What comes back when the caller names no fields: every one that has a plain value and needs no argument.
+priv fn plain_fields(of: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let fields = follow(of, ["fields"], 0) ?? .Null
+    for i in 0..fields.len() {
+        let .Some(f) = fields.at_view(i) else { continue }
+        if !among(gets(named_type(follow(f, ["type"], 0) ?? .Null), "kind"), ["SCALAR", "ENUM"]) { continue }
+        // Only whether an argument is required counts here, not what it looks like.
+        let args = args_schema(Types { at: Map.new(), all: .Null }, follow(f, ["args"], 0) ?? .Null, 0)
+        if args.get_view("required").is_some() { continue }
+        out.push(gets(f, "name"))
+    }
+    if out.is_empty() { "__typename" } else { std.text.join(out, " ") }
+}
+priv fn args_schema(t: Types, args: std.json.Value, depth: u64) -> std.json.Value {
+    let props = std.json.object()
+    let required: Vec<str> = []
+    for i in 0..args.len() {
+        let .Some(a) = args.at_view(i) else { continue }
+        let of = follow(a, ["type"], 0) ?? .Null
+        props.push(gets(a, "name"), described(value_schema(t, of, depth), core.cut(gets(a, "description"), 300)))
+        let preset = if a.get_view("defaultValue") is .Some(x) { !x.is_null() } else { false }
+        if gets(of, "kind") == "NON_NULL" && !preset { required.push(gets(a, "name")) }
+    }
+    let o = std.json.object()
+    o.push("type", jstr("object"))
+    o.push("properties", std.json.ObjectBuilder.finish(move props))
+    if !required.is_empty() { o.push("required", json_list(required)) }
+    o.push("additionalProperties", .Bool(false))
+    std.json.ObjectBuilder.finish(move o)
+}
+priv fn value_schema(t: Types, v: std.json.Value, depth: u64) -> std.json.Value {
+    let inner = follow(v, ["ofType"], 0) ?? .Null
+    if gets(v, "kind") == "NON_NULL" { return exact_schema(t, inner, depth) }
+    // Anything that isn't marked otherwise may be null.
+    let s = exact_schema(t, v, depth)
+    let kind = gets(s, "type")
+    if kind.is_empty() { return s }
+    let o = std.json.object()
+    if s is .Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys.get(i), if keys.get(i) == "type" { json_list([kind.clone(), "null"]) } else if keys.get(i) == "enum" { with_null(values.get(i)) } else { values.get(i).clone() }) }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+priv fn exact_schema(t: Types, v: std.json.Value, depth: u64) -> std.json.Value {
+    let o = std.json.object()
+    match gets(v, "kind") {
+        "LIST" => {
+            o.push("type", jstr("array"))
+            o.push("items", value_schema(t, follow(v, ["ofType"], 0) ?? .Null, depth))
+        }
+        "ENUM" => {
+            o.push("type", jstr("string"))
+            let list = follow(t.find(gets(v, "name")), ["enumValues"], 0) ?? .Null
+            let names: Vec<str> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { names.push(gets(x, "name")) } }
+            if !names.is_empty() && names.len() <= 100 && depth > 0 { o.push("enum", json_list(names)) }
+        }
+        "INPUT_OBJECT" => {
+            if depth > 0 { return args_schema(t, follow(t.find(gets(v, "name")), ["inputFields"], 0) ?? .Null, depth - 1) }
+            o.push("type", jstr("object"))
+            o.push("description", jstr("GraphQL input ${gets(v, "name")}"))
+        }
+        _ => match gets(v, "name") {
+            "Int" => o.push("type", jstr("integer"))
+            "Float" => o.push("type", jstr("number"))
+            "Boolean" => o.push("type", jstr("boolean"))
+            "String" => o.push("type", jstr("string"))
+            "ID" => o.push("type", json_list(["string", "integer"]))
+            _ => {}
+        }
+    }
+    std.json.ObjectBuilder.finish(move o)
+}

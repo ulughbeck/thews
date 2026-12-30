@@ -1,0 +1,335 @@
+namespace fixture
+
+priv const NOW: u64 = 1_000_000
+priv const AT: str = "2026-01-01T00:00:00Z"
+priv const BACK: str = "http://127.0.0.1:4001/oauth/callback"
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+/// The challenge for `VERIFIER` in RFC 7636, appendix B.
+priv const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+priv fn fresh() -> State { State.new(Config { redirects: [BACK] }, "seed") }
+priv fn h(name: str, value: str) -> Pair { Pair { name: name.clone(), value: value.clone() } }
+priv fn req(method: str, target: str, headers: Vec<Pair>, body: str) -> Req {
+    let t = if target.contains("?") { target.split_once("?") ?? std.text.Pair { before: "", after: "" } } else { std.text.Pair { before: target.clone(), after: "" } }
+    Req { method: method.clone(), path: t.before.clone(), query: form(t.after), headers: headers.clone(), body: body.clone(), port: 4001, other: 4002 }
+}
+priv fn get(mut st: State, target: str, headers: Vec<Pair>) -> Res { handle(mut st, req("GET", target, headers, ""), NOW, AT) }
+priv fn post(mut st: State, target: str, headers: Vec<Pair>, body: str) -> Res {
+    let all = headers.clone()
+    all.push(h("Content-Type", "application/x-www-form-urlencoded"))
+    handle(mut st, req("POST", target, all, body), NOW, AT)
+}
+priv fn between(s: str, before: str, after: str) -> str {
+    let a = s.split_once(before) catch { std.NotFound {} => return "" }
+    let b = a.after.split_once(after) catch { std.NotFound {} => return a.after.clone() }
+    b.before.clone()
+}
+priv fn cookie_of(r: Res) -> str {
+    let out = ""
+    for x in r.headers { if x.name == "Set-Cookie" { out = between("|${x.value}", "|", ";") } }
+    out
+}
+priv fn sign_in(mut st: State, name: str) -> Pair {
+    let page = get(mut st, "/login", [])
+    let csrf = between(page.body, "name=\"csrf\" value=\"", "\"")
+    let r = post(mut st, "/login", [h("Cookie", cookie_of(page))], "csrf=$csrf&username=$name&password=$name-pass")
+    h("Cookie", cookie_of(r))
+}
+priv fn location(r: Res) -> str { header(r.headers, "location") ?? "" }
+priv fn whole(rx: str) -> bool { parse_head(rx) is .Whole { .. } }
+priv fn refused(rx: str) -> u16 { match parse_head(rx) { .Bad(s) => s, _ => 0 } }
+
+test "request heads" {
+    match parse_head("POST /a%20b?x=1&y=%2B+z HTTP/1.1\r\nHost: h\r\ncontent-length: 3\r\n\r\nabc") {
+        .Whole { req, body_len, body_at, .. } => {
+            assert req.path == "/a b"
+            assert req.q("y") == "+ z"
+            assert body_len == 3
+            assert body_at == 64
+        },
+        _ => { assert false },
+    }
+    assert !whole("GET / HTTP/1.1\r\nHost: h\r\n")
+    assert refused("GET / HTTP/1.1\r\nHost: h\r\n") == 0
+    assert refused("GET http://x/ HTTP/1.1\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nbroken\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") == 413
+    assert refused("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 411
+    assert refused("X".repeat(40000)) == 431
+}
+test "header values can't add lines" {
+    let r = text(200, "ok")
+    r.add("Location", "/a\r\nSet-Cookie: x=1")
+    assert !write(r, false).contains("\r\nSet-Cookie")
+    assert write(r, true).ends_with("\r\n\r\n")
+}
+test "cookies and escaping" {
+    let r = req("GET", "/", [h("Cookie", "a=1; b=x=y"), h("cookie", "c=3; junk")], "")
+    assert field(cookies(r), "b") == "x=y"
+    assert cookies(r).len() == 3
+    assert html("<a b='\"&'>") == "&lt;a b=&#39;&quot;&amp;&#39;&gt;"
+}
+test "next stays on this origin" {
+    assert safe_next("/x?a=1") == "/x?a=1"
+    for bad in ["", "//evil", "https://evil", "/\\evil", "/a\r\nb"] { assert safe_next(bad) == "/notes" }
+}
+
+test "users sign in and see only their own notes" {
+    let st = fresh()
+    assert location(get(mut st, "/notes", [])) == "/login?next=%2Fnotes"
+    let alice = sign_in(mut st, "alice")
+    let bob = sign_in(mut st, "bob")
+    let page = get(mut st, "/notes", [alice.clone()])
+    assert page.body.contains("<strong>alice</strong>")
+    let csrf = between(page.body, "name=\"csrf\" value=\"", "\"")
+    assert post(mut st, "/notes", [alice.clone()], "csrf=$csrf&text=%3Cmilk%3E").status == 303
+    assert get(mut st, "/notes", [alice.clone()]).body.contains("&lt;milk&gt;")
+    assert !get(mut st, "/notes", [bob.clone()]).body.contains("milk")
+    assert post(mut st, "/notes", [bob.clone()], "csrf=$csrf&text=x").status == 403
+    assert post(mut st, "/notes", [alice.clone()], "csrf=$csrf&text=+").status == 422
+    assert post(mut st, "/logout", [alice.clone()], "csrf=$csrf").status == 303
+    assert get(mut st, "/notes", [alice.clone()]).status == 302
+    assert get(mut st, "/notes", [bob.clone()]).status == 200
+}
+test "login needs its token, cookie and the right password" {
+    let st = fresh()
+    let page = get(mut st, "/login", [])
+    let csrf = between(page.body, "name=\"csrf\" value=\"", "\"")
+    let c = h("Cookie", cookie_of(page))
+    assert post(mut st, "/login", [], "csrf=$csrf&username=alice&password=alice-pass").status == 403
+    assert post(mut st, "/login", [c.clone()], "csrf=x&username=alice&password=alice-pass").status == 403
+    assert post(mut st, "/login", [c.clone()], "csrf=$csrf&username=alice&password=bob-pass").status == 401
+}
+test "an expired session goes to login" {
+    let st = fresh()
+    let alice = sign_in(mut st, "alice")
+    let r = handle(mut st, req("GET", "/notes", [alice.clone()], ""), NOW + 3600, AT)
+    assert location(r) == "/login?next=%2Fnotes&expired=1"
+    assert post(mut st, "/expire-session", [alice.clone()], "").status == 200
+    assert location(get(mut st, "/notes", [alice.clone()])).ends_with("expired=1")
+}
+
+test "the API tells tokens apart" {
+    let st = fresh()
+    let alice = h("Authorization", "Bearer fixture-bearer-alice")
+    let made = handle(mut st, req("POST", "/api/notes", [alice.clone()], "{\"text\":\"milk\"}"), NOW, AT)
+    assert made.status == 201
+    assert made.body.contains("bearer:${fingerprint("fixture-bearer-alice")}")
+    assert get(mut st, "/api/notes/3", [alice.clone()]).status == 200
+    assert get(mut st, "/api/notes/3", [h("Authorization", "Bearer fixture-bearer-bob")]).status == 404
+    let reader = h("Authorization", "Bearer $READONLY_BEARER")
+    assert get(mut st, "/api/notes", [reader.clone()]).status == 200
+    assert handle(mut st, req("DELETE", "/api/notes/3", [reader.clone()], ""), NOW, AT).status == 403
+    assert get(mut st, "/api/notes", []).status == 401
+    assert get(mut st, "/api/notes?api_key=fixture-key-alice", []).status == 401
+    assert get(mut st, "/api/keyed/notes?api_key=fixture-key-bob", []).body.contains("\"user\":\"bob\"")
+    assert get(mut st, "/api/keyed/notes", [alice.clone()]).status == 401
+}
+test "the log has names and fingerprints but no values" {
+    let st = fresh()
+    let _ = get(mut st, "/api/whoami?api_key=fixture-key-bob", [h("Cookie", "a=secret-a; fixture_session=secret-b"), h("Authorization", "Bearer secret-c")])
+    let log = get(mut st, "/_log", []).body
+    assert log.contains("\"cookies\":[\"a\",\"fixture_session\"]")
+    assert log.contains("\"query\":[\"api_key\"]")
+    assert log.contains("\"bearer:${fingerprint("secret-c")}\"")
+    assert log.contains("\"session:${fingerprint("secret-b")}\"")
+    assert !log.contains("secret-")
+    assert !log.contains("fixture-key-bob")
+    assert handle(mut st, req("POST", "/_reset", [], ""), NOW, AT).status == 200
+    assert get(mut st, "/_log", []).body == "{\"requests\":[]}"
+}
+test "the log is bounded" {
+    let st = fresh()
+    for _ in 0..600 { let _ = get(mut st, "/landing", []) }
+    assert st.log.len() == 500
+    assert st.log[499].seq == 600
+}
+test "openapi document is JSON" {
+    let st = fresh()
+    let r = get(mut st, "/openapi.json", [])
+    let doc = std.json.Value.parse(r.body)?
+    assert doc.get("paths")?.is_object()
+    assert r.body.contains("http://127.0.0.1:4001/oauth/token")
+}
+
+test "PKCE matches RFC 7636" {
+    assert pkce_ok(VERIFIER, CHALLENGE)
+    assert !pkce_ok("${VERIFIER}x", CHALLENGE)
+    assert !pkce_ok("short", CHALLENGE)
+    assert !challenge_ok("")
+}
+priv fn ask(mut st: State, changes: str) -> Res {
+    get(mut st, "/oauth/authorize?$changes&response_type=code&client_id=$PUBLIC_CLIENT_ID&redirect_uri=${encode(BACK)}&state=s&code_challenge=$CHALLENGE&code_challenge_method=S256", [])
+}
+priv fn code_for(mut st: State, user: str) -> str {
+    let id = between(ask(mut st, "").body, "name=\"request\" value=\"", "\"")
+    between(location(post(mut st, "/oauth/approve", [], "request=$id&user=$user&decision=approve")), "code=", "&")
+}
+priv fn swap(mut st: State, now: u64, body: str) -> Res {
+    handle(mut st, req("POST", "/oauth/token", [h("Content-Type", "application/x-www-form-urlencoded")], "client_id=$PUBLIC_CLIENT_ID&$body"), now, AT)
+}
+priv fn redeem(mut st: State, now: u64, code: str) -> Res {
+    swap(mut st, now, "grant_type=authorization_code&code=$code&redirect_uri=${encode(BACK)}&code_verifier=$VERIFIER")
+}
+priv fn bearer_of(r: Res) -> Pair { h("Authorization", "Bearer ${between(r.body, "\"access_token\":\"", "\"")}") }
+priv fn refresh_of(r: Res) -> str { between(r.body, "\"refresh_token\":\"", "\"") }
+
+test "authorize refuses bad requests" {
+    let st = fresh()
+    assert ask(mut st, "redirect_uri=${encode("$BACK/")}").status == 400
+    assert ask(mut st, "client_id=other").status == 400
+    assert location(ask(mut st, "code_challenge_method=plain")).contains("error=invalid_request")
+    assert location(ask(mut st, "scope=admin")).contains("error=invalid_scope")
+    assert st.pending.len() == 0
+}
+test "codes work once and expire" {
+    let st = fresh()
+    let code = code_for(mut st, "bob")
+    let first = redeem(mut st, NOW, code)
+    assert first.status == 200
+    assert get(mut st, "/api/notes", [bearer_of(first)]).body.contains("\"user\":\"bob\"")
+    assert redeem(mut st, NOW, code).status == 400
+    assert get(mut st, "/api/notes", [bearer_of(first)]).status == 401
+    let late = code_for(mut st, "bob")
+    assert redeem(mut st, NOW + 60, late).body.contains("expired")
+}
+test "refresh tokens rotate and a replay revokes the family" {
+    let st = fresh()
+    let code = code_for(mut st, "alice")
+    let first = redeem(mut st, NOW, code)
+    let second = swap(mut st, NOW, "grant_type=refresh_token&refresh_token=${refresh_of(first)}")
+    assert second.status == 200
+    assert refresh_of(second) != refresh_of(first)
+    assert get(mut st, "/api/notes", [bearer_of(second)]).status == 200
+    assert swap(mut st, NOW, "grant_type=refresh_token&refresh_token=${refresh_of(first)}").status == 400
+    assert get(mut st, "/api/notes", [bearer_of(second)]).status == 401
+    assert swap(mut st, NOW, "grant_type=refresh_token&refresh_token=${refresh_of(second)}").status == 400
+}
+test "scope can narrow but not widen, and access tokens expire" {
+    let st = fresh()
+    let code = code_for(mut st, "alice")
+    let first = redeem(mut st, NOW, code)
+    let narrow = swap(mut st, NOW, "grant_type=refresh_token&scope=read&refresh_token=${refresh_of(first)}")
+    assert narrow.body.contains("\"scope\":\"read\"")
+    let write = req("POST", "/api/notes", [bearer_of(narrow)], "{\"text\":\"x\"}")
+    assert handle(mut st, write, NOW, AT).status == 403
+    assert handle(mut st, write, NOW + 60, AT).status == 401
+}
+
+priv fn rpc(mut st: State, token: str, session: str, body: str) -> Res {
+    handle(mut st, req("POST", "/mcp", [
+        h("Authorization", "Bearer $token"), h("Content-Type", "application/json"), h("Accept", "application/json, text/event-stream"), h("Mcp-Session-Id", session)
+    ], body), NOW, AT)
+}
+test "MCP sessions and tools" {
+    let st = fresh()
+    let alice = "fixture-bearer-alice"
+    let init = rpc(mut st, alice, "", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+    let s = header(init.headers, "mcp-session-id") ?? ""
+    assert s != ""
+    assert init.body.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert rpc(mut st, alice, s, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status == 202
+    let list = rpc(mut st, alice, s, r#"{"jsonrpc":"2.0","id":"x","method":"tools/list"}"#)
+    assert std.json.Value.parse(list.body)?.get("result")?.get("tools")?.len() == 2
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_note","arguments":{"text":"via \"mcp\""}}}"#
+    assert rpc(mut st, alice, s, call).body.contains("\"isError\":false")
+    assert st.notes_of("alice").len() == 2
+    assert rpc(mut st, "fixture-bearer-bob", s, call).status == 404
+    assert rpc(mut st, alice, "", call).status == 400
+    assert rpc(mut st, "nope", s, call).status == 401
+    assert rpc(mut st, alice, s, "{\"jsonrpc\":").body.contains("-32700")
+}
+
+test "webhooks go to loopback only" {
+    assert loopback("http://127.0.0.1:8080/a?b=1") is .Some(_)
+    assert loopback("http://localhost/") is .Some(_)
+    for bad in ["https://127.0.0.1/", "http://127.0.0.2/", "http://10.0.0.1/", "http://a@127.0.0.1/", "http://127.0.0.1@evil.test/", "http://localhost.evil.test/", "/x", "", "http://127.0.0.1/a b"] {
+        assert loopback(bad) is .None
+    }
+}
+test "webhook signatures" {
+    assert sign("key", "The quick brown fox jumps over the lazy dog") == "sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    let st = fresh()
+    let ask = req("GET", "/send-hook?url=http://127.0.0.1:9/h&event=note.added&secret=$HOOK_SECRET", [], "")
+    match plan_hook(mut st, ask, AT) {
+        .Ok(k) => {
+            assert receive_hook(req("POST", "/hook", k.headers, k.body)).status == 200
+            assert receive_hook(req("POST", "/hook", k.headers, "${k.body} ")).status == 401
+            assert k.wire().starts_with("POST /h HTTP/1.1\r\nHost: 127.0.0.1:9\r\n")
+        },
+        .Err(_) => { assert false },
+    }
+    assert plan_hook(mut st, req("GET", "/send-hook?url=http://127.0.0.1:9/&event=a%0D%0Ab", [], ""), AT) is .Err(_)
+}
+test "command line" {
+    match parse_args(["1", "2", "--token-ttl", "5", "--redirect", "http://x/cb"]) {
+        .Ok(o) => {
+            assert o.config.token_ttl == 5
+            assert o.config.redirects == ["http://x/cb"]
+        },
+        .Err(_) => { assert false },
+    }
+    for bad in ["1", "1 70000", "1 2 3", "1 2 --token-ttl", "1 2 --token-ttl 0", "1 2 --nope 1"] {
+        assert parse_args(bad.split(" ")) is .Err(_)
+    }
+}
+test "a client registers itself and gets a token for the guarded MCP server" {
+    let st = fresh()
+    let origin = "http://127.0.0.1:4001"
+    let no = post(mut st, "/guard/mcp", [], "{}")
+    assert no.status == 401 && (header(no.headers, "www-authenticate") ?? "").contains("/.well-known/oauth-protected-resource/guard/mcp")
+    assert post(mut st, "/oauth/register", [], "{}").status == 400
+    let made = handle(mut st, req("POST", "/oauth/register", [], "{\"redirect_uris\":[\"http://127.0.0.1:9/cb\"]}"), NOW, AT)
+    let id = between(made.body, "\"client_id\":\"", "\"")
+    assert made.status == 201 && id.starts_with("fixture-registered-")
+    let ask = "client_id=$id&response_type=code&code_challenge_method=S256&code_challenge=$CHALLENGE&state=s"
+    assert get(mut st, "/oauth/authorize?$ask&redirect_uri=${encode(BACK)}", []).status == 400
+    let page = get(mut st, "/oauth/authorize?$ask&redirect_uri=${encode("http://127.0.0.1:9/cb")}&resource=${encode("$origin/guard/mcp")}", [])
+    let back = post(mut st, "/oauth/approve", [], "request=${between(page.body, "name=\"request\" value=\"", "\"")}&user=bob&decision=approve")
+    let to = header(back.headers, "location") ?? ""
+    assert to.contains("iss=${encode(origin)}")
+    let got = post(mut st, "/oauth/token", [], "grant_type=authorization_code&code=${between(to, "code=", "&")}&redirect_uri=${encode("http://127.0.0.1:9/cb")}&code_verifier=$VERIFIER&client_id=$id")
+    let token = between(got.body, "\"access_token\":\"", "\"")
+    let list = handle(mut st, req("POST", "/guard/mcp", [h("Authorization", "Bearer $token")], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), NOW, AT)
+    assert list.status == 200 && list.body.contains("draw_notes") && !list.body.contains("count_notes")
+    // A token for something else, or a fixed one, isn't enough.
+    assert handle(mut st, req("POST", "/guard/mcp", [h("Authorization", "Bearer fixture-bearer-bob")], "{}"), NOW, AT).status == 401
+    let _ = post(mut st, "/oauth/revoke", [], "token=$token")
+    assert handle(mut st, req("POST", "/guard/mcp", [h("Authorization", "Bearer $token")], "{}"), NOW, AT).status == 401
+}
+
+test "the receiver of events checks the signature and answers a challenge" {
+    let body = "{\"type\":\"verification\",\"challenge\":\"abc\"}"
+    let key = std.enc.base64_decode_vec(EAR_SECRET[6..], .Standard)?
+    let good = "v1,${std.enc.base64_str(std.crypto.hmac_sha256(key, std.bytes.of_str("m1.5.$body")).to_vec(), .Standard)}"
+    for (signature, status) in [(good, 200u16), ("v1,AAAA", 401)] {
+        let r = receive_event(Req { method: "POST", path: "/ear", body: body.clone(), headers: [Pair { name: "webhook-id", value: "m1" }, Pair { name: "webhook-timestamp", value: "5" }, Pair { name: "webhook-signature", value: signature.clone() }] })
+        assert r.status == status && (status != 200 || r.body == "{\"challenge\":\"abc\"}")
+    }
+}
+
+test "socket frames and the handshake are those of RFC 6455" {
+    // The examples in its sections 1.3 and 5.7.
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert frame(129, std.bytes.of_str("Hello")) == [129u8, 5, 72, 101, 108, 108, 111].to_vec()
+    let masked: Vec<u8> = [129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88]
+    assert read_frame(masked) is .Frame { last, kind, data, used } && last && kind == 1 && std.text.from_utf8_lossy(data) == "Hello" && used == 11
+    assert read_frame(masked[0..10]) is .More
+    assert read_frame(frame(129, std.bytes.of_str("Hello"))) is .Bad
+    assert frame(130, std.bytes.of_str("x".repeat(256)))[0..4].to_vec() == [130u8, 126, 1, 0].to_vec()
+    assert frame(130, std.bytes.of_str("x".repeat(65536)))[0..10].to_vec() == [130u8, 127, 0, 0, 0, 0, 0, 1, 0, 0].to_vec()
+}
+test "only a token opens the notes' socket" {
+    let st = fresh()
+    let up = [h("Upgrade", "websocket"), h("Sec-WebSocket-Version", "13"), h("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), h("Sec-WebSocket-Protocol", "one, two")].to_vec()
+    assert greet(mut st, req("GET", "/ws/echo", up, ""), NOW) is .Ok(x) && x.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && x.contains("Protocol: one\r\n")
+    assert greet(mut st, req("GET", "/ws/echo", [], ""), NOW) is .Err(r) && r.status == 426
+    assert greet(mut st, req("GET", "/ws/notes", up, ""), NOW) is .Err(r) && r.status == 401
+    up.push(h("Authorization", "Bearer fixture-bearer-alice"))
+    let mine = req("GET", "/ws/notes", up, "")
+    assert greet(mut st, mine, NOW).is_ok()
+    let _ = replies(mut st, mine, "alice", 1, std.bytes.of_str("note milk"))
+    assert st.notes_of("alice").any({ n => n.text == "milk" })
+    assert replies(mut st, mine, "alice", 2, [0, 255]) == [[130u8, 2, 0, 255].to_vec()].to_vec()
+}

@@ -1,0 +1,182 @@
+/// What to do to a page so that it looks like the next one, as a short list of steps for the loader (`page.js`).
+///
+/// Steps start at the page's root element. A child is meant by its place among its siblings at that moment.
+///   1 go into child n      2 go back up          3 set child n's text      4 set an attribute      5 remove an attribute
+///   6 listen to an event   7 stop listening      8 insert a new child at n 9 remove child n
+///   10 put child n aside   11 make a child that was put aside child n. Its number follows, the first one being 0
+/// A new child is 3 and its text, or 1, its tag, what it has (4, 6 and new children) and 0.
+/// A string that came before is written as its number, counting from 1. A new one is 0, its length and its bytes.
+namespace ui.diff
+
+priv struct Out { b: std.bytes.Bytes, known: Map<str, u64> = Map.new() }
+
+pub fn diff(old: [u8], new: [u8]) -> Vec<u8> {
+    let out = Out { b: std.bytes.Bytes.new() }
+    element(mut out, old, ui.tree.element(old, 0), new, ui.tree.element(new, 0))
+    (move out.b).into_vec()
+}
+
+priv fn step(mut out: Out, op: u8) { out.b.push_byte(op) }
+priv fn step_at(mut out: Out, op: u8, n: u64) {
+    out.b.push_byte(op)
+    ui.tree.put_num(mut out.b, n)
+}
+priv fn string(mut out: Out, b: [u8], s: ui.tree.Span) {
+    let text = ui.tree.text_at(b, s)
+    if out.known.lookup(text) is .Some(n) {
+        ui.tree.put_num(mut out.b, n)
+        return
+    }
+    ui.tree.put_num(mut out.b, 0)
+    ui.tree.put_str(mut out.b, text)
+    out.known.insert(text, out.known.len() + 1)
+}
+
+priv fn element(mut out: Out, old: [u8], o: ui.tree.Part, new: [u8], n: ui.tree.Part) {
+    let (had, before) = ui.tree.parts(old, o)
+    let (has, after) = ui.tree.parts(new, n)
+    for x in had {
+        if find(old, x, new, has).is_none() {
+            step(mut out, if x.kind == ui.tree.ATTR { 5 } else { 7 })
+            string(mut out, old, x.name)
+        }
+    }
+    for x in has {
+        let same = find(new, x, old, had)
+        if same is .Some(y) && ui.tree.same(new, x.value, old, y.value) { continue }
+        own(mut out, new, x)
+    }
+    children(mut out, old, before, new, after)
+}
+priv fn find(b: [u8], x: ui.tree.Part, other: [u8], list: Vec<ui.tree.Part>) -> Option<ui.tree.Part> {
+    for y in list { if y.kind == x.kind && ui.tree.same(b, x.name, other, y.name) { return .Some(y) } }
+    .None
+}
+priv fn own(mut out: Out, b: [u8], x: ui.tree.Part) {
+    step(mut out, if x.kind == ui.tree.ATTR { 4 } else { 6 })
+    string(mut out, b, x.name)
+    if x.kind == ui.tree.ATTR { string(mut out, b, x.value) }
+}
+
+/// Which old child a new one continues. `.None` is a new element.
+priv fn matches(old: [u8], before: Vec<ui.tree.Part>, new: [u8], after: Vec<ui.tree.Part>) -> Vec<Option<u64>> {
+    let found: Vec<Option<u64>> = [.None for _ in after]
+    let first: u64 = 0
+    let shorter = std.num.min(before.len(), after.len())
+    while first < shorter && alike(old, before[first], new, after[first]) {
+        found[first] = .Some(first)
+        first += 1
+    }
+    let last: u64 = 0
+    while last < shorter - first && alike(old, before[before.len() - 1 - last], new, after[after.len() - 1 - last]) {
+        found[after.len() - 1 - last] = .Some(before.len() - 1 - last)
+        last += 1
+    }
+    let keyed: Map<str, u64> = Map.new()
+    for i in first..before.len() - last { if has_key(before[i]) { keyed.insert(ui.tree.text_at(old, before[i].value), i) } }
+    // Children without a key keep their order, so each looks only past the last one that was found.
+    let next = first
+    for i in first..after.len() - last {
+        if has_key(after[i]) {
+            if keyed.lookup(ui.tree.text_at(new, after[i].value)) is .Some(j) && alike(old, before[j], new, after[i]) {
+                found[i] = .Some(j)
+                // A key that comes twice counts once.
+                let _ = keyed.remove(ui.tree.text_at(new, after[i].value))
+            }
+            continue
+        }
+        for j in next..before.len() - last {
+            if alike(old, before[j], new, after[i]) {
+                found[i] = .Some(j)
+                next = j + 1
+                break
+            }
+        }
+    }
+    found
+}
+priv fn has_key(p: ui.tree.Part) -> bool { p.kind == ui.tree.ELEMENT && p.value.to > p.value.from }
+priv fn alike(old: [u8], o: ui.tree.Part, new: [u8], n: ui.tree.Part) -> bool {
+    if o.kind != n.kind { return false }
+    o.kind == ui.tree.TEXT || (ui.tree.same(old, o.name, new, n.name) && ui.tree.same(old, o.value, new, n.value))
+}
+
+/// The places in `xs` that hold its longest rising run, so that as few children as possible have to move.
+fn rising(xs: Vec<u64>) -> Vec<bool> {
+    let ends: Vec<u64> = []
+    let before: Vec<Option<u64>> = [.None for _ in xs]
+    for i in 0..xs.len() {
+        let low: u64 = 0
+        let high = ends.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if xs[ends[mid]] < xs[i] { low = mid + 1 } else { high = mid }
+        }
+        if low > 0 { before[i] = .Some(ends[low - 1]) }
+        if low == ends.len() { ends.push(i) } else { ends[low] = i }
+    }
+    let stays = [false for _ in xs]
+    let at: Option<u64> = if ends.is_empty() { .None } else { .Some(ends[ends.len() - 1]) }
+    while at is .Some(i) {
+        stays[i] = true
+        at = before[i]
+    }
+    stays
+}
+
+priv fn children(mut out: Out, old: [u8], before: Vec<ui.tree.Part>, new: [u8], after: Vec<ui.tree.Part>) {
+    let found = matches(old, before, new, after)
+    let kept = [j for f in found if f is .Some(j)]
+    let stays = rising(kept)
+    // What becomes of each old child.
+    let stay = [false for _ in before]
+    let move_ = [false for _ in before]
+    for i in 0..kept.len() { if stays[i] { stay[kept[i]] = true } else { move_[kept[i]] = true } }
+    let i = before.len()
+    while i > 0 {
+        i -= 1
+        if move_[i] { step_at(mut out, 10, i) } else if !stay[i] { step_at(mut out, 9, i) }
+    }
+    // They were put aside from the end, and are taken in the order in which they were put.
+    let aside = [j for j in 0..before.len() if move_[j]]
+    for i in 0..after.len() {
+        let n = after[i]
+        let .Some(j) = found[i] else {
+            step_at(mut out, 8, i)
+            whole(mut out, new, n)
+            continue
+        }
+        if move_[j] {
+            step_at(mut out, 11, i)
+            ui.tree.put_num(mut out.b, aside.len() - 1 - place(aside, j))
+        }
+        if std.bytes.eq(old[before[j].from..before[j].to], new[n.from..n.to]) { continue }
+        if n.kind == ui.tree.TEXT {
+            step_at(mut out, 3, i)
+            string(mut out, new, n.name)
+            continue
+        }
+        step_at(mut out, 1, i)
+        element(mut out, old, before[j], new, n)
+        step(mut out, 2)
+    }
+}
+/// Where `x` is in a sorted list.
+priv fn place(xs: Vec<u64>, x: u64) -> u64 {
+    let low: u64 = 0
+    let high = xs.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if xs[mid] < x { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+priv fn whole(mut out: Out, b: [u8], p: ui.tree.Part) {
+    step(mut out, if p.kind == ui.tree.TEXT { 3 } else { 1 })
+    string(mut out, b, p.name)
+    if p.kind == ui.tree.TEXT { return }
+    let (own_, kids) = ui.tree.parts(b, p)
+    for x in own_ { own(mut out, b, x) }
+    for k in kids { whole(mut out, b, k) }
+    step(mut out, 0)
+}

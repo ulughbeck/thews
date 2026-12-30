@@ -1,0 +1,204 @@
+/// The host with the real runner, vault and disk. These build apps, so they take a while the first time.
+namespace host
+
+priv fn real_runner(name: str) -> runner.Config needs { std.sys.Fs } { runner.Config { data: "${runner.fake.root()}/.tmp/host-runner-$name", ..runner.fake.config() } }
+/// Runs what's queued and returns the run.
+priv fn finish(c: Core, id: str) -> core.Run needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    pump(c)?
+    show_run(run_row(c, id)?)
+}
+
+priv fn reopen_at(opt: Options) -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let c = open(opt)?
+    close(move c)
+    core.Run { id: "", kind: "" }
+}
+test "real: a built app runs, pauses and resumes on a real disk" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.r#test.TempDir.with_prefix("host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let run_tools = runner.open(real_runner("a"))?
+        defer runner.close(move run_tools)
+        provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {
+            let opt = Options { data_dir: "$dir/data" }
+            let app = """
+                namespace app
+                @derive(std.Json, sdk.Schema) pub struct Pick { n: u64 }
+                pub layer Main: sdk.App needs { sdk.Host } {
+                    fn manifest() -> sdk.Manifest {
+                        sdk.Manifest { title: "Real", tools: [sdk.tool<sdk.Empty, u64>("go", "Goes", .Write), sdk.tool<sdk.Empty, u64>("peek", "Looks", .Read)] }
+                    }
+                    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+                        match name { "go" => sdk.json(go()?), "peek" => sdk.json(sdk.kv.get<u64>("n")? ?? 0), _ => fail sdk.no("tool", name) }
+                    }
+                }
+                fn go() -> u64 needs { sdk.Host } fails { sdk.Error } {
+                    sdk.kv.set("n", (sdk.kv.get<u64>("n")? ?? 0) + 1)?
+                    let first = sdk.random()?
+                    let p = sdk.ask<Pick>("How many?")?
+                    if first == "" { fail sdk.invalid("no randomness") }
+                    sdk.kv.set("n", (sdk.kv.get<u64>("n")? ?? 0) + p.n)?
+                    sdk.kv.get<u64>("n")? ?? 0
+                }
+                """
+            let id = ""
+            {
+                let c = open(opt)?
+                defer close(move c)
+                let _ = create_app(c, "real", "", [core.SourceFile { path: "app.blood", text: app }])?
+                let _ = update_app(c, "real", "", "writes")?
+                let b = deploy(c, core.owner(), "real", "")?
+                assert b.log == ""
+                assert b.ok
+                id = finish(c, call(c, agent(), "real.go", "{}", 0)?.id)?.id
+                assert run_row(c, id)?.status == .Waiting
+                assert std.sys.Fs.stat("$dir/data")?.mode & 0o777 == 0o700
+                // One server per data directory, and a directory of the owner's alone.
+                assert code_of(try reopen_at(opt)) == "busy"
+                std.sys.Fs.create_dir_mode("$dir/shared", 0o755)?
+                assert code_of(try reopen_at(Options { data_dir: "$dir/shared" })) == "denied"
+            }
+            let c = open(opt)?
+            defer close(move c)
+            let _ = answer_request(c, core.owner(), run_row(c, id)?.approval, "approve")?
+            assert finish(c, id)?.status == "waiting"
+            let _ = answer_request(c, core.owner(), run_row(c, id)?.approval, "{\"n\":10}")?
+            assert finish(c, id)?.result == "11"
+            assert finish(c, call(c, agent(), "real.peek", "{}", 0)?.id)?.result == "11"
+        }
+    }
+}
+test "real: the built-in app looks after the others" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.r#test.TempDir.with_prefix("host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let run_tools = runner.open(real_runner("own"))?
+        defer runner.close(move run_tools)
+        provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {
+            let root = runner.fake.root()
+            let c = open(Options { data_dir: "$dir/data", own_dir: "$root/apps/thews" })?
+            defer close(move c)
+            install_own(c)?
+            let first = app_row(c, "thews")?
+            assert skills(c, core.owner())?.len() == 4
+            // The same one isn't built again, and nobody else may have its name, change it or delete it.
+            install_own(c)?
+            assert app_row(c, "thews")?.revision == first.revision && first.uid == OWN_UID
+            assert (try create_app(c, "thews", "Mine", [core.SourceFile { path: "app.blood", text: "x" }])) is .Err(e) && e.code == "conflict"
+
+            let who = agent()
+            // An agent that may not manage apps doesn't even see it.
+            assert code_of(try call(c, core.Caller { manage: false, ..who.clone() }, "thews.apps_list", "{}", 0)) == "not_found"
+            // Each call, and parts of its answer.
+            let slug = "{\"slug\":\"little\"}"
+            let ask = "{\"slug\":\"little\",\"files\":[${a_file("app.blood", LITTLE)}]}"
+            for (tool, input, one, two) in [
+                ("apps_create", ask.clone(), "\"slug\":\"little\"", ""), ("apps_create", ask.clone(), "!conflict", "already"), ("apps_create", "{\"slug\":\"bare\",\"files\":[]}", "!invalid", "app.blood among them")
+                ("apps_save", "{\"slug\":\"little\",\"files\":[${a_file("README.md", "Hi")}],\"note\":\"words\"}", "\"note\":\"words\"", ""), ("apps_save", "{\"slug\":\"little\",\"base\":\"old\",\"files\":[${a_file("a.md", "")}]}", "!", "")
+                ("apps_source", slug.clone(), "README.md", "namespace app"), ("apps_source", "{\"slug\":\"little\",\"path\":\"nope\"}", "!not_found", ""), ("apps_deploy", slug.clone(), "\"active\":true", "little.hi")
+                ("apps_save", "{\"slug\":\"little\",\"edits\":[{\"path\":\"app.blood\",\"old\":\"namespace app\",\"new\":\"namespace app\\n\"}],\"deploy\":true}", "\"active\":true", "/apps/little\"")
+                ("apps_look", slug.clone(), "!unsupported", "no page of its own"), ("apps_save", "{\"slug\":\"little\",\"edits\":[{\"path\":\"app.blood\",\"old\":\"nothing like it\"}]}", "!not_found", "nothing was saved")
+                ("apps_list", "{}", "little", ""), ("apps_versions", slug.clone(), "\"active\":true", ""), ("apps_catalog", "{\"query\":\"notion\"}", "!unsupported", "there's no catalog now"), ("apps_catalog", "{\"limit\":0}", "!invalid", "")
+                ("accounts_list", "{}", "{\"accounts\":[],\"slots\":[]}", ""), ("capabilities", "{}", "http.fetch", "")
+                ("apps_deploy", "{\"slug\":\"thews\"}", "!denied", "part of Thews"), ("apps_save", "{\"slug\":\"thews\",\"files\":[${a_file("a.md", "")}]}", "!denied", "part of Thews"), ("apps_delete", "{\"slug\":\"thews\"}", "!denied", "part of Thews")
+            ] {
+                let got = told(c, who, tool, input)?
+                if !got.contains(one) || !got.contains(two) { std.test.fail_msg("$tool $input: $got") }
+            }
+
+            // Some changes ask, in words of their own. Deleting asks however the connection is set.
+            let held = finish(c, call(c, who, "thews.apps_rename", "{\"slug\":\"little\",\"title\":\"Tiny\"}", 0)?.id)?
+            assert held.status == "waiting" && app_row(c, "little")?.title == "little"
+            assert approval(c, held.approval)?.title == "rename little to Tiny"
+            let _ = answer_request(c, who, held.approval, "approve")?
+            assert finish(c, held.id)?.status == "done"
+            assert app_row(c, "little")?.title == "Tiny"
+            let robot = core.Caller { approvals: "automatic", ..who.clone() }
+            let copied = told(c, robot, "apps_copy", "{\"slug\":\"little\",\"new_slug\":\"other\"}")?
+            assert copied == "{\"slug\":\"other\"}"
+            assert finish(c, call(c, robot, "thews.apps_delete", "{\"slug\":\"other\"}", 0)?.id)?.status == "waiting"
+            // One that only has some apps manages only those.
+            let some = core.Caller { apps: ["other"], ..robot }
+            let far = told(c, some, "apps_source", slug)?
+            assert far.starts_with("!not_found")
+            let more = told(c, some, "apps_create", "{\"slug\":\"third\",\"files\":[${a_file("app.blood", "")}]}")?
+            assert more.starts_with("!denied")
+            // No other app gets at it, even one that names it.
+            assert !listed_in(Reach { who, from: "little", calls: ["thews"] }, "thews")
+        }
+    }
+}
+priv fn a_file(path: str, text: str) -> str { "{\"path\":\"$path\",\"text\":${core.quote(text)}}" }
+priv const LITTLE: str = r#"namespace app
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest { sdk.Manifest { title: "Little", tools: [sdk.tool<sdk.Empty, str>("hi", "Says hi", .Read)] } }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { sdk.json("hi") }
+}
+"#
+/// What a tool of the built-in app answers, or `!code: message` when it can't.
+priv fn told(c: Core, who: core.Caller, tool: str, input: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let r = try { finish(c, call(c, who, "thews.$tool", input, 0)?.id)? } catch { core.Fault { code, message } => return "!$code: $message" }
+    if r.status == "done" { r.result.clone() } else { "!${r.code}: ${r.error}" }
+}
+test "real: imported servers become apps that build and call them" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, net.Crypto } {
+        let tmp = std.r#test.TempDir.with_prefix("host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let run_tools = runner.open(real_runner("b"))?
+        defer runner.close(move run_tools)
+        provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {
+            let c = open(Options { data_dir: "$dir/data" })?
+            defer close(move c)
+            let _ = import_app(c, core.owner(), "remote", "", "mcp", "https://api.test/mcp")?
+            let b = deploy(c, core.owner(), "remote", "")?
+            assert b.log == ""
+            let r = finish(c, call(c, core.owner(), "remote.add_note", "{\"text\":\"hi\"}", 0)?.id)?
+            assert r.error == ""
+            assert r.result.contains("add-note")
+            assert describe(c, Reach { who: agent() }, "remote.list")?.tool.unchecked
+
+            // A server that wants a sign-in becomes an app with its real tools once there's an account.
+            let held = begin_import(c, agent(), "locked", "Locked", "mcp", "https://api.test/locked", "")?
+            assert held.app.is_none() && held.link.contains("/connect/link_")
+            assert connect_page(c, held.link)?.importing == "https://api.test/locked"
+            let _ = connect(c, core.ConnectForm { link: held.link.clone(), method: "bearer", fields: token("tok-secret-9") })?
+            assert connect_state(c, agent(), held.link)?.state == "working"
+            assert work_import(c)
+            let now = connect_state(c, agent(), held.link)?
+            assert now.error == "" && now.state == "done" && now.app == "locked"
+            assert app_row(c, "locked")?.active != "" && links(c, "locked")?.len() == 1
+            let through = finish(c, call(c, core.owner(), "locked.add_note", "{\"text\":\"hi\"}", 0)?.id)?
+            assert through.error == "" && through.result.contains("add-note")
+
+            let _ = import_app(c, core.owner(), "pets", "", "openapi", "https://api.test/openapi.json")?
+            let p = deploy(c, core.owner(), "pets", "")?
+            assert p.log == ""
+            let _ = add_account(c, "pets", "api", "main_key", "", token("tok-secret-1"))?
+            let one = finish(c, call(c, core.owner(), "pets.get_pet", "{\"petId\":\"a/b\",\"fields\":[\"x\",\"y\"],\"X-Trace\":\"t\"}", 0)?.id)?
+            assert one.error == ""
+            assert one.result.contains("https://api.test/v1/pets/a%2Fb?fields=x&fields=y")
+            // Whatever isn't a GET asks each time.
+            let post = finish(c, call(c, core.owner(), "pets.post_pets", "{\"body\":{\"name\":\"Rex\"}}", 0)?.id)?
+            let _ = answer_request(c, core.owner(), post.approval, "approve")?
+            assert finish(c, post.id)?.status == "done"
+            let last = sent(f)[sent(f).len() - 1]
+            assert last.starts_with("POST https://api.test/v1/pets | ")
+            assert last.contains("x-api-key=tok-secret-1")
+            assert last.ends_with("| {\"name\":\"Rex\"}")
+            assert (try call(c, core.owner(), "pets.post_pets", "{\"body\":{\"name\":1}}", 0)).is_err()
+
+            let made = import_app(c, agent(), "theirs", "", "mcp", "https://api.test/mcp")?
+            assert made.active == "" && revisions(c, "theirs")?[0].by == "con_1"
+            assert deploy(c, agent(), "theirs", "")?.version == app_row(c, "theirs")?.active
+        }
+    }
+}

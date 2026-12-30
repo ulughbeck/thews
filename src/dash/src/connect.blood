@@ -1,0 +1,228 @@
+namespace dash
+
+// Connecting an account, from an app's page or behind a link that an agent handed over. Both show the same form.
+
+priv fn find_slot(v: AppView, name: str) -> core.SlotDef fails { core.Fault } {
+    for s in v.m.accounts { if s.name == name { return s.clone() } }
+    fail core.fault("not_found", "This app has no such account requirement.")
+}
+/// The manifest may leave out the usual fields of a method.
+priv fn method_fields(m: core.AuthMethod) -> Vec<core.FieldDef> {
+    if !m.fields.is_empty() { return m.fields.clone() }
+    match m.kind {
+        "bearer" | "header" | "query" => [core.FieldDef { name: "token", title: "Token" }]
+        "basic" => [core.FieldDef { name: "username", title: "Username", secret: false }, core.FieldDef { name: "password", title: "Password" }]
+        _ => []
+    }
+}
+priv fn method_title(m: core.AuthMethod) -> str {
+    if !m.title.is_empty() { return m.title.clone() }
+    match m.kind { "bearer" => "Access token", "header" | "query" => "API key", "basic" => "Password", "oauth2" => "Sign in", "browser" => "Browser profile", "aws" => "AWS keys", "custom" => "Credentials", _ => m.name.clone() }
+}
+/// What to put back after a mistake. Secrets never are.
+priv struct Attempt { method: str = "", label: str = "", problem: html.Html = html.none(), status: u16 = 200 }
+/// Where the form is. `account` is the ID of one that gets new credentials, and `name` is the service's.
+priv struct Form { here: str, back: str, link: str = "", app: str = "", slot: core.SlotDef, account: str = "", name: str }
+
+priv fn connect_page(c: Ctx, v: AppView, s: core.SlotDef, was: Attempt) -> core.Res needs { core.Host } fails { core.Fault } {
+    let w = Form { here: "${v.base}/accounts/${enc(s.name)}", back: "${v.base}/accounts", app: v.app.slug.clone(), slot: s.clone(), name: slot_title(s) }
+    let body = html"<div class='body t stack'>${back(w.back, "Accounts")}${was.problem}${connect_form(c, w, was, html"<header class='cell'>${app_picture(v.app, true)}<div><h2 class='big wrap'>${if s.hosts.contains(core.ANYWHERE) { "New browser profile" } else { "Connect ${slot_title(s)}" }}</h2><p class='muted'>For ${v.app.title}</p></div></header>")?}</div>"
+    show_app(c, v, .Accounts, "Connect account", body, was.status)
+}
+priv fn connect_post(c: Ctx, v: AppView, s: core.SlotDef) -> core.Res needs { core.Host } fails { core.Fault } {
+    let w = Form { here: "${v.base}/accounts/${enc(s.name)}", back: "${v.base}/accounts", app: v.app.slug.clone(), slot: s.clone(), name: slot_title(s) }
+    try {
+        let done = send_form(c, w)?
+        if !done.go.is_empty() { return leave(done.go, w.back)? }
+        let .Some(a) = done.account else { fail core.fault("internal", "The account wasn't saved.") }
+        if !a.site.is_empty() { go(href(.Browser(a.id.clone()))) } else { go("${w.back}?done=connected") }
+    } catch {
+        core.Fault { code, message } => connect_page(c, v, s, Attempt { method: val(c.form, "method"), label: val(c.form, "label").trim(), problem: fault_notice(core.fault(code, message)), status: problem(code).status })?
+    }
+}
+/// Whether the service will say whose account it is, so a name isn't needed.
+priv fn has_owner(s: core.SlotDef) -> bool { !s.check.owner.is_empty() || s.check.entry }
+
+/// A new account is named after its service, with a number when there are more.
+priv fn fresh_name(w: Form) -> str needs { core.Host } {
+    let taken = [core.lower(a.label) for a in core.Host.accounts()]
+    let n = 1u64
+    loop {
+        let name = if n == 1 { w.name.clone() } else { "${w.name} $n" }
+        if !taken.contains(core.lower(name)) { return name }
+        n += 1
+    }
+}
+/// One card: what to connect, what only the person can enter, and the button. Everything else is under Advanced.
+priv fn connect_form(c: Ctx, w: Form, was: Attempt, head: html.Html) -> html.Html needs { core.Host } fails { core.Fault } {
+    let s = w.slot.clone()
+    if s.methods.is_empty() { fail core.fault("unsupported", "This app doesn't say how to connect this account.") }
+    let m = s.methods[0].clone()
+    for x in s.methods { if x.name == was.method { m = x.clone() } }
+    let modes = html""
+    if s.methods.len() > 1 {
+        for x in s.methods { modes.add(html"<option value='${x.name}'${if x.name == m.name { " selected" } else { "" }}>${method_title(x)}</option>") }
+        modes = html"<form class='fld auto' action='${w.here}'><label for='method'>Sign-in method</label><select id='method' name='method'>$modes</select><button class='btn o s nojs'>Change</button></form>"
+    }
+    let guide = if m.guide.is_empty() { html"" } else { html"<details open><summary>Setup guide</summary><p class='pre wrap small muted gapup'>${m.guide}</p></details>" }
+    let again = !w.account.is_empty()
+    let name = if again { html"" } else { input(Input { name: "label", label: "Account name", value: if was.label.is_empty() && m.kind == "browser" { "Main" } else { was.label.clone() }, optional: m.kind != "browser", extra: html" maxlength='100' placeholder='Such as Work'" }) }
+    let press = "${if again { "Reconnect" } else { "Connect" }} ${w.name}"
+    let safe = if s.hosts.is_empty() { html"" } else { html"<p class='hint lock'>${icon(.Shield)}<span class='wrap'>${if m.kind == "oauth2" { "Your sign-in is" } else { "Hidden values are" }} only sent to ${std.text.join([h.replace("https://", "") for h in s.hosts], ", ")}. The app and your agent never see ${if m.kind == "oauth2" { "it" } else { "them" }}.</span></p>" }
+    let (fields, extra, count) = (html"", html"", "")
+    if m.kind == "browser" {
+        press = "Open browser"
+        safe = html"<p class='hint'>${if s.hosts.contains(core.ANYWHERE) { "Sign in to the sites that this app should use as you, then close the window." } else { "Sign in to the site, then close the window. The app can use it as you." }}</p>"
+        fields = name
+    } else if m.kind == "oauth2" {
+        let (a, b, n) = oauth_fields(w, m, name)
+        fields = a
+        extra = b
+        count = n
+    } else {
+        for f in method_fields(m) {
+            fields.add(input(Input { name: "cred.${f.name}", label: titled(f.title, f.name), hint: f.description.clone(), optional: f.optional, kind: if f.secret { "password" } else { "text" }, extra: if f.secret { html"" } else { html" autocomplete='off' autocapitalize='none' spellcheck='false'" } }))
+        }
+        extra = name
+    }
+    let more = if extra.is_empty() { html"" } else { html"<details class='adv'><summary>Advanced$count</summary><div class='f gapup'>$extra</div></details>" }
+    let inside = html"${hidden("method", m.name)}$fields$safe<button class='btn full'>$press</button>$more"
+    // The browser gets a window of its own, and this page goes back to the accounts. A link's page has nowhere to go back to.
+    let edit = if m.kind == "browser" && w.link.is_empty() { html"<form method='post' action='${w.here}' class='f' target='_blank' data-back='${w.back}'>${hidden("csrf", c.csrf)}$inside</form>" } else { form(c, w.here, "f", inside) }
+    html"<section class='box sheet'>$head$modes$guide$edit</section>"
+}
+/// What to enter for OAuth, what can stay as it is, and how many permissions that asks for. When the server registers itself or has
+/// a client already, there is nothing to enter.
+priv fn oauth_fields(w: Form, m: core.AuthMethod, name: html.Html) -> (html.Html, html.Html, str) needs { core.Host } {
+    let how = core.Host.oauth_setup(w.link, w.app, w.slot.name, m.name) catch { core.Fault { message, .. } => core.OAuthSetup { redirect: "${core.Host.status().address}/oauth/callback", problem: message } }
+    let machine = m.oauth.grant == "client_credentials"
+    let out = html""
+    if !how.problem.is_empty() { out.add(notice(.Warn, "The service didn't say how to sign in", sentence(how.problem))) }
+    let needed = !how.automatic && w.account.is_empty()
+    let client = html""
+    if !how.clients.is_empty() {
+        let choices = [Choice { value: x.id.clone(), label: "${core.cut(x.client_id, 40)}${if x.kind == "registered" { " (registered by Thews)" } else { "" }}" } for x in how.clients]
+        client.add(select("client", "OAuth client", "", choices, how.clients[0].id))
+        client.add(html"<p class='hint'>Or enter another one.</p>")
+    }
+    if needed && !machine { client.add(html"<p class='muted'>Create an OAuth app at ${w.name} with this redirect URL, then enter its client ID${if how.secret { " and secret" } else { "" }}.</p>") }
+    if !machine { client.add(html"<div class='fld'><span class='lab'>Redirect URL${if needed { "" } else { " for your own OAuth client" }}</span><pre class='code copy' tabindex='0'>${how.redirect}</pre></div>") }
+    if !m.oauth.client_guide.is_empty() { client.add(html"<p class='pre wrap small'>${m.oauth.client_guide}</p>") }
+    client.add(input(Input { name: "client_id", label: "Client ID", mono: true, optional: !needed, extra: html" autocomplete='off' spellcheck='false'" }))
+    client.add(input(Input { name: "client_secret", label: "Client secret", kind: "password", optional: !(needed && how.secret), hint: if how.secret { "" } else { "Leave empty for a public client." } }))
+    let extra = name.clone()
+    let scopes = [x.trim().clone() for x in how.scopes.split(" ") if !x.trim().is_empty()]
+    if !scopes.is_empty() {
+        let tags = html""
+        for x in scopes { tags.add(html"<code>$x</code>") }
+        extra.add(html"<div class='fld'><span class='lab'>Requested permissions</span><div class='tags'>$tags</div></div>")
+    }
+    if needed { out.add(client) } else { extra.add(client) }
+    (out, extra, if scopes.is_empty() { "" } else { " · ${plural(scopes.len(), "permission")} requested" })
+}
+
+/// Sends the form to the host, which checks everything in it.
+priv fn send_form(c: Ctx, w: Form) -> core.Connected needs { core.Host } fails { core.Fault } {
+    let wanted = if w.slot.methods.len() == 1 { w.slot.methods[0].name.clone() } else { val(c.form, "method") }
+    let .Some(at) = w.slot.methods.find_index({ m => m.name == wanted }) else { fail core.fault("invalid", "Choose how to connect this account.") }
+    let m = w.slot.methods[at].clone()
+    let fields: Vec<core.Field> = []
+    if m.kind != "oauth2" && m.kind != "browser" {
+        for f in method_fields(m) {
+            let value = val(c.form, "cred.${f.name}")
+            if value.is_empty() && !f.optional { fail core.fault("invalid", "Fill in ${titled(f.title, f.name)}.") }
+            if !value.is_empty() { fields.push(core.Field { name: f.name.clone(), value }) }
+        }
+    }
+    let given = val(c.form, "label").trim()
+    let label = if given.is_empty() && w.account.is_empty() && !has_owner(w.slot) { fresh_name(w) } else { given }
+    core.Host.connect(core.ConnectForm {
+        link: w.link.clone(), app: w.app.clone(), slot: w.slot.name.clone(), method: m.name, label, account: w.account.clone(), fields
+        client: val(c.form, "client"), client_id: val(c.form, "client_id").trim(), client_secret: val(c.form, "client_secret")
+    })?
+}
+
+// ---- Behind a link ----
+
+priv fn link_page(c: Ctx, link: str, was: Attempt) -> core.Res needs { core.Host } fails { core.Fault } {
+    let p = core.Host.connect_page(link)?
+    let s = p.state.clone()
+    match s.state {
+        "pending" => {}
+        "working" => return waiting(c, link, html"<h1>Adding ${p.title}…</h1><p>You're signed in. Thews is reading the server's tools and building the app. This takes a few seconds.</p>")
+        "done" => {
+            // Someone who started this in the dashboard goes on to the app. An agent's link was opened from elsewhere.
+            if p.by.is_empty() && !s.app.is_empty() { return go("/apps/${enc(s.app)}?done=connected") }
+            let what = if s.app.is_empty() { html"" } else { html"<div class='row'>${button("/apps/${enc(s.app)}", "Open app", "")}</div>" }
+            return plain("Account connected", 200, html"<h1>Account connected</h1><p>${s.label} is ready to use. You can close this page and go back to your agent.</p>$what")
+        }
+        "failed" => return plain("Not added", 200, html"<h1>${p.title} wasn't added</h1><p>${sentence(s.error)}</p><p>Your account is saved. Import the server again to use it.</p>${button("/add/mcp", "Add app", "")}")
+        "cancelled" => return plain("Cancelled", 200, html"<h1>Connection cancelled</h1><p>No credentials were saved.</p>")
+        _ => return plain("Link expired", 200, html"<h1>This link has expired</h1><p>Ask your agent for a new one, or connect the account from the app's page.</p>${button("/", "Go to Apps", "o")}")
+    }
+    // For a site there's nothing to fill in, so the link opens the browser right away.
+    if was.problem.is_empty() && p.importing.is_empty() && p.slot.methods.len() == 1 && p.slot.methods[0].kind == "browser" {
+        if !s.account.is_empty() { return go(href(.Browser(s.account.clone()))) }
+        return link_post(c, link)?
+    }
+    let asked = if p.by.is_empty() { "" } else { " ${p.by} asked for this." }
+    let importing = !p.importing.is_empty()
+    let name = if importing { p.title.clone() } else { slot_title(p.slot) }
+    let picture = html"<span class='icon l'>${icon(.Plug)}</span>"
+    if importing { for e in core.Host.catalog().entries { if e.url == p.importing { picture = entry_picture(e, true) } } } else { for a in core.Host.apps() { if a.slug == s.app { picture = app_picture(a, true) } } }
+    let (title, text) = if importing { ("Connect $name", "Thews makes an app of the tools at ${web_host(p.importing)}.$asked") } else if p.account is .Some(a) { ("Reconnect ${label_or(a)}", "For ${p.title}.$asked") } else { ("Connect $name", "For ${p.title}.$asked") }
+    let bad = if !was.problem.is_empty() { was.problem.clone() } else if s.error.is_empty() { html"" } else { notice(.Bad, "That didn't work", sentence(s.error)) }
+    let here = "/connect/${enc(link)}"
+    let w = Form { here: here.clone(), back: "/", link: link.clone(), slot: p.slot, account: if p.account is .Some(a) { a.id.clone() } else { "" }, name }
+    let stop = form(c, "$here/cancel", "mid", submit("Cancel", "g"))
+    plain("Connect account", was.status, html"<div class='stack'>$bad${connect_form(c, w, was, html"<header class='cell'>$picture<div><h1 class='big wrap'>$title</h1><p class='muted wrap'>$text</p></div></header>")?}$stop</div>")
+}
+priv fn link_post(c: Ctx, link: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let p = core.Host.connect_page(link)?
+    let here = "/connect/${enc(link)}"
+    if p.state.state != "pending" { return go(here) }
+    try {
+        let done = send_form(c, Form { here: here.clone(), back: here.clone(), link: link.clone(), slot: p.slot.clone(), account: if p.account is .Some(a) { a.id.clone() } else { "" }, name: if p.importing.is_empty() { slot_title(p.slot) } else { p.title.clone() } })?
+        if !done.go.is_empty() { return leave(done.go, here)? }
+        if done.account is .Some(a) && !a.site.is_empty() { go(href(.Browser(a.id.clone()))) } else { go(here) }
+    } catch {
+        core.Fault { code, message } => link_page(c, link, Attempt { method: val(c.form, "method"), label: val(c.form, "label").trim(), problem: fault_notice(core.fault(code, message)), status: problem(code).status })?
+    }
+}
+/// A page that looks again by itself.
+priv fn waiting(c: Ctx, link: str, body: html.Html) -> core.Res {
+    door("Adding app", 200, html"<meta http-equiv='refresh' content='2;url=/connect/${enc(link)}'>", body)
+}
+
+// ---- Coming back from a provider ----
+
+/// The provider sends the browser here from another site, so the session cookie is missing by design.
+/// `core.Host` checks `state`. The page links on, because following a link from it carries the cookie again.
+priv fn oauth_return(method: str, query: Vec<core.Field>) -> core.Res needs { core.Host } {
+    if method != "GET" { return trouble("method", "This address only takes GET.") }
+    if val(query, "state").is_empty() { return plain("Not connected", 400, html"<h1>Account not connected</h1><p>The service didn't finish the sign-in. Try again from the app.</p>${button("/", "Go to Apps", "")}") }
+    let done = core.Host.oauth_return(query) catch {
+        core.Fault { message, .. } => return plain("Not connected", 400, html"<h1>Account not connected</h1><p>${sentence(message)} You can start again from the page you came from.</p>${button("/", "Go to Apps", "")}")
+    }
+    if !done.link.is_empty() {
+        let to = "/connect/${enc(done.link)}"
+        return onward("Account connected", to, html"<h1>Account connected</h1><p>You're signed in. One moment…</p>", "Continue")
+    }
+    let .Some(a) = done.account else { return trouble("internal", "The account wasn't saved.") }
+    if !done.app.is_empty() { return onward("Account connected", "/apps/${enc(done.app)}/accounts?done=connected", html"<h1>Account connected</h1><p>${a.label} is ready to use.</p>", "Continue") }
+    plain("Account connected", 200, html"<h1>Account connected</h1><p>${a.label} is ready to use.</p><div class='row'>${button("/accounts/${enc(a.id)}", "View account", "")}${button("/", "Go to Apps", "o")}</div>")
+}
+
+// ---- Clients and imported tools ----
+
+/// The owner's own OAuth clients, below the accounts.
+priv fn clients_box(c: Ctx) -> html.Html needs { core.Host } {
+    let all = core.Host.oauth_clients()
+    if all.is_empty() { return html"" }
+    let rows = html""
+    for x in all {
+        let drop = form(c, "/clients/${enc(x.id)}/delete", "", submit("Remove", "g s"))
+        rows.add(html"<li><div><span class='name wrap mono'>${x.client_id}</span><p class='meta'><span>${x.provider}</span><span>·</span><span>${if x.kind == "registered" { "Registered by Thews" } else { "Entered by you" }}</span><span>·</span><span>Used ${when(c.now, x.used)}</span></p></div>$drop</li>")
+    }
+    html"<section><h2 class='section'>OAuth clients</h2><p class='hint gapdown'>Thews uses these again when you connect another account at the same service. Removing one leaves connected accounts as they are.</p><ul class='box list'>$rows</ul></section>"
+}

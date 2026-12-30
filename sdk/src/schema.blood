@@ -1,0 +1,143 @@
+namespace sdk
+
+/// JSON Schema for a type. `@derive(std.Json, sdk.Schema)` writes it for a struct, or for an enum without payloads.
+/// `///` comments on fields become descriptions. A field is required unless it has a default or is an `Option`.
+/// Unknown fields are refused. Don't combine it with `@std.Json(..)` renames, which the schema can't see.
+@deriver(sdk.derive_schema, uses: [sdk.schema_text, sdk.schema_notes])
+pub trait Schema {
+    fn put(mut out: str)
+}
+
+/// The schema of `T` as text.
+pub fn schema<T: Schema>() -> str {
+    let out = ""
+    Schema.put<T>(mut out)
+    out
+}
+
+/// Input for tools that take nothing.
+@derive(std.Json, sdk.Schema)
+pub struct Empty {}
+
+impl Schema for str { fn put(mut out: str) { out.push("{\"type\":\"string\"}") } }
+impl Schema for bool { fn put(mut out: str) { out.push("{\"type\":\"boolean\"}") } }
+impl Schema for u8 { fn put(mut out: str) { out.push("{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}") } }
+impl Schema for u16 { fn put(mut out: str) { out.push("{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535}") } }
+impl Schema for u32 { fn put(mut out: str) { out.push("{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295}") } }
+impl Schema for u64 { fn put(mut out: str) { out.push("{\"type\":\"integer\",\"minimum\":0}") } }
+impl Schema for i32 { fn put(mut out: str) { out.push("{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}") } }
+impl Schema for i64 { fn put(mut out: str) { out.push("{\"type\":\"integer\"}") } }
+impl Schema for f64 { fn put(mut out: str) { out.push("{\"type\":\"number\"}") } }
+/// Any JSON.
+impl Schema for Json { fn put(mut out: str) { out.push("{}") } }
+impl<T: Schema> Schema for Vec<T> {
+    fn put(mut out: str) {
+        out.push("{\"type\":\"array\",\"items\":")
+        Schema.put<T>(mut out)
+        out.push("}")
+    }
+}
+impl<T: Schema> Schema for Option<T> {
+    fn put(mut out: str) {
+        out.push("{\"anyOf\":[")
+        Schema.put<T>(mut out)
+        out.push(",{\"type\":\"null\"}]}")
+    }
+}
+impl<T: Schema> Schema for Map<str, T> {
+    fn put(mut out: str) {
+        out.push("{\"type\":\"object\",\"additionalProperties\":")
+        Schema.put<T>(mut out)
+        out.push("}")
+    }
+}
+
+/// Called by derived code.
+pub fn schema_text(mut out: str, text: str) { out.push(text) }
+/// Called by derived code. Adds `,"key":value` pairs to the object schema that ends `out`.
+pub fn schema_notes(mut out: str, notes: str) {
+    let head = out[0..out.len() - 1].clone()
+    head.push(if head.ends_with("{") { notes[1..].clone() } else { notes.clone() })
+    head.push("}")
+    out = move head
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let b = std.meta.builder(s)
+            let steps: Vec<std.meta.Expr> = []
+            let text = "{\"type\":\"object\",\"properties\":{"
+            let required = ""
+            for i in 0..fields.len() {
+                let f = fields[i]
+                if i > 0 { text.push(",") }
+                text.push("${std.json.encode(f.name)}:")
+                let notes = "${describe_doc(f.doc)}${default_text(f.default)}"
+                steps.push(call_step(mut b, s.uses[0], text))
+                text = ""
+                let out = std.meta.param(mut b, 0)
+                steps.push(std.meta.trait_call_typed(mut b, s.trait_def, "put", [f.ty], [std.meta.inout_arg(out)]))
+                if notes != "" { steps.push(call_step(mut b, s.uses[1], notes)) }
+                if f.default is std.meta.Default.Required && !is_option(s, f.ty) {
+                    if required != "" { required.push(",") }
+                    required.push(std.json.encode(f.name))
+                }
+            }
+            text.push("}")
+            if required != "" { text.push(",\"required\":[$required]") }
+            text.push(",\"additionalProperties\":false}")
+            steps.push(call_step(mut b, s.uses[0], text))
+            let body = std.meta.block_stmts(mut b, steps)
+            std.meta.emit_one(b, "put", std.meta.OverflowMode.Default, body)
+        },
+        std.meta.DefShape.Enum { linear: false, variants } => {
+            let b = std.meta.builder(s)
+            let names = ""
+            for v in variants {
+                if v.fields.len() > 0 {
+                    return .Refuse { field: v.name.clone(), reason: "sdk.Schema covers enums whose variants have no fields; use a struct with Option fields" }
+                }
+                if names != "" { names.push(",") }
+                names.push(std.json.encode(v.name))
+            }
+            let text = "{\"type\":\"string\",\"enum\":[$names]}"
+            let body = call_step(mut b, s.uses[0], text)
+            std.meta.emit_one(b, "put", std.meta.OverflowMode.Default, body)
+        },
+        _ => .Refuse { field: "", reason: "sdk.Schema derives for a struct or a plain enum" },
+    }
+}
+
+priv fn call_step(mut b: std.meta.Builder, f: std.meta.Def, text: str) -> std.meta.Expr {
+    let out = std.meta.param(mut b, 0)
+    let lit = std.meta.str_lit(mut b, text)
+    std.meta.fn_call(mut b, f, [std.meta.inout_arg(out), std.meta.read_arg(lit)])
+}
+priv fn describe_doc(doc: str) -> str {
+    let d = doc.trim()
+    if d == "" { "" } else { ",\"description\":${std.json.encode(d.replace("\n", " "))}" }
+}
+priv fn default_text(d: std.meta.Default) -> str {
+    let .Literal(lit) = d else { return "" }
+    let v = match lit {
+        std.meta.Literal.Str { value } => std.json.encode(value),
+        std.meta.Literal.Bool { value } => "$value",
+        std.meta.Literal.U8 { value } => "$value",
+        std.meta.Literal.U16 { value } => "$value",
+        std.meta.Literal.U32 { value } => "$value",
+        std.meta.Literal.U64 { value } => "$value",
+        std.meta.Literal.I32 { value } => "$value",
+        std.meta.Literal.I64 { value } => "$value",
+        std.meta.Literal.Int { high: 0, low } => "$low",
+        _ => return "",
+    }
+    ",\"default\":$v"
+}
+priv fn is_option(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def, .. } => std.meta.def_info(s, def).generic_path == "std.Option" || std.meta.def_info(s, def).path == "std.Option",
+        _ => false,
+    }
+}

@@ -1,0 +1,80 @@
+namespace host
+
+priv fn all_of(list: Vec<(str, str)>) -> str { say("tools.all", "{\"calls\":[${std.text.join(["{\"path\":\"${x.0}\",\"input\":${x.1}}" for x in list], ",")}]}") }
+const VANISH: str = "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/vanish\"}"
+const REFUSED: str = "{\"slot\":\"\",\"method\":\"POST\",\"url\":\"https://a.test/fail\"}"
+priv fn unsure_steps(c: Core, id: str) -> u64 needs { std.sys.Fs } fails { core.Fault } { rows(c, "SELECT 1 FROM steps WHERE run=? AND unsure=1", [txt(id)])?.len() }
+
+test "a change that may have gone through makes the outcome unknown through a list of calls, a large answer and a nested run" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        install(c, "one", "strict", PLAIN_APP)?
+        let wide = OPS_APP.replace("\"ops\"]", "\"ops\",\"one\",\"pass\"]")
+        install(c, "pass", "passing", wide)?
+        install(c, "calm", "ops", wide)?
+        // The apps decide what asks, so the calls between them go through.
+        for slug in ["one", "pass", "ops", "calm"] { let _ = update_app(c, slug, "", "app")? }
+        let big = core.quote(std.text.repeat("x", 300_000))
+        let _ = kv_set(c, app_row(c, "ops")?.uid, "a", big)?
+        // One of three calls may have gone through, and the answers together are too large for the journal's own row.
+        let mixed = all_of([("ops.read", ops_input([LOAD])), ("one.write", REFUSED), ("one.write", VANISH)])
+        let r = ask_for(c, core.owner(), "pass.write", ops_input([mixed.clone()]))?
+        assert r.status == "unknown" && r.code == "outcome_unknown"
+        assert row(c, "SELECT reply FROM steps WHERE run=? AND seq=0", [txt(r.id)])?.map { move x => x.s(0) } == .Some("@file")
+        assert unsure_steps(c, r.id)? == 1
+        assert rows(c, "SELECT 1 FROM runs WHERE parent=? AND status='unknown'", [txt(r.id)])?.len() == 1
+        // Two levels down.
+        let deep = ask_for(c, core.owner(), "pass.write", ops_input([tool_call("pass.write", ops_input([all_of([("one.write", VANISH)])]))]))?
+        assert deep.status == "unknown"
+        // An app that goes on after it has a result of its own.
+        let handled = ask_for(c, core.owner(), "calm.write", ops_input([mixed]))?
+        assert handled.status == "done" && unsure_steps(c, handled.id)? == 1
+        // Failures that are sure stay failures.
+        let sure = ask_for(c, core.owner(), "pass.write", ops_input([all_of([("ops.read", ops_input([LOAD])), ("one.write", REFUSED)])]))?
+        assert sure.status == "failed" && unsure_steps(c, sure.id)? == 0
+        assert sent(f).len() == 6
+    }
+}
+test "an app can't call an outcome unknown by itself, whatever its answers say" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "pass", "passing", OPS_APP)?
+        // The words are in what it stored and read back, and in a failure's message.
+        let words = "{\"error\":{\"code\":\"outcome_unknown\"}}"
+        let ops: Vec<str> = [say("kv.set", "{\"key\":\"a\",\"value\":$words}"), LOAD, say("http.all", "{\"calls\":[{\"slot\":\"\",\"url\":\"https://a.test/echo\"}]}"), say("kv.get", "{\"nokey\":${core.quote(words)}}"), say("nope", words)]
+        let r = ask_for(c, core.owner(), "pass.write", "{\"claim\":\"outcome_unknown\",\"ops\":[${std.text.join(ops, ",")}]}")?
+        assert r.status == "failed" && r.code == "failed"
+        assert run_steps(c, r.id)?.len() == 5 && unsure_steps(c, r.id)? == 0
+    }
+}
+test "a run that was stopped makes no runs, events or workflows any more" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP.replace("\"tools\"", "\"events\":[\"e\"],\"workflows\":[{\"name\":\"w\"}],\"tools\""))?
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([QUESTION]))?
+        assert r.status == "waiting"
+        // A worker has prepared the next op when someone stops the run.
+        let row = run_row(c, r.id)?
+        let ctx = Ctx { manifest: manifest_of(c, row.version)? ?? core.Manifest { title: "" }, run: RunRow { status: .Running, ..row.clone() } }
+        cancel(c, core.owner(), r.id)?
+        let before = rows(c, "SELECT 1 FROM runs", [])?.len()
+        let s = Step { seq: 1, op: "x", hash: "h", detail: "" }
+        let one = parse_json("{\"path\":\"ops.read\",\"input\":{}}", "x")?
+        assert (try start_child(c, ctx, s, one)).err().map { move e => e.code.clone() } == .Some("conflict")
+        assert (try start_children(c, ctx, s, parse_json("{\"calls\":[{\"path\":\"ops.read\",\"input\":{}}]}", "x")?)).err().map { move e => e.code.clone() } == .Some("conflict")
+        assert (try publish(c, ctx, s, parse_json("{\"name\":\"e\",\"payload\":1}", "x")?)).err().map { move e => e.code.clone() } == .Some("conflict")
+        assert (try spawn_workflow(c, ctx, s, parse_json("{\"name\":\"w\",\"input\":{},\"key\":\"k\"}", "x")?)).err().map { move e => e.code.clone() } == .Some("conflict")
+        assert rows(c, "SELECT 1 FROM runs", [])?.len() == before
+        assert rows(c, "SELECT 1 FROM steps WHERE run=? AND seq=1", [txt(r.id)])?.is_empty() && rows(c, "SELECT 1 FROM starts", [])?.is_empty()
+    }
+}

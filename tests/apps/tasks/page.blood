@@ -1,0 +1,70 @@
+/// The app's page. Ticking a task shows at once and goes to the app afterwards.
+namespace app
+
+@derive(std.Json) pub struct Page { tab: str = "open", added: u64 = 0, removing: Option<Task> }
+@derive(std.Json)
+pub enum Msg { Tab(str), Add(AddInput), Added, Finish(u64), Ask(Task), Remove(u64), Keep }
+
+impl ui.Page<Msg> for Page {
+    fn view(s: Page, mut v: ui.View<Msg>) {
+        v.title("Tasks", "Things to do, by due day.")
+        // A new key gives a new, empty form after each task.
+        v.key("add${s.added}")
+        v.form({ (i: AddInput) -> Msg => .Add(i.clone()) }) { mut v =>
+            v.row { mut v =>
+                v.field("title", "Task", placeholder: "Water the plants", required: true)
+                v.field("due", "Due", kind: "date")
+                v.submit("Add", busy: v.busy(ADD))
+            }
+            if v.failed(ADD) is .Some(e) { v.error(e.message) }
+        }
+        v.tabs(s.tab, [("open", "Open"), ("done", "Done")]) { t => .Tab(t.clone()) }
+        let done = s.tab == "done"
+        v.show(LIST, ListInput { show: if done { .Done } else { .Open } }) { mut v, move tasks =>
+            if tasks.is_empty() { v.empty(if done { "Nothing finished yet" } else { "All done" }, "") }
+            v.list { mut v => for t in tasks { task(mut v, t) } }
+        }
+        if s.removing is .Some(t) { v.dialog("Remove “${t.title}”?", { => .Keep }) { mut v => confirm(mut v, t) } }
+    }
+    fn update(mut s: Page, move msg: Msg, mut cx: ui.Cx<Msg>) {
+        match move msg {
+            .Tab(t) => s.tab = move t
+            .Add(i) => cx.call_then(ADD, i, .Added)
+            .Added => s.added += 1
+            .Finish(id) => cx.call(FINISH, IdInput { id })
+            .Ask(t) => s.removing = .Some(t)
+            .Remove(id) => {
+                s.removing = .None
+                cx.call(REMOVE, IdInput { id })
+            }
+            .Keep => s.removing = .None
+        }
+    }
+    fn expect(call: ui.Sent, mut d: ui.Data) {
+        if call.of(FINISH) is .Some(i) { mark(mut d, i.id) }
+        if call.of(REMOVE) is .Some(i) { for q in d.shown(LIST) { d.set(LIST, q.input, [t.clone() for t in q.value if t.id != i.id]) } }
+    }
+}
+
+priv fn mark(mut d: ui.Data, id: u64) {
+    for q in move d.shown(LIST) {
+        for t in mut q.value { if t.id == id { t.done = true } }
+        d.set(LIST, q.input, q.value)
+    }
+}
+priv fn task(mut v: ui.View<Msg>, t: Task) {
+    v.key("${t.id}")
+    v.item { mut v =>
+        if t.done { v.text(t.title) } else { v.checkbox(t.title, t.done) { _on => .Finish(t.id) } }
+        if t.due != "" { v.badge(t.due) }
+        if t.note != "" { v.note(t.note) }
+        v.button("Remove", .Ask(t.clone()), look: .Quiet, label: "Remove ${t.title}")
+    }
+}
+priv fn confirm(mut v: ui.View<Msg>, t: Task) {
+    v.text("Its note goes too. This can't be undone.")
+    v.row { mut v =>
+        v.button("Remove", .Remove(t.id), look: .Danger)
+        v.button("Keep it", .Keep)
+    }
+}

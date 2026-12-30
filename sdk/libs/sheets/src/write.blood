@@ -1,0 +1,118 @@
+namespace sheets
+
+/// What goes into a cell of an Excel file. `Date` takes `2026-07-01`, `2026-07-01T09:00` or a time in UTC as the SDK has them, and shows it as it's written.
+pub enum Cell { Empty, Text(str), Number(f64), Yes(bool), Date(str) }
+pub struct Table { name: str, rows: Vec<Vec<Cell>> }
+
+const MOST_ROWS: u64 = 1_048_576
+const MOST_COLUMNS: u64 = 16_384
+priv const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+priv const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const DOC: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const PACKAGE: str = "http://schemas.openxmlformats.org/package/2006"
+
+/// An Excel file with one sheet for each table, in their order.
+pub fn write_xlsx(tables: Vec<Table>) -> Vec<u8> fails { BadFile } {
+    if tables.is_empty() { fail bad("an Excel file needs at least one sheet") }
+    let names: Vec<str> = []
+    for t in tables {
+        let low = std.text.ascii_lower_str(t.name)
+        if !name_ok(t.name) {
+            fail bad("a sheet can't be called `${t.name}`. A name has 1 to 31 characters, and none of : \\ / ? * [ ]")
+        }
+        if names.contains(low) { fail bad("two sheets are called `${t.name}`") }
+        names.push(low)
+    }
+    let z = zip.Archive.new()
+    let types = "$HEAD<Types xmlns='$PACKAGE/content-types'><Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/><Default Extension='xml' ContentType='application/xml'/><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/><Override PartName='/xl/styles.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml'/>"
+    let book = "$HEAD<workbook xmlns='$MAIN' xmlns:r='$DOC'><sheets>"
+    let links = "$HEAD<Relationships xmlns='$PACKAGE/relationships'><Relationship Id='styles' Type='$DOC/styles' Target='styles.xml'/>"
+    for i in 0..tables.len() {
+        let n = i + 1
+        types.push("<Override PartName='/xl/worksheets/sheet$n.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml'/>")
+        book.push("<sheet name='${escaped(tables[i].name)}' sheetId='$n' r:id='s$n'/>")
+        links.push("<Relationship Id='s$n' Type='$DOC/worksheet' Target='worksheets/sheet$n.xml'/>")
+        put(mut z, "xl/worksheets/sheet$n.xml", sheet(tables[i])?)?
+    }
+    put(mut z, "[Content_Types].xml", "$types</Types>")?
+    put(mut z, "_rels/.rels", "$HEAD<Relationships xmlns='$PACKAGE/relationships'><Relationship Id='book' Type='$DOC/officeDocument' Target='xl/workbook.xml'/></Relationships>")?
+    put(mut z, "xl/workbook.xml", "$book</sheets></workbook>")?
+    put(mut z, "xl/_rels/workbook.xml.rels", "$links</Relationships>")?
+    // Style 1 is a day, and 2 a day with a time.
+    put(mut z, "xl/styles.xml", "$HEAD<styleSheet xmlns='$MAIN'><numFmts count='2'><numFmt numFmtId='164' formatCode='yyyy\\-mm\\-dd'/><numFmt numFmtId='165' formatCode='yyyy\\-mm\\-dd\\ hh:mm:ss'/></numFmts><fonts count='1'><font/></fonts><fills count='2'><fill><patternFill patternType='none'/></fill><fill><patternFill patternType='gray125'/></fill></fills><borders count='1'><border/></borders><cellStyleXfs count='1'><xf/></cellStyleXfs><cellXfs count='3'><xf/><xf numFmtId='164' applyNumberFormat='1'/><xf numFmtId='165' applyNumberFormat='1'/></cellXfs></styleSheet>")?
+    zip.Archive.to_bytes(z)
+}
+priv fn name_ok(s: str) -> bool {
+    let n = 0u64
+    for c in s.chars() {
+        n += 1
+        if c < 32 || c == ':' || c == '\\' || c == '/' || c == '?' || c == '*' || c == '[' || c == ']' { return false }
+    }
+    !s.trim().is_empty() && n <= 31 && !s.starts_with("'") && !s.ends_with("'")
+}
+priv fn put(mut z: zip.Archive, name: str, text: str) fails { BadFile } { z.put(name, std.bytes.of_str(text), .Deflated) catch { e => fail bad("the file can't be written: $e") } }
+/// Text for XML, without the characters that XML can't have.
+priv fn escaped(s: str) -> str {
+    let kept = ""
+    for c in s.chars() { if c >= 32 || c == '\t' || c == '\n' || c == '\r' { if c != 0xFFFE && c != 0xFFFF { std.text.push_scalar(mut kept, c) } } }
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, kept)
+    out.to_str() ?? ""
+}
+priv fn sheet(t: Table) -> str fails { BadFile } {
+    if t.rows.len() > MOST_ROWS { fail bad("a sheet has up to $MOST_ROWS rows") }
+    let out = ""
+    // As wide as the longest text, because Excel shows a date that doesn't fit as `####`.
+    let widths: Vec<u64> = []
+    for i in 0..t.rows.len() {
+        if t.rows[i].len() > MOST_COLUMNS { fail bad("a sheet has up to $MOST_COLUMNS columns") }
+        out.push("<row r='${i + 1}'>")
+        for k in 0..t.rows[i].len() {
+            let at = "${column(k)}${i + 1}"
+            let long = match t.rows[i][k] { .Text(s) => s.len(), .Number(n) => "$n".len(), .Date(s) => if s.len() > 10 { 19u64 } else { 10 }, .Empty | .Yes(_) => 5 }
+            if k == widths.len() { widths.push(8) }
+            widths[k] = std.num.max(widths[k], std.num.min(long, 60))
+            match t.rows[i][k] {
+                .Empty => {}
+                .Text(s) => {
+                    if s.len() > 32_767 { fail bad("the text in $at is over 32,767 bytes, which is more than Excel reads") }
+                    out.push("<c r='$at' t='inlineStr'><is><t xml:space='preserve'>${escaped(s)}</t></is></c>")
+                }
+                .Number(n) => {
+                    if !n.is_finite() { fail bad("the number in $at isn't one that Excel has") }
+                    out.push("<c r='$at'><v>$n</v></c>")
+                }
+                .Yes(b) => out.push("<c r='$at' t='b'><v>${if b { 1u64 } else { 0 }}</v></c>")
+                .Date(s) => {
+                    let (n, timed) = serial(s) ?? fail bad("`$s` in $at isn't a date like 2026-07-01 or 2026-07-01T09:00, from 1900-03-01 on")
+                    out.push("<c r='$at' s='${if timed { 2u64 } else { 1 }}'><v>$n</v></c>")
+                }
+            }
+        }
+        out.push("</row>")
+    }
+    let cols = std.text.join(["<col min='${k + 1}' max='${k + 1}' width='${widths[k] + 2}' customWidth='1'/>" for k in 0..widths.len()], "")
+    "$HEAD<worksheet xmlns='$MAIN'>${if cols.is_empty() { "" } else { "<cols>$cols</cols>" }}<sheetData>$out</sheetData></worksheet>"
+}
+/// `A` for 0, `AA` for 26.
+priv fn column(n: u64) -> str {
+    let out = ""
+    let left = n + 1
+    while left > 0 {
+        out = "${std.text.ascii_upper_str("abcdefghijklmnopqrstuvwxyz"[(left - 1) % 26..(left - 1) % 26 + 1])}$out"
+        left = (left - 1) / 26
+    }
+    out
+}
+/// A date as Excel counts: days since the end of 1899, and the time as a part of a day. Says whether there's a time.
+priv fn serial(s: str) -> Option<(f64, bool)> {
+    let timed = s.len() > 10
+    let whole = if !timed { "${s}T00:00:00Z" } else if s.len() == 16 { "$s:00Z" } else if s.len() == 19 { "${s}Z" } else { s.clone() }
+    let t = std.time.parse_rfc3339(whole.replace(" ", "T")) ?? return .None
+    let secs = t.ns / 1_000_000_000 + DAY_ONE * 86_400
+    // Before March 1900 Excel has a day that never was.
+    if secs < 61 * 86_400 { return .None }
+    .Some((secs.to_f64() / 86_400.0, timed))
+}
+/// Days from Excel's day 0 to 1970.
+const DAY_ONE: i64 = 25_569

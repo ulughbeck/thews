@@ -1,0 +1,176 @@
+/// An agent looks at an app's page, as the person would see it, and can use it. The page has a token that works only during the look, and
+/// its calls count as the agent's own, by the same rules as if it had called the tools itself.
+namespace host
+
+/// `who` looks at the page of the app `app`. `acts` once something was clicked or typed, `still` is since when the page has shown all that it asked
+/// for, or 0, and `calls` are the runs that it started.
+pub struct AgentLook { app: str, who: core.Caller, acts: bool = false, still: i64 = 0, calls: Vec<str> = [] }
+
+@derive(std.Json) priv struct LookStep { do: str, on: str = "", nth: u64 = 0, value: str = "", file: str = "", by: i64 = 0 }
+@derive(std.Json) priv struct LookAsk { path: str = "/", steps: Vec<LookStep> = [], phone: bool = false, picture: bool = true }
+@derive(std.Json) priv struct Stopped { step: u64, code: str, message: str }
+@derive(std.Json) priv struct PagePart { role: str, name: str, selector: str }
+@derive(std.Json) priv struct PageParts { title: str = "", nodes: Vec<PagePart> = [] }
+/// Gate shows it to the agent as an image.
+@derive(std.Json) priv struct Picture { mimeType: str, width: u64, height: u64, base64: str }
+@derive(std.Json)
+priv struct Looked {
+    title: str, text: str, elements: Vec<str>, @std.Json(omit_empty) stopped: Option<Stopped> = .None, @std.Json(omit_empty) problem: str = "", @std.Json(omit_empty) note: str = ""
+    @std.Json(omit_empty) picture: Option<Picture> = .None
+}
+
+/// How long a page may take to show what it asked for, after it opened and after each step.
+const SHOW_MS: i64 = 10_000
+/// Agents give up on a call after a minute, so the last steps may have to be left out.
+const LOOK_MS: i64 = 45_000
+const MAX_LOOK_TEXT: u64 = 12_000
+
+priv fn look_of(c: Core, token: str) -> Option<AgentLook> { with_live(c) { l => l.looks.lookup(token) } }
+/// Remembers a call of the page, whose end the look waits for.
+priv fn looks_for(c: Core, token: str, run: str) { with_live(c) { l => { let _ = l.looks.modify(token) { mut k => k.calls.push(run.clone()) } } } }
+
+priv fn look_at(c: Core, ctx: Ctx, who: core.Caller, slug: str, input: std.json.Value) -> str needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let x = std.json.decode<LookAsk>(input.encode()) catch { e => fail core.fault("invalid", "the input can't be read: ${e.format()}") }
+    if x.steps.len() > 25 { fail core.fault("limit", "a look has up to 25 steps") }
+    if !x.path.starts_with("/") { fail core.fault("invalid", "path starts with /, such as /notes/12") }
+    let a = app_row(c, slug)?
+    if a.active.is_empty() { fail core.fault("conflict", "$slug isn't deployed yet") }
+    if !active_manifest(c, a)?.ui { fail core.fault("unsupported", "$slug has no page of its own. A page.blood gives it one") }
+    need_engine()?
+    let token = secret_token("")
+    with_live(c) { l => l.looks.insert(token.clone(), AgentLook { app: a.uid.clone(), who: who.clone() }) }
+    defer with_live(c) { l =>
+        let _ = l.looks.remove(token)
+        let _ = l.pages.remove(token)
+    }
+    // Nobody can use the token later, but it has no place in an answer either.
+    try { look_through(c, ctx, token, x)? } catch { core.Fault { code, message } => fail core.fault(code, message.replace(token, "..")) }
+}
+priv fn look_through(c: Core, ctx: Ctx, token: str, x: LookAsk) -> str needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let run = ctx.run.id.clone()
+    let began = now_ms()
+    let page = core.Engine.open(core.ProfilePage { profile: core.LOOKS.clone(), url: "${c.opt.here}/ui/$token/#${x.path}", hosts: [c.opt.here.clone()], owner: run.clone(), fresh: true, by: worker_name(c, ctx) })?
+    defer core.Engine.close(run, page)
+    if x.phone { let _ = core.Engine.act(run, page, "size", std.json.encode(core.ViewSize { width: 390, height: 844, scale: 2.0, touch: true }))? }
+    let shown = shows(c, run, page, token, now_ms())?
+    let out = Looked { title: "", text: "", elements: [] }
+    for i in 0..x.steps.len() {
+        if now_ms() - began > LOOK_MS {
+            out.stopped = .Some(Stopped { step: i + 1, code: "limit", message: "the steps before took too long. Do the rest in another look" })
+            break
+        }
+        let s = x.steps[i].clone()
+        let done = try { step_in(c, run, page, token, s)? }
+        match done {
+            .Ok(ok) => { shown = ok }
+            .Err(f) => {
+                out.stopped = .Some(Stopped { step: i + 1, code: f.code.clone(), message: f.message.replace(token, "..") })
+                break
+            }
+        }
+    }
+    out.note = refused_on(run, page)
+    if !shown { out.note = "${out.note} The page was still waiting for some of its tools, so this may not be all that it shows.".trim() }
+    let parts = page_parts(run, page)?
+    out.title = parts.title.clone()
+    for n in parts.usable() { out.elements.push("${n.role} ${n.name}".trim()) }
+    let text = std.json.decode<str>(core.Engine.act(run, page, "text", "{\"selector\":\"#app\"}")?) ?? ""
+    out.text = core.cut(text, MAX_LOOK_TEXT)
+    out.problem = problem_on(run, page)
+    if x.picture { out.picture = .Some(std.json.decode<Picture>(core.Engine.act(run, page, "screenshot", "{\"format\":\"jpeg\"}")?) catch { _ => fail core.fault("internal", "the picture can't be read") }) }
+    enc(out)
+}
+priv fn is_usable(role: str) -> bool { role is "button" | "link" | "checkbox" | "radio" | "switch" | "slider" | "tab" | "menuitem" || is_field(role) }
+priv fn is_field(role: str) -> bool { role is "textbox" | "searchbox" | "spinbutton" | "combobox" | "listbox" }
+/// What the person can click or fill in. That's only the dialog's, while one is open.
+fn PageParts.usable(p: PageParts) -> Vec<PagePart> {
+    let within = ""
+    for n in p.nodes { if n.role == "dialog" { within = "${n.selector} " } }
+    [n.clone() for n in p.nodes if is_usable(n.role) && n.selector.starts_with(within)]
+}
+priv fn page_parts(run: str, page: str) -> PageParts needs { core.Engine } fails { core.Fault } {
+    std.json.decode<PageParts>(core.Engine.act(run, page, "snapshot", "{\"long\":true}")?) catch { _ => fail core.fault("internal", "the page can't be read") }
+}
+/// Where the element is that a step names as the person reads it.
+priv fn find_part(run: str, page: str, s: LookStep) -> str needs { core.Engine } fails { core.Fault } {
+    let all = page_parts(run, page)?.usable()
+    let want = core.lower(s.on.trim())
+    let right = [n.clone() for n in all if s.do == "Click" || s.do == "Press" || is_field(n.role) || (s.do == "Upload" && n.role == "button")]
+    let fit = [n.clone() for n in right if core.lower(n.name) == want]
+    // A field's name also has its hint, which nobody would repeat.
+    if fit.is_empty() && !want.is_empty() { fit = [n.clone() for n in right if core.lower(n.name).starts_with(want)] }
+    let shown = core.cut(s.on, 80)
+    if fit.is_empty() { fail core.fault("not_found", "nothing to ${core.lower(s.do)} is called '$shown'. There are: ${core.cut(std.text.join(["'${n.name}'" for n in all], ", "), 1000)}") }
+    if s.nth > fit.len() || s.nth == 0 && fit.len() > 1 { fail core.fault("conflict", "'$shown' is there ${fit.len()} times. Say with nth which one, counted from 1") }
+    fit[if s.nth == 0 { 0 } else { s.nth - 1 }].selector.clone()
+}
+/// What the page says when its own code stopped.
+priv fn problem_on(run: str, page: str) -> str needs { core.Engine } {
+    let got = core.Engine.act(run, page, "eval", "{\"script\":\"return document.querySelector('.broken')?.textContent ?? ''\"}") ?? "\"\""
+    std.json.decode<str>(got) ?? ""
+}
+/// Fields that the browser refuses to send. It says so in a bubble, which no picture shows.
+priv fn refused_on(run: str, page: str) -> str needs { core.Engine } {
+    let script = "return [...document.querySelectorAll('input:user-invalid,select:user-invalid,textarea:user-invalid')].slice(0, 5).map((e) => (e.labels?.[0]?.firstChild?.textContent || e.name) + ': ' + e.validationMessage).join(' ')"
+    let what = std.json.decode<str>(core.Engine.act(run, page, "eval", "{\"script\":${core.quote(script)}}") ?? "\"\"") ?? ""
+    if what.is_empty() { "" } else { "The browser didn't send the form. ${core.cut(what, 500)}" }
+}
+/// One step, and whether the page has shown everything after it.
+priv fn step_in(c: Core, run: str, page: str, token: str, s: LookStep) -> bool needs { core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let since = now_ms()
+    let value = core.quote(s.value)
+    if s.do == "Wait" {
+        while !(std.json.decode<str>(core.Engine.act(run, page, "text", "{}")?) ?? "").contains(s.value) {
+            if now_ms() - since > SHOW_MS { fail core.fault("limit", "the page didn't show '${core.cut(s.value, 80)}' in time") }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        return shows(c, run, page, token, since)?
+    }
+    if s.do == "Goto" || s.do == "Scroll" {
+        let script = if s.do == "Goto" { "location.hash = args.to" } else { "scrollBy({ top: args.by, behavior: 'instant' })" }
+        let _ = core.Engine.act(run, page, "eval", "{\"script\":${core.quote(script)},\"args\":{\"to\":$value,\"by\":${s.by}}}")?
+        return shows(c, run, page, token, since)?
+    }
+    // Without a name, a key goes to whatever has the focus.
+    let at = if s.do == "Press" && s.on.is_empty() { "\"\"" } else { core.quote(find_part(run, page, s)?) }
+    with_live(c) { l => { let _ = l.looks.modify(token) { mut k => k.acts = true } } }
+    match s.do {
+        "Click" => { let _ = core.Engine.act(run, page, "click", "{\"selector\":$at}")? }
+        "Fill" => { let _ = core.Engine.act(run, page, "fill", "{\"selector\":$at,\"text\":$value}")? }
+        "Press" => { let _ = core.Engine.act(run, page, "press", "{\"selector\":$at,\"key\":$value}")? }
+        "Select" => { let _ = core.Engine.act(run, page, "select", "{\"selector\":$at,\"value\":$value}")? }
+        "Upload" => {
+            let blob = new_blob(c, OWN_UID)?
+            defer drop_blob(c, OWN_UID, blob)
+            let path = blob_path(c, OWN_UID, blob)
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(s.value)) catch { std.sys.IoError { .. } => fail unwritable() }
+            let name = if s.file.is_empty() { "file.txt" } else { s.file.clone() }
+            let _ = core.Engine.act(run, page, "upload", "{\"selector\":$at,\"files\":[{\"path\":${core.quote(path)},\"name\":${core.quote(name)}}]}")?
+        }
+        _ => fail core.fault("invalid", "there is no step called ${core.cut(s.do, 40)}")
+    }
+    shows(c, run, page, token, since)?
+}
+/// Waits until the page has shown what it asked for since then. Its last request stays open for news, which is how it's known. False
+/// when that takes too long.
+priv fn shows(c: Core, run: str, page: str, token: str, since: i64) -> bool needs { core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + SHOW_MS
+    let looked = now_ms()
+    loop {
+        let now = now_ms()
+        let l = look_of(c, token) ?? fail core.fault("conflict", "the page is closed")
+        if l.still > 0 && now - std.num.max(l.still, since) >= 200 && !at_work(c, l.calls)? { return true }
+        if now > until { return false }
+        // A page that broke may ask for nothing any more.
+        if now - looked > 1000 {
+            if !problem_on(run, page).is_empty() { return true }
+            looked = now
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+/// Whether a call of the page still runs. One that waits for the person doesn't count.
+priv fn at_work(c: Core, calls: Vec<str>) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    for id in calls { if row(c, "SELECT 1 FROM runs WHERE id=? AND status IN ('queued','running')", [txt(id)])?.is_some() { return true } }
+    false
+}

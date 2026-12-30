@@ -1,0 +1,103 @@
+namespace gate
+
+@derive(std.Json)
+priv struct Hints {
+    @std.Json(rename: "readOnlyHint") read: bool, @std.Json(rename: "destructiveHint") destructive: bool = false,
+    @std.Json(rename: "openWorldHint") open: bool = false
+}
+@derive(std.Json)
+priv struct ToolOut {
+    name: str, title: str, description: str, @std.Json(raw, rename: "inputSchema") input: str, annotations: Hints,
+    @std.Json(raw, rename: "_meta", omit_empty) meta: str = "", @std.Json(omit_empty) icons: Vec<Icon> = []
+}
+/// A picture that clients may show next to a tool.
+@derive(std.Json)
+priv struct Icon { src: str, @std.Json(rename: "mimeType", omit_empty) mime: str, sizes: Vec<str> = ["any"], @std.Json(omit_empty) theme: str = "" }
+/// Bigger pictures would make every list of tools slow.
+priv const MAX_LISTED: u64 = 12000
+priv fn icons_of(a: core.App) -> Vec<Icon> {
+    let own = if a.manifest is .Some(m) && m.drawn() { (m.icon.clone(), m.icon_dark.clone()) } else { ("", "") }
+    let out: Vec<Icon> = []
+    if own.0 != "" && own.0.len() <= MAX_LISTED { out.push(icon_at(own.0, if own.1 == "" { "" } else { "light" })) }
+    if own.1 != "" && own.1.len() <= MAX_LISTED { out.push(icon_at(own.1, "dark")) }
+    let logo = a.logo()
+    if out.is_empty() {
+        out.push(if logo.is_empty() { icon_at("data:image/svg+xml;base64,${std.enc.base64_str(core.letter_svg(a.slug, a.title), .Standard)}", "") } else { Icon { src: logo, mime: "" } })
+    }
+    out
+}
+priv fn icon_at(src: str, theme: str) -> Icon { Icon { src: src.clone(), mime: if src.starts_with("data:image/png") { "image/png" } else { "image/svg+xml" }, theme: theme.clone() } }
+
+/// One page of the MCP tool list, and the cursor of the next one or empty: the general ones in a fixed order, then the apps' own.
+priv fn tool_page(who: core.Caller, from: u64) -> (str, str) needs { core.Host } {
+    let all: Vec<ToolOut> = [d.clone() for d in general_defs(who)]
+    match who.tools {
+        "general" => {}
+        "all-tools" => { for d in directs(who) { all.push(direct_def(d)) } }
+        _ => { for d in app_defs(who) { all.push(d.clone()) } }
+    }
+    let to = std.num.min(all.len(), from + PAGE_TOOLS)
+    (std.json.encode([all[i].clone() for i in std.num.min(from, to)..to]), if to < all.len() { "$to" } else { "" })
+}
+
+/// What an agent should do with a request, in the connection's mode.
+priv fn asking_text(who: core.Caller) -> str {
+    match who.approvals {
+        "native" => "Approvals and questions open the client's own prompt, and the call goes on by itself. If the client can't show one, the result has a link for the user instead."
+        "browser" => "If the status is approval-required or input-required, show the user link and call resume with run. They answer in their browser. Never submit the decision yourself."
+        "deny" => "Calls that need approval are refused on this connection."
+        "automatic" => "This connection runs calls without asking the user, also ones that delete, send or pay. So before a call that can't be undone, say what it will do and get their yes yourself. If the status is approval-required or input-required all the same, show the request to the user and call resume with their answer. Never answer on their behalf."
+        _ => "If the status is approval-required or input-required, show the request to the user and call resume with their answer. Never answer on their behalf."
+    }
+}
+priv fn resume_text(who: core.Caller) -> str {
+    let what = "Continue a paused run or keep waiting for one, or read more of a large result by passing the returned next object. It waits up to 50 seconds and returns the result, the next request, or the same status."
+    if who.approvals == "model" || who.approvals == "automatic" {
+        return "$what When the run waits for the user, pass their answer: request is the id of the request that you showed them, and response is {action: \"accept\", content: {...}}, {action: \"decline\"} or {action: \"cancel\"}. Ask the user before approving. An approval takes no content, a question takes its form's fields. A request marked for the dashboard can only be answered there: then pass just run. An accepted call that fails reports its own error."
+    }
+    "$what Only the user can answer a request, ${if who.approvals == "native" { "in the client's prompt or in the dashboard" } else { "at its link" }}. Pass just run. Do not invent a response."
+}
+
+priv fn general_defs(who: core.Caller) -> Vec<ToolOut> {
+    let asking = asking_text(who)
+    let answers = if who.approvals == "model" || who.approvals == "automatic" {
+        ",\"request\":{\"type\":\"string\",\"description\":\"The id of the request that the user answered.\"},\"response\":{\"type\":\"object\",\"description\":\"The user's answer.\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"accept\",\"decline\",\"cancel\"]},\"content\":{\"type\":\"object\",\"description\":\"The user's form fields, for a question.\"}},\"required\":[\"action\"],\"additionalProperties\":false}"
+    } else { "" }
+    [
+        ToolOut {
+            name: "skills", title: "Read skills", annotations: Hints { read: true }, meta: RESULT_META,
+            description: "Read the instructions apps ship for agents. Pass {} to list every visible skill, {app} for one app's skills, or {app, name} to read one. Start with {\"app\":\"thews\",\"name\":\"thews\"}. A long skill says how to read the rest.",
+            input: r#"{"type":"object","properties":{"app":{"type":"string","description":"App slug."},"name":{"type":"string","description":"Skill name. Needs app."},"file":{"type":"string","description":"An extra file the skill names. Needs app and name."},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}"#
+        },
+        ToolOut {
+            name: "search", title: "Find tools", annotations: Hints { read: true },
+            description: "Find app tools by words in their paths, descriptions, input names, and app and account labels. Returns exact paths, one-line descriptions, effects and input schemas, best matches first. apps lists each app on the page once, with its linked accounts, and unavailable the ones that can't be used now, with the reason. unchecked marks a read tool that may still change something. Pass a path to call or describe. Omit query to list everything. For the following page, call search again with the returned next object as the whole input. next is null on the last page.",
+            input: r#"{"type":"object","properties":{"query":{"type":"string","description":"Whole words. Any of them can match."},"app":{"type":"string","description":"Only this app's tools."},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"10 by default."},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}"#
+        },
+        ToolOut {
+            name: "describe", title: "Describe tools", annotations: Hints { read: true },
+            description: "Read the whole description and the input and output schemas of tools at exact paths from search. Paths that name no tool come back in missing with the closest ones.",
+            input: r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20}},"required":["paths"],"additionalProperties":false}"#
+        },
+        ToolOut {
+            name: "call", title: "Call tools", annotations: Hints { read: false, destructive: true, open: true }, meta: RESULT_META,
+            description: "Call one app tool, or several independent ones at the same time, by exact path from search. Never guess argument names. Each result has a status, and ok with its value or error. Use execute instead when one call's output feeds another, or to filter a large result before it reaches you. $asking Never repeat the call to continue it.",
+            input: r##"{"type":"object","properties":{"calls":{"description":"One call, or an array of 1 to 20 that run at the same time.","anyOf":[{"$ref":"#/$defs/call"},{"type":"array","items":{"$ref":"#/$defs/call"},"minItems":1,"maxItems":20}]},"path":{"type":"string","description":"For one call, instead of calls."},"input":{"type":"object"}},"additionalProperties":false,"$defs":{"call":{"type":"object","properties":{"path":{"type":"string","description":"An exact path from search, such as notes.add."},"input":{"type":"object","description":"The tool's input, matching its schema."}},"required":["path"],"additionalProperties":false}}}"##
+        },
+        ToolOut {
+            name: "execute", title: "Run a program", annotations: Hints { read: false, destructive: true, open: true }, meta: RESULT_META,
+            description: "Run a Blood program over app tools, for work where one result feeds another call or a large result should be filtered before it reaches you. For one or a few independent calls, use call. Read the code-mode skill first: {\"app\":\"thews\",\"name\":\"code-mode\"}. toolCalls lists every call the program made and how it ended, and logs what it logged, also after a failure. $asking Never run the program again to continue it. Changes made before an error or a stop are not undone.",
+            input: r#"{"type":"object","properties":{"code":{"type":"string","description":"Blood source, up to 65536 bytes."}},"required":["code"],"additionalProperties":false}"#
+        },
+        ToolOut {
+            name: "resume", title: "Continue a run", annotations: Hints { read: false, open: true }, meta: RESULT_META,
+            description: resume_text(who),
+            input: "{\"type\":\"object\",\"properties\":{\"run\":{\"type\":\"string\",\"description\":\"The run from call or execute.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Where to continue a large result.\"}$answers},\"required\":[\"run\"],\"additionalProperties\":false}"
+        },
+        ToolOut {
+            name: "runs", title: "Look after runs", annotations: Hints { read: false },
+            description: "This connection's own runs, and apps' workflows. Actions: list {app?, status?, limit?}, newest first; show {run}, with its input and the steps it took; stop {run}, which ends it where it is, and what it already changed stays; workflows {app?}, the longer jobs that apps offer; start {app, name, input?}, which starts one and returns at once. Look at it later with show or resume.",
+            input: r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","show","stop","workflows","start"]},"run":{"type":"string"},"app":{"type":"string"},"status":{"type":"string","enum":["queued","running","waiting","sleeping","done","failed","denied","unknown"]},"name":{"type":"string","description":"The workflow to start."},"input":{"type":"object","description":"What the workflow takes."},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"],"additionalProperties":false}"#
+        },
+    ]
+}

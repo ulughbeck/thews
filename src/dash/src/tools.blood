@@ -1,0 +1,143 @@
+namespace dash
+
+/// From this many tools on, the list has groups.
+priv const GROUP_FROM: u64 = 13
+
+priv fn tools_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } {
+    if !v.live { return show_app(c, v, .Tools, "", no_version(v, "make its tools available")) }
+    if v.m.tools.is_empty() { return show_app(c, v, .Tools, "", empty("No tools", "This version doesn't have any tools.", html"")) }
+    let found = found_tools(v, val(c.query, "q"))
+    if found.is_empty() { return show_app(c, v, .Tools, "", panes(true, "Tools", tool_list(c, v, ""), html"<div class='fill pad'>${empty("No matching tools", "Try another word.", button(v.base, "Show all", "o"))}</div>")) }
+    let t = found[0].clone()
+    tool_page(c, v, t, ToolView { draft: new_draft(t.input), index: true })
+}
+/// Tools that have every word of the query in their name, title or description. Matches in the name come first.
+priv fn found_tools(v: AppView, query: str) -> Vec<core.ToolDef> {
+    let words = [w.clone() for w in core.lower(query).split(" ") if !w.is_empty()]
+    if words.is_empty() { return v.m.tools.clone() }
+    let first: Vec<core.ToolDef> = []
+    let rest: Vec<core.ToolDef> = []
+    for t in v.m.tools {
+        let name = core.lower("${t.name} ${t.title}")
+        let all = "$name ${core.lower(t.description)}"
+        let (named, some) = (true, true)
+        for w in words {
+            if !name.contains(w) { named = false }
+            if !all.contains(w) { some = false }
+        }
+        if named { first.push(t.clone()) } else if some { rest.push(t.clone()) }
+    }
+    for t in rest { first.push(t.clone()) }
+    first
+}
+priv struct Group { name: str, tools: Vec<core.ToolDef> }
+/// Tools whose names start with the same word, in the order in which the first of each group comes. A group of one is no group.
+priv fn grouped(tools: Vec<core.ToolDef>) -> Vec<Group> {
+    let counts: Map<str, u64> = Map.new()
+    for t in tools { counts.insert(prefix_of(t.name), (counts.lookup(prefix_of(t.name)) ?? 0) + 1) }
+    let out: Vec<Group> = []
+    let at: Map<str, u64> = Map.new()
+    for t in tools {
+        let p = prefix_of(t.name)
+        let name: str = if (counts.lookup(p) ?? 0) > 1 { p } else { "" }
+        if at.lookup(name) is .Some(i) { out[i].tools.push(t.clone()) } else {
+            at.insert(name.clone(), out.len())
+            out.push(Group { name, tools: [t.clone()] })
+        }
+    }
+    out
+}
+priv fn prefix_of(name: str) -> str {
+    for i in 1..name.len() { if name.byte(i) == '_' || name.byte(i) == '-' || name.byte(i) == '.' { return name[0..i].clone() } }
+    name.clone()
+}
+/// What a tool does, as an icon in the list.
+priv fn effect_icon(t: core.ToolDef) -> html.Html { icon(match effect_of(t) { .Reads => .Eye, .MayChange => .Code, .Writes => .Pencil, .Destructive => .Trash }) }
+/// The tool's title. Without one, its name in words, and inside a group without the group's own.
+priv fn tool_label(t: core.ToolDef, group: str) -> str {
+    if !t.title.is_empty() { return t.title.clone() }
+    if group.is_empty() || t.name.len() <= group.len() + 1 { humanized(t.name) } else { humanized(t.name[group.len() + 1..].clone()) }
+}
+priv fn tool_link(v: AppView, t: core.ToolDef, now: str, query: str, group: str) -> html.Html {
+    let on = if t.name == now { html" aria-current='page'" } else { html"" }
+    let more = if query.is_empty() { "" } else { "?q=${enc(query)}" }
+    html"<a href='${v.base}/tools/${enc(t.name)}$more'$on title='${html.raw(t.name)}'>${effect_icon(t)}<span>${tool_label(t, group)}</span></a>"
+}
+/// The list beside a tool. `now` is the one that's open.
+priv fn tool_list(c: Ctx, v: AppView, now: str) -> html.Html needs { core.Host } {
+    let q = val(c.query, "q").trim()
+    let found = found_tools(v, q)
+    let all = v.m.tools.len()
+    let search = if all < 8 { html"" } else { html"<form class='find' role='search' action='${v.base}'><input type='search' name='q' value='${html.raw(q)}' aria-label='Search tools' placeholder='Search tools…'></form>" }
+    let list = html""
+    // Search results are in the order of how well they match.
+    if found.len() < GROUP_FROM || !q.is_empty() { for t in found { list.add(tool_link(v, t, now, q, "")) } } else {
+        for g in grouped(found) {
+            let links = html""
+            let here = false
+            for t in g.tools {
+                links.add(tool_link(v, t, now, q, g.name))
+                if t.name == now { here = true }
+            }
+            list.add(if g.name.is_empty() { links } else { html"<details class='grp'${if here { " open" } else { "" }}><summary><span>${humanized(g.name)}</span><span class='n'>${g.tools.len()}</span></summary><div class='sub'>$links</div></details>" })
+        }
+    }
+    if found.is_empty() { list = html"<p class='muted small pad'>No matching tools.</p>" }
+    let n = if q.is_empty() { "$all" } else { "${found.len()} of $all" }
+    html"${strip(html"<h2>Tools</h2>", html"<span class='muted small'>$n</span>")}$search<nav class='fill items tree' aria-label='App tools'>$list</nav>"
+}
+
+/// `?from=RUN` starts with an earlier run's input.
+priv fn tool_open(c: Ctx, v: AppView, t: core.ToolDef) -> core.Res needs { core.Host } fails { core.Fault } {
+    let draft = new_draft(t.input)
+    let from = val(c.query, "from")
+    if !from.is_empty() {
+        let r = core.Host.run(from)?
+        if r.app == v.app.slug && r.name == t.name { draft = draft_from(t.input, r.input) }
+    }
+    tool_page(c, v, t, ToolView { draft })
+}
+priv fn find_tool(v: AppView, name: str) -> core.ToolDef fails { core.Fault } {
+    for t in v.m.tools { if t.name == name { return t.clone() } }
+    fail core.fault("not_found", "This app has no tool with that name.")
+}
+/// `index` is the tab's first page, where a phone shows only the list.
+priv struct ToolView { draft: Draft, problem: html.Html = html.none(), index: bool = false, status: u16 = 200 }
+priv fn tool_page(c: Ctx, v: AppView, t: core.ToolDef, w: ToolView) -> core.Res needs { core.Host } {
+    let href = "${v.base}/tools/${enc(t.name)}"
+    let title = tool_label(t, "")
+    let path = "${v.app.slug}.${t.name}"
+    let about = if t.description.is_empty() { html"<p class='muted'>This tool has no description.</p>" } else if t.description == title { html"" } else { html"<div class='muted'>${markdown(t.description)}</div>" }
+    let ask = if t.approval == "always" { "You'll review this call before it runs." } else {
+        match effect_of(t) {
+            .Reads | .Writes => ""
+            .MayChange => "This reads, but it uses requests that could also change something."
+            .Destructive => "This can delete or overwrite something. It runs as soon as you press the button."
+        }
+    }
+    let ask = if ask.is_empty() { html"" } else { html"<p class='hint'>$ask</p>" }
+    let run = form(c, href, "f box p", html"${editor(t.input, w.draft)}$ask<div class='row'><button class='btn' name='action' value='send'>Run tool</button><a class='btn o' href='${v.base}/new-schedule?tool=${enc(t.name)}'>Schedule…</a></div>")
+    let takes = part("Inputs", "What to provide when using this tool", shape(t.input, "This tool doesn't need any inputs."), t.input)
+    let gives = if t.output.is_empty() { html"" } else { part("Returns", "What the tool sends back", shape(t.output, "The tool doesn't describe what it returns."), t.output) }
+    let head = strip(html"${up(v.base, "All tools")}<h2 class='mono muted'>$path</h2>", copy_button(path, "Copy name"))
+    let name = html"<div class='thead'><span class='icon'>${effect_icon(t)}</span><div><h2 class='big wrap'>${title}</h2><p class='row'><code class='muted wrap'>${t.name}</code>${effect_words(t)}</p></div></div>"
+    let main = html"$head<div class='fill pad'><div class='read'>${w.problem}$name$about$takes$gives<section class='part'><h2>Run it</h2><p class='hint'>With your accounts, as an agent would</p>$run</section></div></div>"
+    show_app(c, v, .Tools, title, panes(w.index, "Tools", tool_list(c, v, t.name), main), w.status)
+}
+priv fn part(title: str, about: str, body: html.Html, schema: str) -> html.Html {
+    html"<section class='part'><div class='row sp'><div><h2>$title</h2><p class='hint'>$about</p></div>${copy_button(pretty(schema), "Copy schema")}</div><div class='box p'>$body</div></section>"
+}
+/// The effect in words, and whether it asks first.
+priv fn effect_words(t: core.ToolDef) -> html.Html {
+    let (class, text): (str, str) = match effect_of(t) { .Reads => ("e-r", "Only reads data"), .MayChange => ("e-w", "Reads, may change things"), .Writes => ("e-w", "Makes changes"), .Destructive => ("e-d", "Can delete data") }
+    let asks = match t.approval { "always" => html"<span class='eff'>Asks first</span>", "input" => html"<span class='eff'>Asks for some input</span>", _ => html"" }
+    html"<span class='eff $class'>$text</span>$asks"
+}
+priv fn tool_post(c: Ctx, v: AppView, t: core.ToolDef) -> core.Res needs { core.Host } {
+    let (d, ready) = read_draft(c.form, t.input)
+    if !ready { return tool_page(c, v, t, ToolView { status: if d.problem.is_empty() { 200 } else { 400 }, draft: d }) }
+    let r = core.Host.call(core.owner(), "${v.app.slug}.${t.name}", d.json, 3000) catch {
+        core.Fault { code, message } => return tool_page(c, v, t, ToolView { draft: d, problem: fault_notice(core.fault(code, message)), status: problem(code).status })
+    }
+    go(href(.Run(r.id.clone())))
+}

@@ -1,0 +1,76 @@
+namespace host
+
+const LOCAL_APP: str = "{\"title\":\"Local\",\"programs\":true,\"settings\":[{\"name\":\"token\",\"kind\":\"secret\",\"env\":\"TOKEN\",\"optional\":true}],\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"}]}"
+priv fn local_op(tool: str) -> str { say(if tool.is_empty() { "mcp.local.list" } else { "mcp.local.call" }, "{\"command\":\"npx\",\"args\":[\"-y\",\"files\"],\"tool\":\"$tool\",\"input\":{\"a\":1}}") }
+
+test "a local server stays between calls, starts again when it died, and ends when nobody needs it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(Options { programs: true, ..options() })?
+        defer close(move c)
+        install(c, "loc", "ops", LOCAL_APP)?
+        assert ask_for(c, core.owner(), "loc.read", ops_input([local_op("")]))?.result.contains("denied")
+        let r = ask_for(c, core.owner(), "loc.write", ops_input([local_op(""), local_op("write")]))?
+        assert r.result.contains("read-file") && r.result.contains("\\\"name\\\":\\\"write\\\"")
+        let _ = ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?
+        assert with_fake(f) { x => x.did.clone() } == ["start npx -y files in  with ", "initialize", "tools/list", "tools/call", "tools/call"]
+        tick(c)?
+        let on = app_programs(c, "loc")?
+        assert on.len() == 1 && on[0].command == "npx -y files"
+        // It dies during a call: that call may have done something. The next one starts it again.
+        with_fake(f) { x => x.dies = true }
+        assert ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?.result.contains("outcome_unknown: the program ended before it answered. It said: needs TOKEN")
+        with_fake(f) { x => x.dies = false }
+        assert app_programs(c, "loc")?.is_empty()
+        assert ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?.status == "done"
+        assert app_programs(c, "loc")?.len() == 1
+        // A new secret needs a new start.
+        set_setting(c, "loc", "token", .Some("t-1234"))?
+        assert app_programs(c, "loc")?.is_empty()
+        let _ = ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?
+        let did = with_fake(f) { x => x.did.clone() }
+        assert did.contains("start npx -y files in  with TOKEN=t-1234")
+        advance(t, LOCAL_IDLE_MS + 1000)
+        tick(c)?
+        assert app_programs(c, "loc")?.is_empty() && with_fake(f) { x => x.programs.len() } == 0
+        let _ = ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?
+        stop_app_program(c, "loc", app_programs(c, "loc")?[0].id)?
+        assert (try stop_app_program(c, "loc", "mcp:x")).is_err()
+        let _ = ask_for(c, core.owner(), "loc.write", ops_input([local_op("write")]))?
+        delete_app(c, "loc")?
+        assert with_fake(f) { x => x.programs.len() } == 0
+    }
+}
+test "commands are read as people paste them" {
+    let a = read_command("TOKEN='a b' DEBUG=1 npx -y \"@scope/server\" --dir=/tmp/x y\\ z")?
+    assert a.words == ["npx", "-y", "@scope/server", "--dir=/tmp/x", "y z"]
+    assert [("${v.name}=${v.value}") for v in a.vars] == ["TOKEN=a b", "DEBUG=1"]
+    let b = read_command("{\"mcpServers\":{\"gh\":{\"command\":\"uvx\",\"args\":[\"mcp-x\"],\"env\":{\"K\":\"v\"}}}}")?
+    assert b.words == ["uvx", "mcp-x"] && b.vars[0].name == "K"
+    assert read_command("{\"command\":\"node\",\"args\":[]}")?.words == ["node"]
+    for bad in ["", "A=1", "npx x | sh", "npx x; rm y", "npx 'x", "{\"a\":1}", "{", "PATH=/x npx y", "x $`y`"] { assert (try read_command(bad)).is_err() }
+}
+test "importing a local server lists its real tools and keeps its secrets out of the source" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(Options { programs: true, ..options() })?
+        defer close(move c)
+        assert code_of_app(try import_app(c, agent(), "files", "", "program", "npx files")) == "denied"
+        let a = import_app(c, core.owner(), "files", "", "program", "TOKEN=t-secret-9 npx -y files")?
+        let files = source_of(c, app_row(c, "files")?, "")?
+        let all = ""
+        for x in files { all.push(x.text) }
+        assert all.contains("sdk.mcp.local(\"npx\", [\"-y\", \"files\"])") && all.contains("sdk.settings.secret(\"TOKEN\", env: \"TOKEN\")") && all.contains("\"read_file\"") && all.contains("Be careful.")
+        assert !all.contains("t-secret-9") && !a.title.contains("t-secret-9")
+        assert has_secret(c, app_row(c, "files")?.uid, "TOKEN")?
+        assert with_fake(f) { x => x.programs.len() } == 0
+        let off = open(Options { data_dir: "/data2", ..options() })?
+        defer close(move off)
+        assert code_of_app(try import_app(off, core.owner(), "files", "", "program", "npx files")) == "unsupported"
+    }
+}
+priv fn code_of_app(r: Result<core.App, core.Fault>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.code.clone() } }

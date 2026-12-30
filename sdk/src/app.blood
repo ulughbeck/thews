@@ -1,0 +1,35 @@
+namespace sdk
+
+/// What an app does. Write it as `pub layer Main: sdk.App needs { sdk.Host } { .. }` in `namespace app`.
+/// Only `manifest` is required. Operations fail while the host reads it.
+pub service App {
+    fn manifest() -> Manifest
+    /// `input` already matches the tool's schema. Read it with `input.read<T>()?` and answer with `sdk.json(x)`.
+    fn tool(name: str, _input: Json) -> Json fails { Error } { fail no("tool", name) }
+    /// Decides about one call of a tool with `approval: .Input`. It only sees the input: operations aren't available here.
+    fn approval(name: str, _input: Json) -> Decision fails { Error } { fail no("approval rule", name) }
+    fn schedule(name: str, _input: Json) -> Json fails { Error } { fail no("schedule", name) }
+    fn workflow(name: str, _input: Json) -> Json fails { Error } { fail no("workflow", name) }
+    /// A delivery whose signature the host has already checked. The sender gets the answer, or hears after 8 seconds that the delivery
+    /// arrived. A failure makes it try again.
+    fn webhook(name: str, _req: WebhookRequest) -> Answer fails { Error } { fail no("webhook", name) }
+    /// For a webhook with an `account`: tells the service about the address when an account is linked. What it returns is kept as the
+    /// registration's `state`. It can run twice for the same account, so it has to replace an earlier registration.
+    fn register(webhook: str, _r: Registration) -> Json fails { Error } { fail no("webhook to register", webhook) }
+    /// Undoes `register` when the account is unlinked. The service may have removed it already, which is fine.
+    fn unregister(webhook: str, _r: Registration) fails { Error } { fail no("webhook to unregister", webhook) }
+    /// Tests a setting that was declared with `check: true`. Fails with what's wrong, in words for the person.
+    fn setting(name: str) fails { Error } { fail no("setting to check", name) }
+    /// Something changed on a page that `watchers` names. A failure makes the host try the same changes again, after a while.
+    fn watcher(name: str, _activity: Activity) -> Json fails { Error } { fail no("watcher", name) }
+    fn event(name: str, _event: Event) -> Json fails { Error } { fail no("event", name) }
+    /// For a slot whose check is `sdk.own_check()`: makes a safe request with `account` and returns whose it is, or "". Fails when
+    /// the service doesn't take the account.
+    fn check(slot: str, _account: str) -> str fails { Error } { fail no("check", slot) }
+}
+/// The failure for a name an entry doesn't handle: `_ => fail sdk.no("tool", name)`.
+pub fn no(what: str, name: str) -> Error { not_found("This app has no $what '$name'") }
+
+/// `source` is the slug of the app that published the event.
+@derive(std.Json)
+pub struct Event { source: str = "", payload: Json = null() }

@@ -1,0 +1,268 @@
+namespace host
+
+priv struct AccountRow {
+    id: str, provider: str, method: core.AuthMethod, kind: Auth, label: str, state: str, site: str, hosts: Vec<str>
+    sealed: host.vault.Sealed, jar: host.vault.Sealed, storage: host.vault.Sealed, created: i64, used: i64, owner: str = "", checked: i64 = 0, problem: str = ""
+}
+const ACCOUNT_COLS: str = "a.id,a.provider,a.def,a.label,a.state,a.site,a.hosts,a.sealed,a.jar,a.storage,a.created,a.used,a.owner,a.checked,a.problem"
+priv fn account_of(r: Row) -> AccountRow fails { core.Fault } {
+    let method = std.json.decode<core.AuthMethod>(r.s(2)) catch { e => fail damaged("account") }
+    AccountRow {
+        id: r.s(0), provider: r.s(1), kind: auth_of(method)?, method
+        label: r.s(3), state: r.s(4), site: r.s(5), hosts: std.json.decode<Vec<str>>(r.s(6)) ?? [], sealed: host.vault.stored(r.s(7)), jar: host.vault.stored(r.s(8)), storage: host.vault.stored(r.s(9)), created: r.i(10), used: r.i(11), owner: r.s(12), checked: r.i(13), problem: r.s(14)
+    }
+}
+priv fn show_account(a: AccountRow) -> core.Account {
+    core.Account {
+        id: a.id.clone(), provider: a.provider.clone(), method: a.method.name.clone(), kind: a.method.kind.clone(), label: a.label.clone(), state: a.state.clone()
+        site: a.site.clone(), hosts: a.hosts.clone(), created: iso(a.created), used: iso(a.used)
+        owner: a.owner.clone(), checked: iso(a.checked), problem: a.problem.clone()
+    }
+}
+priv fn account_row(c: Core, id: str) -> AccountRow needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT $ACCOUNT_COLS FROM accounts a WHERE a.id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such account") }
+    account_of(r)?
+}
+priv fn accounts(c: Core) -> Vec<core.Account> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.Account> = []
+    for r in rows(c, "SELECT $ACCOUNT_COLS FROM accounts a ORDER BY a.n", [])? { out.push(show_account(account_of(r)?)) }
+    out
+}
+priv fn creds_of(a: AccountRow) -> host.vault.Creds needs { core.Vault } fails { core.Fault } { host.vault.open_creds(a.sealed, a.id)? }
+
+// ---- What to hide ----
+
+// Secrets are hidden where they could come in: in the answers and errors of a request, looking only for those of the account
+// that the request used. There's no list of every secret, because comparing other text with one would let anyone test guesses,
+// and would let a site that sets a cookie choose words to blank in other apps.
+
+/// The forms of the secrets that a profile's saved cookies hold now.
+priv fn jar_forms(c: Core, id: str) -> Vec<str> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let a = account_row(c, id)?
+    if a.jar.is_empty() { return [] }
+    hidden_forms(jar_secrets(web.Jar.parse(a.jar.open("jar:$id")?.reveal())?))
+}
+priv fn hidden_forms(secrets: Vec<host.vault.Plain>) -> Vec<str> { forms([s.reveal() for s in secrets]) }
+/// For a line in the run's record: what the account behind a request's slot would hide. Empty when there's none.
+priv fn slot_forms(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> Vec<str> needs { core.Vault, std.sys.Fs, std.sys.Clock } {
+    if !(op_from(op) is .Some(k) && k is .HttpFetch | .SocketOpen | .SiteGet | .SiteSubmit | .SiteFetch | .BrowserOpen | .McpList | .McpCall) || gets(args, "slot").is_empty() { return [] }
+    try {
+        let .Some(a) = linked(c, ctx, slot_of(ctx.manifest, gets(args, "slot"))?, gets(args, "account"))? else { return [] }
+        if a.kind == .Browser { jar_forms(c, a.id)? } else { hidden_forms(cred_secrets(a.method, creds_of(a)?)) }
+    } catch { core.Fault { .. } => [] }
+}
+/// The answer of one request without its account's secrets, or its error likewise.
+priv fn veiled(out: Result<str, core.Fault>, hide: Vec<str>) -> str fails { core.Fault } {
+    match out {
+        .Ok(text) => redact_json(text, hide)
+        .Err(e) => fail core.fault(e.code, redact(e.message, hide))
+    }
+}
+/// For JSON whose shape the other side chose. Keys are never rewritten, so an answer with a secret in one is refused.
+priv fn check_keys(json: str, hide: Vec<str>) fails { core.Fault } {
+    if hide.is_empty() { return }
+    let v = std.json.Value.parse(json) catch { e => return }
+    if key_shows(v, hide) { fail core.fault("denied", "the answer has the account's credential as a field name, so it can't be shown") }
+}
+priv fn key_shows(v: std.json.Value, hide: Vec<str>) -> bool {
+    match v {
+        .List(items) => {
+            for i in 0..items.len() { if key_shows(items.get(i), hide) { return true } }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if redact(keys.get(i), hide) != keys.get(i) || key_shows(values.get(i), hide) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+priv fn cred_secrets(method: core.AuthMethod, x: host.vault.Creds) -> Vec<host.vault.Plain> needs { core.Vault } {
+    let out: Vec<host.vault.Plain> = [x.access.clone(), x.refresh.clone(), x.client_secret.clone()]
+    for f in x.fields { if !is_open(method, f.name) { out.push(f.value.clone()) } }
+    if method.kind == "basic" { out.push(basic_pair(x)) }
+    for p in placed_secrets(method, x) { out.push(p.clone()) }
+    out
+}
+/// Whether a field isn't secret, such as a user name or a region.
+priv fn is_open(m: core.AuthMethod, field: str) -> bool {
+    if m.kind == "basic" { return field == "username" }
+    for f in m.fields { if f.name == field { return !f.secret } }
+    false
+}
+priv fn basic_pair(x: host.vault.Creds) -> host.vault.Plain { host.vault.plain("${x.field("username").reveal()}:${x.field("password").reveal()}") }
+/// Whether a cookie holds nothing but the address of a site, such as the one that the person came from.
+priv fn is_site(value: str) -> bool {
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, value)
+    let u = net.parse(text.trim()) catch { core.Fault { .. } => return false }
+    u.path == "/" && u.query.is_empty() && !text.contains("#") && !text.contains("@")
+}
+priv fn jar_secrets(jar: web.Jar) -> Vec<host.vault.Plain> {
+    let out: Vec<host.vault.Plain> = []
+    // Short cookies that scripts can read are settings such as `lang=en`, not sessions.
+    for x in jar.cookies { if is_site(x.value) { continue }; if x.value.len() >= 16 || (x.http_only && x.value.len() >= 6) { out.push(host.vault.plain(x.value)) } }
+    out
+}
+
+// ---- Slots and links ----
+
+priv fn slot_of(m: core.Manifest, name: str) -> core.SlotDef fails { core.Fault } {
+    for s in m.accounts { if s.name == name { return s.clone() } }
+    fail core.fault("invalid", "the app has no account slot called '${core.cut(name, 60)}'")
+}
+priv fn method_in(s: core.SlotDef, name: str) -> core.AuthMethod fails { core.Fault } {
+    for m in s.methods { if m.name == name || (name.is_empty() && s.methods.len() == 1) { return m.clone() } }
+    fail core.fault("invalid", "slot ${s.name} has no sign-in method called '${core.cut(name, 60)}'")
+}
+priv fn same_hosts(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a { if !b.contains(x) { return false } }
+    for x in b { if !a.contains(x) { return false } }
+    true
+}
+/// The same way of signing in, wherever the parts that decide what is sent where agree.
+priv fn same_method(a: core.AuthMethod, b: core.AuthMethod) -> bool {
+    let (x, y) = (a.oauth.clone(), b.oauth.clone())
+    a.name == b.name && a.kind == b.kind && a.param == b.param && a.prefix == b.prefix && a.authorize_url == b.authorize_url && a.token_url == b.token_url && a.places == b.places
+        && x.discover == y.discover && x.issuer == y.issuer && x.revoke_url == y.revoke_url && x.resource == y.resource && x.grant == y.grant && x.reply == y.reply && x.params == y.params
+}
+
+/// An account fits a slot only when provider, hosts and the whole sign-in method agree. A new app version is checked again
+/// at every use, so it can't widen where a credential goes.
+priv fn mismatch(s: core.SlotDef, a: AccountRow) -> str {
+    // A profile belongs to one site, whatever an app calls the service. What else its pages may load can change without signing in
+    // again. A slot for any site takes it too, and then its pages still show only that site.
+    if a.kind == .Browser {
+        let site = site_of(s) catch { core.Fault { .. } => "" }
+        if site != a.site && site != core.ANYWHERE { return if site.is_empty() { "it's a browser profile for ${a.site}, and this slot takes none" } else { "it's a browser profile for ${a.site}, and this slot's site is $site. That's the first of its `hosts`, and other hosts can only be loaded by its pages" } }
+        return if s.methods.any({ m => m.kind == "browser" }) { "" } else { "the slot doesn't take a browser profile" }
+    }
+    if s.provider != a.provider { return "it belongs to ${a.provider}, not ${s.provider}" }
+    if !same_hosts(s.hosts, a.hosts) { return "it was added for ${std.text.join(a.hosts, ", ")}" }
+    for m in s.methods {
+        if same_method(m, a.method) { return "" }
+    }
+    "the slot doesn't take its sign-in method, ${a.method.name}"
+}
+priv fn slot_def(c: Core, app: str, slot: str) -> (AppRow, core.SlotDef) needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let s = slot_of(active_manifest(c, a)?, slot)?
+    (a, s)
+}
+priv fn put_link(mut d: bsqlite.Database, uid: str, s: core.SlotDef, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    if !s.many { let _ = run(mut d, "DELETE FROM links WHERE app=? AND slot=?", [txt(uid), txt(s.name)])? }
+    let _ = run(mut d, "INSERT OR IGNORE INTO links VALUES(?,?,?)", [txt(uid), txt(s.name), txt(account)])?
+}
+priv fn links(c: Core, app: str) -> Vec<core.Link> needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, app)?
+    [core.Link { app: app.clone(), slot: r.s(0), account: r.s(1) } for r in rows(c, "SELECT slot,account FROM links WHERE app=? ORDER BY slot", [txt(a.uid)])?]
+}
+priv fn link(c: Core, app: str, slot: str, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    let (a, s) = slot_def(c, app, slot)?
+    let why = mismatch(s, account_row(c, account)?)
+    if !why.is_empty() { fail core.fault("conflict", "this account doesn't fit: $why") }
+    atomically(c) { d => try { put_link(mut d, a.uid, s, account)? } }?
+    look_soon(c, a.uid)
+}
+priv fn unlink(c: Core, app: str, slot: str, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, app)?
+    let _ = exec(c, "DELETE FROM links WHERE app=? AND slot=? AND account=?", [txt(a.uid), txt(slot), txt(account)])?
+    look_soon(c, a.uid)
+}
+
+priv fn wanted_fields(m: core.AuthMethod, kind: Auth) -> Vec<core.FieldDef> {
+    if kind == .Browser { return [] }
+    if !m.fields.is_empty() { return m.fields.clone() }
+    if kind == .Basic { return [core.FieldDef { name: "username", title: "Username", secret: false }, core.FieldDef { name: "password", title: "Password" }] }
+    [core.FieldDef { name: "token", title: "Token" }]
+}
+/// For a method with fields, or a browser profile, which then waits for its sign-in.
+priv fn add_account(c: Core, app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let (_, s) = slot_def(c, app, slot)?
+    if auth_of(method_in(s, method)?)? == .OAuth { fail core.fault("invalid", "this method signs in at the provider. Start OAuth instead") }
+    let done = connect(c, core.ConnectForm { app: app.clone(), slot: s.name.clone(), method: method.clone(), label: label.clone(), fields: fields.clone() })?
+    done.account.clone() ?? fail core.fault("internal", "the account wasn't saved")
+}
+priv fn store_account(c: Core, uid: str, s: core.SlotDef, m: core.AuthMethod, label: str, x: host.vault.Creds, state: str, site: str) -> core.Account needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let id = core.uid("acc")
+    let sealed = x.seal(id)?
+    let name: str = if label.trim().is_empty() { s.provider.clone() } else { core.cut(label.trim(), 100) }
+    let at = now_ms()
+    atomically(c) { d => try {
+        let _ = run(mut d, "INSERT INTO accounts(id,provider,method,def,label,state,site,hosts,sealed,jar,storage,created,used) VALUES(?,?,?,?,?,?,?,?,?,'','',?,0)",
+            [txt(id), txt(s.provider), txt(m.name), txt(enc(m)), txt(name), txt(state), txt(site), txt(enc(s.hosts)), sealed.value(), int(at)])?
+        if one(mut d, "SELECT 1 FROM apps WHERE uid=?", [txt(uid)])?.is_some() { put_link(mut d, uid, s, id)? }
+    } }?
+    show_account(account_row(c, id)?)
+}
+priv fn rename_account(c: Core, id: str, label: str) needs { std.sys.Fs } fails { core.Fault } {
+    if label.trim().is_empty() { fail core.fault("invalid", "the label is empty") }
+    if exec(c, "UPDATE accounts SET label=? WHERE id=?", [txt(core.cut(label.trim(), 100)), txt(id)])? == 0 { fail core.fault("not_found", "there is no such account") }
+}
+/// Also takes the sign-in back at a provider that has an address for it.
+priv fn delete_account(c: Core, id: str) needs { core.Net, core.Vault, core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = account_row(c, id)?
+    end_signin(c, id, false)
+    let key = "account:$id"
+    let held = lease(c, key, 15_000)?
+    defer release(c, move held)
+    atomically(c) { d => try {
+        let _ = run(mut d, "DELETE FROM links WHERE account=?", [txt(id)])?
+        let _ = run(mut d, "DELETE FROM accounts WHERE id=?", [txt(id)])?
+    } }?
+    if a.kind == .OAuth { revoke(c, a) }
+    if a.kind == .Browser { core.Engine.forget(id)? }
+}
+
+/// The account a run may use for a slot. `.None` only when the slot is optional and nothing is linked.
+priv fn linked(c: Core, ctx: Ctx, s: core.SlotDef, wanted: str) -> Option<AccountRow> needs { std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    let own = hook_account(ctx, s.name)
+    if !own.is_empty() && (wanted.is_empty() || wanted == own) {
+        let a = account_row(c, own)?
+        let bad = mismatch(s, a)
+        return if bad.is_empty() { .Some(a) } else { fail core.fault("account_required", "the webhook's account no longer fits: $bad") }
+    }
+    let who = as_now(c, ctx.run.caller)?
+    let found: Vec<AccountRow> = []
+    let why = ""
+    let kept = false
+    for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? ORDER BY a.n", [txt(ctx.run.app), txt(s.name)])? {
+        let a = account_of(r)?
+        if !who.uses(ctx.run.slug, a.id) {
+            kept = true
+            continue
+        }
+        let bad = mismatch(s, a)
+        if !bad.is_empty() {
+            why = ", because the linked one no longer fits: $bad"
+            continue
+        }
+        found.push(a)
+    }
+    // By name too, because that's what a person calls it.
+    if !wanted.is_empty() {
+        let all = [a.clone() for a in found if a.id == wanted]
+        if all.is_empty() { all = [a.clone() for a in found if a.label == wanted] }
+        if all.is_empty() && !found.is_empty() { fail core.fault("invalid", "no account called '${core.cut(wanted, 100)}' is linked to ${s.name}. There is ${account_names(found)}") }
+        found = all
+    }
+    if found.len() > 1 { fail core.fault("invalid", "${s.name} has several accounts. Pass `account` with one of ${account_names(found)}") }
+    if found.len() == 1 { return found.get_cloned(0) }
+    if kept { fail core.fault("denied", "this connection may not use the account that ${ctx.run.slug} has for '${s.name}'. The owner can allow it in the dashboard, under Connections") }
+    if s.optional && why.is_empty() && wanted.is_empty() { return .None }
+    fail core.fault("account_required", "${ctx.run.slug} needs an account: the owner has to connect one for '${s.name}'$why")
+}
+priv fn account_names(all: Vec<AccountRow>) -> str { std.text.join(["${core.quote(a.label)} (${a.id})" for a in all], ", ") }
+priv fn slot_accounts(c: Core, ctx: Ctx, slot: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { core.Fault } {
+    let s = slot_of(ctx.manifest, slot)?
+    let who = as_now(c, ctx.run.caller)?
+    let out: Vec<str> = []
+    for r in rows(c, "SELECT $ACCOUNT_COLS FROM links l JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.slot=? ORDER BY a.n", [txt(ctx.run.app), txt(slot)])? {
+        let a = account_of(r)?
+        if who.uses(ctx.run.slug, a.id) && mismatch(s, a).is_empty() { out.push("{\"id\":${core.quote(a.id)},\"label\":${core.quote(a.label)},\"state\":${core.quote(a.state)}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn mark_account(c: Core, id: str, state: str, problem: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = exec(c, "UPDATE accounts SET state=?, problem=? WHERE id=?", [txt(state), txt(core.cut(problem, 500)), txt(id)])?
+}

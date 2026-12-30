@@ -1,0 +1,50 @@
+/// Things that must be given back exactly once. They are linear, so forgetting one doesn't compile.
+namespace host
+
+/// The right to use one thing alone, such as a profile or an app's database.
+priv linear struct Lease { key: str }
+/// Waits for its turn, then fails busy.
+priv fn lease(c: Core, key: str, wait_ms: u64) -> Lease needs { std.sys.Clock } fails { core.Fault } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let got = with_live(c) { l =>
+            if l.leases.contains(key) { false } else {
+                l.leases.insert(key.clone(), 1)
+                true
+            }
+        }
+        if got { return Lease { key: key.clone() } }
+        if std.sys.Clock.now() >= until { fail core.fault("busy", "another operation is using this. Try again shortly") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+priv fn release(c: Core, move held: Lease) {
+    let Lease { key } = move held
+    with_live(c) { l => let _ = l.leases.remove(key) }
+}
+
+/// A running guest. Cancelling finds it by its run.
+priv linear struct Process { handle: u64, run: str }
+priv fn start_process(c: Core, run_id: str, module: str, first: host.vault.Plain) -> Process needs { core.Runner } fails { core.Fault } {
+    let handle = core.Runner.start(module, first.reveal())?
+    with_live(c) { l => l.handles.insert(run_id.clone(), handle) }
+    Process { handle, run: run_id.clone() }
+}
+priv fn end_process(c: Core, move p: Process) needs { core.Runner } {
+    let Process { handle, run } = move p
+    with_live(c) { l => let _ = l.handles.remove(run) }
+    core.Runner.stop(handle)
+}
+
+/// A step that has begun and must be answered in the journal.
+priv linear struct Entry { run: str, step: Step }
+/// `first` writes the step down before anything happens, for changes that can't be repeated. A run that was stopped in the
+/// meantime can't begin one.
+priv fn open_entry(c: Core, run_id: str, s: Step, first: bool) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if first { begin_step(c, run_id, s)? }
+    Entry { run: run_id.clone(), step: s.clone() }
+}
+priv fn close_entry(c: Core, move e: Entry, n: Note) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let Entry { run, step } = move e
+    journal_end(c, run, step, n)?
+}

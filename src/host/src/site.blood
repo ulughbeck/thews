@@ -1,0 +1,105 @@
+/// Browser-free site ops. `web` is used here, in browser.blood for cookies and in url.blood for hiding parameters.
+namespace host
+
+const AGENT: str = "Mozilla/5.0 (compatible; Thews/${core.VERSION})"
+
+/// A profile's account. Site ops need one unless the slot is optional. Without a slot, any public page can be read, as nobody.
+priv fn site_sender(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> Sender needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if gets(args, "slot").is_empty() {
+        if op != "site.get" { fail core.fault("invalid", "slot is missing. Only site.get does without one") }
+        return open_sender([])
+    }
+    let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
+    if s.account is .Some(a) && a.kind != .Browser { fail core.fault("invalid", "this slot doesn't hold a site profile. Use http.fetch") }
+    s.use_jar = true
+    s
+}
+/// The session as it is now: the browser's when it runs, and the saved one otherwise.
+priv fn load_jar(c: Core, mut s: Sender) needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(a) = s.account.clone() else { return }
+    let _ = save_session(c, a.id)
+    let now = account_row(c, a.id)?
+    s.jar = jar_of(now)?
+    s.home = home_of(a)
+    s.agent = core.Engine.status().agent
+    // An answer may still repeat a cookie that it replaces.
+    for x in jar_secrets(s.jar) { s.used.push(x.clone()) }
+    s.account = .Some(now)
+}
+priv fn save_jar(c: Core, id: str, jar: web.Jar) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let _ = exec(c, "UPDATE accounts SET jar=? WHERE id=?", [host.vault.plain(jar.json()).seal("jar:$id")?.value(), txt(id)])?
+}
+/// Adds the cookies that a request got to the saved session and to a running browser. Requests run side by side, so what each got goes
+/// on top of what is there by now, and not of what was there when it began.
+priv fn keep_cookies(c: Core, id: str, got: Vec<(str, Vec<core.Field>)>) needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if got.is_empty() { return }
+    let held = lease(c, "jar:$id", 15_000)?
+    defer release(c, move held)
+    let jar = jar_of(account_row(c, id)?)?
+    let before = jar.clone()
+    let now = now_ms() / 1000
+    for (url, headers) in got { jar.receive(url, headers, now) }
+    save_jar(c, id, jar)?
+    let fresh = [x.clone() for x in jar.cookies if !before.cookies.any({ y => y == x })]
+    // One that the site took back is overwritten by one that's over.
+    for x in before.cookies { if !jar.cookies.any({ y => y.name == x.name && y.domain == x.domain && y.path == x.path }) { fresh.push(web.Cookie { value: "", expires: 1, ..x.clone() }) } }
+    if !fresh.is_empty() { core.Engine.set_cookies(id, engine_cookies(web.Jar { cookies: fresh }, 0)) catch { core.Fault { .. } => {} } }
+}
+
+priv fn site_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = site_sender(c, ctx, op, args)?
+    let .Some(a) = s.account.clone() else {
+        if op == "site.storage" { return "null" }
+        if op == "site.fetch" { return fetch_with(c, ctx, mut s, args)? }
+        let out = try site_steps(c, mut s, op, args)
+        return veiled(out, sender_forms(s))?
+    }
+    load_jar(c, mut s)?
+    if op == "site.storage" { return veiled(try saved_item(s, gets(args, "origin"), gets(args, "key")), sender_forms(s))? }
+    uses(c, ctx, a)?
+    let out = if op == "site.fetch" { try fetch_with(c, ctx, mut s, args) } else { try site_steps(c, mut s, op, args) }
+    keep_cookies(c, a.id, s.got)?
+    // It hides the secrets itself, and then has bytes in it that must stay as they are.
+    if op == "site.fetch" { return out? }
+    veiled(out, sender_forms(s))?
+}
+/// A saved `localStorage` value of the profile's site, or of another one that a page of it showed.
+priv fn saved_item(s: Sender, origin: str, key: str) -> str needs { core.Vault } fails { core.Fault } {
+    let .Some(a) = s.account.clone() else { return "null" }
+    if a.storage.is_empty() { return "null" }
+    let all = parse_json(a.storage.open("storage:${a.id}")?.reveal(), "the saved storage")?
+    let site = if origin.is_empty() { a.site.clone() } else { net.origin_of(origin)? }
+    if !in_slot(net.parse(site)?, s.hosts) { fail core.fault("denied", "$site isn't one of the slot's hosts") }
+    let .Some(items) = all.get_view(site) else { return "null" }
+    if items.is_null() { fail core.fault("limit", "$site keeps more than 8 MB in localStorage, so it wasn't saved. Read it from a page") }
+    getj(items.to_owned(), key)
+}
+
+priv fn site_steps(c: Core, mut s: Sender, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let url = gets(args, "url")
+    let first = send(c, mut s, page_request(url))?
+    if op == "site.get" { return page_reply(first) }
+    let page = web.load(first.url, first.status, text_of(first))
+    let form = getj(args, "form").trim()
+    if form.starts_with("\"") { form = gets(args, "form") }
+    if form == "null" { form = "" }
+    let fields = getj(args, "fields")
+    let req = web.submit(page, form, web.inputs(if fields == "null" || fields == "\"\"" { "{}" } else { fields })?, gets(args, "button"))?
+    let to = net.parse(req.url)?
+    if !in_slot(to, s.hosts) { fail core.fault("denied", "the form goes to ${to.origin()}, which isn't one of the slot's hosts") }
+    req.headers.push(core.Field { name: "User-Agent", value: AGENT })
+    req.headers.push(core.Field { name: "Accept", value: "text/html,application/xhtml+xml,*/*;q=0.8" })
+    page_reply(send(c, mut s, req)?)
+}
+priv fn page_request(url: str) -> core.HttpReq {
+    core.HttpReq { method: "GET", url: url.clone(), headers: [core.Field { name: "User-Agent", value: AGENT }, core.Field { name: "Accept", value: "text/html,application/xhtml+xml,*/*;q=0.8" }] }
+}
+/// A page in another encoding than UTF-8 loses its accents, but can still be read.
+priv fn text_of(r: core.HttpRes) -> str { if r.bytes.is_empty() { r.body.clone() } else { std.text.from_utf8_lossy(r.bytes) } }
+/// Something that isn't HTML is shown as text. A page that needs scripts says so in `needs_js`.
+priv fn page_reply(r: core.HttpRes) -> str {
+    let kind = core.lower(core.header(r.headers, "content-type") ?? "text/html")
+    let page = web.page(r.url, r.status, if kind.contains("html") || kind.contains("xml") { text_of(r) } else { "<pre>${core.html(text_of(r))}</pre>" })
+    page.url = hush(page.url)
+    enc(page)
+}

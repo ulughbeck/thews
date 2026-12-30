@@ -1,0 +1,159 @@
+/// An app's page is a second module, built next to the app's own from the same source: `page.blood` says what it shows, and it
+/// shares the app's types. A browser runs it, not Wasmtime. What a page needs besides it is in `core.PageFiles`.
+namespace runner
+
+const PAGE_FILE: str = "page.blood"
+/// Compressed, that's far less.
+const PAGE_BYTES: u64 = 4_194_304
+const ASSET_BYTES: u64 = 262_144
+
+fn has_page(files: Vec<core.SourceFile>) -> bool {
+    for f in files { if f.path == PAGE_FILE { return true } }
+    false
+}
+/// Whether a file is the page's stylesheet or a picture, and so is kept as it is and never compiled.
+fn beside_page(path: str) -> bool { path == "page.css" || path.starts_with("assets/") }
+/// What's wrong with one, or "".
+fn asset_problem(f: core.SourceFile) -> str {
+    if f.path == "page.css" { return if core.lower(f.text).contains("</style") { "can't contain </style" } else { "" } }
+    let name = f.path[7..].clone()
+    for c in name.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return "isn't a usable path. Files in assets/ are called like logo.svg or photo.jpg.base64" } }
+    if asset(f) is .Some(a) && !a.name.starts_with(".") { "" } else { "isn't a picture. assets/ takes .svg files, and .png, .jpg, .gif and .webp files written as Base64, such as photo.png.base64" }
+}
+priv fn asset(f: core.SourceFile) -> Option<core.PageAsset> {
+    let name = f.path[7..].clone()
+    if name.ends_with(".svg") { return .Some(core.PageAsset { name, kind: "image/svg+xml", base64: std.enc.base64_str(f.text, .Standard) }) }
+    if !name.ends_with(".base64") { return .None }
+    name = name[0..name.len() - 7].clone()
+    let parts = name.split(".")
+    let kind = match parts[parts.len() - 1] { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => return .None }
+    let text = f.text.replace("\n", "").replace("\r", "").trim().clone()
+    let bytes = std.enc.base64_decode_vec(text, .Standard) ?? return .None
+    if bytes.len() > ASSET_BYTES { return .None }
+    .Some(core.PageAsset { name, kind, base64: text })
+}
+
+// ---- Building ----
+
+/// `ui` is only there for apps with a page, so that others don't wait for it.
+priv fn workspace_text(r: Runner, page: bool) -> str {
+    let members = std.text.join(["\"$n\"" for n in r.libs], ", ")
+    members.push(if page { ", \"sdk\", \"ui\", \"app\", \"page\"" } else { ", \"sdk\", \"app\"" })
+    "Workspace { members: [$members], toolchain: \"${r.cfg.toolchain}\" }\n"
+}
+priv fn package_text(r: Runner, page: bool) -> str {
+    let kit = if page { "\n        Dep { name: \"ui\", source: .Path { path: \"../ui\" }, caps: [.Stdio] }" } else { "" }
+    for n in r.libs { kit.push("\n        Dep { name: \"$n\", source: .Path { path: \"../$n\" }, caps: [] }") }
+    """
+    Package {
+        name: "app", entry: "entry.main", caps: [.Stdio]
+        deps: [
+            Dep { name: "guest", source: .Path { path: "../sdk" }, caps: [.Stdio] }$kit
+        ]
+    }
+    """
+}
+/// Writes which packages a build has.
+fn lay_out(r: Runner, dir: str, page: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write("$dir/workspace.blood", workspace_text(r, page))?
+    write("$dir/app/package.blood", package_text(r, page))?
+}
+priv const PAGE_PACKAGE: str = """
+    Package {
+        name: "page", caps: [.Stdio]
+        deps: [
+            Dep { name: "ui", source: .Path { path: "../ui" }, caps: [.Stdio] }
+            Dep { name: "app", source: .Path { path: "../app" }, caps: [.Stdio] }
+        ]
+        ffi: Ffi { symbols: ["ui_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+    }
+    """
+/// Everything goes in and out through here. The module keeps nothing between steps: `page.js` does.
+priv const PAGE_ENTRY: str = """
+    namespace page
+    extern service Out { fn put(kind: u32, bytes: [u8]) = "ui_put" }
+    @export("ui_step")
+    pub fn step(session: [u8], input: [u8]) {
+        provide { Out } {
+            match try ui.step<app.Page, app.Msg>(session.to_vec(), std.text.from_utf8_lossy(input)) {
+                .Ok(s) => {
+                    Out.put(1, s.session.view_of())
+                    Out.put(2, s.patch.view_of())
+                    Out.put(3, std.bytes.of_str(s.effects))
+                }
+                .Err(e) => Out.put(4, std.bytes.of_str(e.message))
+            }
+        }
+    }
+    """
+const PAGE_SAMPLE: str = """
+    namespace app
+    pub const A: sdk.Tool<In, Vec<In>> = sdk.Tool { name: "a" }
+    @derive(std.Json) pub struct Page { title: str = "", n: u64 = 0, last: Option<In> }
+    @derive(std.Json) pub enum Msg { Title(str), Add(In), Done }
+    impl ui.Page<Msg> for Page {
+        fn view(s: Page, mut v: ui.View<Msg>) {
+            v.input("a", s.title) { t => .Title(t.clone()) }
+            v.show(A, In { title: s.title.clone(), due: .None }) { mut v, move rows => v.list { mut v => for r in rows { v.item { mut v => v.text(r.title) } } } }
+            v.form({ (i: In) -> Msg => .Add(i.clone()) }) { mut v =>
+                v.field("title", "a")
+                v.submit("a", busy: v.busy(A))
+            }
+            v.markdown(s.title)
+        }
+        fn update(mut s: Page, move msg: Msg, mut cx: ui.Cx<Msg>) { match move msg { .Title(t) => s.title = move t, .Add(i) => cx.call_then(A, i, .Done), .Done => s.n += 1 } }
+    }
+    """
+/// The page's part of the seed.
+fn lay_out_page(r: Runner, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in kit_files(r.cfg.sdk)? { if f.path.ends_with(".blood") { write("$dir/ui/${f.path}", f.text)? } }
+    write("$dir/page/package.blood", PAGE_PACKAGE)?
+    write("$dir/page/src/entry.blood", PAGE_ENTRY)?
+    write("$dir/app/src/page.blood", PAGE_SAMPLE)?
+}
+/// The kit's source, and the loader and stylesheet that go into every page.
+fn kit_files(sdk: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = sdk_files("$sdk/ui")?
+    out.push(read_file("$sdk/ui", "page.js")?)
+    out.push(read_file("$sdk/ui", "chat.js")?)
+    out.push(read_file("$sdk/ui", "page.css")?)
+    out
+}
+/// With the names of functions, so that the loader can say where a page has a mistake.
+fn compile_page(r: Runner, dir: str, ms: u64) -> Compiled needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    tool(r, dir, ["build", "page", "--cdylib", "--target", "wasm32-unknown-unknown", "--opt=z", "--symbols", "-o", "page.wasm"], ms)
+}
+
+// ---- Keeping ----
+
+priv fn page_path(r: Runner, id: str) -> str { "${r.cfg.data}/modules/$id.page" }
+
+/// Takes the built page out of `dir` and keeps it for the module `id`. Returns what's wrong with it, or "".
+fn keep_page(r: Runner, dir: str, id: str, title: str, files: Vec<core.SourceFile>) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/page.wasm", PAGE_BYTES) catch {
+        std.sys.IoError { .. } => return "The compiled page is missing or larger than ${PAGE_BYTES / 1048576} MiB",
+    }
+    let wasm = std.bytes.Bytes.into_vec(move bytes)
+    let bad = vet_page(wasm)
+    if bad != "" { return bad }
+    let css = read_file("${r.cfg.sdk}/ui", "page.css") catch { e => fail io(e) }
+    let js = read_file("${r.cfg.sdk}/ui", "page.js") catch { e => fail io(e) }
+    let chat = read_file("${r.cfg.sdk}/ui", "chat.js") catch { e => fail io(e) }
+    let p = core.PageFiles {
+        title: title.clone(), style: css.text, script: js.text, chat: chat.text, module: "${std.enc.hex_str(std.hash.blake3(wasm))[0..32]}.wasm"
+        wasm: std.enc.base64_str(std.compress.deflate.deflate_zlib_level(wasm, 9), .Standard)
+    }
+    for f in files {
+        if f.path == "page.css" { p.style.push("\n${f.text}") }
+        if f.path.starts_with("assets/") && asset(f) is .Some(a) { p.assets.push(a) }
+    }
+    std.sys.Fs.write_atomic(page_path(r, id), std.json.encode(p)) catch { e => fail io(e) }
+    ""
+}
+/// The page of a module that was built here.
+fn page_of(r: Runner, id: str) -> core.PageFiles needs { std.sys.Fs } fails { core.Fault } {
+    if !module_ok(id) { fail core.fault("not_found", "That module was never built here") }
+    let old = core.fault("not_found", "This version was built before pages worked as they do now. Deploy the app again")
+    let text = std.sys.Fs.read_text(page_path(r, id)) ?? fail old
+    std.json.decode<core.PageFiles>(text) ?? fail old
+}

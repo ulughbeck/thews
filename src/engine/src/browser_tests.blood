@@ -1,0 +1,494 @@
+/// The same checks as an app and a person would make, in the real browser. `THEWS_TEST_BROWSER` is its path: without one, only the
+/// tests that need no browser run.
+namespace engine
+
+/// The code of the fault an operation ends with, or its result after `ok `.
+/// Most checks act as one run. Pages of others carry their owner in front.
+priv fn owner_of(page: str) -> str { if page.contains("@") { page.split("@")[0].clone() } else { "run" } }
+priv fn code(page: str, op: str, args: str) -> str needs { core.Engine } {
+    try { "ok ${core.Engine.act(owner_of(page), if page.contains("@") { page.split("@")[1].clone() } else { page.clone() }, op, args)?}" } catch { core.Fault { code, .. } => code }
+}
+priv fn says(page: str, script: str) -> str needs { core.Engine } { code(page, "eval", "{\"script\":${core.quote(script)}}") }
+
+
+/// The first of `parts` that isn't in a text, with the text, or empty.
+priv fn lacks(text: str, parts: Vec<str>) -> str {
+    for p in parts { if !text.contains(p) { return "no $p in ${core.cut(text, 1500)}" } }
+    ""
+}
+priv fn check_actions(p: str, base: str, dir: str) needs { core.Engine, std.test.Asserts, std.sys.Fs } fails { core.Fault } {
+    let home = core.Engine.act("run", p, "goto", "{\"url\":\"$base/\"}")?
+    assert lacks(home, ["\"title\":\"Home\"", "\"status\":200", "\"complete\":true"]) == ""
+    assert code(p, "click", "{\"selector\":\"#go\"}") == "ok null"
+    assert says(p, "document.querySelector('#go').textContent") == "ok \"Clicked\""
+    assert code(p, "click", "{\"selector\":\".two\"}") == "invalid"
+    assert code(p, "click", "{\"selector\":\"#missing\",\"ms\":200}") == "not_found"
+    assert code(p, "click", "{\"selector\":\"#off\",\"ms\":200}") == "conflict"
+    assert code(p, "fill", "{\"selector\":\"#name\",\"text\":\"Ann \\\"<b>\\\\ é\"}") == "ok null"
+    assert says(p, "document.querySelector('#status').textContent") == "ok \"typed Ann \\\"<b>\\\\ é\""
+    assert code(p, "fill", "{\"selector\":\"#pw\",\"text\":\"x\"}") == "reconnect_required"
+    assert code(p, "click", "{\"selector\":\"#pick\"}") == "invalid"
+    assert code(p, "fill", "{\"selector\":\"#go\",\"text\":\"x\"}") == "invalid"
+    assert code(p, "fill", "{\"selector\":\"#area\",\"text\":\"one\\ntwo\"}") == "ok null"
+    assert says(p, "document.querySelector('#area').value") == "ok \"one\\ntwo\""
+    assert code(p, "fill", "{\"selector\":\"#rich\",\"text\":\"rich\"}") == "ok null"
+    assert says(p, "document.querySelector('#rich').textContent") == "ok \"rich\""
+    assert code(p, "select", "{\"selector\":\"#pick\",\"value\":\"b\"}") == "ok null"
+    assert code(p, "select", "{\"selector\":\"#pick\",\"value\":\"zzz\",\"ms\":100}") == "not_found"
+    assert code(p, "hover", "{\"selector\":\"#hover\"}") == "ok null"
+    assert says(p, "document.querySelector('#hover').textContent") == "ok \"Hovered\""
+    assert code(p, "scroll", "{\"x\":0,\"y\":500}") == "ok null"
+    assert says(p, "scrollY > 0") == "ok true"
+    assert code(p, "wait", "{\"selector\":\"#late\"}") == "ok null"
+    assert code(p, "wait", "{\"selector\":\"#never\",\"ms\":200}") == "not_found"
+    std.sys.Fs.write("$dir/blob", std.bytes.of_str("hello")) ?? ()
+    assert code(p, "upload", "{\"selector\":\"#up\",\"files\":[{\"path\":\"$dir/blob\",\"name\":\"a.txt\"}]}") == "ok null"
+    assert code(p, "eval", "{\"script\":\"await new Promise(r => setTimeout(r, 100)); return document.querySelector('#status').textContent\"}") == "ok \"a.txt:hello\""
+    let file = core.Engine.act("run", p, "download", "{\"selector\":\"#file\"}")?
+    assert text_in(file, "name") == "report.txt" && (std.sys.Fs.read_text(text_in(file, "path")) ?? "") == "report body"
+    let snap = core.Engine.act("run", p, "snapshot", "")?
+    assert snap.contains("{\"role\":\"heading\",\"name\":\"Hello & welcome\"") && snap.contains("{\"role\":\"textbox\",\"name\":\"Your name\"") && !snap.contains("secret text")
+    // Text in plain boxes is listed too, once, and what a heading or link says isn't repeated.
+    assert snap.contains("{\"role\":\"text\",\"name\":\"Hover me\"") || snap.contains("{\"role\":\"text\",\"name\":\"Hovered\"")
+    assert snap.split("Hello & welcome").len() == 2 && snap.contains("{\"role\":\"text\",\"name\":\"A quote by Ann\"") && snap.split("by Ann").len() == 2
+    assert code(p, "press", "{\"selector\":\"#name\",\"key\":\"x\"}") == "ok null"
+    assert says(p, "document.querySelector('#name').value.length + document.body.dataset.key") == "ok \"12x\""
+    assert code(p, "press", "{\"selector\":\"#name\",\"key\":\"Enter\"}") == "ok null"
+    assert says(p, "document.title + new URLSearchParams(location.search).get('pick')") == "ok \"Submittedb\""
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/\"}")?
+    assert code(p, "click", "{\"selector\":\"#next\"}") == "ok null"
+    assert says(p, "document.title") == "ok \"Next\""
+}
+
+/// The message of the fault that a click ends with.
+priv fn click_fault(p: str, selector: str, ms: u64 = 100) -> str needs { core.Engine } {
+    try { core.Engine.act("run", p, "click", "{\"selector\":${core.quote(selector)},\"ms\":$ms}")? } catch { core.Fault { message, .. } => message }
+}
+priv fn check_near(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/near\"}")?
+    let none = "No element matches the selector."
+    // By name, by class and by what an attribute says, with a selector that works. Hidden elements and typed text stay out.
+    assert click_fault(p, "button[aria-label=\"Save changes\"]") == "$none Closest: button \"Save\" at #keep."
+    assert click_fault(p, "main > button.btn-send") == "$none Closest: button \"Send it\" at button.wide, button \"Cancel\" at main.save-area > :nth-child(3)."
+    assert click_fault(p, "#mail") == "$none Closest: input at input[name=\"mail\"]."
+    assert click_fault(p, ".deepOne") == "$none Closest: button \"Deep\" at #host >>> button.deep-one."
+    assert code(p, "hover", "{\"selector\":\"#host >>> button.deep-one\"}") == "ok null"
+    assert click_fault(p, "#zebra") == none && click_fault(p, ":root > :nth-child(9)").contains("may have changed since the snapshot")
+    assert click_fault(p, "button:has-text(\"Save\")").contains("not valid CSS. Closest: button \"Save\" at #keep")
+    assert click_fault(p, "main > button.btn").contains("matches 2 elements") && click_fault(p, "main > button.btn").contains("The first are button \"Send it\" at button.wide, button \"Cancel\" at")
+    assert click_fault(p, "#under") == "The element is covered by another element. In the way is div \"Cookies?\" at div.veil."
+    assert (try core.Engine.act("run", p, "wait", "{\"selector\":\"#saved\",\"ms\":100}")) is .Err(e) && e.message.contains("in time. Closest: button \"Save\" at #keep")
+    // The mouse goes there when the element has come to rest. One that never does is left alone, and floating a little is no reason to wait.
+    let _ = says(p, "slide()")
+    assert code(p, "click", "{\"selector\":\"#slide\"}") == "ok null" && says(p, "document.title") == "ok \"slid at 500\""
+    assert code(p, "click", "{\"selector\":\"#float\"}") == "ok null" && says(p, "document.title") == "ok \"floated\""
+    assert click_fault(p, "#run", 600) == "The element keeps moving or changing." && says(p, "document.title") == "ok \"floated\""
+}
+
+priv fn check_scripts(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/next\"}")?
+    assert code(p, "eval", "{\"script\":\"args.a + args.b\",\"args\":{\"a\":\"'\\\");alert(1)//\",\"b\":2}}") == "ok \"'\\\");alert(1)//2\""
+    assert code(p, "eval", "{\"script\":\"const x = await Promise.resolve(4); return { x }\"}") == "ok {\"x\":4}"
+    assert says(p, "undefined") == "ok null"
+    assert code(p, "eval", "{\"script\":\"new Promise(() => {})\",\"ms\":300}") == "limit" && says(p, "1") == "ok 1"
+    assert says(p, "throw new Error('bad')") == "upstream"
+    assert says(p, "JSON.parse('{')") == "upstream"
+    assert says(p, "((") == "upstream"
+    assert says(p, "'x'.repeat(20000000)") == "limit"
+    assert says(p, "const a = {}; a.a = a; return a") == "upstream"
+    // Selectors and values are data, whatever they look like.
+    for s in ["'); document.title='owned'; ('", "\"]; alert(1); [\"", "a{}*/", "`$${1}`", "#"] {
+        assert code(p, "click", "{\"selector\":${core.quote(s)},\"ms\":100}") == "invalid"
+    }
+    assert says(p, "document.title") == "ok \"Next\""
+    assert code(p, "click", "{\"selector\":5}") == "invalid" && code(p, "click", "[]") == "invalid" && code(p, "click", "{") == "invalid"
+    assert code(p, "press", "{\"key\":\"F13\"}") == "invalid" && code(p, "nope", "{}") == "unsupported"
+}
+
+priv fn check_requests(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/login\"}")?
+    // The whole reply, also when it came before anyone waited, but only once.
+    let me = core.Engine.act("run", p, "wait_response", "{\"path\":\"/me\"}")?
+    assert me.contains("\"status\":200") && text_in(me, "body").contains("tok-123") && text_in(me, "body").contains("s3cret")
+    assert code(p, "wait_response", "{\"path\":\"/me\",\"ms\":200}") == "not_found"
+    let _ = says(p, "fetch('/big').then((r) => r.text()); return 1")
+    let big = text_in(core.Engine.act("run", p, "wait_response", "{\"path\":\"/big\"}")?, "body")
+    assert big.len() > 900_000 && big.ends_with("end\"}")
+    let echo = core.Engine.act("run", p, "fetch", "{\"method\":\"POST\",\"path\":\"/echo\",\"body\":{\"n\":1}}")?
+    assert echo.contains("\"status\":201") && echo.contains("sid=s3cret") && echo.contains("\\\"n\\\\\\\":1")
+    assert code(p, "fetch", "{\"path\":\"/away\"}") == "upstream"
+    for bad in ["https://example.com/", "//example.com/", "/\\\\example.com", "echo", "/a b"] {
+        assert code(p, "fetch", "{\"path\":\"$bad\"}") == "invalid"
+    }
+    // By what the request sent, from a mark on.
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/ask\"}")?
+    let mark = core.Engine.act("run", p, "mark", "")?
+    let _ = says(p, "send(1); send(2); send(3)")
+    let two = core.Engine.act("run", p, "wait_response", "{\"path\":\"/echo\",\"method\":\"post\",\"fields\":{\"n\":\"2\",\"cursor\":null},\"since\":$mark}")?
+    assert two.contains("n=2") && two.contains("\"status\":201")
+    assert code(p, "wait_response", "{\"path\":\"/echo\",\"fields\":{\"n\":\"9\"},\"since\":$mark,\"ms\":200}") == "not_found"
+    assert code(p, "network", "") == "invalid"
+    // Dialogs don't stop a page, and the app can say what to answer.
+    let _ = says(p, "ask()")
+    assert says(p, "said") == "ok [false,null]"
+    assert lacks(core.Engine.act("run", p, "dialog", "{\"accept\":true,\"text\":\"Ann\"}")?, ["\"text\":\"sure?\"", "\"kind\":\"prompt\""]) == ""
+    let _ = says(p, "said.push(prompt('again?'))")
+    assert says(p, "said[2]") == "ok \"Ann\""
+
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/tools\"}")?
+    let tools = core.Engine.act("run", p, "webmcp.list", "")?
+    assert lacks(tools, ["\"name\":\"add\"", "\"name\":\"boom\""]) == ""
+    assert code(p, "webmcp.call", "{\"name\":\"add\",\"input\":{\"a\":2,\"b\":3}}") == "ok {\"sum\":5}"
+    assert code(p, "webmcp.call", "{\"name\":\"boom\"}") == "upstream" && code(p, "webmcp.call", "{\"name\":\"zip\"}") == "not_found"
+
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/drag\"}")?
+    assert code(p, "drag", "{\"from\":\"#from\",\"to\":\"#to\"}") == "ok null" && says(p, "to.textContent") == "ok \"moved\""
+}
+
+/// A recorded page: what it sent, which step made it, where its secrets are, and what it couldn't reach.
+priv fn check_network(base: str, other: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let p = core.Engine.open(page("one", "$base/login", [base.clone()], true))?
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/ask\"}")?
+    let _ = says(p, "localStorage.auth = JSON.stringify({ key: 'key-0123456789abcdef' }); send(7); fetch('$other/x').catch(() => 0); fetch('/me').then((r) => r.json())")
+    let seen = core.Engine.act("run", p, "network", "")?
+    let v = std.json.Value.parse(seen) ?? std.json.Value.Null
+    assert lacks(seen, ["\"x-api-key\":\"<credential-", "localStorage key auth: key", "\"operationName\":\"List\"", "\"host\":\"$other\""]) == "" 
+    for secret in ["key-0123456789abcdef"] { assert !seen.contains(secret) }
+    let step = 99u64
+    if v.get_view("requests") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(r) && field(r.to_owned(), "url") == "$base/echo" { step = whole(r.to_owned(), "step", 99) } } }
+    assert step == 2
+    core.Engine.close("run", p)
+}
+
+priv fn check_hosts(p: str, base: str, other: str, hits: std.sync.Atomic<u64>) needs { core.Engine, std.test.Asserts, std.sys.Clock } fails { core.Fault } {
+    let before = hits.load(.SeqCst)
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/leaks\"}")?
+    std.sys.Clock.sleep(std.time.seconds(3))
+    assert code(p, "goto", "{\"url\":\"$base/away\"}") == "denied"
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/\"}")?
+    let _ = code(p, "click", "{\"selector\":\"#out\"}")
+    std.sys.Clock.sleep(std.time.millis(300))
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/\"}")?
+    assert hits.load(.SeqCst) == before
+    // Without the limit the same page does reach the other server, so the count above means something.
+    let open = core.Engine.open(page("leaky", "$base/leaks", [base.clone(), other.clone()], false))?
+    std.sys.Clock.sleep(std.time.seconds(1))
+    core.Engine.close("run", open)
+    assert hits.load(.SeqCst) > before + 20
+    for url in ["file:///etc/passwd", "https://example.com/", "about:blank", "javascript:1", "data:text/html,x", "chrome://settings"] {
+        assert code(p, "goto", "{\"url\":\"$url\"}") is "denied" | "invalid"
+    }
+}
+
+priv fn check_shots(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/\"}")?
+    let v = std.json.Value.parse(core.Engine.act("run", p, "screenshot", "")?) ?? std.json.Value.Null
+    let png = std.enc.base64_decode_vec(field(v, "base64"), .Standard) ?? []
+    assert field(v, "mimeType") == "image/png" && png.len() > 1000 && whole(v, "width", 0) >= 1200 && whole(v, "height", 0) >= 700
+    assert std.bytes.eq(png.view_of()[0..8], b"\x89PNG\r\n\x1a\n") && std.bytes.eq(png.view_of()[png.len() - 8..png.len() - 4], b"IEND")
+    let j = std.json.Value.parse(core.Engine.act("run", p, "screenshot", "{\"format\":\"jpeg\"}")?) ?? std.json.Value.Null
+    let jpeg = std.enc.base64_decode_vec(field(j, "base64"), .Standard) ?? []
+    assert jpeg.len() > 1000 && jpeg[0] == 0xff && jpeg[1] == 0xd8 && jpeg[jpeg.len() - 1] == 0xd9
+}
+
+/// What the page logged since the last look.
+priv fn logged(p: str) -> str needs { core.Engine } { says(p, "log.splice(0).join()") }
+
+priv fn check_input(p: str, base: str) needs { core.Engine, std.test.Asserts, std.sys.Clock } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/tricks\"}")?
+    assert code(p, "click", "{\"selector\":\"#b\"}") == "ok null" && logged(p).contains("click:true")
+    assert says(p, "navigator.userActivation?.hasBeenActive ?? true") == "ok true" && says(p, "document.hasFocus()") == "ok true"
+    assert code(p, "hover", "{\"selector\":\"#l\"}") == "ok null" && logged(p).contains("mousemove:true") && says(p, "document.querySelector('#l').matches(':hover')") == "ok true"
+    assert code(p, "press", "{\"selector\":\"#i\",\"key\":\"é\"}") == "ok null"
+    let keys = logged(p)
+    assert keys.contains("keydown:true") && keys.contains("input:true") && !keys.contains("false")
+    assert says(p, "document.querySelector('#i').value") == "ok \"copiedé\""
+    assert code(p, "press", "{\"selector\":\"#i\",\"key\":\"ControlOrMeta+a\"}") == "ok null" && code(p, "press", "{\"key\":\"Backspace\"}") == "ok null"
+    assert says(p, "document.querySelector('#i').value") == "ok \"\""
+    assert code(p, "press", "{\"key\":\"Tab\"}") == "ok null" && says(p, "document.activeElement.id") == "ok \"b\""
+    // Keys that no page handles, and every trick that a click could unlock.
+    for k in ["Escape", "x", "PageDown"] { assert "$k ${code(p, "press", "{\"selector\":\"#b\",\"key\":\"$k\"}")}" == "$k ok null" }
+    for id in ["w", "x", "e", "m", "n"] { assert "$id ${code(p, "click", "{\"selector\":\"#$id\"}")}" == "$id ok null" }
+    std.sys.Clock.sleep(std.time.millis(500))
+    // The page thinks that it wrote the clipboard. `check_unnoticed` knows better.
+    let tricks = logged(p)
+    // Blood Browser says that it didn't copy, which is just as good.
+    assert lacks(tricks, ["written", "copy:"]) == "" && !tricks.contains(",camera") && !tricks.contains("spoke")
+    for id in ["s", "c", "d"] { assert code(p, "click", "{\"selector\":\"#$id\"}") == "invalid" }
+    assert code(p, "click", "{\"selector\":\"#f\"}") == "ok null"
+    assert code(p, "click", "{\"selector\":\"#o\"}") == "ok null" && says(p, "location.pathname") == "ok \"/tricks\""
+    // A new window is a page of its own, for the same run.
+    let popups = std.json.Value.parse(core.Engine.act("run", p, "popups", "")?) ?? std.json.Value.Null
+    let .Some(first) = popups.at_view(0) else { fail core.fault("internal", "no popup in ${popups.encode()}") }
+    assert field(first, "url") == "$base/next" && says(field(first, "page"), "document.title") == "ok \"Next\""
+    core.Engine.close("run", field(first, "page"))
+    // This one can leave a menu open that takes the next click, so it comes last.
+    let covered = code(p, "click", "{\"selector\":\"#v\"}")
+    assert covered == "outcome_unknown" || covered == "ok null"
+    assert says(p, "1") == "ok 1"
+}
+
+
+priv fn check_deep(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/deep\"}")?
+    let snap = core.Engine.act("run", p, "snapshot", "")?
+    for name in ["Top", "Shadow button", "Nested button", "Frame button", "Word"] { assert snap.contains("\"name\":\"$name\"") }
+    for secret in ["hunter2", "typed secret", "letmein", "Ghost"] { assert !snap.contains(secret) }
+    // Every selector in a snapshot names exactly the element it came with.
+    let nodes = std.json.Value.parse(snap)?.get("nodes") catch { _ => .Null }
+    let hovered: u64 = 0
+    for i in 0..nodes.len() {
+        let .Some(n) = nodes.at_view(i) else { continue }
+        if field(n, "role") != "button" { continue }
+        let it = field(n, "selector")
+        assert "$it ${code(p, "hover", "{\"selector\":${core.quote(it)}}")}" == "$it ok null"
+        hovered += 1
+    }
+    assert hovered == 4
+    assert code(p, "click", "{\"selector\":\"#host >>> #one\"}") == "ok null"
+    assert code(p, "click", "{\"selector\":\"#host >>> x-inner >>> #two\"}") == "ok null"
+    assert code(p, "click", "{\"selector\":\"#frame >>> #in\"}") == "ok null"
+    assert says(p, "log.join()") == "ok \"onetrue,twotrue,intrue\""
+    assert code(p, "fill", "{\"selector\":\"#host >>> x-inner >>> #text\",\"text\":\"deep\"}") == "ok null"
+    assert code(p, "press", "{\"selector\":\"#host >>> x-inner >>> #text\",\"key\":\"!\"}") == "ok null"
+    assert says(p, "host.shadowRoot.querySelector('x-inner').shadowRoot.querySelector('#text').value") == "ok \"deep!\""
+    assert code(p, "press", "{\"selector\":\"#frame >>> #word\",\"key\":\"w\"}") == "ok null" && code(p, "press", "{\"key\":\"o\"}") == "ok null"
+    assert code(p, "select", "{\"selector\":\"#frame >>> #pick\",\"value\":\"b\"}") == "ok null"
+    assert says(p, "frame.contentDocument.querySelector('#word').value + frame.contentDocument.querySelector('#pick').value") == "ok \"wob\""
+    assert code(p, "fill", "{\"selector\":\"#host >>> input\",\"text\":\"x\"}") == "reconnect_required"
+    assert code(p, "click", "{\"selector\":\"#far >>> button\",\"ms\":200}") == "not_found"
+    assert code(p, "click", "{\"selector\":\"#host >>> ((\",\"ms\":200}") == "invalid"
+    assert code(p, "wait", "{\"selector\":\"#host >>> #one\"}") == "ok null"
+}
+
+priv fn check_idle(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/busy\"}")?
+    assert code(p, "wait", "{\"idle\":true}") == "ok null" && says(p, "document.title") == "ok \"Quiet\""
+    let _ = says(p, "poll()")
+    assert code(p, "wait", "{\"idle\":true,\"ms\":700}") == "limit"
+}
+
+/// Marks sit on the elements they name, on the picture only.
+priv fn check_marks(p: str, base: str) needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let _ = core.Engine.act("run", p, "goto", "{\"url\":\"$base/deep\"}")?
+    let before = says(p, "document.documentElement.outerHTML.length")
+    let plain = std.json.Value.parse(core.Engine.act("run", p, "screenshot", "")?) ?? std.json.Value.Null
+    let v = std.json.Value.parse(core.Engine.act("run", p, "screenshot", "{\"marks\":true}")?) ?? std.json.Value.Null
+    assert field(v, "base64") != field(plain, "base64") && whole(v, "width", 0) == whole(plain, "width", 1) && (plain.get("marks") ?? .Null).len() == 0
+    let marks = v.get("marks") ?? std.json.Value.Null
+    // The frame is below the fold.
+    assert marks.len() == 6 && !marks.encode().contains("Frame button")
+    for i in 0..marks.len() { if marks.at_view(i) is .Some(m) { assert whole(m, "mark", 0) == i + 1 } }
+    assert says(p, "document.documentElement.outerHTML.length") == before
+}
+
+priv fn page(profile: str, url: str, hosts: Vec<str>, network: bool) -> core.ProfilePage {
+    core.ProfilePage { profile: profile.clone(), url: url.clone(), hosts: hosts.clone(), owner: "run", network }
+}
+/// Everything that a site can keep comes back in a new browser, and nothing of it is readable meanwhile.
+priv fn check_keeping(base: str, dir: str, setup: Setup) needs { core.Engine, std.test.Asserts, std.sys.Fs } fails { core.Fault } {
+    let hosts: Vec<str> = [base.clone()]
+    let note = "document.querySelector('#note').textContent"
+    let p = core.Engine.open(page("keeper", "$base/keeper", hosts, false))?
+    assert code(p, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(p, note) == "ok \"new1\""
+    assert core.Engine.storage("keeper")? == "{${core.quote(base)}:{\"visits\":\"1\"}}"
+    core.Engine.quit("keeper", true)?
+    assert code(p, "text", "") == "conflict" && core.Engine.cookies("keeper")?.is_none()
+    let sealed = std.sys.Fs.read_text(state_path(setup, "keeper")) ?? ""
+    assert sealed.starts_with("thews-profile 1 ") && !sealed.contains("visits") && (std.sys.Fs.list("$dir/profiles/live") ?? []).len() < 2
+    let q = core.Engine.open(page("keeper", "$base/keeper", hosts, false))?
+    // Blood Browser 0.1.12 keeps localStorage and forgets IndexedDB. Once this fails for it, a new version does better.
+    let want = if setup.blood { "new2" } else { "kept2" }
+    assert code(q, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(q, note) == "ok \"$want\""
+    core.Engine.forget("keeper")?
+    let r = core.Engine.open(page("keeper", "$base/keeper", hosts, false))?
+    assert code(r, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(r, note) == "ok \"new1\""
+}
+/// Pages of one profile share its session and nothing else, run side by side, and wait for the next run.
+priv fn check_sharing(base: str, other: str, away: std.sync.Atomic<u64>) needs { core.Engine, std.test.Asserts, std.tasks.Tasks, std.sys.Clock } fails { core.Fault } {
+    let hosts: Vec<str> = [base.clone()]
+    let p = core.Engine.open(page("one", "$base/login", hosts, false))?
+    let q = core.Engine.open(core.ProfilePage { owner: "other", ..page("one", "$base/next", hosts, false) })?
+    assert p != q && says("other@$q", "document.cookie") == "ok \"theme=dark\"" && says(q, "1") == "conflict"
+    let begun = std.sys.Clock.now()
+    scope {
+        let a = fork { says(p, "await new Promise((r) => setTimeout(r, 700)); return 1") }
+        let b = fork { says("other@$q", "await new Promise((r) => setTimeout(r, 700)); return 2") }
+        let (one, two) = (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        assert one == "ok 1" && two == "ok 2"
+    }
+    assert std.sys.Clock.now() - begun < 1_350_000_000
+    let _ = says(p, "window.left = 'here'")
+    let _ = core.Engine.leave("run")
+    let again = core.Engine.open(core.ProfilePage { owner: "third", ..page("one", "$base/login", hosts, false) })?
+    assert again == p && says("third@$again", "left") == "ok \"here\""
+    let _ = core.Engine.leave("third")
+    let fresh = core.Engine.open(core.ProfilePage { owner: "fourth", fresh: true, ..page("one", "$base/login", hosts, false) })?
+    assert says("fourth@$fresh", "typeof left") == "ok \"undefined\""
+    let _ = core.Engine.leave("fourth")
+    let _ = core.Engine.leave("other")
+
+    // A cookie without a date lives as long as the browser, also while no page is open.
+    let alone = core.Engine.open(core.ProfilePage { owner: "alone", network: true, ..page("two", "$base/next", hosts, false) })?
+    let _ = says("alone@$alone", "document.cookie = 'plain=1'")
+    let _ = core.Engine.leave("alone")
+    assert (core.Engine.cookies("two")? ?? "").contains("plain")
+    let next = core.Engine.open(core.ProfilePage { owner: "alone", ..page("two", "$base/next", hosts, false) })?
+    assert next != alone && says("alone@$next", "document.cookie") == "ok \"plain=1\""
+    core.Engine.quit("two", false)?
+
+    // A session that came with an answer to the page's script is there for the next page.
+    let first = core.Engine.open(core.ProfilePage { owner: "alone", ..page("two", "$base/next", hosts, false) })?
+    let _ = says("alone@$first", "await fetch('/login'); return 1")
+    let second = core.Engine.open(core.ProfilePage { owner: "slim", ..page("two", "$base/next", hosts, false) })?
+    assert core.Engine.act("slim", second, "fetch", "{\"path\":\"/me\"}")?.contains("sid=s3cret") && (core.Engine.cookies("two")? ?? "").contains("s3cret")
+    core.Engine.quit("two", false)?
+
+    // Two apps with other hosts for the same profile: each page goes by its own, and the wider reach ends with the page that has it.
+    let reach = "await fetch('$other/next', { mode: 'no-cors' }); return 1"
+    let hits = away.load(.SeqCst)
+    let wide = core.Engine.open(core.ProfilePage { owner: "wide", ..page("one", "$base/next", [base.clone(), other.clone()], false) })?
+    let slim = core.Engine.open(core.ProfilePage { owner: "slim", ..page("one", "$base/next", hosts, false) })?
+    assert wide != slim && says("wide@$wide", reach) == "ok 1" && away.load(.SeqCst) > hits && code("slim@$slim", "goto", "{\"url\":\"$other/next\"}") == "denied"
+    let _ = core.Engine.leave("wide")
+    let last = core.Engine.open(core.ProfilePage { owner: "slim", ..page("one", "$base/next", hosts, false) })?
+    hits = away.load(.SeqCst)
+    let _ = says("slim@$last", reach)
+    assert last != wide && away.load(.SeqCst) == hits
+    let _ = core.Engine.leave("slim")
+
+    // Cookies go both ways, also those of other sites.
+    core.Engine.set_cookies("one", "[{\"name\":\"idp\",\"value\":\"x1\",\"domain\":\".accounts.example\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"none\"},{\"name\":\"bad cookie;\",\"value\":\"\"}]")?
+    let jar = core.Engine.cookies("one")? ?? ""
+    assert jar.contains("\"name\":\"sid\",\"value\":\"s3cret\"") && jar.contains("\".accounts.example\"") && jar.contains("\"httpOnly\":true")
+    let two = core.Engine.open(core.ProfilePage { cookies: "[{\"name\":\"sid\",\"value\":\"given\",\"domain\":\"127.0.0.1\",\"path\":\"/\",\"httpOnly\":true}]", ..page("two", "$base/next", hosts, false) })?
+    assert says(two, "String(localStorage.who) + document.cookie") == "ok \"undefined\""
+    assert core.Engine.act("run", two, "fetch", "{\"path\":\"/me\"}")?.contains("sid=given")
+    core.Engine.quit("two", true)?
+}
+/// Pages that hang, and a browser that dies.
+priv fn check_trouble(base: str, dir: str) needs { core.Engine, std.test.Asserts, std.sys.Clock, std.sys.Process } fails { core.Fault } {
+    let hosts: Vec<str> = [base.clone()]
+    let r = core.Engine.open(page("one", "$base/next", hosts, false))?
+    let slow = core.Engine.act("run", r, "goto", "{\"url\":\"$base/slow\"}")?
+    assert slow.contains("\"complete\":false") && says(r, "document.title") == "ok \"Slow\""
+    assert code(r, "goto", "{\"url\":\"$base/hang\",\"ms\":1000}") == "limit"
+    assert core.Engine.act("run", r, "goto", "{\"url\":\"$base/next\"}")?.contains("Next")
+    let _ = code(r, "goto", "{\"url\":\"$base/spin\"}")
+    std.sys.Clock.sleep(std.time.millis(200))
+    let begun = std.sys.Clock.now()
+    assert code(r, "eval", "{\"script\":\"1\",\"ms\":500}") == "limit"
+    assert std.sys.Clock.now() - begun < 15_000_000_000
+    core.Engine.close("run", r)
+    let killed = 0u64
+    for line in processes() { if line.contains(dir) && line.contains("--remote-debugging-pipe") {
+        std.sys.Process.kill(std.num.parse_u64(line.trim().split(" ")[0]) ?? 0, 9) catch { _ => {} }
+        killed += 1
+    } }
+    assert killed > 0
+    std.sys.Clock.sleep(std.time.millis(700))
+    let q = core.Engine.open(page("one", "$base/next", hosts, false))?
+    assert says(q, "document.title") == "ok \"Next\""
+}
+/// What a watched page notices, by source, after the page did something. Waits a moment for it.
+priv fn noticed(p: str, does: str) -> str needs { core.Engine, std.sys.Clock } {
+    let _ = says("watch:a@$p", "make('$does')")
+    let out: Vec<str> = []
+    for _ in 0..30 {
+        let v = std.json.Value.parse(core.Engine.signals(p) ?? "{}") ?? std.json.Value.Null
+        if v.get_view("events") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(e) {
+            out.push(field(e.to_owned(), "source"))
+            // A time of day, and not how long the computer has been on.
+            if whole(e.to_owned(), "at", 0).to_i64() + 5000 < std.sys.Clock.wall().ns / 1_000_000 { out.push("long ago") }
+        } } }
+        if !out.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.text.join(out, ",")
+}
+priv fn check_watching(base: str) needs { core.Engine, std.test.Asserts, std.sys.Clock } fails { core.Fault } {
+    let want = "{\"selector\":\"#list\",\"notifications\":true,\"response_path\":\"/tick\",\"socket_path\":\"/ws\"}"
+    let p = core.Engine.open(core.ProfilePage { owner: "watch:a", watch: want, fresh: true, ..page("one", "$base/watched", [base.clone()], false) })?
+    assert core.Engine.signals(p)? == "{\"events\":[],\"gap\":false}"
+    for (does, source) in [("list", "selector"), ("note", "notification"), ("reply", "response"), ("socket", "socket"), ("other", ""), ("list", "selector")] { assert "$does ${noticed(p, does)}" == "$does $source" }
+    // The page can't tell that it's watched, and a run gets a page of its own.
+    assert says("watch:a@$p", "Object.keys(window).filter((k) => k.startsWith('thews')).length") == "ok 0"
+    assert core.Engine.open(page("one", "$base/watched", [base.clone()], false))? != p && core.Engine.owners().contains("run")
+    let _ = core.Engine.leave("run")
+    core.Engine.close("watch:a", p)
+    assert (try core.Engine.signals(p)).is_err()
+    assert (try core.Engine.open(core.ProfilePage { owner: "watch:a", watch: "[", ..page("one", "$base/watched", [base.clone()], false) })).is_err()
+}
+/// A real website with a real certificate. It's the only check that uses the internet, so it runs only when it's asked for.
+priv fn check_real() needs { core.Engine, std.test.Asserts } fails { core.Fault } {
+    let site = "https://example.com"
+    let p = core.Engine.open(page("one", "$site/", [site.clone()], false))?
+    assert says(p, "location.protocol + document.title") == "ok \"https:Example Domain\""
+}
+/// Every process with its command line.
+priv fn processes() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "axww")
+    let out = std.sys.Process.run_status(cmd) catch { _ => return [] }
+    out.stdout.split("\n")
+}
+
+test "in the browser" { provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet, net.Crypto } {
+    let .Some(path) = std.sys.Env.var("THEWS_TEST_BROWSER") else { return }
+    let only = std.sys.Env.var("THEWS_TEST_ONLY") ?? ""
+    let dir = std.test.TempDir.with_prefix("browser")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let setup = choose(Config { engine: path, data_dir: "${dir.path()}/profiles", lock: std.sys.Env.var("THEWS_TEST_LOCK") ?? "", sandbox: std.sys.Env.var("THEWS_TEST_SANDBOX") != .Some("off"), any: true })?
+    let (a, port) = listen()?
+    let (b, away) = listen()?
+    let base = "http://127.0.0.1:$port"
+    let other = "http://127.0.0.1:$away"
+    let stop_now = std.sync.Atomic.new(false)
+    let good = std.sync.Atomic.new(0u64)
+    let bad = std.sync.Atomic.new(0u64)
+    let all = open_browsers(setup)
+    defer release(move all)
+    let failed: str = ""
+    provide { net.FileVault("${dir.path()}/key") } { scope {
+        let one = fork { serve(a, other, good, stop_now) }
+        let two = fork { serve(b, base, bad, stop_now) }
+        let three = fork { work(all) }
+        failed = try { provide { Live(all) } {
+            let hosts: Vec<str> = [base.clone()]
+            assert (try core.Engine.open(page("one", "$other/", hosts, false))).is_err()
+            let p = core.Engine.open(page("one", "$base/", hosts, false))?
+            if only == "" || only == "actions" {
+                check_actions(p, base, dir.path())?
+                check_near(p, base)?
+                check_scripts(p, base)?
+                check_input(p, base)?
+                check_deep(p, base)?
+            }
+            if only == "" || only == "requests" {
+                check_requests(p, base)?
+                check_network(base, other)?
+            }
+            if only == "" || only == "looks" {
+                check_shots(p, base)?
+                check_idle(p, base)?
+                check_marks(p, base)?
+            }
+            if only == "" || only == "hosts" { check_hosts(p, base, other, bad)? }
+            let _ = core.Engine.leave("run")
+            if only == "" || only == "keeping" { check_keeping(base, dir.path(), setup)? }
+            if only == "" || only == "sharing" { check_sharing(base, other, bad)? }
+            if only == "" || only == "person" { check_person(base, other, !setup.blood)? }
+            if only == "" || only == "together" { check_together(base, other, bad)? }
+            if only == "" || only == "watching" { check_watching(base)? }
+            if only == "" || only == "trouble" { check_trouble(base, dir.path())? }
+            if only == "real" { check_real()? }
+        }; "" } catch { core.Fault { code, message } => "$code: $message" }
+        stop(all)
+        stop_now.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+        std.tasks.Task.join_ok(move three)
+    } }
+    assert failed == ""
+    assert !processes().any({ l => l.contains(dir.path()) && !l.contains("/bin/ps") })
+} }

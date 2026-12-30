@@ -1,0 +1,186 @@
+/// Events for MCP clients, as webhooks. A client names an address and a secret, proves that the address is its own, and then gets
+/// each matching event, signed as Standard Webhooks does. What a connection may see is looked at again before each delivery.
+namespace host
+
+const NEWS_TTL_MS: i64 = 86_400_000
+const NEWS_MAX_TTL_MS: i64 = 7 * 86_400_000
+const NEWS_MIN_TTL_MS: i64 = 60_000
+const NEWS_TIMEOUT_MS: u64 = 10_000
+/// After a secret changes, deliveries carry a signature with the old one too for this long.
+const NEWS_OVERLAP_MS: i64 = 300_000
+const NEWS_ATTEMPTS: i64 = 14
+const NEWS_FIRST_WAIT_MS: i64 = 5_000
+const NEWS_LONGEST_WAIT_MS: i64 = 3_600_000
+/// A delivery that a worker took is free for another one after this.
+const NEWS_LEASE_MS: i64 = 60_000
+const NEWS_KEEP_MS: i64 = 3 * 86_400_000
+const MAX_FEEDS: u64 = 50
+
+/// How long until the next try, after this many.
+priv fn news_wait(attempts: i64) -> i64 {
+    let ms = NEWS_FIRST_WAIT_MS
+    for i in 1..attempts { ms = std.num.min(ms * 2, NEWS_LONGEST_WAIT_MS) }
+    ms
+}
+/// The bytes of a `whsec_` secret.
+priv fn news_key(secret: str) -> Vec<u8> fails { core.Fault } {
+    let bad = core.fault("invalid", "delivery.secret must be whsec_ and 24 to 64 bytes in Base64")
+    if !secret.starts_with("whsec_") { fail bad }
+    let key = std.enc.base64_decode_vec(secret[6..secret.len()], .Standard) catch { std.Malformed { .. } => fail bad }
+    if key.len() < 24 || key.len() > 64 { fail bad }
+    key
+}
+priv fn news_signature(secret: str, id: str, at: i64, body: str) -> str needs { core.Vault } fails { core.Fault } {
+    "v1,${std.enc.base64_str(core.Vault.sign(.HmacSha256, news_key(secret)?, "$id.$at.$body")?, .Standard)}"
+}
+/// HTTPS, or an address that this server may use without it.
+priv fn news_address(c: Core, url: str) -> net.Url fails { core.Fault } {
+    let u = net.parse(url) catch { core.Fault { .. } => fail core.fault("invalid", "delivery.url isn't a web address") }
+    if url.len() > 2000 || url.contains("#") || url.contains("@") { fail core.fault("invalid", "delivery.url can't have a fragment or a login") }
+    if u.scheme != "https" && !c.opt.out.trusts(u) { fail core.fault("invalid", "delivery.url has to start with https://") }
+    u
+}
+
+priv struct Feed { id: str, connection: str, url: str, name: str, app: str, event: str, secret: host.vault.Sealed, old: host.vault.Sealed, old_until: i64, until: i64 }
+const FEED_COLS: str = "id,connection,url,name,app,event,secret,old,old_until,until"
+priv fn feed_of(r: Row) -> Feed {
+    Feed { id: r.s(0), connection: r.s(1), url: r.s(2), name: r.s(3), app: r.s(4), event: r.s(5), secret: host.vault.stored(r.s(6)), old: host.vault.stored(r.s(7)), old_until: r.i(8), until: r.i(9) }
+}
+
+/// The events that a caller's apps publish.
+priv fn app_events(c: Core, who: core.Caller) -> Vec<core.AppEvent> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<core.AppEvent> = []
+    for f in visible_apps(c, Reach { who: who.clone() })? { if who.hears(f.app.slug) { for e in f.manifest.events { out.push(core.AppEvent { app: f.app.slug.clone(), name: e.clone() }) } } }
+    out
+}
+/// The same connection, address and choice are the same subscription, so asking again refreshes it.
+priv fn feed_id(who: core.Caller, x: core.Subscribe) -> str needs { core.Vault } { "evs_${core.Vault.sha256(enc([who.id.clone(), x.url.clone(), x.name.clone(), x.app.clone(), x.event.clone()].to_vec()))[0..32]}" }
+
+priv fn subscribe(c: Core, who: core.Caller, x: core.Subscribe) -> core.Subscribed needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let _ = news_address(c, x.url)?
+    let _ = news_key(x.secret)?
+    let known = x.app.is_empty() && x.event.is_empty()
+    for e in app_events(c, who)? { if e.app == x.app && (x.event.is_empty() || e.name == x.event) { known = true } }
+    if !known { fail core.fault("not_found", "none of this connection's apps publishes that event") }
+    // Deliveries go on after this request, for as long as the connection does.
+    if row(c, "SELECT 1 FROM connections WHERE id=?", [txt(who.id)])?.is_none() { fail core.fault("unsupported", "events need a connection of their own") }
+    let id = feed_id(who, x)
+    let old = row(c, "SELECT $FEED_COLS FROM feeds WHERE id=?", [txt(id)])?
+    if old.is_none() && rows(c, "SELECT id FROM feeds WHERE connection=?", [txt(who.id)])?.len() >= MAX_FEEDS { fail core.fault("limit", "a connection can have up to $MAX_FEEDS event subscriptions") }
+    let now = now_ms()
+    let same = false
+    let before = host.vault.stored("")
+    let before_until: i64 = 0
+    if old is .Some(r) {
+        let f = feed_of(r)
+        same = core.Vault.same(f.secret.open("feed:$id")?.reveal(), x.secret)
+        before = if same { f.old } else { f.secret }
+        before_until = if same { f.old_until } else { now + NEWS_OVERLAP_MS }
+    }
+    // Otherwise anyone with a connection could make this server send things to someone else's address.
+    if !same { verify_address(c, x, id)? }
+    let wish = if x.ttl_ms is .Some(ms) { std.num.min(ms, NEWS_MAX_TTL_MS.to_u64()).to_i64() } else { NEWS_TTL_MS }
+    let until = now + std.num.max(wish, NEWS_MIN_TTL_MS)
+    let _ = exec(c, "INSERT INTO feeds($FEED_COLS,created,failed) VALUES(?,?,?,?,?,?,?,?,?,?,?,'') ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, old=excluded.old, old_until=excluded.old_until, until=excluded.until",
+        [txt(id), txt(who.id), txt(x.url), txt(x.name), txt(x.app), txt(x.event), host.vault.plain(x.secret).seal("feed:$id")?.value(), before.value(), int(before_until), int(until), int(now)])?
+    core.Subscribed { id, until: iso(until) }
+}
+/// The address has to send a random text back, which takes its owner's help.
+priv fn verify_address(c: Core, x: core.Subscribe, id: str) needs { core.Net, core.Vault, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let challenge = secret_token("")
+    let body = "{\"type\":\"verification\",\"challenge\":${core.quote(challenge)}}"
+    let at = now_ms() / 1000
+    let message = core.uid("msg")
+    let res = post_news(c, x.url, id, message, at, news_signature(x.secret, message, at, body)?, body) catch { core.Fault { code, message } => fail core.fault("upstream", if code == "denied" { "connection_refused" } else if message.contains("time") { "timeout" } else { "connection_refused" }) }
+    if res.status < 200 || res.status >= 300 { fail core.fault("upstream", if res.status >= 500 { "http_5xx" } else { "http_4xx" }) }
+    let said = std.json.Value.parse(res.body) catch { e => std.json.Value.Null }
+    if !core.Vault.same(gets(said, "challenge"), challenge) { fail core.fault("upstream", "challenge_failed") }
+}
+priv fn post_news(c: Core, url: str, id: str, message: str, at: i64, signature: str, body: str) -> core.HttpRes needs { core.Net } fails { core.Fault } {
+    let u = news_address(c, url)?
+    let headers: Vec<core.Field> = [
+        core.Field { name: "Content-Type", value: "application/json" }, core.Field { name: "webhook-id", value: message.clone() }, core.Field { name: "webhook-timestamp", value: "$at" },
+        core.Field { name: "webhook-signature", value: signature.clone() }, core.Field { name: "X-MCP-Subscription-Id", value: id.clone() }
+    ]
+    let open = c.opt.out.trusts(u)
+    core.Net.fetch(core.HttpReq { method: "POST", url: u.text(), headers, body: body.clone() }, core.NetPolicy { hosts: [u.origin()], private: if open { [u.origin()] } else { [] }, plain: open, max_bytes: 16384, timeout_ms: NEWS_TIMEOUT_MS })?
+}
+priv fn unsubscribe(c: Core, who: core.Caller, x: core.Subscribe) needs { core.Vault, std.sys.Fs } fails { core.Fault } { drop_feed(c, feed_id(who, x))? }
+priv fn drop_feed(c: Core, id: str) needs { std.sys.Fs } fails { core.Fault } {
+    atomically(c) { d => try { for sql in ["DELETE FROM feeds WHERE id=?", "DELETE FROM feed_posts WHERE feed=?"] { let _ = run(mut d, sql, [txt(id)])? } } }?
+}
+priv fn feeds(c: Core, connection: str) -> Vec<core.Feed> needs { std.sys.Fs } fails { core.Fault } {
+    [core.Feed { id: r.s(0), name: r.s(1), app: r.s(2), event: r.s(3), url: r.s(4), until: iso(r.i(5)), failed: r.s(6) } for r in rows(c, "SELECT id,name,app,event,url,until,failed FROM feeds WHERE connection=? ORDER BY created", [txt(connection)])?]
+}
+
+/// Saves an event for everyone who listens, in the transaction that publishes it.
+priv fn queue_news(mut d: bsqlite.Database, app: str, name: str, payload: str, at: i64) -> bool needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let list = all(mut d, "SELECT id FROM feeds WHERE (app='' OR app=?) AND (event='' OR event=?) AND until>?", [txt(app), txt(name), int(at)])?
+    if list.is_empty() { return false }
+    let event = core.uid("evt")
+    let _ = run(mut d, "INSERT INTO feed_events(id,app,name,payload,at) VALUES(?,?,?,?,?)", [txt(event), txt(app), txt(name), txt(payload), int(at)])?
+    for r in list { let _ = run(mut d, "INSERT INTO feed_posts(feed,event,attempts,next) VALUES(?,?,0,?)", [txt(r.s(0)), txt(event), int(at)])? }
+    true
+}
+
+/// Sends one delivery that is due. False when there's none.
+priv fn send_news(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } { send_one(c) ?? false }
+priv fn send_one(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let now = now_ms()
+    let .Some(p) = with_db(c) { d => take_post(mut d, now)? }? else { return false }
+    let (feed, event, attempts) = (p.s(0), p.s(1), p.i(2) + 1)
+    let why = try { deliver_news(c, feed, event, now)? } catch { core.Fault { code, .. } => if code == "gone" { "gone" } else { "connection_refused" } }
+    // An empty reason is success, and `gone` means that nobody wants it any more.
+    if why.is_empty() || why == "gone" || attempts >= NEWS_ATTEMPTS {
+        let _ = exec(c, "DELETE FROM feed_posts WHERE feed=? AND event=?", [txt(feed), txt(event)])?
+    } else {
+        let next = now_ms() + news_wait(attempts)
+        let _ = exec(c, "UPDATE feed_posts SET attempts=?, next=? WHERE feed=? AND event=?", [int(attempts), int(next), txt(feed), txt(event)])?
+        due_by(c, next)
+    }
+    let _ = exec(c, "UPDATE feeds SET failed=? WHERE id=?", [txt(if why == "gone" { "" } else { why }), txt(feed)])?
+    true
+}
+priv fn take_post(mut d: bsqlite.Database, now: i64) -> Option<Row> needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT feed,event,attempts FROM feed_posts WHERE next<=? ORDER BY next LIMIT 1", [int(now)])? else { return .None }
+    let _ = run(mut d, "UPDATE feed_posts SET next=? WHERE feed=? AND event=?", [int(now + NEWS_LEASE_MS), txt(r.s(0)), txt(r.s(1))])?
+    .Some(r)
+}
+/// Returns why it failed, or an empty text.
+priv fn deliver_news(c: Core, feed: str, event: str, now: i64) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let gone = core.fault("gone", "")
+    let .Some(r) = row(c, "SELECT $FEED_COLS FROM feeds WHERE id=? AND until>?", [txt(feed), int(now)])? else { fail gone }
+    let .Some(e) = row(c, "SELECT app,name,payload,at FROM feed_events WHERE id=?", [txt(event)])? else { fail gone }
+    let f = feed_of(r)
+    // The owner may have taken the app away from this connection, or the connection may have ended.
+    let .Some(k) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE id=?", [txt(f.connection)])? else { fail gone }
+    let x = connection_of(k)
+    if (k.i(10) > 0 && k.i(10) <= now) || !caller_from(x).hears(e.s(0)) { fail gone }
+    let data = if f.name == "${e.s(0)}.${e.s(1)}" { e.s(2) } else { "{\"app\":${core.quote(e.s(0))},\"event\":${core.quote(e.s(1))},\"data\":${e.s(2)}}" }
+    let body = "{\"eventId\":${core.quote(event)},\"name\":${core.quote(f.name)},\"timestamp\":${core.quote(iso(e.i(3)))},\"data\":$data,\"cursor\":null}"
+    let at = now / 1000
+    // The same for every try, so that the receiver can tell a repeat.
+    let message = "msg_${core.Vault.sha256("$feed/$event")[0..32]}"
+    let signature = news_signature(f.secret.open("feed:$feed")?.reveal(), message, at, body)?
+    if f.old_until > now && !f.old.is_empty() { signature = "$signature ${news_signature(f.old.open("feed:$feed")?.reveal(), message, at, body)?}" }
+    let res = post_news(c, f.url, feed, message, at, signature, body)?
+    if res.status >= 200 && res.status < 300 { return "" }
+    if res.status == 410 {
+        drop_feed(c, feed)?
+        fail gone
+    }
+    if res.status == 413 { fail gone }
+    if res.status >= 500 { "http_5xx" } else { "http_4xx" }
+}
+/// Wakes a worker for each delivery that is due, and forgets what is over.
+priv fn wake_news(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    for r in rows(c, "SELECT min(next), sum(next<=?) FROM feed_posts", [int(now)])? {
+        if r.i(0) > now { due_by(c, r.i(0)) }
+        for i in 0..std.num.min(r.i(1), 32) { nudge(c) }
+    }
+}
+priv fn sweep_news(mut d: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "DELETE FROM feeds WHERE until<=? OR connection NOT IN (SELECT id FROM connections)", [int(now)])?
+    let _ = run(mut d, "DELETE FROM feed_events WHERE at<=? OR id NOT IN (SELECT event FROM feed_posts)", [int(now - NEWS_KEEP_MS)])?
+    let _ = run(mut d, "DELETE FROM feed_posts WHERE feed NOT IN (SELECT id FROM feeds) OR event NOT IN (SELECT id FROM feed_events)", [])?
+}

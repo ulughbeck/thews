@@ -1,0 +1,69 @@
+/// WebSockets (RFC 6455). The frames are written here once more, without the package that Thews uses, so that both sides have to be
+/// right for a test to pass.
+namespace fixture
+
+priv const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const MAX_FRAME: u64 = 16_777_216
+/// Without its last bit a frame is only a part of a message.
+priv const LAST: u8 = 128
+
+pub fn accept_key(key: str) -> str { std.enc.base64_str(std.crypto.sha1("$key$GUID"), .Standard) }
+/// A frame as a server sends it. `first` is the kind, with `LAST` unless more follows.
+pub fn frame(first: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if data.len < 126 { out.push(data.len.to_u8()) } else {
+        let wide = data.len > 65535
+        out.push(if wide { 127 } else { 126 })
+        for i in 0u64..if wide { 8 } else { 2 } { out.push((data.len >> ((if wide { 7 } else { 1 }) - i) * 8 & 255).to_u8()) }
+    }
+    out.push_bytes(data)
+    out
+}
+pub enum Got { More, Bad, Frame { last: bool, kind: u8, data: Vec<u8>, used: u64 } }
+/// Reads a client's frame, which has to be masked.
+pub fn read_frame(rx: [u8]) -> Got {
+    if rx.len < 2 { return .More }
+    let (kind, short) = (rx[0] & 15, (rx[1] & 127).to_u64())
+    if rx[0] & 112 != 0 || rx[1] & 128 == 0 { return .Bad }
+    let more: u64 = if short == 127 { 8 } else if short == 126 { 2 } else { 0 }
+    if rx.len < 6 + more { return .More }
+    let size = if more == 0 { short } else { 0 }
+    for i in 0..more { size = size << 8 | rx[2 + i].to_u64() }
+    if size > MAX_FRAME || (kind >= 8 && size > 125) { return .Bad }
+    let at = 6 + more
+    if rx.len < at + size { return .More }
+    let data: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { data.push(rx[at + i] ^ rx[2 + more + i % 4]) }
+    .Frame { last: rx[0] & LAST != 0, kind, data, used: at + size }
+}
+
+pub fn is_socket(req: Req) -> bool { req.path.starts_with("/ws/") }
+/// The answer that opens a socket, or the refusal. `/ws/echo` is for anyone, and `/ws/notes` for who has a bearer token.
+pub fn greet(mut st: State, req: Req, now: u64) -> Result<str, Res> {
+    if req.path != "/ws/echo" && req.path != "/ws/notes" { return .Err(text(404, "Not found\n")) }
+    if std.text.lower(req.header("upgrade")) != "websocket" || req.header("sec-websocket-version") != "13" { return .Err(text(426, "This address speaks WebSocket\n")) }
+    if req.path == "/ws/notes" && st.by_bearer(req, now).is_none() { return .Err(json_error(401, "unauthorized", "Send a valid bearer token.")) }
+    let chosen = req.header("sec-websocket-protocol").split(",")[0].trim()
+    let line = if chosen == "" { "" } else { "Sec-WebSocket-Protocol: $chosen\r\n" }
+    .Ok("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${line}Sec-WebSocket-Accept: ${accept_key(req.header("sec-websocket-key"))}\r\n\r\n")
+}
+/// What to send for a whole message. The words that do something are in the README, and anything else comes back as it is.
+pub fn replies(mut st: State, req: Req, user: str, kind: u8, data: Vec<u8>) -> Vec<Vec<u8>> {
+    if kind == 10 { return [frame(LAST | 1, std.bytes.of_str("pong ${std.text.from_utf8_lossy(data)}"))] }
+    let said = if kind == 1 { std.text.from_utf8_lossy(data) } else { "" }
+    if said.starts_with("note ") && user != "" {
+        let n = st.add_note(user, said[5..].clone())
+        return [frame(LAST | 1, std.bytes.of_str("{\"id\":${n.id},\"user\":${quote(user)}}"))]
+    }
+    match said {
+        "ping" => [frame(LAST | 9, std.bytes.of_str("still there?"))]
+        "parts" => [frame(1, std.bytes.of_str("one ")), frame(LAST | 9, std.bytes.of_str("between")), frame(0, std.bytes.of_str("two ")), frame(LAST, std.bytes.of_str("three"))]
+        "reflect" => [frame(LAST | 1, std.bytes.of_str("You sent ${req.header("authorization")}"))]
+        "bye" => {
+            let end: Vec<u8> = [15, 161]
+            end.push_bytes(std.bytes.of_str("enough of ${req.header("authorization")}"))
+            [frame(LAST | 1, std.bytes.of_str("last words")), frame(LAST | 8, end)]
+        }
+        _ => [frame(LAST | kind, data)]
+    }
+}

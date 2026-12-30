@@ -1,0 +1,34 @@
+namespace app
+
+priv fn milk() -> Note { Note { id: "1", title: "Milk", body: "Two **bottles**", tags: ["shop"], created: "2026-01-02T03:04:05Z" } }
+
+test "notes are searched, written and deleted" {
+    let s = ui.testing.open<Page, Msg>()?
+    s.live(FIND, FindInput {}, [])?
+    assert s.shows("No notes yet")
+
+    s.click("New note")?
+    s.fill("Title", "Milk")?
+    s.fill("Text", "Two **bottles**")?
+    s.click("Save")?
+    assert s.called(ADD)?.title == "Milk"
+    s.refuse(ADD, sdk.invalid("Give the note a title"))?
+    assert s.shows("Give the note a title")
+    s.click("Save")?
+    s.answer(ADD, milk())?
+    s.live(FIND, FindInput {}, [milk()])?
+    assert s.shows("Milk") && s.shows("bottles") && !s.shows("Save")
+
+    // The old notes stay until the search has an answer.
+    s.fill("Search notes", "tea")?
+    assert s.watches(FIND)?[0].query == "tea" && s.shows("Milk")
+    s.live(FIND, FindInput { query: "tea" }, [])?
+    assert s.shows("Nothing found")
+    s.fill("Search notes", "")?
+
+    s.click("Delete Milk")?
+    s.click("Delete")?
+    assert s.called(DELETE)?.id == "1" && !s.shows("bottles")
+    s.refuse(DELETE, sdk.error("busy", "Try again"))?
+    assert s.shows("bottles") && s.shows("Try again")
+}

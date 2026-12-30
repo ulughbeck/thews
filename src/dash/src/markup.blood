@@ -1,0 +1,44 @@
+/// HTML that is safe to send. Only an `html"..."` literal makes one, and every value put into it is escaped by its
+/// type, so text from an app, a run or a person can't become markup, and a `str` can't stand in for a page.
+namespace dash.html
+
+pub struct Html { priv s: str }
+pub struct Builder { priv s: str }
+
+/// What a literal's `${..}` accepts.
+pub trait Part { fn put(v: Self, mut b: Builder) }
+impl Part for str { fn put(v: str, mut b: Builder) { b.s.push(core.html(reveal(v))) } }
+impl Part for u64 { fn put(v: u64, mut b: Builder) { b.s.push("$v") } }
+impl Part for Html { fn put(v: Html, mut b: Builder) { b.s.push(v.s) } }
+impl<T: Part> Part for Vec<T> { fn put(v: Vec<T>, mut b: Builder) { for x in v { Part.put(x, mut b) } } }
+
+@interpolator
+pub fn begin(_holes: u64, static_bytes: u64) -> Builder { Builder { s: std.text.with_capacity(static_bytes) } }
+pub fn Builder.lit(mut b: Builder, s: str) { b.s.push(s) }
+pub fn Builder.val<T: Part>(mut b: Builder, v: T) { Part.put(v, mut b) }
+pub fn Builder.finish(move b: Builder) -> Html { Html { s: b.s.clone() } }
+
+pub fn none() -> Html { Html { s: "" } }
+pub fn Html.text(h: Html) -> str { h.s.clone() }
+pub fn Html.is_empty(h: Html) -> bool { h.s.is_empty() }
+pub fn Html.add(mut h: Html, more: Html) { h.s.push(more.s) }
+
+/// A form value: escaped, but otherwise exactly as it is.
+pub fn raw(s: str) -> Html { Html { s: core.html(s) } }
+
+/// Spells out control and direction-changing characters, which could make a page show something other than what it holds.
+priv fn reveal(s: str) -> str {
+    let plain = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < ' ' && b != '\n' && b != '\t') || b == 127 || b >= 0xC2 { plain = false }
+    }
+    if plain { return s.clone() }
+    let out = ""
+    for ch in s.chars() { if hidden(ch) { out.push("[U+${std.text.fmt_hex_u64_upper(ch.to_u64(), 4)}]") } else { std.text.push_scalar(mut out, ch) } }
+    out
+}
+pub fn hidden(ch: u32) -> bool {
+    (ch < 32 && ch != 10 && ch != 9) || (ch >= 127 && ch < 160) || ch == 0xAD || ch == 0x61C || ch == 0xFEFF
+        || (ch >= 0x200B && ch <= 0x200F) || (ch >= 0x2028 && ch <= 0x202E) || (ch >= 0x2060 && ch <= 0x206F) || (ch >= 0xE0000 && ch <= 0xE007F)
+}

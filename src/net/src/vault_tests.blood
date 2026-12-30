@@ -1,0 +1,157 @@
+namespace net
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+priv fn opened(sealed: str, context: str) -> str needs { core.Vault } {
+    core.Vault.open(sealed, context) catch { core.Fault { message, .. } => return "!$message" }
+}
+const REFUSED: str = "!a stored secret could not be decrypted"
+
+test "AES-256-GCM matches the published vectors" {
+    provide { Crypto } {
+        let zero = unhex("0000000000000000000000000000000000000000000000000000000000000000")
+        let zero_nonce = unhex("000000000000000000000000")
+        assert std.enc.hex_str(gcm_seal(zero, zero_nonce, [], [])?) == "530f8afbc74536b9a963b4f1c4cb738b"
+        let block = unhex("00000000000000000000000000000000")
+        let sealed = gcm_seal(zero, zero_nonce, [], block)?
+        assert std.enc.hex_str(sealed) == "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+        let key = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+        let nonce = unhex("cafebabefacedbaddecaf888")
+        let context = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let plain = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        let out = gcm_seal(key, nonce, context, plain)?
+        assert std.enc.hex_str(out) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+        assert std.enc.hex_str(gcm_open(key, nonce, context, out)?) == std.enc.hex_str(plain)
+    }
+}
+
+test "SHA-256 and HMAC match the published vectors" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("net")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { Crypto, FileVault(t.join("key")?) } {
+            assert core.Vault.same("", "") && core.Vault.same("abc", "abc")
+            assert !core.Vault.same("abc", "abd") && !core.Vault.same("abc", "abcd")
+            assert !core.Vault.same(b"a\0b", b"a\0c")
+            let key = core.Vault.new_key()?
+            assert key.len() == 32 && !core.Vault.same(key, core.Vault.new_key()?)
+            assert std.enc.hex_str(core.Vault.sign(.HmacSha1, "Jefe", "what do ya want for nothing?")?) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+            assert std.enc.hex_str(core.Vault.sign(.HmacSha512, "Jefe", "what do ya want for nothing?")?) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+            assert core.Vault.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            assert core.Vault.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            assert std.enc.hex_str(core.Vault.sign(.HmacSha256, "Jefe", "what do ya want for nothing?")?) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            assert std.enc.hex_str(core.Vault.sign(.HmacSha256, "", "")?) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        }
+    }
+}
+
+test "sealing round trips and refuses changes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("net")?
+        defer std.test.TempDir.close_quiet(move t)
+        provide { Crypto, FileVault(t.join("key")?) } {
+            for text in ["", "x", "héllo\n\0", "a longer secret that doesn't fit in one block, or in two"] {
+                let s = core.Vault.seal(text, "account:1")?
+                assert s.starts_with("v1.")
+                assert opened(s, "account:1") == text
+                assert opened(s, "account:2") == REFUSED
+                assert opened(s, "") == REFUSED
+            }
+            let s = core.Vault.seal("secret", "c")?
+            assert s != core.Vault.seal("secret", "c")?
+            assert opened(core.Vault.seal("secret", "")?, "") == "secret"
+            // Every character carries bits of the nonce, ciphertext or tag, or padding bits that must be zero.
+            for i in 0..s.len() {
+                let other = if s.byte(i) == 'A' { "B" } else { "A" }
+                assert opened("${s[0..i]}$other${s[i + 1..s.len()]}", "c") == REFUSED
+                assert opened(s[0..i].clone(), "c") == REFUSED
+            }
+            for x in ["", "v1.", "v2.${s[3..s.len()]}", "${s}A", "$s=", "$s ", s[3..s.len()].clone(), "v1.AAAA"] { assert opened(x, "c") == REFUSED }
+        }
+    }
+}
+
+test "the key file is private, stable and checked" {
+    provide { std.sys.Host, Crypto } {
+        let t = std.test.TempDir.with_prefix("net")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("key")?
+        let sealed = provide { FileVault(path) } { core.Vault.seal("secret", "c")? }
+        let st = std.sys.Fs.stat(path)?
+        assert st.mode & 0o777 == 0o600 && st.len == 32 && st.nlink == 1
+        assert std.sys.Fs.list(t.path())?.len() == 1
+        provide { FileVault(path) } { assert opened(sealed, "c") == "secret" }
+        provide { FileVault(t.join("other")?) } { assert opened(sealed, "c") == REFUSED }
+
+        std.sys.Fs.symlink(path, t.join("link")?)?
+        assert key_refusal(t.join("link")?) == "the key file can't be opened"
+        assert key_refusal(t.join("none/key")?) == "the key file can't be created"
+        assert key_refusal(t.path()) == "the key file isn't a file"
+        for mode in [0o640u32, 0o604] {
+            let p = t.join("open$mode")?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .ReadWriteCreateNew, mode)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, b"0123456789abcdef0123456789abcdef")?
+            assert key_refusal(p).contains("read by other users")
+        }
+        for size in ["", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdefg"] {
+            let p = t.join("size${size.len()}")?
+            write_new(std.path.OsPath.from_str(p), std.bytes.of_str(size))?
+            assert key_refusal(p) == "the key file isn't 32 bytes"
+        }
+    }
+}
+priv fn key_refusal(path: str) -> str needs { Crypto, std.sys.Fs } {
+    let _ = load_key(path) catch { core.Fault { message, .. } => return message }
+    "accepted"
+}
+
+/// The command line verifies ECDSA signatures as DER, while JWT uses two fixed-width integers.
+priv fn as_der(signature: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [48, 0]
+    for end in [32u64, 64] {
+        let i = end - 32
+        while i + 1 < end && signature[i] == 0 { i += 1 }
+        let pad = signature[i] >= 128
+        out.push(2)
+        out.push((end - i + (if pad { 1 } else { 0 })).to_u8())
+        if pad { out.push(0) }
+        for j in i..end { out.push(signature[j]) }
+    }
+    out[1] = (out.len() - 2).to_u8()
+    out
+}
+
+priv fn openssl(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("openssl")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 10_000_000_000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "private signatures verify with the public key and require the right kind of key" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sign")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        let data = b"a.b\0c".to_vec()
+        std.sys.Fs.write("$d/input", data)?
+        provide { Crypto, FileVault(t.join("vault")?) } {
+            for (alg, kind, param) in [(core.Signing.RS256, "RSA", "rsa_keygen_bits:2048"), (.ES256, "EC", "ec_paramgen_curve:prime256v1")] {
+                openssl(d, ["genpkey", "-algorithm", kind.clone(), "-pkeyopt", param.clone(), "-out", "private.pem"])?
+                openssl(d, ["pkey", "-in", "private.pem", "-pubout", "-out", "public.pem"])?
+                let key = std.sys.Fs.read("$d/private.pem")?
+                let signature = core.Vault.sign(alg, key, data)?
+                let ec = alg == .ES256
+                assert signature.len() == (if ec { 64 } else { 256 })
+                assert (try core.Vault.sign(if ec { .RS256 } else { .ES256 }, key, data)).is_err()
+                std.sys.Fs.write("$d/sig", if ec { as_der(signature) } else { signature })?
+                openssl(d, ["dgst", "-sha256", "-verify", "public.pem", "-signature", "sig", "input"])?
+            }
+            openssl(d, ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:secp384r1", "-out", "other.pem"])?
+            let other = std.sys.Fs.read("$d/other.pem")?
+            assert (try core.Vault.sign(.ES256, other, data)).is_err()
+            assert (try core.Vault.sign(.RS256, "broken", data)).is_err()
+        }
+    }
+}

@@ -1,0 +1,238 @@
+/// A page without a browser, for `test` blocks:
+///
+///     test "a note is added" {
+///         let s = ui.testing.open<Page, Msg>()?
+///         s.live(FIND, FindInput {}, [])?
+///         s.fill("Title", "Milk")?
+///         s.click("Add")?
+///         assert s.called(ADD)?.title == "Milk"
+///         s.answer(ADD, Note { id: "1", title: "Milk" })?
+///     }
+///
+/// Everything that can't be found fails, and the message says what is there.
+namespace ui.testing
+
+pub struct Screen<P, M> {
+    priv step: ui.Step, priv calls: Vec<Asked> = [], priv timers: Vec<Due> = [], priv typed: Map<str, str> = Map.new(), priv now: i64 = 1767225600000
+    /// The types of the page and its messages have to be named by a field.
+    priv page: Option<P> = .None, priv msg: Option<M> = .None
+}
+@derive(std.Json) priv struct Asked { id: u64, tool: str, input: str }
+priv struct Due { name: str, at: i64 }
+@derive(std.Json) priv struct Watched { tool: str, input: str }
+@derive(std.Json) priv struct Wait { name: str, ms: u64 }
+@derive(std.Json) priv struct Did { live: Vec<Watched>, calls: Vec<Asked>, timers: Vec<Wait>, go: Option<str> }
+
+pub fn open<P: ui.Page<M> + std.Json, M: std.Json>(path: str = "/") -> Screen<P, M> fails { sdk.Error } {
+    let first = Screen<P, M> { step: ui.Step { session: [], patch: [], effects: "", tree: [] } }
+    send(mut first, "Open", sdk.obj().set("path", path).set("state", sdk.null()))?
+    first
+}
+priv fn send<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, what: str, args: sdk.Json) fails { sdk.Error } {
+    let input = args.clone().set("what", what).set("now", s.now).text
+    s.step = ui.step<P, M>(s.step.session, input)?
+    let did = sdk.raw(s.step.effects)?.read<Did>()?
+    for c in did.calls { s.calls.push(c.clone()) }
+    for t in did.timers {
+        s.timers.retain { x => x.name != t.name }
+        s.timers.push(Due { name: t.name.clone(), at: s.now + t.ms.to_i64() })
+    }
+}
+
+/// The page's state.
+pub fn Screen.state<P: std.Json, M>(s: Screen<P, M>) -> P fails { sdk.Error } { ui.unpack(s.step.session).state.read<P>()? }
+pub fn Screen.path<P, M>(s: Screen<P, M>) -> str { ui.unpack(s.step.session).path }
+
+// ---- Looking ----
+
+/// An element of the page, for looking at what the other functions don't tell.
+pub struct Node { tag: str, text: str, attrs: Map<str, str>, listens: Vec<str>, path: Vec<u64>, inside: Vec<u64> }
+/// Every element, from the first to the last one on the page.
+pub fn Screen.nodes<P, M>(s: Screen<P, M>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let _ = walk(s.step.tree.view_of(), ui.tree.element(s.step.tree.view_of(), 0), [], [], mut out)
+    out
+}
+priv fn walk(b: [u8], p: ui.tree.Part, path: Vec<u64>, inside: Vec<u64>, mut out: Vec<Node>) -> str {
+    let (own, kids) = ui.tree.parts(b, p)
+    let n = Node { tag: ui.tree.text_at(b, p.name), text: "", attrs: Map.new(), listens: [], path: path.clone(), inside: inside.clone() }
+    for x in own {
+        if x.kind == ui.tree.ATTR { n.attrs.insert(ui.tree.text_at(b, x.name), ui.tree.text_at(b, x.value)) } else { n.listens.push(ui.tree.text_at(b, x.name)) }
+    }
+    let at = out.len()
+    out.push(move n)
+    let words: Vec<str> = []
+    for i in 0..kids.len() {
+        if kids[i].kind == ui.tree.TEXT {
+            words.push(ui.tree.text_at(b, kids[i].name))
+            continue
+        }
+        let below = path.clone()
+        below.push(i)
+        let around = inside.clone()
+        around.push(at)
+        let text = walk(b, kids[i], below, around, mut out)
+        if text != "" { words.push(text) }
+    }
+    let all = std.text.join(words, " ")
+    out[at].text = all.clone()
+    all
+}
+/// All text of the page, with spaces between the elements.
+pub fn Screen.text<P, M>(s: Screen<P, M>) -> str { s.nodes()[0].text.clone() }
+/// Whether the page shows a text somewhere.
+pub fn Screen.shows<P, M>(s: Screen<P, M>, text: str) -> bool { s.text().contains(text) }
+priv fn attr(n: Node, name: str) -> str { n.attrs.lookup(name) ?? "" }
+/// By what a person, or a screen reader, calls it. A label wins over the text, as it does there.
+priv fn called_so(n: Node, name: str) -> bool { attr(n, "placeholder") == name || (if attr(n, "aria-label") != "" { attr(n, "aria-label") } else { n.text.clone() }) == name }
+priv fn is_control(n: Node) -> bool { n.tag == "input" || n.tag == "textarea" || n.tag == "select" }
+
+/// The field with this label, placeholder or name.
+priv fn control(all: Vec<Node>, label: str) -> u64 fails { sdk.Error } {
+    let known: Vec<str> = []
+    for i in 0..all.len() {
+        if !is_control(all[i]) { continue }
+        if called_so(all[i], label) || attr(all[i], "name") == label { return i }
+        for up in all[i].inside {
+            if all[up].tag != "label" { continue }
+            // The label's own words come first, or last for a checkbox.
+            for n in all { if n.tag == "span" && n.inside.contains(up) {
+                if n.text == label { return i }
+                known.push(n.text.clone())
+            } }
+        }
+    }
+    fail sdk.not_found("There's no field '$label'. The page has: ${std.text.join(known, ", ")}")
+}
+
+// ---- Doing ----
+
+priv fn event(kind: str, path: Vec<u64>) -> sdk.Json { sdk.obj().set("kind", kind).set("path", path) }
+/// Presses the button, link or tab with this text or label. The button of a form sends it.
+pub fn Screen.click<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, name: str) fails { sdk.Error } {
+    let all = s.nodes()
+    let known: Vec<str> = []
+    for n in all {
+        let pressable = n.tag == "button" || n.tag == "a" || n.listens.contains("click")
+        if !pressable { continue }
+        if !called_so(n, name) {
+            known.push(if attr(n, "aria-label") != "" { attr(n, "aria-label") } else { n.text.clone() })
+            continue
+        }
+        if n.attrs.contains("disabled") { fail sdk.invalid("'$name' can't be pressed now") }
+        if attr(n, "type") == "submit" { return submit(mut s, all, n)? }
+        let href = attr(n, "href")
+        if n.tag == "a" && href.starts_with("#") { return send(mut s, "Go", sdk.obj().set("path", href[1..].clone()))? }
+        if n.listens.contains("click") { return send(mut s, "Event", sdk.obj().set("event", event("click", n.path)))? }
+        for i in 0..n.inside.len() {
+            let up = all[n.inside[n.inside.len() - 1 - i]].clone()
+            if up.listens.contains("click") { return send(mut s, "Event", sdk.obj().set("event", event("click", up.path)))? }
+        }
+        fail sdk.invalid("Nothing happens when '$name' is pressed")
+    }
+    fail sdk.not_found("There's nothing to press called '$name'. The page has: ${std.text.join(known, ", ")}")
+}
+priv fn submit<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, all: Vec<Node>, button: Node) fails { sdk.Error } {
+    for up in button.inside {
+        if !all[up].listens.contains("submit") { continue }
+        let form = sdk.obj()
+        for n in all {
+            let name = attr(n, "name")
+            if !is_control(n) || name == "" || !n.inside.contains(up) { continue }
+            let typed = s.typed.lookup(name) ?? first_value(all, n)
+            if n.attrs.contains("required") && typed == "" { fail sdk.invalid("The browser won't send the form without '$name'") }
+            form = match attr(n, "type") {
+                "checkbox" => form.set(name, typed == "true")
+                "number" | "range" => if typed == "" { form } else { form.set(name, sdk.raw(typed)?) }
+                _ => form.set(name, typed)
+            }
+        }
+        let e = event("submit", all[up].path).set("form", form)
+        return send(mut s, "Event", sdk.obj().set("event", e))?
+    }
+    fail sdk.invalid("'${button.text}' isn't in a form")
+}
+/// What a field has before anyone touches it.
+priv fn first_value(all: Vec<Node>, n: Node) -> str {
+    if attr(n, "type") == "checkbox" { return if n.attrs.contains("checked") { "true" } else { "false" } }
+    if n.tag != "select" { return attr(n, "value") }
+    let first = ""
+    for o in all {
+        if o.tag != "option" || o.path.len() != n.path.len() + 1 || o.path[0..n.path.len()].to_vec() != n.path { continue }
+        if o.attrs.contains("selected") || (first == "" && o.path[n.path.len()] == 0) { first = attr(o, "value") }
+    }
+    first
+}
+/// Types into the field with this label, or chooses this value.
+pub fn Screen.fill<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, value: str) fails { sdk.Error } {
+    let all = s.nodes()
+    let n = all[control(all, label)?].clone()
+    if attr(n, "name") != "" { s.typed.insert(attr(n, "name"), value.clone()) }
+    for what in ["input", "change"] {
+        if n.listens.contains(what) { send(mut s, "Event", sdk.obj().set("event", event(what, n.path).set("value", value).set("checked", value == "true")))? }
+    }
+}
+/// Ticks a checkbox, or takes the tick away.
+pub fn Screen.check<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, on: bool) fails { sdk.Error } { s.fill(label, if on { "true" } else { "false" })? }
+/// Presses a key such as `Enter` in the field with this label.
+pub fn Screen.press<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, key: str) fails { sdk.Error } {
+    let all = s.nodes()
+    let at = control(all, label)?
+    let places = all[at].inside.clone()
+    places.push(at)
+    for i in 0..places.len() {
+        let n = all[places[places.len() - 1 - i]].clone()
+        if n.listens.contains("key:$key") { return send(mut s, "Event", sdk.obj().set("event", event("key:$key", n.path)))? }
+    }
+    fail sdk.not_found("Nothing listens to $key in '$label'")
+}
+/// Opens another path of the page, as a link does.
+pub fn Screen.go<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, path: str) fails { sdk.Error } { send(mut s, "Go", sdk.obj().set("path", path))? }
+/// Lets time pass, and sends what `cx.after` promised.
+pub fn Screen.wait<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, ms: u64) fails { sdk.Error } {
+    s.now += ms.to_i64()
+    let due = [t.name.clone() for t in s.timers if t.at <= s.now]
+    s.timers.retain { t => t.at > s.now }
+    for name in due { send(mut s, "Time", sdk.obj().set("name", name))? }
+}
+
+// ---- Being the app ----
+
+/// The inputs with which the page shows this tool's answers now.
+pub fn Screen.watches<P, M, I: std.Json, O>(s: Screen<P, M>, tool: sdk.Tool<I, O>) -> Vec<I> fails { sdk.Error } {
+    let out: Vec<I> = []
+    for w in sdk.raw(s.step.effects)?.read<Did>()?.live { if w.tool == tool.name { out.push(sdk.raw(w.input)?.read<I>()?) } }
+    out
+}
+priv fn fresh<I: std.Json, O>(tool: sdk.Tool<I, O>, input: I) -> sdk.Json { sdk.obj().set("tool", tool.name).set("input", std.json.encode(input)) }
+/// Answers a live query, also when the page has an older answer.
+pub fn Screen.live<P: ui.Page<M> + std.Json, M: std.Json, I: std.Json, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, value: O) fails { sdk.Error } {
+    send(mut s, "Live", sdk.obj().set("live", sdk.list([fresh(tool, input).set("value", value)])))?
+}
+pub fn Screen.live_fails<P: ui.Page<M> + std.Json, M: std.Json, I: std.Json, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, e: sdk.Error) fails { sdk.Error } {
+    send(mut s, "Live", sdk.obj().set("live", sdk.list([fresh(tool, input).set("error", e)])))?
+}
+/// The input of the oldest call of this tool that has no answer yet.
+pub fn Screen.called<P, M, I: std.Json, O>(s: Screen<P, M>, tool: sdk.Tool<I, O>) -> I fails { sdk.Error } {
+    for c in s.calls { if c.tool == tool.name { return sdk.raw(c.input)?.read<I>()? } }
+    fail sdk.not_found("The page didn't call '${tool.name}'")
+}
+priv fn take_call<P, M>(mut s: Screen<P, M>, tool: str) -> u64 fails { sdk.Error } {
+    for i in 0..s.calls.len() {
+        if s.calls[i].tool != tool { continue }
+        let id = s.calls[i].id
+        s.calls.retain { c => c.id != id }
+        return id
+    }
+    fail sdk.not_found("The page didn't call '$tool'")
+}
+/// Lets that call go through.
+pub fn Screen.answer<P: ui.Page<M> + std.Json, M: std.Json, I, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, value: O) fails { sdk.Error } {
+    let id = take_call(mut s, tool.name)?
+    send(mut s, "Call", sdk.obj().set("id", id).set("value", value))?
+}
+/// Refuses that call.
+pub fn Screen.refuse<P: ui.Page<M> + std.Json, M: std.Json, I, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, e: sdk.Error) fails { sdk.Error } {
+    let id = take_call(mut s, tool.name)?
+    send(mut s, "Call", sdk.obj().set("id", id).set("error", e))?
+}

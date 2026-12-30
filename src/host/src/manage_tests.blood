@@ -1,0 +1,102 @@
+namespace host
+
+/// Makes a change as the built-in app would, once somebody has said yes to it.
+priv fn change(c: Core, who: core.Caller, tool: str, input: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let v = parse_json(input, "the input")?
+    let (question, _) = chore_question(c, who, tool, v)?
+    let (app, x) = chore_args(tool, v)?
+    let _ = make_change(c, chore_of(tool) ?? fail core.fault("invalid", "no such change"), app, x)?
+    question
+}
+priv fn why_refused(r: Result<str, core.Fault>) -> str { match r { .Ok(_) => "", .Err(f) => f.code.clone() } }
+test "agents change an app's setup, and each change says what it does" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let idle = api_app(GO, ",\"schedules\":[{\"name\":\"s\",\"every_seconds\":60}],\"webhooks\":[{\"name\":\"h\"}]")
+        install(c, "mail", "ops", idle)?
+        let work = add_account(c, "mail", "api", "key", "Work", token("tok-secret-1"))?.id
+        unlink(c, "mail", "api", work)?
+        let slot = "{\"app\":\"mail\",\"slot\":\"api\",\"account\":\"$work\"}"
+        assert change(c, agent(), "accounts_link", slot)? == "let mail use the account Work as api" && links(c, "mail")?.len() == 1
+        assert change(c, agent(), "accounts_unlink", slot)?.starts_with("stop mail") && links(c, "mail")?.is_empty()
+        assert change(c, agent(), "apps_rename", "{\"slug\":\"mail\",\"title\":\"Post\"}")? == "rename mail to Post" && app_row(c, "mail")?.title == "Post"
+        assert change(c, agent(), "schedules_set", "{\"app\":\"mail\",\"name\":\"s\",\"enabled\":true,\"every_seconds\":120}")?.contains("on") && schedules(c, "mail")?[0].enabled
+        assert change(c, agent(), "webhooks_set", "{\"app\":\"mail\",\"name\":\"h\",\"enabled\":true}")?.contains("on")
+        // A schedule of the agent's own, which goes on asking when its tool does.
+        let _ = change(c, agent(), "schedules_set", "{\"app\":\"mail\",\"name\":\"\",\"title\":\"Often\",\"tool\":\"go\",\"every_seconds\":600,\"input\":{\"a\":1}}")?
+        let mine = schedules(c, "mail")?.find_index({ s => s.tool == "go" })
+        assert mine is .Some(i) && schedules(c, "mail")?[i].approvals == "ask" && schedules(c, "mail")?[i].input == "{\"a\":1}"
+        assert change(c, agent(), "apps_copy", "{\"slug\":\"mail\",\"new_slug\":\"mail2\"}")?.contains("mail2") && app_row(c, "mail2")?.active == ""
+        assert change(c, agent(), "apps_delete", "{\"slug\":\"mail2\"}")?.starts_with("delete")
+        assert (try app_row(c, "mail2")).is_err()
+        assert yes_for_change(.Delete) == .Someone && yes_for_change(.Rename) == .App
+    }
+}
+test "an edit needs a text that is there once" {
+    let e = Edit { path: "app.blood", old: "b", new: "x" }
+    assert edited("abc", e)? == "axc" && edited("abc", Edit { new: "", ..e.clone() })? == "ac"
+    assert (try edited("abcb", e)).err() is .Some(x) && x.code == "conflict"
+    for old in ["", "z"] { assert (try edited("abc", Edit { old: old.clone(), ..e.clone() })).err() is .Some(x) && x.code == "not_found" }
+}
+test "a webhook is tried without its service, also while it's off" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "mail", "ops", api_app(GO, ",\"webhooks\":[{\"name\":\"h\",\"header\":\"X-Sign\"}]"))?
+        assert change(c, agent(), "webhooks_try", "{\"app\":\"mail\",\"name\":\"h\",\"body\":\"{}\",\"headers\":{\"X-Id\":\"7\"}}")?.contains("made-up")
+        let r = row(c, "SELECT input,kind FROM runs ORDER BY rowid DESC LIMIT 1", [])? ?? fail core.fault("internal", "no run")
+        assert r.s(1) == "webhook" && r.s(0).contains("\"x-id\":\"7\"") && r.s(0).contains("\"content-type\":\"application/json\"")
+        assert (try change(c, agent(), "webhooks_try", "{\"app\":\"mail\",\"name\":\"no\"}")).err() is .Some(x) && x.code == "not_found"
+    }
+}
+test "what a change needs" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let idle = api_app(GO, ",\"schedules\":[{\"name\":\"s\",\"every_seconds\":60}],\"webhooks\":[{\"name\":\"h\"}]")
+        install(c, "mail", "ops", idle)?
+        let some = core.Caller { apps: ["mail"], ..agent() }
+        for (who, tool, input, code) in [
+            (core.Caller { manage: false, ..agent() }, "apps_delete", "{\"slug\":\"mail\"}", "denied"), (some.clone(), "apps_delete", "{\"slug\":\"other\"}", "not_found"), (some, "apps_copy", "{\"slug\":\"mail\",\"new_slug\":\"other\"}", "denied")
+            (agent(), "apps_rename", "{\"slug\":\"mail\"}", "invalid"), (agent(), "apps_copy", "{\"slug\":\"mail\",\"new_slug\":\"../x\"}", "invalid"), (agent(), "accounts_link", "{\"app\":\"mail\",\"slot\":\"api\",\"account\":\"nope\"}", "not_found")
+            (agent(), "schedules_set", "{\"app\":\"mail\",\"name\":\"nope\"}", "not_found"), (agent(), "webhooks_set", "{\"app\":\"mail\",\"name\":\"h\"}", "invalid"), (agent(), "apps_delete", "{\"slug\":\"thews\"}", "denied")
+        ] {
+            let got = why_refused(try change(c, who, tool, input))
+            if got != code { std.test.fail_msg("$tool $input: $got, not $code") }
+        }
+        // The list of tools moves with what the caller sees.
+        let who = authenticate(c, add_connection(c, core.Connection { name: "Builder", manage: true })?.token)?
+        let narrow = core.Caller { apps: ["mail"], ..who.clone() }
+        let (before, own) = (tools_mark(c, who)?, tools_mark(c, narrow)?)
+        install(c, "new", "ops", PLAIN_APP)?
+        assert tools_mark(c, who)? != before && tools_mark(c, narrow)? == own
+    }
+}
+test "data from before connections had modes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = open_db("/old.db")?
+        defer bsqlite.Database.close(move db)
+        let steps = migrations()
+        let mine = steps.find_index({ s => s.contains("ADD COLUMN limits") }) ?? 0
+        assert mine > 0
+        let made = tx(mut db) { d => try {
+            for i in 0..mine { script(mut d, steps[i])? }
+            script(mut d, "PRAGMA user_version=$mine")?
+            script(mut d, "INSERT INTO connections(id,name,apps,approvals,token,created,used,client) VALUES('a','A','[]','ask','t1',1,0,''),('b','B','[\"x\"]','deny','t2',1,0,'');
+INSERT INTO apps(uid,slug,title,policy,active,revision,created) VALUES('u1','one','One','trust','','',1),('u2','two','Two','writes','','',1);
+INSERT INTO approvals(id,run,seq,kind,status) VALUES('p','r',-1,'approval','pending'),('q','r',-1,'approval','approved')")?
+        } }
+        made?
+        migrate(mut db)?
+        let got = [r.s(0) for r in all(mut db, "SELECT id||approvals||manage||tools||limits||expires FROM connections UNION ALL SELECT slug||policy||asks FROM apps UNION ALL SELECT id||only FROM approvals", [])?]
+        // The old way was that only the owner answers, in the dashboard. One for every app goes on building them.
+        assert got == ["abrowser1per-app[]0", "bdeny0per-app[]0", "onedestructive[]", "twowrites[]", "p1", "q0"]
+    }
+}

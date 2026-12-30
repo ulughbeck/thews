@@ -1,0 +1,44 @@
+namespace net
+
+/// Whether `ip` is an ordinary public unicast address. Everything else is refused: loopback, private, link-local, CGNAT,
+/// multicast, unspecified, reserved and documentation ranges, and IPv6 forms that carry an IPv4 address
+/// (mapped, compatible, NAT64, 6to4, Teredo). Text that isn't an address is not public.
+pub fn public_address(ip: str) -> bool {
+    match std.sys.IpAddr.parse(ip) catch { std.Malformed { .. } => return false } {
+        .V4(a) => public_v4(a.bits()),
+        .V6(a) => public_v6(a)
+    }
+}
+
+/// The address a URL host spells out, or `.None` for a name.
+priv fn literal(host: str) -> Option<str> {
+    let from: u64 = if host.starts_with("[") { 1 } else { 0 }
+    let bare: view str = host[from..host.len() - from]
+    let ip = std.sys.IpAddr.parse(bare) catch { std.Malformed { .. } => return .None }
+    .Some(ip.text())
+}
+
+/// Base address and prefix length of every range that isn't public unicast.
+const V4_REFUSED: [(u32, u32); 15] = [
+    (0x00000000, 8), (0x0A000000, 8), (0x64400000, 10), (0x7F000000, 8), (0xA9FE0000, 16),
+    (0xAC100000, 12), (0xC0000000, 24), (0xC0000200, 24), (0xC0586300, 24), (0xC0A80000, 16),
+    (0xC6120000, 15), (0xC6336400, 24), (0xCB007100, 24), (0xE0000000, 4), (0xF0000000, 4)
+]
+
+priv fn public_v4(bits: u32) -> bool {
+    for r in V4_REFUSED {
+        let shift: u32 = 32 - r.1
+        if bits >> shift == r.0 >> shift { return false }
+    }
+    true
+}
+
+priv fn public_v6(a: std.sys.Ipv6Addr) -> bool {
+    // Only 2000::/3 is global unicast. Without it go mapped, NAT64, unique local, link-local and multicast.
+    if a.hi >> 61 != 1 { return false }
+    if a.hi >> 41 == 0x20010000 >> 9 { return false } // 2001::/23, with Teredo and ORCHID
+    if a.hi >> 32 == 0x20010DB8 { return false }
+    if a.hi >> 48 == 0x2002 { return false } // 6to4
+    if a.hi >> 44 == 0x3FFF0 { return false }
+    true
+}

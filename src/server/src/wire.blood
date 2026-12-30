@@ -1,0 +1,169 @@
+/// Where the packages meet: which layers `thews` runs on, and where the dashboard is.
+namespace server
+
+/// Tool runs that can execute at the same time. Paused runs don't count.
+priv const WORKERS: u64 = 128
+
+/// The `thews` command.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let e = cli.parse<Thews>(std.os.args()) catch { u => return cli.report(u) }
+        let .Serve(asked) = e.command else { return provide { net.Curl, net.CurlNet } { command(e) } }
+        let o = open_server(e, asked) catch { core.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("thews: $message")
+            return 1
+        } }
+        let code: u8 = try {
+            let r = runner.open(runner.Config { tools: "${o.root}/.tools", sdk: "${o.root}/sdk", data: "${o.data}/runner", env: variables(), home: std.sys.Env.var("HOME") ?? "/", limits: build_limits() })?
+            defer runner.close(move r)
+            let own = only_here(o.site)
+            let out = host.Outbound { any: allowed("THEWS_PRIVATE_NETWORK", own), listed: origins(std.sys.Env.var("THEWS_PRIVATE_ORIGINS") ?? "") }
+            let browsers = engine.open_browsers(engine.choose(browser_config(o.root, o.data, o.engine, out))?)
+            defer engine.release(move browsers)
+            let sandbox = runner.sandbox_name(r)
+            if sandbox == "none" { std.sys.Stdio.eprintln("Warning: $NO_SANDBOX") }
+            provide { net.Curl, net.CurlNet, net.Crypto, net.FileVault("${o.data}/key"), runner.Local(r), engine.Live(browsers) } {
+                // A catalog of the operator's own takes the place of the public one.
+                let own_catalog = std.sys.Env.var("THEWS_CATALOG") ?? ""
+                let (catalog, catalog_out) = if own_catalog == "" { ("${core.REGISTRY}/api.json", host.Outbound {}) } else { (own_catalog, host.Outbound { listed: out.listed.clone() }) }
+                let c = host.open(host.Options {
+                    data_dir: o.data.clone(), own_dir: "${o.root}/apps/thews", catalog, catalog_out, address: o.site.address.clone(), origins: o.site.origins.clone(), here: o.site.here.clone(), version: core.VERSION.clone(),
+                    out: out.clone(), programs: allowed("THEWS_PROGRAMS", own), collector: host.collector(std.sys.Env.var("THEWS_OTLP") ?? "", std.sys.Env.var("THEWS_OTLP_HEADERS") ?? "")?
+                })?
+                defer host.close(move c)
+                // Nothing builds or runs yet, so no module can be in use without being listed.
+                runner.prune(r, host.modules(c)?)
+                let sockets = socket.open_sockets()
+                defer socket.release(move sockets)
+                provide { socket.Live(sockets) } {
+                    provide { host.Live(c), core.Host.Local(o.token, sandbox), gate.Skills.Dir(o.root) } { with_workers(c, o, r, browsers, sockets)? }
+                }
+            }
+            0
+        } catch { core.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("thews: $message")
+            1
+        } }
+        close_server(move o)
+        code
+    }
+}
+
+/// Serves with the host's background work beside it, and ends that work when serving ends.
+priv fn with_workers(c: host.Core, o: Opened, r: runner.Runner, b: engine.Browsers, sockets: socket.Sockets) needs {
+    core.Host, core.Net, net.Curl, core.Vault, core.Runner, core.Engine, gate.Skills, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Stdio
+} fails { core.Fault } {
+    let stop = std.sync.Atomic.new(false)
+    let result: Result<(), core.Fault> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { tasks.push_linear(fork { host.work(c) }) }
+        tasks.push_linear(fork { clock(c, stop) })
+        tasks.push_linear(fork { tend_browsers(c, stop) })
+        tasks.push_linear(fork { watch_pages(c, stop) })
+        tasks.push_linear(fork { send_traces(c, stop) })
+        let browsing = fork { engine.work(b) }
+        engine.get_early(b)
+        let talking = fork { socket.work(sockets) }
+        tasks.push_linear(fork { get_ready(c, r, stop) })
+        tasks.push_linear(fork { end_builds(r, stop) })
+        let r = try serve(o, stop)
+        stop.store(true, .SeqCst)
+        // Browsers are put away by the host first, and only then their own work ends.
+        host.stop(c)
+        engine.stop(b)
+        socket.stop(sockets)
+        std.tasks.Task.join_ok(move browsing)
+        std.tasks.Task.join_ok(move talking)
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+    result?
+}
+/// A build ends as soon as Thews is told to, because a request that waits for one would hold up everything else.
+priv fn end_builds(r: runner.Runner, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    while !stop.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(200)) }
+    runner.wind_down(r)
+}
+/// The built-in app needs the compiler, so it comes after it.
+priv fn get_ready(c: host.Core, r: runner.Runner, stop: std.sync.Atomic<bool>) needs { core.Runner, core.Vault, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !runner.prepared(r) { warm_up(r, stop) }
+    if (try host.install_own(c)) is .Err(f) && !stop.load(.SeqCst) { std.sys.Stdio.eprintln("thews: The built-in app isn't there: ${safe(f.message)}") }
+}
+priv fn warm_up(r: runner.Runner, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Preparing the app compiler. This happens once and can take a few minutes on a small computer. Deploys wait for it.")
+    match try runner.prepare(r) {
+        .Ok(_) => std.sys.Stdio.eprintln("The app compiler is ready.")
+        .Err(f) => if !stop.load(.SeqCst) { std.sys.Stdio.eprintln("thews: ${safe(f.message)}") }
+    }
+}
+priv fn clock(c: host.Core, stop: std.sync.Atomic<bool>) needs { core.Net, core.Runner, core.Engine, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let said = ""
+    while !stop.load(.SeqCst) {
+        if (try host.tick(c)) is .Err(f) {
+            if f.message != said { std.sys.Stdio.eprintln("thews: Background work failed: ${safe(f.message)}") }
+            said = f.message.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+priv fn tend_browsers(c: host.Core, stop: std.sync.Atomic<bool>) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
+    while !stop.load(.SeqCst) {
+        host.tend(c)
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+/// Apart from the others, because opening a page can take long.
+priv fn watch_pages(c: host.Core, stop: std.sync.Atomic<bool>) needs { core.Engine, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    while !stop.load(.SeqCst) {
+        host.watch(c)
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+/// Apart from the others too, because a collector may not answer. Then it's asked once a minute.
+priv fn send_traces(c: host.Core, stop: std.sync.Atomic<bool>) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let said = ""
+    let rest: u64 = 0
+    while !stop.load(.SeqCst) {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        if rest > 0 { rest -= 1; continue }
+        match try host.send_traces(c) {
+            .Ok(_) => { said = ""; rest = 4 }
+            .Err(f) => {
+                if f.message != said { std.sys.Stdio.eprintln("thews: Traces aren't sent: ${safe(f.message)}") }
+                said = f.message.clone()
+                rest = 60
+            }
+        }
+    }
+}
+/// Whether nobody but this computer has an address for the server. Then apps may do what their owner can, as in Executor's
+/// local version, and otherwise only what the owner allows, as in the one it has for servers.
+pub fn only_here(s: Site) -> bool {
+    let host = host_part(s.address)
+    let name = if host.starts_with("[") { host[0..(host.find("]") ?? 0) + 1].clone() } else { host[0..host.find(":") ?? host.len()].clone() }
+    name == "127.0.0.1" || name == "localhost" || name == "[::1]"
+}
+/// A setting that's on or off, and `usual` when it isn't set.
+priv fn allowed(name: str, usual: bool) -> bool needs { std.sys.Env } {
+    match core.lower((std.sys.Env.var(name) ?? "").trim()) { "on" => true, "off" => false, _ => usual }
+}
+/// The server's own variables, for programs that apps start.
+priv fn variables() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_slice(e.key.view_of()) ?? continue
+        let v = std.text.from_utf8_slice(e.value.view_of()) ?? continue
+        if !k.is_empty() { out.push("$k=$v") }
+    }
+    out
+}
+priv fn origins(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list.split(",") { if x.trim() != "" { out.push(x.trim()) } }
+    out
+}
+
+/// Everything that isn't the API, MCP, a webhook or /health.
+priv fn dashboard(req: core.Req) -> core.Res needs { core.Host, std.sys.Clock } { dash.handle(req) }

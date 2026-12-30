@@ -1,0 +1,117 @@
+/// Watches web pages and says when their text changes. It reads them without a browser, so pages that only scripts fill stay empty.
+namespace app
+
+const MOST: u64 = 100
+
+@derive(std.Json, sdk.Schema)
+pub struct WatchInput {
+    /// The page's address.
+    url: str
+    /// Only the lines with this in them, such as a product's name. Leave it out for the whole page.
+    about: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct UrlInput { url: str }
+@derive(std.Json, sdk.Schema)
+pub struct ReadOutput { url: str, title: str, text: str, links: Vec<Link>, needs_js: bool }
+@derive(std.Json, sdk.Schema)
+pub struct Link { text: str, url: str }
+@derive(std.Json, sdk.Schema)
+pub struct Watched { url: str, title: str, about: str, checked: str, changed: str, problem: str }
+@derive(std.Json, sdk.Schema)
+pub struct Change { url: str, title: str, added: Vec<str>, removed: Vec<str> }
+/// What is kept for a page: the lines it had last.
+@derive(std.Json)
+struct Kept { page: Watched, lines: Vec<str> }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Page watch", description: "Tells you when a web page changes."
+            tools: [
+                sdk.tool<UrlInput, ReadOutput>("read", "Reads a web page as text and links.", .Read)
+                sdk.tool<sdk.Empty, Vec<Watched>>("list", "Lists the pages it watches.", .Read)
+                sdk.tool<WatchInput, Watched>("watch", "Starts watching a page.", .Write)
+                sdk.tool<sdk.Empty, Vec<Change>>("check", "Looks at every page now and returns what changed.", .Write)
+                sdk.tool<UrlInput, sdk.Empty>("forget", "Stops watching a page.", .Write)
+            ]
+            schedules: [sdk.every("check", 3600, title: "Look for changes")], events: ["changed"]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "read" => sdk.json(read(input.read<UrlInput>()?.url)?)
+            "list" => sdk.json(list()?)
+            "watch" => sdk.json(watch(input.read()?)?)
+            "check" => sdk.json(check()?)
+            "forget" => {
+                sdk.kv.delete("page/${input.read<UrlInput>()?.url}")?
+                sdk.json(sdk.Empty {})
+            }
+            _ => fail sdk.no("tool", name)
+        }
+    }
+    fn schedule(name: str, _input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name { "check" => sdk.json(check()?), _ => fail sdk.no("schedule", name) }
+    }
+}
+
+pub fn read(url: str) -> ReadOutput needs { sdk.Read } fails { sdk.Error } {
+    let p = open(url)?
+    ReadOutput { url: p.url.clone(), title: p.title.clone(), text: p.text.clone(), needs_js: p.needs_js, links: [Link { text: l.text.clone(), url: l.url.clone() } for l in p.links] }
+}
+/// No slot, so nobody is signed in and any public address works.
+priv fn open(url: str) -> sdk.site.Page needs { sdk.Read } fails { sdk.Error } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { fail sdk.invalid("`url` must be a full address, such as https://example.com/") }
+    let p = sdk.site.get("", url)?
+    if p.status >= 400 { fail sdk.error("upstream", "The page answered ${p.status}") }
+    p
+}
+priv fn lines_of(p: sdk.site.Page, about: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in p.text.lines() {
+        let t = l.trim().clone()
+        if t != "" && (about == "" || sdk.lower(t).contains(sdk.lower(about))) && out.len() < 2000 { out.push(t) }
+    }
+    out
+}
+priv fn kept() -> Vec<Kept> needs { sdk.Read } fails { sdk.Error } { [e.value.read<Kept>()? for e in sdk.kv.list("page/", MOST)?] }
+pub fn list() -> Vec<Watched> needs { sdk.Read } fails { sdk.Error } { [k.page.clone() for k in kept()?] }
+
+pub fn watch(i: WatchInput) -> Watched needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    if kept()?.len() >= MOST { fail sdk.error("limit", "It watches $MOST pages already. Forget one first") }
+    let p = open(i.url)?
+    let lines = lines_of(p, i.about)
+    if lines.is_empty() { fail sdk.invalid(if p.needs_js { "This page needs scripts to show its text, so there's nothing to watch" } else { "The page has no line with '${i.about}'" }) }
+    let page = Watched { url: i.url.clone(), title: p.title.clone(), about: i.about.clone(), checked: sdk.now()?, changed: "", problem: "" }
+    sdk.kv.set("page/${i.url}", Kept { page: page.clone(), lines })?
+    page
+}
+/// A page that can't be read keeps its old text, so that it doesn't count as changed twice.
+pub fn check() -> Vec<Change> needs { sdk.Host } fails { sdk.Error } {
+    let out: Vec<Change> = []
+    for k in kept()? {
+        let next = k.clone()
+        next.page.checked = sdk.now()?
+        match try open(k.page.url) {
+            .Err(e) => { next.page.problem = e.message.clone() }
+            .Ok(p) => {
+                next.page.problem = ""
+                next.lines = lines_of(p, k.page.about)
+                let c = Change { url: k.page.url.clone(), title: p.title.clone(), added: only_in(next.lines, k.lines), removed: only_in(k.lines, next.lines) }
+                if !c.added.is_empty() || !c.removed.is_empty() {
+                    next.page.changed = next.page.checked.clone()
+                    sdk.publish("changed", c)?
+                    out.push(c)
+                }
+            }
+        }
+        sdk.kv.set("page/${k.page.url}", next)?
+    }
+    out
+}
+priv fn only_in(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in a { if !b.contains(l) && !out.contains(l) && out.len() < 50 { out.push(l.clone()) } }
+    out
+}

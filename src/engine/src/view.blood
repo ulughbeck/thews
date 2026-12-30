@@ -1,0 +1,487 @@
+/// A person using a page from the dashboard: they see it move, and their mouse, keyboard and fingers go to it. These have their own
+/// entry points, so no app or agent can name them. Nothing here keeps or logs what was typed.
+namespace engine
+
+const PERSON: str = "person"
+/// How long a picture stays still before it's sent once more, sharp and in the density of the person's screen.
+const STILL_MS: i64 = 200
+
+/// The newest picture of a page, as Base64. `at` is the browser's `looks` when it came, and `still` that it's the sharp one. With
+/// `film` it's video that came last.
+struct View { film: bool = false, picture: str = "", at: u64 = 0, came: i64 = 0, still: bool = false, sharp: str = "" }
+priv fn metrics(size: core.ViewSize, zoom: f64) -> str {
+    let (w, h) = (std.num.max((size.width.to_f64() / zoom).to_u64(), 100), std.num.max((size.height.to_f64() / zoom).to_u64(), 100))
+    "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":${size.scale * zoom},\"mobile\":false,\"screenWidth\":$w,\"screenHeight\":$h}"
+}
+/// Blood Browser 0.1.1 drags by itself, and forgets to say so after a page change if someone else wants to. The pictures that it sends by
+/// itself are at most 30 a second, and none while only the page moves something. So Thews asks it for them, in `take_picture`.
+///
+/// A run's page is only looked at, so nothing else about it changes.
+priv fn view_commands(size: core.ViewSize, blood: bool, own: bool) -> Vec<(str, str)> {
+    let look = ("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":75,\"maxWidth\":${size.width},\"maxHeight\":${size.height},\"everyNthFrame\":1}")
+    if !own { return if blood { [] } else { [look] } }
+    let touch = ("Emulation.setTouchEmulationEnabled", "{\"enabled\":${size.touch},\"maxTouchPoints\":5}")
+    if blood { return [touch, ("Input.setInterceptDrags", "{\"enabled\":false}")] }
+    [touch, ("Input.setInterceptDrags", "{\"enabled\":true}"), look]
+}
+/// Sizes that a page and a picture can have.
+priv fn sane(size: core.ViewSize) -> core.ViewSize {
+    core.ViewSize {
+        width: std.num.clamp(size.width, 240, 3840), height: std.num.clamp(size.height, 180, 2880)
+        scale: if size.scale >= 1.0 && size.scale <= 3.0 { std.num.min(size.scale, 2.0) } else { 1.0 }, touch: size.touch, video: core.cut(size.video, 100)
+    }
+}
+
+/// Takes a picture that the browser sent. Taking the sharp one makes the browser send another of the same thing, which isn't news.
+fn Tab.see(mut t: Tab, p: std.json.Cursor, looks: u64, now: i64) fails { std.json.Bad } {
+    let data = p.str_or("data", "")?
+    if t.view.picture == data { return }
+    t.view = View { picture: data, at: looks, came: now }
+}
+
+/// Opens a page of the person's own, next to those of runs.
+priv fn person_open(b: Browsers, p: core.ProfilePage, size: core.ViewSize) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let fit = sane(size)
+    // What a page that is open already asks for is held back before the browser reaches more.
+    with(b) { s => if s.find(p.profile) is .Some(i) && s.chromes[i].phase == .Up { s.chromes[i].person = true } }
+    hold(b, p.profile)
+    ensure(b, p, true, fit)?
+    let there = with(b) { s => if s.find(p.profile) is .Some(i) { s.chromes[i].tabs.any({ t => t.is_persons() }) } else { false } }
+    if there { return }
+    with(b) { s => if s.find(p.profile) is .Some(i) {
+        s.chromes[i].size = fit.clone()
+        s.chromes[i].zoom = 1.0
+        s.chromes[i].refused = []
+    } }
+    let id = new_tab(b, p.profile, PERSON)?
+    let (profile, session) = where_is(b, id)?
+    // The person watches it load, so nothing waits for that.
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        let _ = s.send(profile, session, "Emulation.setDeviceMetricsOverride", metrics(fit, 1.0))
+        s.turn_to(i, id)
+        let _ = s.send(profile, session, "Page.navigate", "{\"url\":${core.quote(p.url)}}")
+    }
+}
+/// The browser stays for runs, and from here on reaches only what those may. The person's pages close.
+priv fn person_leave(b: Browsers, profile: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let now = now_ms()
+    let (pages, files) = with(b) { s => if s.find(profile) is .Some(i) { s.part(i, now) } else { (Vec<str>.new(), Vec<str>.new()) } }
+    for id in pages { close_page(b, id) }
+    for f in files { let _ = try std.sys.Fs.remove(f) }
+}
+/// Ends the person's part in a browser. Returns the pages and the files that go.
+fn State.part(mut s: State, i: u64, now: i64) -> (Vec<str>, Vec<str>) {
+    let (pages, files) = (Vec<str>.new(), Vec<str>.new())
+    let profile = s.chromes[i].profile.clone()
+    if s.chromes[i].phase != .Up || !s.chromes[i].person { return (pages, files) }
+    s.resume(i)
+    cut(mut s, i)
+    s.chromes[i].person = false
+    s.chromes[i].mine = []
+    s.reach(i, [])
+    for t in 0..s.chromes[i].tabs.len() {
+        let session = s.chromes[i].tabs[t].session.clone()
+        // Whoever opens the profile next gets a new page, not one that is closing.
+        if s.chromes[i].tabs[t].is_persons() {
+            pages.push(s.chromes[i].tabs[t].id.clone())
+            s.chromes[i].tabs[t].owner = ""
+        } else if s.chromes[i].tabs[t].is_held() {
+            let id = s.chromes[i].tabs[t].id.clone()
+            for x in s.chromes[i].sessions_of(id) { let _ = s.send(profile, x, "Fetch.disable", "") }
+        }
+        if !s.blood && s.chromes[i].tabs[t].id == s.chromes[i].front { let _ = s.send(profile, session, "Page.stopScreencast", "") }
+    }
+    // What a run downloads is the run's.
+    for f in s.chromes[i].files { if !s.chromes[i].is_theirs(f) { files.push("${s.chromes[i].dir}/files/${f.id}") } }
+    let gone = [f.id.clone() for f in s.chromes[i].files if !s.chromes[i].is_theirs(f)]
+    s.chromes[i].files.retain({ f => !gone.contains(f.id) })
+    s.chromes[i].since = now
+    s.chromes[i].front = ""
+    s.chromes[i].refused = []
+    s.chromes[i].incoming = []
+    s.chromes[i].about = ""
+    s.chromes[i].copied = ""
+    (pages, files)
+}
+/// Whether a file came from a run's page.
+fn Chrome.is_theirs(c: Chrome, f: Download) -> bool { if c.at(f.tab) is .Some(k) { c.tabs[k].is_runs() } else { false } }
+priv fn front_of(b: Browsers, profile: str) -> (str, str) fails { core.Fault } {
+    let found = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return ("", "") }
+        let c: view Chrome = s.chromes[i]
+        if c.phase != .Up || !c.person { return ("", "") }
+        if c.at(c.front) is .Some(k) { (c.front.clone(), c.tabs[k].session.clone()) } else { ("", "") }
+    }
+    if found.0 == "" { fail core.fault("conflict", "the browser is closed. Open it again") }
+    found
+}
+
+/// Waits for news and returns them. A picture that a slower one would be behind is simply replaced by the next.
+priv fn person_look(b: Browsers, profile: str, mark: u64, wait_ms: u64) -> core.Sight needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + wait_ms.to_i64()
+    loop {
+        let (page, _) = front_of(b, profile)?
+        let now = now_ms()
+        if b.setup.blood && picture_due(b, profile, now) { take_picture(b, profile, page) }
+        let (looks, about, picture, rests, parts) = with(b) { s =>
+            let i = s.find(profile) ?? return (mark, "", "", false, Vec<Part>.new())
+            let k = s.chromes[i].at(page) ?? return (mark, "", "", false, Vec<Part>.new())
+            let text = about_view(s.chromes[i], k)
+            if text != s.chromes[i].about {
+                s.chromes[i].looks += 1
+                s.chromes[i].about = text.clone()
+                s.chromes[i].about_at = s.chromes[i].looks
+            }
+            let v = s.chromes[i].tabs[k].view.clone()
+            let about = if s.chromes[i].about_at > mark { text } else { "" }
+            let picture = if v.at > mark { if v.still { v.sharp } else { v.picture } } else { "" }
+            (s.chromes[i].looks, about, picture, !v.still && (v.film || v.picture != "") && now - v.came > STILL_MS, film_since(s.chromes[i].film, mark))
+        }
+        if about != "" || picture != "" || !parts.is_empty() {
+            return core.Sight { mark: looks, about, picture: std.enc.base64_decode_vec(picture, .Standard) ?? [], film: [film_bytes(x) for x in parts] }
+        }
+        if rests { sharpen(b, profile, page) } else {
+            if now > until { return core.Sight { mark: looks } }
+            nap(if b.setup.blood { 2 } else { 4 })
+        }
+    }
+}
+/// How long after the last move or input the page may still move, and how often to look then and otherwise.
+const MOVING_MS: i64 = 1500
+const FRAME_MS: i64 = 16
+const RESTING_MS: i64 = 80
+/// Whether it's time for another picture. Taking them must never keep a page busy for more than about half of its time.
+priv fn picture_due(b: Browsers, profile: str, now: i64) -> bool {
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return false }
+        let c: view Chrome = s.chromes[i]
+        let .Some(k) = c.at(c.front) else { return false }
+        let t: view Tab = c.tabs[k]
+        // A page with a dialog doesn't draw.
+        if t.crashed || t.dialog.is_some() || t.loader == "" { return false }
+        let moves = now - std.num.max(t.view.came, c.hand) < MOVING_MS
+        let every = if !t.loaded { 100 } else if moves { FRAME_MS } else { RESTING_MS }
+        now - c.asked >= std.num.max(every, c.took * 2)
+    }
+}
+priv fn length(v: std.json.Value, name: str) -> f64 { if v.get_view(name) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+/// Takes a picture as the person sees the page, one for each of its own pixels. The sharp one comes when it rests.
+priv fn take_picture(b: Browsers, profile: str, page: str) needs { std.sys.Clock } {
+    let from = now_ms()
+    let size = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return core.ViewSize {} }
+        s.chromes[i].asked = from
+        if s.chromes[i].at(page) is .Some(k) { s.chromes[i].size_of(k) } else { core.ViewSize {} }
+    }
+    let clip = if size.scale == 1.0 { "" } else {
+        // A cut is counted from the top of the page, so it needs to know how far that is scrolled.
+        let got = on_page(b, page, "Page.getLayoutMetrics", "", 1000) catch { core.Fault { .. } => "" }
+        let v = std.json.Value.parse(got) ?? std.json.Value.Null
+        if v.get_view("cssVisualViewport") is .Some(x) {
+            let at = x.to_owned()
+            ",\"clip\":{\"x\":${length(at, "pageX")},\"y\":${length(at, "pageY")},\"width\":${length(at, "clientWidth")},\"height\":${length(at, "clientHeight")},\"scale\":${1.0 / size.scale}}"
+        } else { "" }
+    }
+    let got = on_page(b, page, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":75$clip}", 1000) catch { core.Fault { .. } => "" }
+    let data = text_in(got, "data")
+    let now = now_ms()
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        s.chromes[i].took = now - from
+        let .Some(k) = s.chromes[i].at(page) else { return }
+        if data == "" || s.chromes[i].tabs[k].view.picture == data { return }
+        s.chromes[i].looks += 1
+        let looks = s.chromes[i].looks
+        s.chromes[i].tabs[k].view = View { picture: data.clone(), at: looks, came: now }
+    }
+}
+priv fn sharpen(b: Browsers, profile: str, page: str) {
+    let before = (0u64, 0i64)
+    on_tab(b, page) { t => before = (t.view.at, t.view.came) } ?? ()
+    let got = on_page(b, page, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":92}", 1500) catch { core.Fault { .. } => "" }
+    let data = text_in(got, "data")
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        let .Some(k) = s.chromes[i].at(page) else { return }
+        s.chromes[i].looks += 1
+        let looks = s.chromes[i].looks
+        // The page may have moved on.
+        if (s.chromes[i].tabs[k].view.at, s.chromes[i].tabs[k].view.came) != before { return }
+        s.chromes[i].tabs[k].view.still = true
+        if data != "" {
+            s.chromes[i].tabs[k].view.sharp = data.clone()
+            s.chromes[i].tabs[k].view.at = looks
+        }
+    }
+}
+/// Everything around the picture, as JSON.
+priv fn about_view(c: Chrome, k: u64) -> str {
+    let t: view Tab = c.tabs[k]
+    let tabs = ["{\"id\":${core.quote(x.id)},\"title\":${core.quote(core.cut(if x.title == "" { origin_text(x.url) } else { x.title }, 80))},\"front\":${x.id == t.id}}" for x in c.tabs if x.is_persons()]
+    let runs = ["{\"id\":${core.quote(x.id)},\"by\":${core.quote(x.by)}}" for x in c.tabs if x.is_runs()]
+    let hand = if t.hand is .Some(h) && t.is_runs() { "{\"x\":${h.at.x},\"y\":${h.at.y},\"clicks\":${h.clicks}}" } else { "null" }
+    let size = c.size_of(k)
+    // What a run's page asks is the run's to answer, unless the person has it.
+    let asks = t.is_persons() || c.paused
+    let files = ["{\"id\":${core.quote(f.id)},\"name\":${core.quote(f.name)},\"state\":${core.quote(f.state)},\"got\":${f.got},\"size\":${f.size}}" for f in c.files if !c.is_theirs(f)]
+    let dialog = if t.dialog is .Some(d) && asks { "{\"kind\":${core.quote(d.kind)},\"text\":${core.quote(d.text)},\"usual\":${core.quote(d.usual)}}" } else { "null" }
+    let chooser = if t.chooser is .Some(x) && asks { "{\"many\":${x.many}}" } else { "null" }
+    let refused = if c.refused.is_empty() { "" } else { c.refused[c.refused.len() - 1].clone() }
+    "{\"url\":${core.quote(core.cut(t.url, 2000))},\"origin\":${core.quote(origin_text(t.url))},\"title\":${core.quote(t.title)},\"loading\":${!t.loaded},\"crashed\":${t.crashed},\"width\":${size.width},\"height\":${size.height},\"zoom\":${c.zoom_of(k)},\"tabs\":[${std.text.join(tabs, ",")}],\"runs\":[${std.text.join(runs, ",")}],\"watching\":${if t.is_runs() { core.quote(t.id) } else { "\"\"" }},\"paused\":${c.paused},\"hand\":$hand,\"files\":[${std.text.join(files, ",")}],\"dialog\":$dialog,\"chooser\":$chooser,\"menu\":${if c.menu == "" { "null" } else { c.menu }},\"copied\":${core.quote(c.copied)},\"copies\":${c.copies},\"refused\":${core.quote(refused)}}"
+}
+
+/// One thing that the person did. Input isn't waited for: the pipe keeps it in order, and the next picture shows what it did.
+priv fn person_hand(b: Browsers, profile: str, op: str, args: str) needs { std.sys.Clock } fails { core.Fault } {
+    if args.len() > 1_048_576 { fail invalid("That is too long.") }
+    let v = std.json.Value.parse(if args == "" { "{}" } else { args }) catch { std.json.Bad { .. } => fail invalid("The arguments are not valid JSON.") }
+    let (page, session) = front_of(b, profile)?
+    let now = now_ms()
+    let goes = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return false }
+        s.chromes[i].hand = now
+        match op {
+            "pause" => s.pause(i)
+            "resume" => s.resume(i)
+            _ => {}
+        }
+        if !s.chromes[i].looks_on() { return true }
+        // Doing something in a run's page makes the run wait. Merely moving over it would disturb the run, so that goes nowhere.
+        if takes_over(op, v) { s.pause(i) }
+        s.chromes[i].paused || (op is "tab" | "close" | "size" | "film" | "pause" | "resume")
+    }
+    if !goes { return }
+    match op {
+        "pause" | "resume" => {}
+        "mouse" => person_mouse(b, profile, page, session, v)?
+        "wheel" => {
+            let at = point(b, profile, v)?
+            say(b, profile, session, "Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${at.x},\"y\":${at.y},\"deltaX\":${number(v, "dx")},\"deltaY\":${number(v, "dy")},\"modifiers\":${modifiers(v)}}")
+        }
+        "touch" => {
+            let kind = match field(v, "k") { "start" => "touchStart", "move" => "touchMove", "end" => "touchEnd", _ => "touchCancel" }
+            let points: Vec<str> = []
+            if v.get_view("p") is .Some(list) { for i in 0..std.num.min(list.len(), 5) { if list.at_view(i) is .Some(x) {
+                let at = point(b, profile, x.to_owned())?
+                points.push("{\"x\":${at.x},\"y\":${at.y},\"id\":${whole(x.to_owned(), "id", 0)}}")
+            } } }
+            // A tap on a menu is over with its first touch.
+            if kind == "touchStart" && points.len() == 1 && v.get_view("p") is .Some(list) && list.at_view(0) is .Some(x) && opens_menu(b, profile, page, .Some(point(b, profile, x.to_owned())?)) { return }
+            say(b, profile, session, "Input.dispatchTouchEvent", "{\"type\":\"$kind\",\"touchPoints\":[${std.text.join(points, ",")}]}")
+        }
+        "key" => {
+            let name = field(v, "key")
+            let mods = modifiers(v)
+            let k = named_key(if name == " " { "Space" } else { name }) ?? char_key(name, false) ?? return
+            k.modifiers = mods
+            if mods & (CONTROL | META) != 0 { k.text = "" }
+            if std.os.target() is .MacOs { k.commands = mac_commands(k) }
+            if field(v, "code") != "" { k.code = core.cut(field(v, "code"), 30) }
+            if (name is " " | "ArrowUp" | "ArrowDown") && mods & (CONTROL | META) == 0 && field(v, "k") == "down" && opens_menu(b, profile, page, .None) { return }
+            let what = if field(v, "k") == "up" { k.up() } else { k.down(v.get_view("r") is .Some(r) && r.as_bool() == .Some(true)) }
+            let command = mods & (CONTROL | META) != 0 && field(v, "k") == "down"
+            // Cutting takes the text away, so it's read first.
+            if command && core.lower(name) == "x" { copy_selection(b, profile, page) }
+            if command && core.lower(name) == "c" {
+                // Scripts can overtake keys. Once the page has had this one, it has had those that selected the text too.
+                let _ = try call(b, profile, session, "Input.dispatchKeyEvent", what, COPY_MS)
+                copy_selection(b, profile, page)
+            } else { say(b, profile, session, "Input.dispatchKeyEvent", what) }
+        }
+        "text" => say(b, profile, session, "Input.insertText", "{\"text\":${core.quote(field(v, "text"))}}")
+        "compose" => {
+            let text = field(v, "text")
+            // The caret goes behind the text, counted as scripts count.
+            let units = 0u64
+            for c in text.chars() { units += if c > 65535 { 2 } else { 1 } }
+            say(b, profile, session, "Input.imeSetComposition", "{\"text\":${core.quote(text)},\"selectionStart\":$units,\"selectionEnd\":$units}")
+        }
+        "film" => with(b) { s => if s.find(profile) is .Some(i) { film_hand(mut s, i, whole(v, "n", 0), v.get_view("key") is .Some(x) && x.as_bool() == .Some(true)) } }
+        "size" => {
+            let size = sane(std.json.decode<core.ViewSize>(args) catch { _ => fail invalid("The size is not valid.") })
+            resize(b, profile, size, .None)
+        }
+        "zoom" => {
+            let zoom = number(v, "to")
+            if zoom >= 0.25 && zoom <= 4.0 { resize(b, profile, with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].size.clone() } else { core.ViewSize {} } }, .Some(zoom)) }
+        }
+        "go" => match field(v, "to") {
+            "back" => { let _ = try go_by(b, page, -1, now + 3000) }
+            "forward" => { let _ = try go_by(b, page, 1, now + 3000) }
+            "stop" => say(b, profile, session, "Page.stopLoading", "")
+            "reload" => say(b, profile, session, "Page.reload", "")
+            _ => {
+                if with(b, { s => if s.find(profile) is .Some(i) { s.chromes[i].looks_on() } else { false } }) { fail invalid("This is the agent's page. Go back to yours to open another address.") }
+                let url = net.parse(field(v, "url"))?.text()
+                say(b, profile, session, "Page.navigate", "{\"url\":${core.quote(url)}}")
+            }
+        }
+        "tab" => bring_front(b, profile, field(v, "id"))
+        "close" => {
+            // Closing the last one would leave nothing to look at.
+            let many = with(b) { s => if s.find(profile) is .Some(i) { 
+                let own = [t.id.clone() for t in s.chromes[i].tabs if t.is_persons()]
+                own.len() > 1 && own.contains(field(v, "id"))
+            } else { false } }
+            if many { close_page(b, field(v, "id")) }
+        }
+        "dialog" => {
+            on_tab(b, page) { t => t.dialog = .None }?
+            say(b, profile, session, "Page.handleJavaScriptDialog", "{\"accept\":${v.get_view("accept") is .Some(x) && x.as_bool() == .Some(true)},\"promptText\":${core.quote(field(v, "text"))}}")
+        }
+        "chooser" => on_tab(b, page) { t => t.chooser = .None }?
+        "menu" => {
+            with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].menu = "" } }
+            let picks = v.get_view("pick") is .Some(x) && x.as_u64().is_some()
+            let sets = v.get_view("value") is .Some(x) && x.as_str().is_some()
+            if picks || sets { let _ = try run(b, page, on_page_script(PICK_OPTION), with_text(with_number(no_args(), "n", whole(v, "pick", 0).to_i64()), "value", field(v, "value")), 3000) }
+        }
+        _ => fail core.fault("unsupported", "A person's page has no such operation.")
+    }
+}
+/// Pressing something, but not letting go of it, and not a key that only changes others: those come along when the person switches windows.
+priv fn takes_over(op: str, v: std.json.Value) -> bool {
+    match op {
+        "mouse" => field(v, "k") == "down"
+        "touch" => field(v, "k") == "start"
+        "key" => field(v, "k") == "down" && !(field(v, "key") is "Shift" | "Control" | "Alt" | "Meta" | "CapsLock")
+        "text" | "compose" | "go" => true
+        _ => false
+    }
+}
+priv fn say(b: Browsers, profile: str, session: str, method: str, params: str) { with(b) { s => let _ = s.send(profile, session, method, params) } }
+priv fn number(v: std.json.Value, name: str) -> f64 {
+    let n = if v.get_view(name) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+    if n >= -100000.0 && n <= 100000.0 { n } else { 0.0 }
+}
+/// Points come as they are on the picture, in the page's own pixels before zooming.
+priv fn point(b: Browsers, profile: str, v: std.json.Value) -> Spot fails { core.Fault } {
+    let zoom = with(b) { s => if s.find(profile) is .Some(i) && s.chromes[i].at(s.chromes[i].front) is .Some(k) { s.chromes[i].zoom_of(k) } else { 1.0 } }
+    let (x, y) = (number(v, "x"), number(v, "y"))
+    if x < 0.0 || y < 0.0 { fail invalid("That point is outside the page.") }
+    Spot { x: x / zoom, y: y / zoom }
+}
+/// The person's own computer may have another main key for shortcuts than the one that the browser runs on.
+priv fn modifiers(v: std.json.Value) -> u64 {
+    let m = whole(v, "m", 0) & 15
+    let theirs = v.get_view("mac") is .Some(x) && x.as_bool() == .Some(true)
+    if theirs == (std.os.target() is .MacOs) { return m }
+    (m & (ALT | SHIFT)) | (if m & CONTROL != 0 { META } else { 0 }) | (if m & META != 0 { CONTROL } else { 0 })
+}
+priv fn person_mouse(b: Browsers, profile: str, page: str, session: str, v: std.json.Value) needs { std.sys.Clock } fails { core.Fault } {
+    let at = point(b, profile, v)?
+    let button = match field(v, "b") { "right" => "right", "middle" => "middle", "left" => "left", _ => "none" }
+    let kind = field(v, "k")
+    let clicks = std.num.clamp(whole(v, "n", 1), 0, 3)
+    let held = whole(v, "h", 0) & 7
+    let dragged = facts(b, page)?.dragged
+    if dragged != "" {
+        let drops = kind == "up"
+        let data = "\"x\":${at.x},\"y\":${at.y},\"data\":$dragged,\"modifiers\":${modifiers(v)}"
+        for event in (if drops { ["dragOver", "drop"] } else { ["dragEnter", "dragOver"] }) { say(b, profile, session, "Input.dispatchDragEvent", "{\"type\":\"$event\",$data}") }
+        if !drops { return }
+        on_tab(b, page) { t => t.dragged = "" }?
+    }
+    if kind == "down" && button == "left" && opens_menu(b, profile, page, .Some(at)) { return }
+    let name = match kind { "down" => "mousePressed", "up" => "mouseReleased", _ => "mouseMoved" }
+    say(b, profile, session, "Input.dispatchMouseEvent", "{\"type\":\"$name\",\"x\":${at.x},\"y\":${at.y},\"button\":\"${if kind == "move" && held == 0 { "none" } else { button }}\",\"buttons\":$held,\"clickCount\":${if kind == "move" { 0 } else { clicks }},\"modifiers\":${modifiers(v)}}")
+}
+/// Hands the menu at a point, or that of the focused field, to the person's own browser.
+priv fn opens_menu(b: Browsers, profile: str, page: str, at: Option<Spot>) -> bool needs { std.sys.Clock } {
+    let args = if at is .Some(p) { with_number(with_number(no_args(), "x", p.x.to_i64()), "y", p.y.to_i64()) } else { no_args() }
+    let menu = run(b, page, on_page_script(FIND_MENU), args, 1500) catch { core.Fault { .. } => "null" }
+    with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].menu = if menu == "null" { "" } else { menu.clone() } } }
+    menu != "null"
+}
+const COPY_MS: u64 = 3000
+/// Copying ends in a clipboard that nobody sees, so the selected text goes to the person's own.
+priv fn copy_selection(b: Browsers, profile: str, page: str) needs { std.sys.Clock } {
+    let text = std.json.decode<str>(run(b, page, on_page_script(SELECTED), no_args(), COPY_MS) ?? "\"\"") ?? ""
+    if text == "" { return }
+    with(b) { s => if s.find(profile) is .Some(i) {
+        s.chromes[i].copied = text.clone()
+        s.chromes[i].copies += 1
+    } }
+}
+fn Chrome.zoom_of(c: Chrome, k: u64) -> f64 { if c.tabs[k].is_persons() { c.zoom } else { 1.0 } }
+priv fn resize(b: Browsers, profile: str, size: core.ViewSize, zoom: Option<f64>) {
+    with(b) { s =>
+        let .Some(i) = s.find(profile) else { return }
+        let z = zoom ?? s.chromes[i].zoom
+        if s.chromes[i].size == size && s.chromes[i].zoom == z { return }
+        s.chromes[i].size = size.clone()
+        s.chromes[i].zoom = z
+        let sessions = [t.session.clone() for t in s.chromes[i].tabs if t.is_persons()]
+        for x in sessions {
+            let _ = s.send(profile, x, "Emulation.setDeviceMetricsOverride", metrics(size, z))
+            for (method, params) in view_commands(size, s.blood, true) { let _ = s.send(profile, x, method, params) }
+        }
+        roll(mut s, i)
+    }
+}
+priv fn bring_front(b: Browsers, profile: str, page: str) { with(b) { s => if s.find(profile) is .Some(i) { s.turn_to(i, page) } } }
+
+/// Files arrive in parts and wait beside the browser's data until all of them are there.
+priv fn person_file(b: Browsers, profile: str, name: str, data: Vec<u8>, done: bool) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let (page, _) = front_of(b, profile)?
+    let bad = core.fault("internal", "The file couldn't be stored. Is the disk full?")
+    let (dir, asked) = with(b) { s =>
+        let i = s.find(profile) ?? return ("", Option<Chooser>.None)
+        let k = s.chromes[i].at(page) ?? return ("", Option<Chooser>.None)
+        (s.chromes[i].dir.clone(), s.chromes[i].tabs[k].chooser.clone())
+    }
+    let .Some(want) = asked else { fail core.fault("conflict", "The page isn't asking for a file any more.") }
+    let safe = plain_name(name)
+    let path = "$dir/in-${core.uid("f")}"
+    let known = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return "" }
+        for f in s.chromes[i].incoming { if f.name == safe { return f.path.clone() } }
+        s.chromes[i].incoming.push(FileAt { path: path.clone(), name: safe.clone() })
+        path.clone()
+    }
+    if known == "" { fail gone() }
+    let fd = std.sys.Fs.open(known, .Append) catch { _ => fail bad }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data) catch { _ => fail bad }
+    if !done { return }
+    let files = with(b) { s => if s.find(profile) is .Some(i) { std.mem.take(mut s.chromes[i].incoming) } else { [] } }
+    on_tab(b, page) { t => t.chooser = .None }?
+    give_files(b, page, want.session, "\"backendNodeId\":${want.node}", files)?
+}
+priv fn person_download(b: Browsers, profile: str, id: str) -> (str, str) fails { core.Fault } {
+    let found = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return ("", "") }
+        for f in s.chromes[i].files { if f.id == id && f.state == "completed" { return ("${s.chromes[i].dir}/files/${f.id}", f.name.clone()) } }
+        ("", "")
+    }
+    if found.0 == "" { fail core.fault("not_found", "that download isn't there any more") }
+    found
+}
+
+/// The select under a point with its choices, or the field for a date, a time or a color. The browser's own menus for them would open
+/// in a window, which doesn't exist here, so the person's browser shows one instead. It's focused as a click would do.
+const FIND_MENU: str = r#"const pick = (from, x, y) => 'x' in q ? from.elementFromPoint(q.x - x, q.y - y) : from.activeElement;
+let e = pick(document, 0, 0), x = 0, y = 0;
+for (let inner; e && (inner = e.shadowRoot || (/^i?frame$/.test(e.localName) ? e.contentDocument : null)); ) {
+  if (!e.shadowRoot) { const r = e.getBoundingClientRect(); x += r.left + e.clientLeft; y += r.top + e.clientTop; }
+  const next = pick(inner, x, y);
+  if (!next || next === e) break;
+  e = next;
+}
+e = e?.closest?.('select, input:is([type=color i],[type=date i],[type=time i],[type=month i],[type=week i],[type=datetime-local i])');
+if (!e || e.disabled || e.readOnly || (e.localName === 'select' && (e.multiple || e.size > 1))) return null;
+e.focus();
+window.thewsMenu = e;
+const r = e.getBoundingClientRect();
+const at = { x: r.left + x, y: r.bottom + y, w: r.width };
+if (e.localName === 'input') return { ...at, type: e.type, value: e.value, min: e.min, max: e.max, step: e.step };
+return { ...at, options: [...e.options].slice(0, 2000).map((o) => ({ label: o.label.slice(0, 200), group: o.parentElement.localName === 'optgroup' ? o.parentElement.label : '', off: o.disabled, on: o.selected })) };"#
+const PICK_OPTION: str = r#"const e = window.thewsMenu;
+if (e?.localName === 'input') Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, q.value);
+else if (e?.options[q.n] && !e.options[q.n].disabled) e.selectedIndex = q.n; else return;
+for (const type of ['input', 'change']) e.dispatchEvent(new Event(type, { bubbles: true }));"#
+const SELECTED: str = r#"let e = document.activeElement;
+for (let r; e && (r = e.shadowRoot || (/^i?frame$/.test(e.localName) ? e.contentDocument : null)) && r.activeElement; ) e = r.activeElement;
+if (e?.matches?.('input[type=password i]')) return '';
+if (e && typeof e.selectionStart === 'number') return e.value.slice(e.selectionStart, e.selectionEnd);
+return String((e?.ownerDocument ?? document).getSelection() ?? '').slice(0, 1000000);"#

@@ -1,0 +1,635 @@
+namespace dash
+
+priv fn now() -> i64 { (std.time.parse_rfc3339(FAKE_NOW) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0 } }).ns }
+/// Runs one request against `data` and returns the answer with what the host was asked to change.
+priv struct Seen { res: core.Res, log: Vec<str> }
+priv fn ask(data: Fake, req: core.Req) -> Seen {
+    let state = std.sync.Shared.new_mutex(data.clone())
+    let res = provide { FakeHost(state) } { handle_at(req, now()) }
+    let log = std.sync.Shared.with_mutex(state) { mut s => s.log.clone() }
+    std.sync.Shared.release_mutex(move state)
+    Seen { res, log }
+}
+priv fn get(path: str) -> core.Res { ask(fake(), sample(path, "")).res }
+priv fn post(path: str, body: str) -> Seen { ask(fake(), sample(path, body)) }
+priv fn to(r: core.Res) -> str { core.header(r.headers, "location") ?? "" }
+
+test "pages need a session" {
+    for path in ["/", "/apps/desk/source", "/accounts", "/approvals/apr_1", "/activity", "/connections/new", "/settings", "/nowhere"] {
+        let r = ask(fake(), core.Req { method: "GET", path: path.clone() })
+        assert r.res.status == 401
+        assert r.res.body.contains("name='code'") && r.res.body.contains("value='$path'")
+        assert !r.res.body.contains("Issue desk")
+        let wrong = ask(fake(), core.Req { headers: [core.Field { name: "cookie", value: "thews_session=other" }], ..sample(path, "") })
+        assert wrong.res.status == 401
+    }
+    let p = ask(fake(), core.Req { headers: [core.Field { name: "content-type", value: "application/x-www-form-urlencoded" }], ..sample("/apps/desk/delete", "x=1") })
+    assert p.res.status == 401 && p.log.is_empty()
+}
+test "only an app that uses accounts shows them beside it" {
+    assert get("/apps/desk").body.contains("class='t-text' href='/apps/desk/accounts'")
+    assert !get("/apps/digest").body.contains("class='t-text' href='/apps/digest/accounts'")
+    assert get("/apps/digest").body.contains("href='/apps/digest/settings'")
+}
+test "changes need the form's token" {
+    for body in ["x=1", "csrf=", "csrf=0000", "csrf=${csrf_for("other-session")}"] {
+        let r = ask(fake(), core.Req { body: body.clone(), ..sample("/apps/desk/delete", "x=1") })
+        assert r.res.status == 403 && r.log.is_empty()
+    }
+    assert post("/apps/desk/delete", "x=1").log == ["delete_app desk"]
+}
+test "forms from elsewhere are refused" {
+    let base = sample("/apps/desk/delete", "x=1")
+    let cross = base.headers.clone()
+    cross.push(core.Field { name: "Sec-Fetch-Site", value: "cross-site" })
+    let r = ask(fake(), core.Req { headers: cross, ..base.clone() })
+    assert r.res.status == 403 && r.log.is_empty()
+    let multi = ask(fake(), core.Req { headers: [core.Field { name: "cookie", value: "thews_session=demo-session" }, core.Field { name: "content-type", value: "text/plain" }], ..base })
+    assert multi.res.status == 400 && multi.log.is_empty()
+}
+test "a GET never changes anything" {
+    for path in ["/apps/desk/delete", "/apps/desk/versions/ver_1", "/activity/run_2/cancel", "/accounts/acc_1/delete", "/connections/con_1/delete", "/signout"] {
+        assert ask(fake(), sample(path, "")).log.is_empty()
+    }
+    assert get("/apps/desk/delete").status == 404 && get("/signout").status == 404
+    let r = ask(fake(), core.Req { method: "PUT", ..sample("/apps", "") })
+    assert r.res.status == 405 && core.header(r.res.headers, "allow").is_some()
+}
+test "pairing" {
+    let link = ask(fake(), core.Req { method: "GET", path: "/pair", query: "code=demo-code" })
+    assert link.res.status == 200 && link.res.body.contains("type='hidden' name='code' value='demo-code'")
+    let head: Vec<core.Field> = [core.Field { name: "content-type", value: "application/x-www-form-urlencoded" }]
+    let ok = ask(fake(), core.Req { method: "POST", path: "/pair", headers: head.clone(), body: "code=demo-code&next=/approvals/apr_1" })
+    assert ok.res.status == 303 && to(ok.res) == "/approvals/apr_1"
+    let cookie = core.header(ok.res.headers, "set-cookie") ?? ""
+    assert cookie.starts_with("thews_session=demo-session;") && cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict")
+    let away = ask(fake(), core.Req { method: "POST", path: "/pair", headers: head.clone(), body: "code=demo-code&next=//evil.example" })
+    assert to(away.res) == "/"
+    let bad = ask(fake(), core.Req { method: "POST", path: "/pair", headers: head, body: "code=nope" })
+    assert bad.res.status == 403 && core.header(bad.res.headers, "set-cookie").is_none() && !bad.res.body.contains("nope")
+    let out = post("/signout", "x=1")
+    assert out.log == ["end_session demo-session"] && (core.header(out.res.headers, "set-cookie") ?? "").contains("Max-Age=0")
+}
+test "every answer has the protective headers" {
+    for path in ["/", "/apps", "/apps/gone", "/assets/dash.css", "/pair", "/nowhere", "/activity/run_1", "/%zz"] {
+        let r = get(path)
+        assert (core.header(r.headers, "content-security-policy") ?? "").starts_with("default-src 'none'")
+        assert core.header(r.headers, "referrer-policy") == .Some("same-origin")
+        assert core.header(r.headers, "x-content-type-options") == .Some("nosniff")
+        assert core.header(r.headers, "cache-control") == .Some("no-store")
+    }
+}
+
+/// Follows every link from every page, and returns the pages.
+priv fn crawl(data: Fake) -> Vec<(str, core.Res)> {
+    let queue: Vec<str> = ["/", "/add"]
+    let done: Vec<(str, core.Res)> = []
+    let at: u64 = 0
+    while at < queue.len() && at < 400 {
+        let path = queue[at].clone()
+        at += 1
+        let r = ask(data, sample(path, "")).res
+        for piece in r.body.split("href='") {
+            if !piece.starts_with("/") { continue }
+            let quoted = piece[0..piece.find("'") ?? 0].clone()
+            // What follows a # stays in the browser.
+            let link = quoted.replace("&amp;", "&").split("#")[0].clone()
+            if link.starts_with("/assets/") || link.ends_with("/manifest") || link.contains("live=0") || queue.contains(link) { continue }
+            queue.push(link)
+        }
+        done.push((path, r))
+    }
+    done
+}
+test "every link leads to a page" {
+    let pages = crawl(fake())
+    assert pages.len() > 60 && pages.len() < 400
+    for p in pages {
+        if p.1.status != 200 { dbg(p.0.clone()) }
+        assert p.1.status == 200
+        if p.0.ends_with("/window") { continue }
+        if !p.1.body.contains("<h1") { dbg(p.0.clone()) }
+        assert p.1.body.contains("<h1") && p.1.body.contains("id='main'") && !p.1.body.contains(" style=")
+    }
+}
+
+/// The sample with markup in every text an app, agent, person or service can choose.
+priv fn hostile() -> Fake {
+    let x = "'\"><script>alert(1)</script><img src=x onerror=alert(2)>&\u{202E}"
+    let d = fake()
+    let schema = std.json.encode(x)
+    for a in mut d.apps {
+        a.title = x.clone()
+        a.description = x.clone()
+        if a.manifest is .Some(m) { a.manifest = .Some(evil_manifest(m.clone(), x, schema)) }
+    }
+    for v in mut d.versions { v.manifest = evil_manifest(v.manifest.clone(), x, schema) }
+    for r in mut d.revisions { r.note = x.clone() }
+    for a in mut d.accounts {
+        a.label = x.clone()
+        a.provider = "tracker$x"
+        a.method = x.clone()
+        a.hosts = [x.clone()]
+        if !a.site.is_empty() { a.site = x.clone() }
+    }
+    for r in mut d.runs {
+        r.name = "create_issue$x"
+        r.input = "{\"a\":$schema}"
+        r.result = x.clone()
+        r.error = x.clone()
+    }
+    for s in mut d.spans {
+        s.op = x.clone()
+        s.detail = x.clone()
+        s.status = x.clone()
+    }
+    for a in mut d.approvals {
+        a.title = x.clone()
+        a.detail = x.clone()
+        a.tool = if a.tool.is_empty() { "" } else { "create_issue$x" }
+        if !a.schema.is_empty() { a.schema = evil_schema(schema) }
+    }
+    for s in mut d.schedules {
+        s.title = x.clone()
+        s.rule = x.clone()
+        s.next = x.clone()
+        s.needs = x.clone()
+        s.upcoming = [x.clone()]
+        s.input = x.clone()
+        s.timing = core.Timing { cron: x.clone(), zone: x.clone() }
+    }
+    for w in mut d.webhooks {
+        w.title = x.clone()
+        w.url = x.clone()
+        w.guide = "$x\n\n1. **$x** `$x` [$x](https://a.test/$x)\n\n| $x |\n\n# $x\n\n```\n$x"
+        w.secret = x.clone()
+        for l in mut w.links {
+            l.label = x.clone()
+            l.error = x.clone()
+        }
+    }
+    for s in mut d.settings {
+        s.def.title = x.clone()
+        s.def.description = x.clone()
+        s.def.choices = [x.clone()]
+        s.def.hosts = [x.clone()]
+        s.value = x.clone()
+    }
+    for k in mut d.connections { k.name = x.clone() }
+    for q in mut d.status.capabilities {
+        q.name = x.clone()
+        q.note = x.clone()
+    }
+    d.status.version = x.clone()
+    d.status.data_dir = x.clone()
+    d.build_log = "app.blood:3:1 $x"
+    d.message = x.clone()
+    for rev in ["rev_1", "rev_2", "rev_3"] { d.files.insert(rev.clone(), [core.SourceFile { path: "app.blood", text: "a\n$rev\n$x</textarea>" }, core.SourceFile { path: x.clone(), text: x.clone() }]) }
+    d
+}
+priv fn evil_schema(x: str) -> str { "{\"type\":\"object\",\"properties\":{$x:{\"type\":\"string\",\"title\":$x,\"description\":$x,\"default\":$x},\"e\":{\"title\":$x,\"enum\":[$x]},\"l\":{\"type\":\"array\",\"items\":{\"enum\":[$x]}},\"n\":{\"type\":\"object\",\"title\":$x,\"properties\":{$x:{\"type\":\"integer\",\"minimum\":$x}}}}}" }
+priv fn evil_manifest(m: core.Manifest, x: str, quoted: str) -> core.Manifest {
+    let out = m.clone()
+    for t in mut out.tools {
+        t.name = "${t.name}$x"
+        t.title = x.clone()
+        t.description = x.clone()
+        t.input = evil_schema(quoted)
+        t.output = x.clone()
+    }
+    for s in mut out.accounts {
+        s.title = x.clone()
+        s.hosts = [x.clone()]
+        for a in mut s.methods {
+            a.title = x.clone()
+            a.guide = x.clone()
+            a.scopes = x.clone()
+        }
+    }
+    for s in mut out.skills {
+        s.name = x.clone()
+        s.description = x.clone()
+        s.text = x.clone()
+    }
+    for w in mut out.workflows {
+        w.name = x.clone()
+        w.title = x.clone()
+        w.description = x.clone()
+    }
+    out
+}
+priv fn harmless(page: str) -> bool {
+    // The dashboard's own script is on every page, with its hash in the policy.
+    let body = page.replace(core.script_tag(LIVE), "").replace(core.script_tag(MOVES), "").replace(core.script_tag(SCREEN_SCRIPT), "").replace(core.script_tag(WINDOW), "")
+    !body.contains("<script") && !body.contains("<img src=x") && !body.contains("\"><") && !body.contains("'\"")
+}
+test "hostile text stays text on every page" {
+    let data = hostile()
+    let pages = crawl(data)
+    assert pages.len() > 50
+    for p in pages {
+        if p.1.status != 200 || !harmless(p.1.body) { dbg(p.0.clone()) }
+        // The link to run again may name a tool that a later version dropped.
+        assert (p.1.status == 200 || (p.1.status == 404 && p.0.contains("?from="))) && harmless(p.1.body)
+    }
+    for q in [("/apps/desk/source", "count=1&path.0=app.blood&text.0=%3Cscript%3E&action=deploy&base=rev_3"), ("/apps/desk/source", "count=1&path.0=%27%3E%3Cscript%3E&text.0=%3C/textarea%3E%3Cscript%3E&base=rev_1&action=save&note=%27%3E%3Cscript%3E"), ("/connections/new", "name=%3Cscript%3E&scope=some"), ("/connections/new", "name=%3Cscript%3E&scope=all"), ("/add/mcp", "title=%27%3E%3Cscript%3E&url=javascript:alert(1)")] {
+        assert harmless(ask(data, sample(q.0, q.1)).res.body)
+    }
+    assert ask(data, sample("/apps/desk/source", "")).res.body.contains("Hidden characters") && !get("/apps/desk/source").body.contains("Hidden characters")
+    data.broken = "delete_app"
+    let r = ask(data, sample("/apps/desk/delete", "x=1"))
+    assert r.res.status == 400 && harmless(r.res.body)
+}
+
+test "running a tool" {
+    let page = get("/apps/desk/tools/create_issue").body
+    assert page.contains("type='number' value='3'") && page.contains("Makes changes") && !page.contains("live=0")
+    let ok = post("/apps/desk/tools/create_issue", "mode=form&action=send&in/project=%22web%22&in/title=Hi&in/priority=2&in/labels=a%0D%0Ab")
+    assert ok.log == ["call owner|desk.create_issue|{\"project\":\"web\",\"title\":\"Hi\",\"priority\":2,\"labels\":[\"a\",\"b\"]}"]
+    assert ok.res.status == 303 && to(ok.res) == "/activity/run_1"
+    let bad = post("/apps/desk/tools/create_issue", "mode=form&action=send&in/title=Keep+me&in/priority=x")
+    assert bad.res.status == 400 && bad.log.is_empty() && bad.res.body.contains("Keep me") && bad.res.body.contains("Enter a whole number.")
+    let json = post("/apps/desk/tools/create_issue", "mode=json&action=send&json={%22a%22:1}")
+    assert json.log == ["call owner|desk.create_issue|{\"a\":1}"]
+    assert get("/apps/desk/tools/create_issue?from=run_1").body.contains("Login button does nothing")
+    assert get("/apps/desk/tools/whoami").body.contains("Reads, may change things")
+    let d = fake()
+    d.broken = "call"
+    d.code = "invalid"
+    d.message = "title is too long"
+    let refused = ask(d, sample("/apps/desk/tools/create_issue", "mode=json&action=send&json={%22a%22:1}"))
+    assert refused.res.status == 400 && refused.res.body.contains("Title is too long.") && refused.res.body.contains("&quot;a&quot;:1")
+}
+test "editing source" {
+    let text = "count=2&base=rev_3&path.0=app.blood&text.0=new%0D%0Atext%0D%0A&path.1=skills/triage/SKILL.md&text.1=x&drop.1=yes&path.new=b.blood&text.new=y&note=Try"
+    let ok = post("/apps/desk/source", "$text&action=save")
+    assert ok.log == ["save_source desk|Try|rev_3|app.blood,b.blood"] && to(ok.res) == "/apps/desk/source?done=saved"
+    // The revision that was just saved, not whatever is the newest by then.
+    let both = post("/apps/desk/source", "$text&action=deploy").log
+    assert both.len() == 2 && both[1].ends_with("rev_new")
+    let stale = post("/apps/desk/source", text.replace("rev_3", "rev_2"))
+    assert stale.res.status == 409 && stale.log.is_empty()
+    assert stale.res.body.contains("name='base' value='rev_3'") && stale.res.body.contains("new\ntext") && stale.res.body.contains("Save over the newer source")
+    let d = fake()
+    d.build_log = "  --> app.blood:2:1\nerror: no"
+    let failed = ask(d, sample("/apps/desk/source", "$text&action=deploy")).res
+    assert failed.status == 422 && failed.body.contains("app.blood, line 2") && failed.body.contains("new\ntext")
+    assert post("/apps/desk/source", "count=2&base=rev_3&path.0=a&text.0=x&path.1=a&text.1=y").res.status == 400
+    assert post("/apps/desk/source", "count=2&base=rev_3&path.0=a&text.0=x").log.is_empty()
+}
+test "accounts" {
+    let secret = "trk_very_secret"
+    let ok = post("/apps/desk/accounts/tracker", "method=token&label=Work&cred.token=$secret")
+    assert ok.log == ["connect desk|tracker|token|Work||token=$secret"]
+    assert to(ok.res) == "/apps/desk/accounts?done=connected"
+    let d = fake()
+    d.broken = "connect"
+    let bad = ask(d, sample("/apps/desk/accounts/tracker", "method=token&label=Work&cred.token=$secret"))
+    assert bad.res.status == 400 && bad.res.body.contains("value='Work'") && !bad.res.body.contains(secret)
+    let oauth = post("/apps/desk/accounts/tracker", "method=oauth&label=Me&client_id=abc&client_secret=$secret")
+    assert oauth.res.status == 200 && to(oauth.res).is_empty() && oauth.res.body.contains("Opening tracker.example") && !oauth.res.body.contains(secret)
+    for url in ["javascript:alert(1)", "https://good.example@evil.example/", "//evil.example", "data:text/html,x"] {
+        d.authorize = url.clone()
+        d.broken = ""
+        let r = ask(d, sample("/apps/desk/accounts/tracker", "method=oauth&label=Me&client_id=abc"))
+        assert r.res.status == 400 && !r.res.body.contains(url)
+    }
+    let back = ask(fake(), core.Req { method: "GET", path: "/oauth/callback", query: "state=s1&code=c0de" })
+    assert back.res.status == 200 && back.log == ["oauth_return s1"] && !back.res.body.contains("c0de")
+    assert ask(fake(), core.Req { method: "GET", path: "/oauth/callback", query: "state=s2&code=c" }).res.status == 400
+    assert ask(fake(), core.Req { method: "GET", path: "/oauth/callback", query: "code=x" }).log.is_empty()
+    // With no client saved, one has to be entered. Otherwise that's under Advanced, and there's nothing to fill in.
+    let manual = get("/apps/desk/accounts/tracker?method=oauth").body
+    assert manual.contains("name='client_id'") && manual.contains("/oauth/callback") && manual.find("name='client_id'")? < manual.find("Advanced")?
+    let auto = fake()
+    auto.automatic = true
+    let one = ask(auto, sample("/apps/desk/accounts/tracker?method=oauth", "")).res.body
+    assert one.find("btn full")? < one.find("Advanced · 1 permission requested")? && one.find("Advanced")? < one.find("name='client_id'")?
+    assert get("/accounts").body.contains("abc-123") && post("/clients/cli_1/delete", "x=1").log == ["delete_oauth_client cli_1"]
+    assert post("/accounts/acc_1/check", "x=1").log == ["check_account acc_1"]
+}
+test "a connect link" {
+    let page = get("/connect/link_1").body
+    assert page.contains("Laptop asked for this") && page.contains("action='/connect/link_1'") && page.contains("your agent never see")
+    let import = get("/connect/link_mcp").body
+    assert import.contains("the tools at mcp.example.com")
+    // Nothing without a session, and nothing to fill in once it's over.
+    assert ask(fake(), core.Req { method: "GET", path: "/connect/link_1" }).res.status == 401
+    for (state, text) in [("done", "Work is ready"), ("failed", "It has no tools"), ("expired", "expired"), ("cancelled", "No credentials were saved"), ("working", "http-equiv='refresh'")] {
+        let shown = get("/connect/link_$state").body
+        assert shown.contains(text) && !shown.contains("cred.token")
+    }
+    let sent = post("/connect/link_1", "method=token&label=Work&cred.token=s3cret")
+    assert sent.log == ["connect link_1|token|Work||token=s3cret"] && to(sent.res) == "/connect/link_1"
+    let away = post("/connect/link_1", "method=oauth&label=Me")
+    assert away.res.body.contains("Opening tracker.example")
+    assert post("/connect/link_done", "method=token&cred.token=x").log.is_empty()
+    // A site has nothing to fill in, so its link goes straight to the browser, and to the same profile when it's opened again.
+    let site = ask(fake(), sample("/connect/link_site", ""))
+    assert site.log == ["connect link_site|browser|shop||"] && to(site.res) == "/accounts/acc_new/browser"
+    let again = ask(fake(), sample("/connect/link_site2", ""))
+    assert again.log.is_empty() && to(again.res) == "/accounts/acc_3/browser"
+    assert post("/connect/link_1/cancel", "x=1").log == ["connect_cancel link_1"]
+    let d = fake()
+    d.broken = "connect"
+    let bad = ask(d, sample("/connect/link_1", "method=token&label=Work&cred.token=s3cret")).res
+    assert bad.status == 400 && bad.body.contains("role='alert'") && !bad.body.contains("s3cret")
+}
+test "importing a server that wants a sign-in" {
+    let r = post("/add/mcp", "title=Tools&url=https://mcp.example/locked")
+    assert to(r.res) == "/connect/link_mcp" && r.log == ["begin_import tools|Tools|mcp|https://mcp.example/locked|"]
+    let some = post("/add/openapi", "title=Tools&url=https://a.example/o.json&only=/repos")
+    assert some.log[0] == "begin_import tools|Tools|openapi|https://a.example/o.json|/repos" && some.log.len() == 2
+}
+test "answering requests" {
+    let review = get("/approvals/apr_1").body
+    assert review.contains("Exactly what will run") && review.contains("old-site") && review.contains("Destructive")
+    assert post("/approvals/apr_1", "action=approve").log == ["answer owner|apr_1|approve"]
+    assert post("/approvals/apr_1", "action=deny").log == ["answer owner|apr_1|deny"]
+    assert post("/approvals/apr_1", "action=maybe").log.is_empty()
+    assert post("/approvals/apr_2", "action=send&mode=form&in/send=true&in/comment=Hi").log == ["answer owner|apr_2|{\"comment\":\"Hi\",\"send\":true}"]
+    assert post("/approvals/apr_2", "action=send&mode=form&in/comment=Hi").log.is_empty()
+    assert post("/approvals/apr_2", "action=deny&mode=form").log == ["answer owner|apr_2|deny"]
+    let old = post("/approvals/apr_3", "action=approve")
+    assert old.res.status == 409 && old.log.is_empty()
+}
+test "versions" {
+    let older = get("/apps/desk/versions/ver_1").body
+    assert older.contains("Roll back to version 1") && !older.contains("show=changes")
+    assert post("/apps/desk/versions/ver_1", "x=1").log == ["activate owner|desk|ver_1"]
+    // One that removed data can be undone, with what was there before.
+    assert !older.contains("/undo'") && get("/apps/desk/versions/ver_2").body.contains("action='/apps/desk/versions/ver_2/undo'")
+    let undone = post("/apps/desk/versions/ver_2/undo", "x=1")
+    assert undone.log == ["undo_version desk|ver_2"] && to(undone.res) == "/apps/desk/versions?done=undone"
+    let next = get("/apps/desk/versions/ver_3").body
+    assert next.contains("Activate version 3") && next.contains("ver_3?show=changes") && get("/apps/desk/versions/ver_3?show=changes").body.contains("<tr class='a'>")
+    assert !get("/apps/desk/versions/ver_2").body.contains("ctivate version")
+}
+test "one tab for versions and their source" {
+    let page = get("/apps/desk/versions/ver_2?file=skills/triage/SKILL.md").body
+    assert page.contains("<b class='k'>") == false && page.contains("Search before you open an issue") && page.contains("href='/apps/desk/versions/ver_2?file=app.blood'")
+    let code = get("/apps/desk/versions").body
+    assert code.contains("<b class='k'>namespace</b> app") && code.contains("href='/apps/desk/source'>Edit") && !code.contains("href='/apps/desk/source' ")
+    // Without a version, the saved source is what there is, and it can be deployed as it is.
+    let d = fake()
+    d.versions = []
+    let new = ask(d, sample("/apps/digest/versions", "")).res.body
+    assert new.contains("Not deployed") && new.contains("value='as-saved'")
+    let done = post("/apps/desk/source", "action=as-saved")
+    assert done.log == ["deploy owner|desk|rev_3"] && to(done.res) == "/apps/desk?done=deployed"
+}
+test "colors mark the source and never change it" {
+    for text in [NOTES_SOURCE, "r##\"a \"# b\"## 'x' '\\'' \"a $${f(\"b\")} c\" // é ü\n\n1_000 'open", "\"never closed\nlet x"] {
+        let back = ""
+        for b in inks(text, true) { back.push(text[b.from..b.to]) }
+        assert back == text
+    }
+    let line = "let s = \"a $${f(\"b\")} c\" // Note"
+    assert [line[b.from..b.to].clone() for b in inks(line, true) if b.ink != .Plain] == ["let", "\"a $${f(\"b\")} c\"", "// Note"]
+}
+test "a request shows the version it will run" {
+    let page = get("/approvals/apr_1").body
+    // From the request's own version. The active one describes the tool differently.
+    assert page.contains("Deletes a project and everything in it, as this version says.") && page.contains("Destructive")
+}
+test "adding apps" {
+    let made = post("/add/scratch", "title=%C3%89t%C3%A9+plans!&source=namespace+app")
+    assert made.log == ["create_app t-plans|Été plans!|1"] && to(made.res) == "/apps/t-plans/source?done=created"
+    assert post("/add/mcp", "title=Tools&url=https://mcp.example/mcp").log[0] == "begin_import tools|Tools|mcp|https://mcp.example/mcp|"
+    for bad in ["title=&source=x", "title=123&source=x", "title=Ok&slug=../x&source=x"] {
+        let r = post("/add/scratch", bad)
+        assert r.res.status == 400 && r.log.is_empty() && r.res.body.contains(">\nx</textarea>")
+    }
+}
+test "connections" {
+    let made = post("/connections/new", "name=Laptop&scope=some&app=notes&app=desk&tools%3Adesk=some&tool%3Adesk=search_issues&accounts%3Adesk=some&account%3Adesk=acc_1&tools%3Anotes=all&tool%3Anotes=add&tools%3Awatch=some&approvals=deny&tools=all-tools&expires=7")
+    assert made.log == ["add_connection Laptop|notes,desk|desk@acc_1=search_issues|deny|all-tools|2026-12-31T16:30:00Z"] && made.res.status == 200
+    assert made.res.body.contains("thews_sample_4f1c9a7be2")
+    // Choices that make no sense keep what was entered.
+    for bad in ["scope=some", "scope=some&app=notes&tools%3Anotes=some", "scope=some&app=desk&accounts%3Adesk=some", "scope=all&approvals=maybe", "approvals=model"] {
+        let r = post("/connections/new", "name=Laptop&${if bad.contains("approvals") { "" } else { "approvals=model&" }}$bad")
+        assert r.log.is_empty()
+        assert r.res.status == 400
+        assert r.res.body.contains("value='Laptop'")
+    }
+    // One prompt for every agent, without a secret. The page for a token shows the header instead.
+    let all = get("/connections").body
+    assert all.contains("/mcp\nRead the docs") && !all.contains("Bearer") && !all.contains("claude mcp")
+    assert made.res.body.contains("/mcp\nAuthorization: Bearer thews_sample_4f1c9a7be2</pre>")
+    let page = get("/connections/new").body
+    assert page.contains("value='automatic' checked") && page.contains("name='manage' value='yes' checked") && page.contains("value='all' checked")
+
+    // Changing one keeps its ID and, unless told otherwise, its end.
+    assert !get("/connections/con_1").body.contains("thews_sample")
+    let changed = post("/connections/con_2", "name=Night&scope=some&app=notes&tools%3Anotes=some&tool%3Anotes=jot&approvals=browser&manage=yes&expires=never")
+    assert changed.log == ["update_connection con_2|Night|notes|notes=jot|browser|per-app|manage"] && to(changed.res) == "/connections/con_2?done=saved"
+    assert post("/connections/con_9", "name=x&scope=all&approvals=model").log.is_empty()
+    let again = post("/connections/con_2/token", "x=1")
+    assert again.log == ["renew_connection con_2"] && again.res.body.contains("thews_sample_again")
+}
+test "what a connection reaches, in the form" {
+    let x = core.Connection { name: "x", apps: ["a", "b", "c"], limits: [core.Limit { app: "b", accounts: .Some(["acc_1"]) }, core.Limit { app: "c", tools: .Some(["t"]) }] }
+    assert reach_text(x, []) == "a, b (part), c (part)" && reach_text(core.Connection { name: "x" }, []) == "All apps"
+    // Nothing chosen shows as all, and what an app no longer has stays chosen.
+    let all = some_of("tool", "a", "Tools", [Tile { id: "add", name: "add", face: html"" }], .None).text()
+    assert all.contains("value='all' checked") && !all.contains("value='add' checked")
+    let some = some_of("tool", "a", "Tools", [Tile { id: "add", name: "add", face: html"" }], .Some(["add", "old"])).text()
+    assert some.contains("value='some' checked") && some.contains("value='add' checked") && some.contains("type='hidden' name='tool:a' value='old'")
+}
+test "activity is searched and filtered from one bar" {
+    let page = get("/activity?q=search&effect=reads&hours=24").body
+    assert page.contains("value='search'") && page.contains("<span class='count'>2</span>") && page.contains("href='/activity?q=search'")
+    assert page.contains("desk.search_issues") && !page.contains("desk.create_issue")
+    assert !get("/activity").body.contains("class='count'") && get("/activity?q=zzz").body.contains("No matching runs")
+    // The account that a run used is on its page.
+    assert get("/activity/run_5").body.contains("href='/accounts/acc_1'")
+}
+test "filters survive paging and opening a run" {
+    let page = get("/activity?status=running").body
+    assert page.contains("href='/activity/run_3?status=running'") && !page.contains("amp;amp;")
+    assert get("/activity/run_3?status=running").body.contains("class='up' href='/activity?status=running'")
+    let d = fake()
+    for i in 0u64..60 { d.runs.push(core.Run { id: "run_x$i", kind: "tool", app: "desk", name: "t", status: "done" }) }
+    let more = ask(d, sample("/activity?status=done", "")).res.body
+    assert more.contains("href='/activity?status=done&amp;limit=100'") && more.contains("Show more")
+    // Asking to cancel a run is a page that stays put.
+    assert get("/activity/run_3").body.contains("href='/activity/run_3?ask=cancel'")
+    let asking = get("/activity/run_3?ask=cancel").body
+    assert asking.contains("action='/activity/run_3/cancel'") && !asking.contains("http-equiv")
+}
+test "only the server's own faults are noted for its log" {
+    let d = fake()
+    d.broken = "update_app"
+    d.code = "internal"
+    assert ask(d, sample("/apps/notes/settings", "title=x&policy=app")).res.note == d.message
+    d.code = "invalid"
+    assert ask(d, sample("/apps/notes/settings", "title=x&policy=app")).res.note == ""
+}
+test "an ended OAuth sign-in renews in place" {
+    assert get("/accounts/acc_2").body.contains("action='/accounts/acc_2/renew'")
+    // Other accounts get new credentials behind a link of their own, which keeps their apps.
+    assert get("/accounts/acc_1").body.contains("Update credentials")
+    let other = post("/accounts/acc_1/renew", "go=1")
+    assert other.log == ["connect_link desk|tracker|acc_1"] && to(other.res) == "/connect/link_1"
+    let r = post("/accounts/acc_2/renew", "go=1")
+    assert r.log == ["oauth_again acc_2"] && r.res.status == 200
+    assert r.res.body.contains("Opening tracker.example") && r.res.body.contains("href='https://tracker.example/oauth/authorize?client_id=abc&amp;state=s1'")
+}
+test "signing in through a live view of the page" {
+    // One click opens it, from the account and from the app, in a window of its own.
+    for at in ["/accounts", "/accounts/acc_3", "/apps/watch/accounts"] { assert get(at).body.contains("target='_blank' href='/accounts/acc_3/browser'>Open browser") }
+    assert to(post("/accounts/acc_3/renew", "x=1").res) == "/accounts/acc_3/browser"
+    let page = get("/accounts/acc_3/browser")
+    assert page.body.ends_with("${core.script_tag(SCREEN_SCRIPT)}</body></html>") && page.body.contains("data-at='/accounts/acc_3/browser'") && page.body.contains("Opening shop.example")
+    let policy = core.header(page.headers, "content-security-policy").unwrap_or("")
+    assert policy.contains(core.script_source(SCREEN_SCRIPT)) && !policy.contains("unsafe") && policy.contains("connect-src 'self'")
+    assert !(core.header(get("/accounts/acc_3").headers, "content-security-policy").unwrap_or("").contains(core.script_source(SCREEN_SCRIPT)))
+    let file = get("/accounts/acc_3/browser/file/f1")
+    // What the page called its file can't end the header or start a page.
+    assert core.header(file.headers, "content-disposition") == .Some("attachment; filename=\"r__port.pdf\"; filename*=UTF-8''r%C3%A9%22port.pdf") && file.content_type == "application/octet-stream"
+    assert get("/accounts/acc_1/browser").status == 400 && get("/accounts/nope/browser").status == 404
+}
+test "an app's files can be downloaded, and are never shown" {
+    let file = get("/apps/watch/files/a%2Freport.xlsx")
+    assert core.header(file.headers, "content-disposition") is .Some(d) && d.starts_with("attachment; filename=\"report.xlsx\"")
+    assert file.content_type == "application/octet-stream" && file.bytes == std.bytes.of_str("watch")
+    assert get("/apps/watch/files/nope").status == 404 && get("/apps/nope/files/a").status == 404
+}
+test "watched pages show each account, and can be turned off" {
+    let page = get("/apps/watch/automation").body
+    assert page.contains("Price changes") && page.contains("/lamp") && page.contains("Changes in #price") && page.contains(">Watching<") && page.contains("Turn on<")
+    let r = post("/apps/watch/webhooks/price", "action=unwatch&account=acc_3")
+    assert r.log == ["set_watch watch|price|acc_3|false"] && to(r.res) == "/apps/watch/automation?done=saved"
+}
+test "a request shows on every page and can be answered from there" {
+    let d = fake()
+    d.approvals = [a.clone() for a in d.approvals if a.id == "apr_1"]
+    let page = ask(d, sample("/accounts?q=x", "")).res.body
+    assert page.contains("data-id='apr_1'") && page.contains("value='approve'>Approve") && page.contains("&quot;old-site&quot;") && page.contains("name='next' value='/accounts?q=x'")
+    let yes = post("/approvals/apr_1", "action=approve&next=/accounts?q=x")
+    assert yes.log == ["answer owner|apr_1|approve"] && to(yes.res) == "/accounts?q=x&done=answered"
+    assert to(post("/approvals/apr_1", "action=deny&next=//evil.example").res) == "/?done=answered" || to(post("/approvals/apr_1", "action=deny&next=//evil.example").res) == "/&done=answered"
+    // Its own page doesn't ask twice, and what a form answered has no address to go back to.
+    assert !ask(d, sample("/approvals/apr_1", "")).res.body.contains("data-id=")
+    assert ask(d, sample("/apps/desk/settings", "title=")).res.body.contains("name='next' value='/activity'")
+    // What doesn't fit has to be opened first, and a question too.
+    for r in mut d.runs { if r.id == d.approvals[0].run { r.input = "{\"project\":\"${"long ".repeat(40)}\"}" } }
+    let long = ask(d, sample("/", "")).res.body
+    assert long.contains("href='/approvals/apr_1'>Review") && !long.contains("value='approve'")
+    let q = fake()
+    q.approvals = [a.clone() for a in q.approvals if a.id == "apr_2"]
+    assert ask(q, sample("/", "")).res.body.contains("href='/approvals/apr_2'>Answer")
+}
+test "what waits comes first in the activity" {
+    let page = get("/activity").body
+    let list = page[page.find("fill items runs")?..].clone()
+    assert list.find("Needs you")? < list.find("Succeeded")? && list.contains("Exactly what will run")
+    // Behind an app there are only its own runs.
+    let own = get("/apps/notes/activity").body
+    assert own.contains("notes.add") && !own.contains("desk.create_issue") && get("/apps/notes/activity/run_1").status == 404
+}
+test "the frame says where you are" {
+    let front = get("/apps/desk").body
+    let back = get("/apps/desk/versions").body
+    assert front.contains("class='frame front app'") && back.contains("class='frame behind app'") && back.contains("data-front='/apps/desk'")
+    // A draft shows what it changes, and only while there is one.
+    assert to(get("/apps/desk/draft")) == "/apps/desk/versions"
+    let d = fake()
+    for a in mut d.apps { if a.slug == "desk" { a.revision = "rev_9" } }
+    d.files.insert("rev_9", [core.SourceFile { path: "app.blood", text: "namespace app\n" }])
+    let draft = ask(d, sample("/apps/desk/draft", "")).res.body
+    assert draft.contains("class='frame draft app'") && draft.contains("What changes in Issue desk") && draft.contains("value='as-saved'>Deploy") && draft.contains("+")
+    let menu = ask(d, sample("/apps/desk", "")).res.body
+    assert menu.contains("1 draft") && menu.contains("href='/apps/desk/draft'")
+}
+test "live pages stop refreshing" {
+    assert get("/activity/run_3").body.contains("http-equiv='refresh' content='2'")
+    let calm = fake()
+    calm.approvals = []
+    calm.runs = [r.clone() for r in calm.runs if !is_live(state_of(r))]
+    assert !ask(calm, sample("/activity/run_1", "")).res.body.contains("http-equiv")
+    // With the script, every page looks for changes, except after a form was sent, which would lose the answer.
+    assert get("/activity/run_3").body.contains(" data-live='2'") && get("/accounts").body.contains(" data-live='5'")
+    assert !post("/apps/desk/settings", "title=").res.body.contains(" data-live=")
+    let policy = core.header(get("/accounts").headers, "content-security-policy") ?? ""
+    assert policy.contains("script-src ${core.script_source(LIVE)} ${core.script_source(MOVES)};") && !policy.contains("unsafe") && policy.contains("connect-src 'self'")
+}
+priv fn ui(method: str, path: str, body: str) -> Seen { ask(fake(), core.Req { method: method.clone(), path: "/ui/$path", body: body.clone(), origin: "http://127.0.0.1:7433" }) }
+test "app pages" {
+    // The window has a lasting address, which can be installed, and shows the page in a frame.
+    let window = get("/apps/desk/window")
+    let around = core.header(window.headers, "content-security-policy") ?? ""
+    assert window.status == 200 && window.body.contains("data-at='/ui/ptok/'") && window.body.contains("href='/apps/desk/manifest' crossorigin='use-credentials'")
+    assert around.contains("frame-src 'self'") && around.contains("frame-ancestors 'none'") && around.contains("script-src ${core.script_source(WINDOW)};") && !around.contains("unsafe")
+    let about = get("/apps/desk/manifest")
+    assert about.content_type == "application/manifest+json" && about.body.contains("\"start_url\":\"/apps/desk/window\"") && about.body.contains("\"display\":\"standalone\"") && about.body.contains("\"src\":\"")
+    assert get("/apps/desk").body.contains("href='/apps/desk/window' aria-label='Open app'") && get("/apps/desk").body.contains("id='install'") && get("/apps/desk").body.contains("href='/apps/desk/manifest'")
+    assert get("/apps/digest/manifest").status == 404 && !get("/apps/digest").body.contains("/manifest")
+    let page = ui("GET", "ptok/", "").res
+    let csp = core.header(page.headers, "content-security-policy") ?? ""
+    assert page.status == 200 && page.body.contains("<title>Notes</title>") && page.body.contains("<script>go()</script>") && page.body.contains("0a1b.wasm")
+    // An origin of its own, one script, and nowhere to go but its own address.
+    assert csp.starts_with("sandbox allow-scripts") && !csp.contains("allow-same-origin") && !csp.contains("allow-top-navigation")
+    assert csp.contains("default-src 'none'; script-src ${core.script_source("go()")} 'wasm-unsafe-eval';") && csp.contains("connect-src http://127.0.0.1:7433/ui/ptok/;") && csp.ends_with("frame-ancestors http://127.0.0.1:7433")
+    assert core.header(page.headers, "referrer-policy") == .Some("no-referrer")
+    let module = ui("GET", "ptok/0a1b.wasm", "").res
+    assert module.bytes == std.bytes.of_str("hi") && module.content_type == "application/wasm" && core.header(module.headers, "content-encoding") == .Some("deflate")
+    assert ui("GET", "ptok/assets/dot.svg", "").res.content_type == "image/svg+xml"
+    // A file that the app calls a page isn't one.
+    let file = ui("GET", "ptok/files/a%20b.html", "").res
+    assert file.content_type == "application/octet-stream" && core.header(file.headers, "content-security-policy") == .Some(INERT_CSP)
+    for path in ["ptok/other", "ptok/assets/../x", "ptok/files/x", "other/", "a%0d%0ab", "", "other/0a1b.wasm"] { assert ui("GET", path, "").res.status == 404 }
+    assert to(ui("GET", "ptok", "").res) == "/ui/ptok/"
+    let asked = ui("POST", "ptok/live", "{}")
+    assert asked.log == ["page_ask live|{}"] && asked.res.body == "{\"live\":[]}" && core.header(asked.res.headers, "access-control-allow-origin") == .Some("null")
+    assert ui("POST", "other/call", "{}").res.body.contains("\"code\":\"not_found\"")
+}
+
+const ASKED: str = "response_type=code&client_id=client_9&redirect_uri=http%3A%2F%2F127.0.0.1%3A4000%2Fcallback&state=s%26t&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&resource=http%3A%2F%2F127.0.0.1%3A7433%2Fmcp"
+
+test "a program asks to sign in" {
+    let r = get("/oauth/authorize?$ASKED")
+    assert r.status == 200 && r.body.contains("Sketch &lt;b&gt;") && !r.body.contains("Sketch <b>") && r.body.contains("127.0.0.1:4000") && r.body.contains("A program on the computer")
+    assert (core.header(r.headers, "content-security-policy") ?? "").contains("form-action 'self' http:;")
+    let far = get("/oauth/authorize?${ASKED.replace("http%3A%2F%2F127.0.0.1%3A4000", "https%3A%2F%2Fevil.test")}")
+    assert far.body.contains("The website") && far.body.contains("evil.test")
+
+    let yes = post("/oauth/authorize", "$ASKED&action=allow&connection=&name=Laptop&scope=some&app=notes&approvals=deny")
+    assert yes.log == ["allow_client client_9|http://127.0.0.1:4000/callback|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|http://127.0.0.1:7433/mcp|Laptop|notes||deny|per-app|"]
+    assert yes.res.status == 303 && to(yes.res).starts_with("http://127.0.0.1:4000/callback?code=code-1&state=s%26t&iss=http%3A%2F%2F")
+    let same = post("/oauth/authorize", "$ASKED&action=allow&connection=con_1")
+    assert same.log.len() == 1 && same.log[0].ends_with("||||model|per-app|con_1")
+    let no = post("/oauth/authorize", "$ASKED&action=deny")
+    assert no.log.is_empty() && to(no.res).starts_with("http://127.0.0.1:4000/callback?error=access_denied&state=s%26t&iss=")
+    let unnamed = post("/oauth/authorize", "$ASKED&action=allow&connection=&name=&scope=all")
+    assert unnamed.log.is_empty() && unnamed.res.status == 400 && unnamed.res.body.contains("value='client_9'")
+}
+test "a bad request to sign in goes nowhere by itself" {
+    for q in [
+        ASKED.replace("client_9", "unknown"), ASKED.replace("callback", "elsewhere"), ASKED.replace("S256", "plain"), ASKED.replace("aaa&", "a&"), ASKED.replace("response_type=code", "response_type=token"), "$ASKED&state=2", "",
+    ] {
+        let r = get("/oauth/authorize?$q")
+        assert r.status >= 400 && to(r) == "" && r.body.contains("This program can")
+        let p = post("/oauth/authorize", "$q&action=allow&connection=&name=x&scope=all")
+        assert p.log.is_empty() && to(p.res) == "" && p.res.status >= 400
+    }
+    // Without a session nothing is said about the program, and the way back is kept.
+    let out = ask(fake(), core.Req { method: "GET", path: "/oauth/authorize", query: ASKED })
+    assert out.res.status == 401 && !out.res.body.contains("Sketch") && out.res.body.contains("client_id=client_9")
+    // From another site the cookie is missing, so the page asks to continue instead.
+    let far = ask(fake(), core.Req { method: "GET", path: "/oauth/authorize", query: ASKED, headers: [core.Field { name: "Sec-Fetch-Site", value: "cross-site" }] })
+    assert far.res.status == 200 && far.res.body.contains("Continue") && !far.res.body.contains("name='code'")
+    let forged = ask(fake(), core.Req { body: "$ASKED&action=allow&csrf=0", ..sample("/oauth/authorize", "x=1") })
+    assert forged.res.status == 403 && forged.log.is_empty()
+}
+test "who answered, when it wasn't the owner" {
+    let d = fake()
+    for a in mut d.approvals {
+        a.status = "automatic"
+        a.answered_by = "con_1"
+    }
+    let page = ask(d.clone(), sample("/approvals/apr_1", "")).res.body
+    assert page.contains("Approved automatically") && page.contains("without asking anyone") && !page.contains("value='approve'")
+    for a in mut d.approvals { a.status = "approved" }
+    assert ask(d, sample("/approvals/apr_1", "")).res.body.contains("which passed on an answer")
+}

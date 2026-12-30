@@ -1,0 +1,150 @@
+namespace host
+
+/// Each entry upgrades the main database by one version. Append, never edit.
+priv fn migrations() -> Vec<str> {
+    ["CREATE TABLE apps(uid TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT, policy TEXT, active TEXT, revision TEXT, created INTEGER);
+CREATE TABLE revisions(n INTEGER PRIMARY KEY, id TEXT UNIQUE, app TEXT, note TEXT, created INTEGER, files TEXT);
+CREATE INDEX revisions_app ON revisions(app);
+CREATE TABLE versions(n INTEGER PRIMARY KEY, id TEXT UNIQUE, app TEXT, revision TEXT, created INTEGER, module TEXT, manifest TEXT);
+CREATE INDEX versions_app ON versions(app);
+CREATE TABLE accounts(n INTEGER PRIMARY KEY, id TEXT UNIQUE, provider TEXT, method TEXT, def TEXT, label TEXT, state TEXT, site TEXT, hosts TEXT, sealed TEXT, jar TEXT, storage TEXT, created INTEGER, used INTEGER);
+CREATE TABLE links(app TEXT, slot TEXT, account TEXT, PRIMARY KEY(app, slot, account));
+CREATE TABLE runs(n INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, app TEXT, slug TEXT, version TEXT, module TEXT, name TEXT, input TEXT, sealed TEXT, status TEXT, result TEXT, error TEXT, code TEXT, via TEXT, parent TEXT, caller TEXT, caller_id TEXT, created INTEGER, finished INTEGER, approval TEXT, wake INTEGER, parked TEXT, depth INTEGER, hops INTEGER, leash TEXT);
+CREATE INDEX runs_status ON runs(status);
+CREATE INDEX runs_parent ON runs(parent);
+CREATE TABLE steps(run TEXT, seq INTEGER, op TEXT, hash TEXT, detail TEXT, status TEXT, reply TEXT, child TEXT, at INTEGER, PRIMARY KEY(run, seq));
+CREATE TABLE approvals(n INTEGER PRIMARY KEY, id TEXT UNIQUE, run TEXT, seq INTEGER, kind TEXT, app TEXT, tool TEXT, title TEXT, detail TEXT, schema TEXT, status TEXT, created INTEGER, answered INTEGER);
+CREATE INDEX approvals_run ON approvals(run);
+CREATE INDEX approvals_status ON approvals(status);
+CREATE TABLE schedules(app TEXT, name TEXT, enabled INTEGER, next INTEGER, last TEXT, PRIMARY KEY(app, name));
+CREATE TABLE webhooks(app TEXT, name TEXT, hash TEXT, key TEXT, secret TEXT, enabled INTEGER, PRIMARY KEY(app, name));
+CREATE INDEX webhooks_hash ON webhooks(hash);
+CREATE TABLE deliveries(hook TEXT, delivery TEXT, run TEXT, at INTEGER, PRIMARY KEY(hook, delivery));
+CREATE TABLE connections(n INTEGER PRIMARY KEY, id TEXT UNIQUE, name TEXT, apps TEXT, approvals TEXT, token TEXT, created INTEGER, used INTEGER);
+CREATE INDEX connections_token ON connections(token);
+CREATE TABLE oauth(state TEXT PRIMARY KEY, app TEXT, slot TEXT, method TEXT, label TEXT, sealed TEXT, expires INTEGER);
+CREATE TABLE sessions(token TEXT PRIMARY KEY, expires INTEGER);
+CREATE TABLE pairs(code TEXT PRIMARY KEY, expires INTEGER);",
+    // Set while a profile's saved cookies are newer than the browser's own.
+    "ALTER TABLE accounts ADD COLUMN ahead INTEGER NOT NULL DEFAULT 0",
+    // `reviewed` counts up, so the highest is the version that the owner reviewed last. Versions from before this was
+    // recorded count as unreviewed. `who` is the kind of the run's caller.
+    "ALTER TABLE versions ADD COLUMN by TEXT NOT NULL DEFAULT '';
+ALTER TABLE versions ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE versions ADD COLUMN reviewed_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN who TEXT NOT NULL DEFAULT '';
+CREATE INDEX runs_caller ON runs(caller_id);
+CREATE INDEX runs_app ON runs(app)",
+    "ALTER TABLE revisions ADD COLUMN by TEXT NOT NULL DEFAULT ''",
+    // Revisions become Git commits. `commit_old_revisions` finishes this step.
+    "ALTER TABLE revisions RENAME TO old_revisions;
+DROP INDEX revisions_app;
+CREATE TABLE revisions(n INTEGER PRIMARY KEY, id TEXT, app TEXT, parents TEXT, tree TEXT, note TEXT, created INTEGER, by TEXT);
+CREATE UNIQUE INDEX revisions_id ON revisions(app, id);
+CREATE TABLE objects(app TEXT, id TEXT, kind INTEGER, size INTEGER, data BLOB, PRIMARY KEY(app, id))",
+    // Signing in from MCP clients. A pair is an access token and a refresh token that were given out together, and `parent` is
+    // the pair that was renewed for it.
+    "ALTER TABLE connections ADD COLUMN client TEXT NOT NULL DEFAULT '';
+CREATE TABLE clients(n INTEGER PRIMARY KEY, id TEXT UNIQUE, name TEXT, redirects TEXT, seen INTEGER, allowed INTEGER);
+CREATE TABLE codes(code TEXT PRIMARY KEY, client TEXT, redirect TEXT, challenge TEXT, name TEXT, apps TEXT, approvals TEXT, connection TEXT, taken INTEGER, signin TEXT, expires INTEGER);
+CREATE TABLE signins(id TEXT PRIMARY KEY, connection TEXT, client TEXT);
+CREATE TABLE token_pairs(n INTEGER PRIMARY KEY, signin TEXT, parent INTEGER, access TEXT UNIQUE, access_until INTEGER, refresh TEXT UNIQUE, used INTEGER, renewed INTEGER, expires INTEGER);
+CREATE INDEX token_pairs_signin ON token_pairs(signin)",
+    // Connect links, saved OAuth clients, and what a service says about an account. `server` is where a client may be used:
+    // its authorize and token addresses. `source` describes the import that a link finishes.
+    "ALTER TABLE accounts ADD COLUMN owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN problem TEXT NOT NULL DEFAULT '';
+CREATE TABLE connects(n INTEGER PRIMARY KEY, id TEXT UNIQUE, by TEXT, app TEXT, slug TEXT, slot TEXT, account TEXT, state TEXT, result TEXT, error TEXT, source TEXT, created INTEGER, expires INTEGER);
+CREATE INDEX connects_state ON connects(state);
+CREATE TABLE oauth_clients(n INTEGER PRIMARY KEY, id TEXT UNIQUE, server TEXT, kind TEXT, client_id TEXT, sealed TEXT, redirect TEXT, created INTEGER, used INTEGER);
+CREATE INDEX oauth_clients_server ON oauth_clients(server)",
+    // What a connection may do in detail, and where its calls get a yes. Requests from before could only be answered by the owner.
+    // `undecided` runs wait for their tool's own rule. `asks` lists the tools that the owner marked.
+    "ALTER TABLE connections ADD COLUMN limits TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE connections ADD COLUMN manage INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE connections ADD COLUMN tools TEXT NOT NULL DEFAULT 'per-app';
+ALTER TABLE connections ADD COLUMN expires INTEGER NOT NULL DEFAULT 0;
+UPDATE connections SET manage=1 WHERE apps='[]';
+UPDATE connections SET approvals='browser' WHERE approvals='ask';
+DROP TABLE codes;
+CREATE TABLE codes(code TEXT PRIMARY KEY, client TEXT, redirect TEXT, challenge TEXT, access TEXT, connection TEXT, taken INTEGER, signin TEXT, expires INTEGER);
+ALTER TABLE approvals ADD COLUMN only INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE approvals ADD COLUMN by TEXT NOT NULL DEFAULT '';
+UPDATE approvals SET only=1 WHERE status='pending';
+ALTER TABLE runs ADD COLUMN undecided INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE apps ADD COLUMN asks TEXT NOT NULL DEFAULT '[]';
+UPDATE apps SET policy='destructive' WHERE policy='trust'",
+    // What the person chooses for schedules, webhooks that register themselves for each account, settings, and starts by key.
+    // Schedules from before asked for each approval, so they go on doing that.
+    "ALTER TABLE schedules ADD COLUMN timing TEXT NOT NULL DEFAULT '';
+ALTER TABLE schedules ADD COLUMN input TEXT NOT NULL DEFAULT '';
+ALTER TABLE schedules ADD COLUMN approvals TEXT NOT NULL DEFAULT 'skip';
+ALTER TABLE schedules ADD COLUMN tool TEXT NOT NULL DEFAULT '';
+ALTER TABLE schedules ADD COLUMN title TEXT NOT NULL DEFAULT '';
+UPDATE schedules SET approvals='ask';
+ALTER TABLE webhooks ADD COLUMN last TEXT NOT NULL DEFAULT '';
+CREATE TABLE hook_links(app TEXT, name TEXT, account TEXT, slot TEXT, hash TEXT, key TEXT, secret TEXT, state TEXT, status TEXT, error TEXT, run TEXT, version TEXT, PRIMARY KEY(app, name, account));
+CREATE INDEX hook_links_hash ON hook_links(hash);
+CREATE TABLE settings(app TEXT, name TEXT, value TEXT, sealed TEXT, PRIMARY KEY(app, name));
+CREATE TABLE starts(app TEXT, name TEXT, key TEXT, run TEXT, input TEXT, at INTEGER, PRIMARY KEY(app, name, key))",
+    // `signed` counts how often someone signed in to an account, or it stopped working. What apps cached for it before doesn't
+    // count any more then. Renewing a token by itself doesn't touch `state`.
+    "ALTER TABLE accounts ADD COLUMN signed INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER accounts_signed AFTER UPDATE OF state ON accounts BEGIN UPDATE accounts SET signed=signed+1 WHERE id=new.id; END",
+    // An open page of an app, for as long as the session it came from. Pages used to run the app as runs of their own kind.
+    "CREATE TABLE pages(token TEXT PRIMARY KEY, app TEXT, session TEXT, expires INTEGER);
+UPDATE runs SET kind='tool' WHERE kind='ui'",
+    // What MCP clients hear about: who listens where, the events themselves, and what is still to be sent to whom.
+    "CREATE TABLE feeds(id TEXT PRIMARY KEY, connection TEXT, url TEXT, name TEXT, app TEXT, event TEXT, secret TEXT, old TEXT, old_until INTEGER, until INTEGER, created INTEGER, failed TEXT);
+CREATE TABLE feed_events(id TEXT PRIMARY KEY, app TEXT, name TEXT, payload TEXT, at INTEGER);
+CREATE TABLE feed_posts(feed TEXT, event TEXT, attempts INTEGER, next INTEGER, PRIMARY KEY(feed, event));
+CREATE INDEX feed_posts_next ON feed_posts(next)",
+    // Which entry of the catalog an app came from.
+    "ALTER TABLE apps ADD COLUMN entry TEXT NOT NULL DEFAULT ''",
+    // Saved cookies always reach a running browser now, so `ahead` isn't used any more. What was kept as localStorage could belong to another site, so it's read
+    // again. Watched pages are on for each linked account until the person turns one off.
+    "UPDATE accounts SET storage='';
+CREATE TABLE watch_off(app TEXT, name TEXT, account TEXT, PRIMARY KEY(app, name, account))",
+    // A profile for any website doesn't wait for a sign-in any more.
+    "UPDATE accounts SET state='ready' WHERE state='signin' AND site='https://*'",
+    // An agent's version goes live right away now. Before, the owner had to review some, in a run of their own kind.
+    // `versions.reviewed`, `versions.reviewed_at` and `approvals.only` aren't used any more. A secret setting stays with the addresses it was entered for.
+    "DELETE FROM approvals WHERE run IN (SELECT id FROM runs WHERE kind='deploy');
+DELETE FROM runs WHERE kind='deploy';
+ALTER TABLE settings ADD COLUMN hosts TEXT NOT NULL DEFAULT ''"
+    // The accounts that a run used, each with a space after it.
+    "ALTER TABLE runs ADD COLUMN accounts TEXT NOT NULL DEFAULT ''"
+    // Where an imported app's tools come from, or nothing, when to look there again, and what else the server offers.
+    "CREATE TABLE upstreams(app TEXT PRIMARY KEY, origin TEXT, next INTEGER, offers TEXT)",
+    // Whether a run's trace was sent to the owner's collector.
+    "ALTER TABLE runs ADD COLUMN traced INTEGER NOT NULL DEFAULT 0",
+    // Where a run spent its time, in microseconds: when a step began and how long it took, the same for each request of a list in
+    // `parts`, and when a worker first took the run. 0 stands for a time that nobody recorded.
+    "ALTER TABLE steps ADD COLUMN began INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE steps ADD COLUMN took INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE steps ADD COLUMN parts TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN taken INTEGER NOT NULL DEFAULT 0",
+    // The host's own mark on a step in which a change may have gone through. Before, it looked for the error's code in the answer.
+    "ALTER TABLE steps ADD COLUMN unsure INTEGER NOT NULL DEFAULT 0;
+UPDATE steps SET unsure=1 WHERE (status='failed' OR op='http.all') AND instr(reply,'\"code\":\"outcome_unknown\"')>0",
+    // Data that was put aside before a version's migrations could remove some, and the version that used it.
+    "CREATE TABLE copies(version TEXT PRIMARY KEY, app TEXT, was TEXT, created INTEGER)"
+    // Where a run stopped because only the person can go on, so that the browser opens there.
+    "ALTER TABLE connects ADD COLUMN page TEXT NOT NULL DEFAULT ''"]
+}
+const COMMITS_STEP: u64 = 4
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { core.Fault } {
+    let at: u64 = if one(mut db, "PRAGMA user_version", [])? is .Some(r) { r.i(0).to_u64() } else { 0 }
+    let steps = migrations()
+    if at > steps.len() { fail core.fault("conflict", "this data directory was written by a newer version") }
+    for i in at..steps.len() {
+        let done = tx(mut db) { d => try {
+            script(mut d, steps[i])?
+            if i == COMMITS_STEP { commit_old_revisions(mut d)? }
+            script(mut d, "PRAGMA user_version=${i + 1}")?
+        } }
+        done?
+    }
+}

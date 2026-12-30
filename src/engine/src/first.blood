@@ -1,0 +1,73 @@
+/// What a new profile starts with. Helium comes with an ad blocker, uBlock Origin, which takes 400 MB and changes what sites show. The
+/// browser accepts that it's off only from settings that it signed itself, so once for each computer and version it's started with
+/// an empty profile, told to turn it off, and what it writes is the start of every profile.
+namespace engine
+
+const SETTINGS: [str; 2] = ["Secure Preferences", "Preferences"]
+
+/// Copies the settings into a new profile. Without them the browser works too, only slower.
+priv fn first_settings(b: Browsers, path: str, version: str, data: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let kept = "${b.setup.config.data_dir}/first-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$path $version"))[0..8])}"
+    if !(std.sys.Fs.exists(kept) ?? false) {
+        let work = "${b.setup.config.data_dir}/live/${core.uid("first")}"
+        make_settings(b, path, version, work, kept) catch { _ => {} }
+        remove_soon(work)
+    }
+    for f in SETTINGS { let _ = try std.sys.Fs.copy_file("$kept/$f", "$data/Default/$f") }
+}
+priv fn make_settings(b: Browsers, path: str, version: str, work: str, kept: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core.Fault, std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(work, 0o700)?
+    let child = launch(b.setup, path, version, work, 1)?
+    let done = try {
+        let q = Quick { to: open_pipe(work, mut child)? }
+        let done = try turn_off(mut q, mut child)
+        let Quick { to, .. } = move q
+        std.sys.Fs.close_quiet(move to)
+        done?
+    }
+    let _ = child.wait_within(5_000_000_000) ?? .None
+    std.sys.IoChild.abort(move child)
+    done?
+    std.sys.Fs.create_dir_mode("$work/kept", 0o700)?
+    for f in SETTINGS { if std.sys.Fs.exists("$work/data/Default/$f")? { let _ = std.sys.Fs.copy_file("$work/data/Default/$f", "$work/kept/$f")? } }
+    std.sys.Fs.rename("$work/kept", kept)?
+}
+const TURN_OFF: str = "(async () => { if (!globalThis.chrome?.management) return 'wait'; const all = await new Promise((r) => chrome.management.getAll(r)); for (const x of all) if (x.type === 'extension' && x.enabled) await new Promise((r) => chrome.management.setEnabled(x.id, false, r)); return 'done'; })()"
+priv fn turn_off(mut q: Quick, mut child: std.sys.IoChild) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let target = text_in(q.ask(mut child, "", "Target.createTarget", "{\"url\":\"chrome://extensions/\"}")?, "targetId")
+    let session = text_in(q.ask(mut child, "", "Target.attachToTarget", "{\"targetId\":${core.quote(target)},\"flatten\":true}")?, "sessionId")
+    for _ in 0..100 {
+        if q.ask(mut child, session, "Runtime.evaluate", "{\"expression\":${core.quote(TURN_OFF)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}")?.contains("\"done\"") {
+            let _ = try q.ask(mut child, "", "Browser.close", "")
+            return
+        }
+        nap(50)
+    }
+    fail core.fault("internal", "the browser's settings didn't open")
+}
+
+/// One question at a time, for a browser that nobody else uses.
+linear struct Quick { to: std.os.Fd, rx: std.bytes.Bytes = std.bytes.Bytes.new(), next: u64 = 1 }
+fn Quick.ask(mut q: Quick, mut child: std.sys.IoChild, session: str, method: str, params: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let lost = core.fault("internal", "the browser didn't answer")
+    let id = q.next
+    q.next += 1
+    let line = std.bytes.of_str(command_line(id, session, method, params))
+    line.push(0)
+    std.sys.Fs.write_all(q.to, line) catch { _ => fail lost }
+    let until = now_ms() + 20_000
+    loop {
+        let at = std.bytes.find_byte(q.rx, 0, q.rx.len(), 0)
+        if at < q.rx.len() {
+            let c = std.text.from_utf8_lossy(q.rx.view_of()[0..at])
+            q.rx.consume(at + 1)
+            if (std.json.Cursor.new(std.bytes.of_str(c)).opt_u64("id") ?? .None) == .Some(id) {
+                let result = std.json.Cursor.new(std.bytes.of_str(c)).opt_field("result") ?? .None
+                return if result is .Some(r) { std.text.from_utf8_lossy(r.raw() ?? []) } else { fail lost }
+            }
+            continue
+        }
+        if now_ms() > until { fail lost }
+        if (child.read_stdout_within(mut q.rx, 100_000_000) ?? 1) == 0 { fail lost }
+    }
+}

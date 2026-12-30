@@ -1,0 +1,138 @@
+namespace host
+
+/// The pack that a push of `files` on top of `parents` would send, with the new commit's name.
+priv fn made(files: Vec<core.SourceFile>, parents: Vec<str>, message: str) -> (str, Vec<git.Object>) {
+    let out: Vec<git.Object> = []
+    let tree = git.tree(files, mut out)
+    let c = git.commit(git.Commit { tree, parents: parents.clone(), message: message.clone() }, "Ann", "ann@home", 1700000000)
+    let id = c.id()
+    out.push(c)
+    (id, out)
+}
+priv fn packed(objects: Vec<git.Object>) -> Vec<u8> { git.pack([o.packed() for o in objects]) }
+priv fn file(path: str, text: str) -> core.SourceFile { core.SourceFile { path: path.clone(), text: text.clone() } }
+priv fn why(r: Result<Vec<core.Revision>, core.Fault>) -> str { match r { .Ok(_) => "", .Err(f) => "${f.code}: ${f.message}" } }
+priv fn ids(objects: Vec<git.Object>) -> Vec<str> { [o.id() for o in objects] }
+
+test "pushed commits become the source, and a pull brings back what others saved" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let first = app_row(c, "ops")?.revision
+        let running = app_row(c, "ops")?.active
+        assert git.id_ok(first)
+
+        // Two commits at once. The files that Git users keep beside their code are kept but not built.
+        let one = app_files("ops", OPS_APP)
+        one.push(file(".gitignore", "*.tmp\n"))
+        let (a, more) = made(one, [first.clone()], "Ignore junk\n\nMore words.")
+        one.push(file("README.md", "# Ops\n"))
+        let (b, rest) = made(one, [a.clone()], "Say what it is")
+        for o in move rest { more.push(o) }
+        let saved = git_push(c, agent(), "ops", first, b, packed(more))?
+        assert [r.note.clone() for r in saved] == ["Say what it is", "Ignore junk"]
+        assert saved[0].id == b && saved[0].parent == a && saved[1].parent == first && saved[0].by == "con_1"
+        assert app_row(c, "ops")?.revision == b && app_row(c, "ops")?.active == running
+        assert [x.path.clone() for x in source_of(c, app_row(c, "ops")?, "")?] == ["app.blood", ".gitignore", "README.md"]
+        assert deploy(c, core.owner(), "ops", b)?.ok
+
+        // Someone saves in the dashboard. Only what's new travels.
+        one.push(file("skills/a/SKILL.md", "Hi"))
+        let mine = save_source(c, "ops", one, "Add a skill", b)?
+        assert mine.parent == b
+        let pulled = git.unpack(git_pack(c, "ops", [mine.id.clone()], [b.clone()])?, git.Limits {})?
+        assert pulled.len() == 5
+        assert ids(pulled).contains(mine.id)
+        let whole = git.unpack(git_pack(c, "ops", [mine.id.clone()], [])?, git.Limits {})?
+        for id in [first.clone(), a.clone(), b.clone(), mine.id.clone()] { assert ids(whole).contains(id) }
+        assert known_revisions(c, "ops", [git.NO_ID, a.clone()])? == [a.clone()]
+        assert (try git_pack(c, "ops", [git.NO_ID], [])).is_err()
+
+        // A merge brings in a commit that split off earlier. Its files are compared with its own parent.
+        let (side, s1) = made([file("app.blood", "side")], [a.clone()], "Side")
+        let (merge, s2) = made(one, [mine.id.clone(), side.clone()], "Merge")
+        for o in move s2 { s1.push(o) }
+        let last = git_push(c, core.owner(), "ops", mine.id, merge, packed(s1))?
+        assert [r.note.clone() for r in last] == ["Merge", "Side"] && last[1].parent == a && last[0].parent == mine.id
+        assert source_of(c, app_row(c, "ops")?, side)?[0].text == "side"
+
+        delete_app(c, "ops")?
+        assert rows(c, "SELECT 1 FROM objects", [])?.is_empty() && rows(c, "SELECT 1 FROM revisions", [])?.is_empty()
+    }
+}
+
+test "pushes that are refused leave nothing behind" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let _ = create_app(c, "other", "", [file("app.blood", "secret of another app")])?
+        let first = app_row(c, "ops")?.revision
+        let second = save_source(c, "ops", [file("app.blood", "two")], "", "")?.id
+        let count = rows(c, "SELECT 1 FROM objects", [])?.len()
+        let good = [file("app.blood", "three")].to_vec()
+
+        // The history only moves forward, from where it is now.
+        let (late, l) = made(good, [first.clone()], "Late")
+        assert why(try git_push(c, core.owner(), "ops", first, late, packed(l))).starts_with("conflict: the source changed")
+        assert why(try git_push(c, core.owner(), "ops", second, late, packed(l))).starts_with("conflict: the history can't")
+        assert why(try git_push(c, core.owner(), "ops", second, first, packed([]))).starts_with("conflict: the history can't be rewritten")
+        let (loose, m) = made(good, [], "Loose")
+        assert why(try git_push(c, core.owner(), "ops", second, loose, packed(m))).starts_with("conflict: ")
+        let (orphan, n) = made(good, [second.clone(), git.NO_ID], "Orphan")
+        assert why(try git_push(c, core.owner(), "ops", second, orphan, packed(n))).contains("lacks the commit")
+        let scoped = core.Caller { kind: "agent", id: "con_2", apps: ["other"] }
+        let (next, x) = made(good, [second.clone()], "Fine")
+        assert why(try git_push(c, scoped, "ops", second, next, packed(x))).starts_with("not_found")
+
+        // Every commit has to be a source, not only the last one.
+        for (bad, reason) in [(file("../x", "a"), "bad name"), (file(".env", "KEY=1"), "bad file path: .env"), (file("a b.blood", ""), "bad file path"), (file("lib/.x/a.blood", ""), "bad file path"), (file("big.blood", std.text.repeat("x", 1048576)), "over 1 MB")] {
+            let (p1, o1) = made([good[0].clone(), bad.clone()], [second.clone()], "Bad")
+            let (p2, o2) = made(good, [p1.clone()], "Remove it")
+            for o in move o2 { o1.push(o) }
+            let said = why(try git_push(c, core.owner(), "ops", second, p2, packed(o1)))
+            assert said.contains(reason) && said.contains(brief(p1))
+        }
+        // Text only.
+        let blob = git.object(.Blob, [255, 254, 0])
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("100644 app.blood")
+        bytes.push_byte(0)
+        bytes.push_bytes(std.enc.hex_decode_vec(blob.id())?)
+        let tree = git.object(.Tree, bytes.into_vec())
+        let odd = git.commit(git.Commit { tree: tree.id(), parents: [second.clone()] }, "a", "b", 1)
+        assert why(try git_push(c, core.owner(), "ops", second, odd.id(), packed([odd, tree, blob]))).contains("isn't text")
+
+        // Naming an object of another app doesn't reveal it, and nor does a commit that lacks its files.
+        let theirs = row(c, "SELECT tree FROM revisions WHERE id=?", [txt(app_row(c, "other")?.revision)])? ?? Row { vals: [] }
+        let thief = git.commit(git.Commit { tree: theirs.s(0), parents: [second.clone()] }, "a", "b", 1)
+        assert why(try git_push(c, core.owner(), "ops", second, thief.id(), packed([thief]))).contains("lacks a part")
+
+        assert rows(c, "SELECT 1 FROM objects", [])?.len() == count && app_row(c, "ops")?.revision == second
+        // A folder that unfolds into a huge number of files stops early.
+        let pile = [git.object(.Blob, [])].to_vec()
+        let inner = pile[0].id()
+        for depth in 0u64..9 {
+            let t = std.bytes.Bytes.new()
+            for i in 10u64..70 {
+                t.push_str(if depth == 0 { "100644 f$i" } else { "40000 f$i" })
+                t.push_byte(0)
+                t.push_bytes(std.enc.hex_decode_vec(inner)?)
+            }
+            let o = git.object(.Tree, t.into_vec())
+            inner = o.id()
+            pile.push(o)
+        }
+        let bomb = git.commit(git.Commit { tree: inner, parents: [second.clone()] }, "a", "b", 1)
+        let bomb_id = bomb.id()
+        pile.push(bomb)
+        assert why(try git_push(c, core.owner(), "ops", second, bomb_id, packed(pile))).contains("up to 100 files")
+
+        assert git_push(c, core.owner(), "ops", second, next, packed(x))?.len() == 1
+    }
+}

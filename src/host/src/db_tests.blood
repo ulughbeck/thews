@@ -1,0 +1,56 @@
+namespace host
+
+test "db round trip" {
+    provide { std.sys.MemFs } {
+        let db = open_db("/x.db")?
+        defer bsqlite.Database.close(move db)
+        script(mut db, "CREATE TABLE a(k TEXT PRIMARY KEY, v)")?
+        assert run(mut db, "INSERT INTO a VALUES(?,?)", [txt("a'b"), int(3)])? == 1
+        let r = one(mut db, "SELECT v,k FROM a WHERE k=?", [txt("a'b")])?
+        let .Some(row) = r else { return }
+        assert row.i(0) == 3
+        assert row.s(1) == "a'b"
+        let bad = tx(mut db) { d => try {
+            let _ = run(mut d, "DELETE FROM a", [])?
+            fail core.fault("x", "y")
+        } }
+        assert bad.is_err()
+        assert all(mut db, "SELECT * FROM a", [])?.len() == 1
+    }
+}
+test "a database from an older version is upgraded once and a newer one is refused" {
+    provide { std.sys.MemFs } {
+        let db = open_db("/x.db")?
+        defer bsqlite.Database.close(move db)
+        script(mut db, migrations()[0])?
+        script(mut db, "PRAGMA user_version=1")?
+        let _ = run(mut db, "INSERT INTO accounts(id,label,storage) VALUES('a','Ann','old')", [])?
+        migrate(mut db)?
+        migrate(mut db)?
+        let r = one(mut db, "SELECT label,storage FROM accounts", [])? ?? Row { vals: [] }
+        assert r.s(0) == "Ann"
+        assert r.s(1) == ""
+        script(mut db, "PRAGMA user_version=99")?
+        assert (try migrate(mut db)).is_err()
+    }
+}
+test "old revisions become commits, and versions follow them" {
+    provide { std.sys.MemFs } {
+        let db = open_db("/x.db")?
+        defer bsqlite.Database.close(move db)
+        for i in 0..COMMITS_STEP { script(mut db, migrations()[i])? }
+        script(mut db, "PRAGMA user_version=$COMMITS_STEP")?
+        for (app, active) in [("a1", "rev_2"), ("a2", "rev_9")] { let _ = run(mut db, "INSERT INTO apps(uid,slug,revision) VALUES(?,?,?)", [txt(app), txt(app), txt(active)])? }
+        for (id, app, text) in [("rev_1", "a1", "one"), ("rev_2", "a1", "two"), ("rev_9", "a2", "one")] {
+            let _ = run(mut db, "INSERT INTO revisions(id,app,note,created,files,by) VALUES(?,?,'',1700000000000,?,'owner')", [txt(id), txt(app), txt("[{\"path\":\"app.blood\",\"text\":\"$text\"}]")])?
+            let _ = run(mut db, "INSERT INTO versions(id,app,revision) VALUES(?,?,?)", [txt("v_$id"), txt(app), txt(id)])?
+        }
+        migrate(mut db)?
+        let got = all(mut db, "SELECT a.revision,r.parents,v.id FROM apps a JOIN revisions r ON r.app=a.uid AND r.id=a.revision JOIN versions v ON v.app=a.uid AND v.revision=r.id ORDER BY a.uid", [])?
+        assert got.len() == 2 && got[0].s(2) == "v_rev_2" && got[1].s(2) == "v_rev_9"
+        assert files_of(mut db, "a1", got[0].s(0))?[0].text == "two"
+        assert files_of(mut db, "a1", got[0].s(1))?[0].text == "one"
+        // The same source, time and author make the same commit, in any app.
+        assert got[1].s(0) == got[0].s(1) && files_of(mut db, "a2", got[1].s(0))?[0].text == "one"
+    }
+}

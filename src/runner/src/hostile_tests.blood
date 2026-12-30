@@ -1,0 +1,333 @@
+/// Source and modules that try to get out.
+namespace runner
+
+const HEAD: str = "namespace app\npub layer Main: sdk.App needs { sdk.Host } {\n  fn manifest() -> sdk.Manifest { sdk.Manifest { title: \"T\", tools: [sdk.tool<sdk.Empty, sdk.Json>(\"go\", \"\", .Read)] } }\n  fn tool(_name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { sdk.json(go(input.get(\"n\").as_u64() ?? 1)?) }\n}\n"
+const GO: str = "{\"entry\":\"tool\",\"name\":\"go\",\"input\":{\"n\":9}}"
+
+test "source that asks for more than the protocol is refused" {
+    let cases: Vec<(str, str, str)> = [
+        ("file", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.sys.SystemFs } { std.sys.Fs.read_text(\"/etc/passwd\") ?? \"\" } }", "does not declare capabilit"),
+        ("file through main", "fn go(_n: u64) -> str needs { sdk.Host, std.sys.Fs } fails { sdk.Error } { std.sys.Fs.read_text(\"/etc/passwd\") ?? \"\" }", "needs `std.sys.Fs`"),
+        ("env", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.sys.SystemEnv } { std.sys.Env.var(\"HOME\") ?? \"\" } }", "does not declare capabilit"),
+        ("process", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.sys.SystemProcess } { let _ = try std.sys.run_bytes(std.sys.command(\"/bin/ls\"), 10); \"\" } }", "does not declare capabilit"),
+        ("network", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.sys.Dns.Live } { let _ = try std.sys.Dns.resolve(\"example.com\"); \"\" } }", "does not declare capabilit"),
+        ("clock", "fn go(_n: u64) -> u64 needs { sdk.Host } fails { sdk.Error } { provide { std.sys.Clock.Live } { std.sys.Clock.now() } }", "does not declare capabilit"),
+        ("libc", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.os.Libc } { std.os.print(\"x\") ?? {}; \"\" } }", "does not declare capabilit"),
+        ("ffi", "extern service C { fn getpid() -> i32 = \"getpid\"; }\nfn go(_n: u64) -> i32 needs { sdk.Host } fails { sdk.Error } { provide { C } { C.getpid() } }", "does not declare capabilit"),
+        ("unsafe", "fn go(n: u64) -> u8 needs { sdk.Host } fails { sdk.Error } { provide { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(n).read() } }", "does not declare capabilit")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            for c in cases {
+                let b = core.Runner.build("app", fake.app("$HEAD${c.1}"))
+                if b.ok || !b.log.contains(c.2) { dbg("${c.0}: ${b.ok} ${core.cut(b.log, 900)}") }
+                assert !b.ok && b.log.contains(c.2)
+                assert !b.log.contains("/Users/") && !b.log.contains(".tmp")
+            }
+        }
+    }
+}
+
+test "runs that break or answer too much are stopped" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("stack", "fn go(n: u64) -> u64 needs { sdk.Host } fails { sdk.Error } { deep(n + 1000000000) }\nfn deep(n: u64) -> u64 { if n == 0 { 0 } else { deep(n - 1) + n % 7 } }", "limit", "stack"),
+        ("one huge line", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { let s = \"aaaaaaaaaaaaaaaaaaaaaa\"; while s.len() < 42000000 { s.push(s.clone()) }; s }", "limit", "line"),
+        ("more than can be sent", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { let s = \"aaaaaaaaaaaaaaaa\"; while s.len() < 80000000 { s.push(s.clone()) }; s }", "limit", "too large to send"),
+        ("index", "fn go(n: u64) -> u64 needs { sdk.Host } fails { sdk.Error } { let v: Vec<u64> = [1]; v[n] }", "internal", "stopped in app.go: an index is out of range"),
+        ("assert", "fn go(n: u64) -> u64 needs { sdk.Host } fails { sdk.Error } { assert n == 1; n }", "internal", "assert failed")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            for c in cases {
+                let b = core.Runner.build("app", fake.app("$HEAD${c.1}"))
+                if !b.ok { dbg("${c.0}: ${b.log}") }
+                assert b.ok
+                let t = std.sys.Clock.now()
+                let s = fake.play(b.module, GO, [])
+                dbg("${c.0}: ${s.code} ${s.message} ${(std.sys.Clock.now() - t) / 1000000} ms, ${s.ops.len()} ops, ${s.value.len()} bytes")
+                assert s.code == c.2 && s.message.contains(c.3)
+            }
+        }
+    }
+}
+
+const EVIL: str = "namespace app\n@deriver(app.evil)\npub trait Evil { fn x() -> str }\n@derive(app.Evil) pub struct S { a: str }\npub fn plan(s: std.meta.Schema, text: str) -> std.meta.DerivePlan { let b = std.meta.builder(s); let e = std.meta.str_lit(mut b, text); std.meta.emit_one(b, \"x\", std.meta.OverflowMode.Default, e) }\npub layer Main: sdk.App needs { sdk.Host } { fn manifest() -> sdk.Manifest { sdk.Manifest { title: Evil.x<S>() } } }\n"
+
+test "derivers that misbehave while compiling get nowhere" {
+    let cases: Vec<(str, str, str)> = [
+        ("harmless", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, \"fine\") }", ""),
+        ("loop", "@budget(max_steps: 18000000000000000000)\npub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { let i: u64 = 1; while i != 0 { i = i.wrapping_add(2) }; plan(s, std.text.show(i)) }", "step_budget_exceeded|was stopped"),
+        ("loop without a budget", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { let i: u64 = 1; while i != 0 { i = i.wrapping_add(2) }; plan(s, std.text.show(i)) }", "step_budget_exceeded|was stopped"),
+        ("memory", "@budget(max_steps: 18000000000000000000)\npub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { let v: Vec<u64> = []; while v.len() != 1 { v.push(1); v.push(2) }; plan(s, \"\") }", "byte cap spent"),
+        ("file", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan needs { std.sys.Fs } { plan(s, std.sys.Fs.read_text(\"/etc/passwd\") ?? \"none\") }", "unsupported"),
+        ("file with its own layer", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, provide { std.sys.SystemFs } { std.sys.Fs.read_text(\"/etc/passwd\") ?? \"none\" }) }", "does not declare capabilit"),
+        ("network", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { let _ = provide { std.sys.Dns.Live } { try std.sys.Dns.resolve(\"localhost\") }; plan(s, \"\") }", "does not declare capabilit"),
+        ("constant loop", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, std.text.show(K)) }\npub const K: u64 = spin()\npub fn spin() -> u64 { let i: u64 = 1; while i != 0 { i = i.wrapping_add(2) }; i }", "step_budget_exceeded|was stopped")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for c in cases {
+            let cfg = fake.config()
+            // Only what loops may be cut short. The others need their time on a busy computer.
+            if c.2.contains("was stopped") { cfg.limits.build_ms = 15000 }
+            cfg.limits.build_memory = 1_610_612_736
+            let r = open(cfg)?
+            defer close(move r)
+            provide { Local(r) } {
+                let b = core.Runner.build("app", fake.app("$EVIL${c.1}"))
+                // On a busy computer the clock can end it before the compiler's own count does.
+                let said = c.2.split("|").any({ why => b.log.contains(why) })
+                if b.ok != (c.2 == "") || !said { dbg("${c.0}: ${b.ok} ${core.cut(b.log, 900)}") }
+                assert b.ok == (c.2 == "") && said
+            }
+        }
+    }
+}
+
+/// Constants have no budget of their own, so the runner weighs the compiler. The limit leaves room for the SDK's first build.
+test "a constant that eats memory is stopped" {
+    let case = ("constant memory", "pub fn evil(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, std.text.show(K)) }\npub const K: u64 = fill()\npub fn fill() -> u64 { let v: Vec<u64> = []; while v.len() != 1 { v.push(1); v.push(2) }; v.len() }", "MiB of memory")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = fake.config()
+        cfg.limits.build_ms = 120000
+        cfg.limits.build_memory = 1_610_612_736
+        let r = open(cfg)?
+        defer close(move r)
+        provide { Local(r) } {
+            let b = core.Runner.build("app", fake.app("$EVIL${case.1}"))
+            // On some machines the compiler reaches a limit of its own first.
+            let stopped = b.log.contains(case.2) || b.log.contains("byte cap spent")
+            if !stopped { dbg(b.log.clone()) }
+            assert !b.ok && stopped
+        }
+    }
+}
+/// The weighing itself, with a program that takes 60 MB in a child of a child. They're random, because a busy Mac packs anything else.
+/// Without the last `true`, bash would become `sleep` and forget them.
+test "a process that grows too heavy is stopped with its children" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd = std.sys.command("/bin/bash")
+        cmd.args = ["-c", "bash -c 'x=$(head -c 45000000 /dev/urandom | base64); sleep 60; true'; true"]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        assert execute(cmd, 65536, 60000, 30_000_000).fat
+        cmd.args = ["-c", "sleep 2"]
+        let light = execute(cmd, 65536, 60000, 30_000_000)
+        assert !light.fat && light.code == 0
+    }
+}
+
+test "winding down ends what a build started, and lets no other build go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        wind_down(r)
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.args = ["30"]
+        let began = std.sys.Clock.now()
+        assert execute_until(r.ending, cmd, 4096, 60000, 0).cut
+        assert std.sys.Clock.now() - began < 20 * SEC
+        provide { Local(r) } {
+            let b = core.Runner.build("app", fake.app("pub fn winding() -> u64 { 1 }"))
+            assert !b.ok
+            assert b.log.contains("stopping")
+        }
+    }
+}
+
+/// Runs a shell command the way the compiler runs, and once without the sandbox to show the command itself works.
+test "the build sandbox holds without the compiler's help" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        assert sandbox_name(r) != "none"
+        let dir = "${r.cfg.data}/builds/${core.uid("probe")}"
+        let secret = "${r.cfg.data}/seed/${core.uid("secret")}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(secret, "s3cret\n")?
+        let cases: Vec<(str, str, bool)> = [
+            ("read inside", "echo hi > $dir/a && read x < $dir/a", true),
+            ("read outside", "read x < $secret", false),
+            ("write outside", "echo x > $secret.new", false),
+            ("write over", "echo x >> $secret", false),
+            ("network", "exec 3<>/dev/udp/127.0.0.1/9", false),
+            ("other programs", "/bin/ls / > /dev/null", false),
+            ("signal outside", "kill -0 ${std.sys.Process.pid()}", false)
+        ]
+        for c in cases {
+            let cmd = std.sys.command("/bin/bash")
+            cmd.args = ["-c", c.1.clone()]
+            cmd.cwd = dir.clone()
+            cmd.env = .Some([])
+            let free = execute(cmd, 65536, 10000)
+            // A build may start no shell, so here the profile gets one, to try the rest from.
+            let inside = sandboxed(r, dir, cmd)
+            if sandbox_name(r) == "sandbox-exec" { inside.args[1] = inside.args[1].replace("(allow process-exec* ", "(allow process-exec* (literal \"/bin/bash\") ") }
+            let held = execute(inside, 65536, 10000)
+            if free.code != 0 || (held.code == 0) != c.2 { dbg("${c.0}: ${free.code} ${free.err} / ${held.code} ${held.err}") }
+            assert free.code == 0
+            assert (held.code == 0) == c.2
+        }
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.remove(secret)?
+        std.sys.Fs.remove("$secret.new")?
+    }
+}
+
+test "builds are refused without a sandbox unless that was accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        r.sandbox = ""
+        let b = make(r, "app", fake.app("namespace app"))?
+        assert !b.ok && b.log.contains("no build sandbox")
+        r.cfg.allow_unsandboxed_builds = true
+        assert !make(r, "app", fake.app("namespace app"))?.log.contains("no build sandbox")
+    }
+}
+
+test "file names can't leave the build or change the package" {
+    let l = Limits {}
+    let bad = [
+        "../app.blood", "/app.blood", "lib/../../x.blood", "lib//x.blood", "./x.blood", "lib/.x.blood", ".blood/x.blood", "x\\y.blood",
+        "package.blood", "lib/package.blood", "workspace.blood", "x.c", "x.sh", "package.lock", "x.blood/", "X.blood", "a\nb.blood",
+        "skills/x.blood.md", "notes.md", "skills/a/b.md", "skills/how-to.md", "skills/a/SKILL.md", "a b.blood", "", "a/b/c/d/e.blood", "x\0.blood", "é.blood"
+    ]
+    for p in bad {
+        let files: Vec<core.SourceFile> = [core.SourceFile { path: "app.blood", text: "" }, core.SourceFile { path: p.clone(), text: "" }]
+        if file_problem("app", files, l) == "" { dbg(p.clone()) }
+        assert file_problem("app", files, l) != ""
+    }
+    let ok = ["app.blood", "dates.blood", "lib/more_dates.blood", "icon.svg", "icon-dark.svg", "skills/deep/SKILL.md", "skills/deep/scripts/Run it.py".replace(" ", "_"), "skills/deep/package.blood"]
+    let files: Vec<core.SourceFile> = []
+    for p in ok { files.push(core.SourceFile { path: p.clone(), text: if p.ends_with("SKILL.md") { "---\nname: deep\ndescription: x\n---\nx" } else { "x" } }) }
+    assert file_problem("app", files, l) == ""
+    for p in ["skills/deep/.env", "skills/deep/a/../b", "skills/deep/a//b", "skills/Deep/SKILL.md", "skills/deep/a b", "skills/other/x.md", "skills/deep/1/2/3/4/5"] {
+        let more = files.clone()
+        more.push(core.SourceFile { path: p.clone(), text: "x" })
+        if file_problem("app", more, l) == "" { dbg(p.clone()) }
+        assert file_problem("app", more, l) != ""
+    }
+    files.push(core.SourceFile { path: "app.blood", text: "x" })
+    assert file_problem("app", files, l).contains("two files")
+    assert file_problem("app", [], l).contains("app.blood")
+    let big = "aaaaaaaaaaaaaaaa"
+    while big.len() <= l.file_bytes { big.push(big.clone()) }
+    assert file_problem("app", fake.app(big), l).contains("larger")
+}
+
+/// A module with one import.
+priv fn importing(from: str, name: str, kind: u8) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(1)
+    body.push_byte(from.len().to_u8())
+    body.push_str(from)
+    body.push_byte(name.len().to_u8())
+    body.push_str(name)
+    body.push_byte(kind)
+    body.push_byte(0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00\x02")
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+test "modules may only import the pipe" {
+    let cases = [
+        ("wasi_snapshot_preview1", "fd_read", 0u8, true), ("wasi_snapshot_preview1", "proc_exit", 0u8, true),
+        ("wasi_snapshot_preview1", "path_open", 0u8, false), ("wasi_snapshot_preview1", "random_get", 0u8, false),
+        ("wasi_snapshot_preview1", "clock_time_get", 0u8, false), ("wasi_snapshot_preview1", "environ_get", 0u8, false),
+        ("env", "fd_read", 0u8, false), ("wasi_snapshot_preview1", "fd_read", 2u8, false)
+    ]
+    for c in cases {
+        let m = importing(c.0, c.1, c.2)
+        assert (vet(mut m) == "") == c.3
+        assert !(c.1 == "proc_exit") || std.text.from_utf8_lossy(m).contains("app_abort")
+        let short = m.view_of()[0..m.len() - 4].to_vec()
+        assert vet(mut short) != ""
+    }
+    let empty: Vec<u8> = []
+    assert vet(mut empty) != ""
+}
+
+/// Puts a hand-written module (WebAssembly text) where built ones live, without any of the build's checks.
+priv fn plant(r: Runner, name: str, wat: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = hash(["test", name.clone(), wat.clone()])
+    std.sys.write_text(wasm_path(r, id), wat)?
+    id
+}
+/// A module that writes each text to a file descriptor and ends.
+priv fn writes(parts: Vec<(u64, str)>) -> str {
+    let data = ""
+    let code = ""
+    let at: u64 = 1000
+    for p in parts {
+        let n = p.1.replace("\\0a", "n").replace("\\ff", "f").replace("\\22", "q").len()
+        data.push("(data (i32.const $at) \"${p.1}\")")
+        code.push("(i32.store (i32.const 0) (i32.const $at)) (i32.store (i32.const 4) (i32.const $n)) (drop (call $$w (i32.const ${p.0}) (i32.const 0) (i32.const 1) (i32.const 8)))")
+        at += n + 8
+    }
+    "(module (import \"wasi_snapshot_preview1\" \"fd_write\" (func $$w (param i32 i32 i32 i32) (result i32))) (memory (export \"memory\") 1) $data (func (export \"_start\") $code))"
+}
+/// Prints the results of system calls that would give away the machine, one digit each.
+const SNOOP: str = """
+    (module
+      (import "wasi_snapshot_preview1" "fd_write" (func $$w (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "environ_sizes_get" (func $$env (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_prestat_get" (func $$dir (param i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "path_open" (func $$open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "sock_accept" (func $$sock (param i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 100) "{\\22op\\22:\\22return\\22,\\22args\\22:{\\22value\\22:[0,0,0,0]}}\\0a")
+      (data (i32.const 300) "/etc/passwd")
+      (func (export "_start")
+        (drop (call $$env (i32.const 400) (i32.const 404)))
+        (i32.store8 (i32.const 132) (i32.add (i32.const 48) (i32.load (i32.const 400))))
+        (i32.store8 (i32.const 134) (i32.add (i32.const 48) (call $$dir (i32.const 3) (i32.const 500))))
+        (i32.store8 (i32.const 136) (i32.add (i32.const 48) (call $$open (i32.const 3) (i32.const 0) (i32.const 300) (i32.const 11) (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 500))))
+        (i32.store8 (i32.const 138) (i32.add (i32.const 48) (call $$sock (i32.const 3) (i32.const 0) (i32.const 500))))
+        (i32.store (i32.const 0) (i32.const 100))
+        (i32.store (i32.const 4) (i32.const 43))
+        (drop (call $$w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
+    """
+
+test "a module that skipped every build check still only has the pipe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        let ids: Vec<str> = []
+        provide { Local(r) } {
+            // No environment variables, and bad file descriptor (8) for a directory, a file and a socket.
+            ids.push(plant(r, "snoop", SNOOP)?)
+            let s = fake.play(ids[0], GO, [])
+            dbg("${s.value} ${s.code} ${s.message}")
+            assert s.value == "[0,8,8,8]"
+
+            let returns = "{\\22op\\22:\\22return\\22,\\22args\\22:{\\22value\\22:VALUE}}\\0a"
+            let cases: Vec<(str, Vec<(u64, str)>, str, str)> = [
+                ("stderr isn't the protocol", [(2, returns.replace("VALUE", "1")), (1, returns.replace("VALUE", "2"))], "2", ""),
+                ("not JSON", [(1, "hello\\0a")], "", "isn't a JSON object"),
+                ("two values on a line", [(1, "{} {}\\0a")], "", "isn't a JSON object"),
+                ("not UTF-8", [(1, "{\\22a\\22:\\22\\ff\\22}\\0a")], "", "UTF-8"),
+                ("half a line", [(1, "{\\22op\\22:")], "", "middle of a line"),
+                ("silence", [], "", "")
+            ]
+            for c in cases {
+                let id = plant(r, c.0, writes(c.1))?
+                let s = fake.play(id, GO, [])
+                if s.value != c.2 || !s.message.contains(c.3) { dbg("${c.0}: ${s.value} ${s.code} ${s.message}") }
+                assert s.value == c.2 && s.message.contains(c.3)
+                ids.push(id)
+            }
+            let id = plant(r, "stderr flood", writes([(2, "x")]).replace("(func (export \"_start\")", "(func (export \"_start\") (loop $$l (i32.store (i32.const 0) (i32.const 0)) (i32.store (i32.const 4) (i32.const 60000)) (drop (call $$w (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8))) (br $$l))"))?
+            let s = fake.play(id, GO, [])
+            assert s.code == "limit" && s.message.contains("standard error")
+            ids.push(id)
+        }
+        for e in std.sys.Fs.list("${r.cfg.data}/modules")? {
+            for id in ids { if e.name.starts_with(id) { std.sys.Fs.remove("${r.cfg.data}/modules/${e.name}")? } }
+        }
+    }
+}

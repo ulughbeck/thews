@@ -1,0 +1,244 @@
+/// Statements of apps. `bsqlite` only knows the file it opened: it has no ATTACH, no VACUUM INTO, no extensions and no functions
+/// that read files, and each app has a file of its own. So a statement can't get anywhere else, whatever it says, and only its
+/// first word matters: it keeps out PRAGMA and the statements that would end the transaction this runs in. `bsqlite` itself
+/// says where a statement ends, so what's checked here is what it runs.
+namespace appdb
+
+const MAX_SQL: u64 = 100_000
+const MAX_PARAMS: u64 = 1000
+const MAX_STATEMENTS: u64 = 1000
+const MAX_ROWS: u64 = 50_000
+/// Of all the rows that one operation returns, as JSON.
+const MAX_BYTES: u64 = 16_777_216
+const QUERY_MS: u64 = 10_000
+
+/// Cuts a script into statements, without the empty ones.
+pub fn statements(sql: str) -> Vec<str> fails { core.Fault } {
+    if sql.len() > MAX_SQL { fail core.fault("limit", "the SQL is over 100 KB") }
+    if sql.contains("\0") { fail core.fault("invalid", "the SQL has a NUL character") }
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < sql.len() {
+        let (end, _) = bsqlite.internal.next_sql(sql, at) catch { e => fail fault_of(e, sql) }
+        let part = sql[at..end].trim()
+        if !first_word(part).is_empty() { out.push(part.clone()) }
+        at = end + 1
+    }
+    out
+}
+/// The first word in lowercase, past any comments. Empty when there's only comments.
+priv fn first_word(sql: str) -> str {
+    let i = 0u64
+    let n = sql.len()
+    while i < n {
+        let rest: view str = sql[i..]
+        if rest.starts_with("--") { i = (sql.find_from("\n", i) ?? n - 1) + 1 }
+        else if rest.starts_with("/*") { i = (sql.find_from("*/", i + 2) ?? n - 2) + 2 }
+        else if std.text.is_ascii_space(sql.byte(i)) || sql.byte(i) == ';' { i += 1 }
+        else { break }
+    }
+    let from = i
+    while i < n && (std.text.is_ascii_alnum(sql.byte(i)) || sql.byte(i) == '_') { i += 1 }
+    if i == from && i < n { "?" } else { core.lower(sql[from..i]) }
+}
+/// Exactly one statement that `query` or `change` may run.
+priv fn single(sql: str, reads: bool) -> str fails { core.Fault } {
+    let all = statements(sql)?
+    if all.len() > 1 { fail core.fault("invalid", "run one statement at a time, or several with sql.batch") }
+    let .Some(one) = all.get_cloned(0) else { fail core.fault("invalid", "there is no statement") }
+    allow(one, reads)?
+    one
+}
+/// `reads` allows only what `sql.query` is for. Whether it really only reads is checked while it runs.
+fn allow(sql: str, reads: bool) fails { core.Fault } {
+    match first_word(sql) {
+        "select" | "values" | "with" => {}
+        "insert" | "update" | "delete" | "replace" | "create" | "drop" | "alter" => { if reads { fail not_reading() } }
+        "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" =>
+            fail core.fault("invalid", "each operation is a transaction already. Use sql.batch for several statements that belong together")
+        "pragma" => fail core.fault("invalid", "PRAGMA isn't available. Foreign keys are on")
+        w => fail core.fault("invalid", "${core.cut(w, 40)} isn't a statement that apps can run")
+    }
+}
+priv fn not_reading() -> core.Fault { core.fault("invalid", "sql.query only reads. Use sql.exec to change data") }
+
+/// Values for the `?` of a statement. `{"base64":".."}` stands for bytes.
+priv fn params_of(v: Option<view std.json.Value>) -> Vec<bsqlite.OwnedVal> fails { core.Fault } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    let .Some(list) = v else { return out }
+    if !list.is_array() { return out }
+    if list.len() > MAX_PARAMS { fail core.fault("limit", "a statement can have up to $MAX_PARAMS parameters. Pass a long list as one JSON text, and read it with json_each(?)") }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        if x.as_str() is .Some(s) { out.push(bsqlite.OwnedVal.text(s)) }
+        else if x.as_bool() is .Some(b) { out.push(bsqlite.OwnedVal.bool(b)) }
+        else if x.as_i64() is .Some(n) { out.push(.Int(n)) }
+        else if x.as_f64() is .Some(r) { out.push(.Real(r)) }
+        else if x.is_null() { out.push(.Null) }
+        else if x.get_view("base64") is .Some(b) && b.as_str() is .Some(s) {
+            out.push(.Blob(std.enc.base64_decode_vec(s, .Standard) catch { _ => fail core.fault("invalid", "an SQL parameter isn't valid Base64") }))
+        }
+        else { fail core.fault("invalid", "SQL parameters must be text, numbers, true, false, null or bytes") }
+    }
+    out
+}
+
+/// The rows of a statement that reads, as a JSON array. It runs in a transaction that is always undone, and one that changes
+/// something anyway fails. The time is checked between rows, not inside one.
+pub fn query(mut d: bsqlite.Database, sql: str, params: Option<view std.json.Value>) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let one = single(sql, true)?
+    let values = params_of(params)?
+    plain(mut d, "BEGIN")?
+    let before = d.total_changes()
+    let r = try step_through(mut d, one, values, MAX_BYTES)
+    let wrote = d.total_changes() != before
+    undo(mut d)
+    let done = r?
+    if wrote { fail not_reading() }
+    done.rows
+}
+/// Runs one statement that changes something: `{"changes","last_insert_rowid","rows"}`, with the rows of a RETURNING.
+pub fn change(mut d: bsqlite.Database, sql: str, params: Option<view std.json.Value>) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let one = single(sql, false)?
+    let values = params_of(params)?
+    begin(mut d)?
+    finish(mut d, try step_through(mut d, one, values, MAX_BYTES))?.json()
+}
+/// Runs several statements, all or none. One with `changes` has to change exactly that many rows, or everything is undone.
+pub fn batch(mut d: bsqlite.Database, list: Option<view std.json.Value>) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(all) = list else { fail core.fault("invalid", "statements is missing") }
+    if !all.is_array() || all.len() == 0 { fail core.fault("invalid", "statements must be a list with at least one statement") }
+    if all.len() > MAX_STATEMENTS { fail core.fault("limit", "a batch can have up to $MAX_STATEMENTS statements") }
+    begin(mut d)?
+    let out = try {
+        let made: Vec<str> = []
+        let left = MAX_BYTES
+        for i in 0..all.len() {
+            let .Some(s) = all.at_view(i) else { continue }
+            let done = batched(mut d, s, left) catch { core.Fault { code, message } => fail core.fault(code, "statement ${i + 1}: $message. Nothing was changed") }
+            left -= std.num.min(left, done.rows.len())
+            made.push(done.json())
+        }
+        "[${std.text.join(made, ",")}]"
+    }
+    finish(mut d, move out)?
+}
+priv fn batched(mut d: bsqlite.Database, s: std.json.Value, left: u64) -> Done needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(sql) = s.get_view("sql") else { fail core.fault("invalid", "sql is missing") }
+    let done = step_through(mut d, single(sql.as_str() ?? "", false)?, params_of(s.get_view("params"))?, left)?
+    if s.get_view("changes") is .Some(want) && want.as_i64() is .Some(n) && n != done.changes {
+        fail core.fault("conflict", "it changed ${done.changes} rows instead of $n")
+    }
+    done
+}
+
+/// What one statement did.
+priv struct Done { changes: i64, last: i64, rows: str }
+priv fn Done.json(x: Done) -> str { "{\"changes\":${x.changes},\"last_insert_rowid\":${x.last},\"rows\":${x.rows}}" }
+
+priv fn step_through(mut d: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, max_bytes: u64) -> Done needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let writes = !(first_word(sql) is "select" | "values")
+    let before = d.total_changes()
+    let st = d.prepare(sql) catch { e => fail fault_of(e, sql) }
+    let rows = try read_rows(mut st, mut d, sql, params, max_bytes)
+    // A change with RETURNING, and its foreign keys, are only done once the statement has ended.
+    let end = match bsqlite.Statement.finish(move st, mut d) {
+        .Closed => Result<(), core.Fault>.Ok(())
+        .Failed(e) => Result<(), core.Fault>.Err(broken(d, e, sql))
+        .WrongOwner(other) => {
+            bsqlite.internal.release_statement(move other)
+            Result<(), core.Fault>.Ok(())
+        }
+    }
+    let text = rows?
+    end?
+    // Statements that aren't INSERT, UPDATE or DELETE leave the counter of an earlier one.
+    Done { changes: if writes && d.total_changes() != before { d.changes() } else { 0 }, last: if writes { d.last_insert_rowid() } else { 0 }, rows: text }
+}
+priv fn read_rows(mut st: bsqlite.Statement, mut d: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, max_bytes: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let wanted = st.parameter_count().to_u64()
+    if wanted != params.len() { fail core.fault("invalid", "the statement has $wanted parameters, and it got ${params.len()}") }
+    for i in 0..params.len() { st.bind((i + 1).to_u32(), params[i]) catch { e => fail fault_of(e, sql) } }
+    let names: Vec<str> = []
+    for i in 0..st.column_count().to_u64() {
+        names.push(core.quote(std.text.from_utf8_lossy(st.column_name(i.to_u32()) catch { e => fail fault_of(e, sql) })))
+    }
+    let out = "["
+    let count = 0u64
+    let until = std.sys.Clock.now() + QUERY_MS * 1_000_000
+    loop {
+        let r = st.step(mut d) catch { e => fail broken(d, e, sql) }
+        if r is .Done { break }
+        count += 1
+        if count > MAX_ROWS { fail core.fault("limit", "the statement returns over $MAX_ROWS rows. Add a LIMIT") }
+        if std.sys.Clock.now() > until { fail core.fault("limit", "the statement took over 10 seconds. Add an index or a LIMIT") }
+        out.push(if count > 1 { ",{" } else { "{" })
+        for i in 0..names.len() {
+            if i > 0 { out.push(",") }
+            out.push(names[i])
+            out.push(":")
+            push_cell(mut out, st.column(i.to_u32()) catch { e => fail fault_of(e, sql) })
+        }
+        out.push("}")
+        if out.len() > max_bytes { fail core.fault("limit", "the rows are over 16 MB together. Add a LIMIT") }
+    }
+    out.push("]")
+    out
+}
+priv fn push_cell(mut out: str, v: bsqlite.OwnedVal) {
+    match v {
+        .Null => out.push("null")
+        .Int(n) => std.text.push_i64(mut out, n)
+        .Real(x) => out.push(std.json.Value.from_f64(x).encode())
+        .Text(b) => out.push(core.quote(std.text.from_utf8_lossy(b)))
+        .Blob(b) => out.push(core.quote(std.enc.base64_str(b, .Standard)))
+    }
+}
+
+// ---- Transactions ----
+
+fn plain(mut d: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = d.exec(sql) catch { e => fail fault_of(e, sql) }
+}
+fn begin(mut d: bsqlite.Database) needs { std.sys.Fs } fails { core.Fault } { plain(mut d, "BEGIN IMMEDIATE")? }
+fn undo(mut d: bsqlite.Database) needs { std.sys.Fs } {
+    if d.is_in_transaction() { let _ = try plain(mut d, "ROLLBACK") }
+}
+/// Commits what succeeded and undoes what didn't. A foreign key that is checked late can still stop it here.
+fn finish<T>(mut d: bsqlite.Database, move r: Result<T, core.Fault>) -> T needs { std.sys.Fs } fails { core.Fault } {
+    if r.is_ok() {
+        let ended = try { let _ = d.exec("COMMIT") catch { e => fail broken(d, e, "") } }
+        if ended is .Err(e) { r = .Err(e.clone()) }
+    }
+    if r.is_err() { undo(mut d) }
+    r?
+}
+
+/// Why a statement was refused, for the app's author.
+fn fault_of(e: bsqlite.Error, sql: str) -> core.Fault {
+    let code = match e {
+        .Busy => "busy"
+        .Constraint => "conflict"
+        .Io | .Corrupt | .InvalidHeader | .Truncated => "internal"
+        .ResourceLimit | .Full => "limit"
+        _ => "invalid"
+    }
+    core.fault(code, "the database refused the statement: ${bsqlite.error_text(e)}${if e is .Sql { at } { near(sql, at) } else { "" }}")
+}
+priv fn near(sql: str, at: u64) -> str {
+    if at >= sql.len() || !sql.is_char_boundary(at) { return "" }
+    " near '${core.cut(sql[at..].clone(), 40)}'"
+}
+/// The same for one that broke a rule of the schema, which is named.
+priv fn broken(d: bsqlite.Database, e: bsqlite.Error, sql: str) -> core.Fault {
+    if !(e is .Constraint) { return fault_of(e, sql) }
+    let rule = match d.last_constraint_kind() ?? return fault_of(e, sql) {
+        .ForeignKey => "a foreign key"
+        .Unique | .PrimaryKey | .RowId => "a unique key"
+        .NotNull => "a NOT NULL column"
+        .Check => "a CHECK"
+        .Trigger => "a trigger"
+        .DataType => "the type of a column"
+    }
+    core.fault("conflict", "the database refused the statement: it breaks $rule")
+}

@@ -1,0 +1,19 @@
+namespace app
+
+test "notes are saved, announced, found and deleted" {
+    provide { sdk.testing.Fake([]) } {
+        let note = add(AddInput { title: " Milk ", tags: ["shop"] })?
+        assert note.title == "Milk"
+        assert find(FindInput { query: "SHOP" })?.len() == 1
+        assert find(FindInput { query: "tea" })?.is_empty()
+        assert delete(IdInput { id: note.id.clone() })?.title == "Milk"
+        assert (try get(IdInput { id: note.id.clone() })).err() is .Some(e) && e.code == "not_found"
+        assert sdk.testing.Sent.ops().contains("event.publish")
+    }
+}
+test "an empty title is refused before anything is saved" {
+    provide { sdk.testing.Fake([]) } {
+        assert (try add(AddInput { title: " " })).err() is .Some(e) && e.code == "invalid"
+        assert sdk.testing.Sent.ops().is_empty()
+    }
+}

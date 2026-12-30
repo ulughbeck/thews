@@ -1,0 +1,280 @@
+namespace ui
+
+/// A page: `impl ui.Page<Msg> for Page { .. }`, for a type `Page` with the page's state and `Msg` with what can happen, both
+/// with `@derive(std.Json)`. The state starts with every field's default, so each field needs one.
+pub trait Page<Msg> {
+    /// What the page looks like. It runs often and can't do anything else.
+    fn view(s: Self, mut v: View<Msg>)
+    fn update(mut s: Self, move msg: Msg, mut cx: Cx<Msg>)
+    /// The page was opened at `path`, or a link or the back button led there.
+    fn opened(mut s: Self, path: str, mut cx: Cx<Msg>) {}
+    /// What the live queries will answer once `call` has gone through. Shown until the app has answered, and gone when it
+    /// refused. It runs again on newer data, so it only changes `d`.
+    fn expect(call: Sent, mut d: Data) {}
+}
+
+/// What `update` can do besides changing the state.
+pub struct Cx<Msg> {
+    priv data: Data, priv calls: Vec<Call> = [], priv timers: Vec<Timer> = [], priv notes: Vec<str> = [], priv next: u64
+    priv path: str, priv went: bool = false, priv now: i64, priv again: bool = false
+    /// `Msg` has to be named by a field.
+    priv last: Option<Msg> = .None
+}
+priv struct Timer { name: str, ms: u64 = 0, msg: sdk.Json }
+
+/// Calls a tool of this app, as the owner. Calls go out one after another. The view can ask `v.busy(TOOL)`, `v.failed(TOOL)`
+/// and `v.answer(TOOL)`. A failure that it doesn't ask about is shown in a corner of the page.
+pub fn Cx.call<Msg, I: std.Json, O>(mut cx: Cx<Msg>, tool: sdk.Tool<I, O>, input: I) { add_call(mut cx, tool.name, std.json.encode(input), sdk.null()) }
+/// The same, and sends `then` once the call has gone through.
+pub fn Cx.call_then<Msg: std.Json, I: std.Json, O>(mut cx: Cx<Msg>, tool: sdk.Tool<I, O>, input: I, then: Msg) {
+    add_call(mut cx, tool.name, std.json.encode(input), sdk.json(then))
+}
+priv fn add_call<Msg>(mut cx: Cx<Msg>, tool: str, input: str, then: sdk.Json) {
+    cx.calls.push(Call { id: cx.next, tool: tool.clone(), input: input.clone(), then: then.clone(), error: .None })
+    cx.next += 1
+}
+/// What the last call of this tool answered, for the message that came after it.
+pub fn Cx.answer<Msg, I, O: std.Json>(cx: Cx<Msg>, tool: sdk.Tool<I, O>) -> Option<O> { answer_of(cx.data, tool) }
+/// What a live query that the page shows has now.
+pub fn Cx.live<Msg, I: std.Json, O: std.Json>(cx: Cx<Msg>, tool: sdk.Tool<I, O>, input: I) -> Loaded<O> {
+    if find_answer(cx.data, tool.name, std.json.encode(input)) is .Some(x) { loaded<O>(x) } else { .Loading }
+}
+/// Asks every live query again, for when something outside the app changed.
+pub fn Cx.refresh<Msg>(mut cx: Cx<Msg>) { cx.again = true }
+/// Changes the page's address. The browser's back button comes back from there.
+pub fn Cx.go<Msg>(mut cx: Cx<Msg>, path: str) {
+    cx.path = path.clone()
+    cx.went = true
+}
+/// Sends `msg` after a while. The same name again starts over, which suits waiting for someone to stop typing.
+pub fn Cx.after<Msg: std.Json>(mut cx: Cx<Msg>, name: str, ms: u64, msg: Msg) { cx.timers.push(Timer { name: name.clone(), ms, msg: sdk.json(msg) }) }
+/// Shows a short note for a few seconds.
+pub fn Cx.toast<Msg>(mut cx: Cx<Msg>, text: str) { cx.notes.push(text.clone()) }
+/// Milliseconds since 1970.
+pub fn Cx.now<Msg>(cx: Cx<Msg>) -> i64 { cx.now }
+
+// ---- What the loader and the page say to each other ----
+
+/// Everything a page knows, as the loader keeps it between two steps. The module itself remembers nothing, so when a step fails,
+/// the page goes on as it was before it.
+priv struct Session {
+    state: sdk.Json = sdk.obj(), path: str = "/", now: i64 = 0, next: u64 = 1, data: Data = Data {}, timers: Vec<Timer> = []
+    toasts: Vec<Toast> = [], offline: bool = false, wrong: Option<Wrong> = .None
+}
+priv struct Toast { id: u64, text: str, until: i64 }
+
+priv struct Fresh { tool: str, input: str, value: Option<sdk.Json>, error: Option<sdk.Error> }
+priv struct Input { now: i64, what: What }
+priv enum What {
+    /// `state` is what the page had before it was loaded again, or null.
+    Open { path: str, state: sdk.Json }
+    Event(Event)
+    Time(str)
+    Go(str)
+    Live(Vec<Fresh>)
+    /// `link` is set when the call waits for the owner. `live` came with the answer, so nothing flickers.
+    Call { id: u64, value: Option<sdk.Json>, error: Option<sdk.Error>, link: str, live: Vec<Fresh> }
+    Offline(bool)
+}
+/// What the loader has to do after a step.
+priv struct Effects { live: Vec<Watch> = [], calls: Vec<Call> = [], timers: Vec<Timer> = [], go: Option<str> = .None, again: bool = false }
+
+/// What a step gives the loader. Tests look at `tree` instead of `patch`.
+pub struct Step { session: Vec<u8>, patch: Vec<u8>, effects: str, tree: Vec<u8> }
+
+const TOAST_MS: i64 = 5000
+/// Answers that nothing shows are kept for when someone comes back.
+const KEPT: u64 = 8
+
+/// One step of a page: `session` is what the last one gave, or empty at the start. Fails when they don't fit this page.
+pub fn step<P: Page<M> + std.Json, M: std.Json>(session: Vec<u8>, input: str) -> Step fails { sdk.Error } {
+    let Input { now, what: asked } = read_input(input) catch { e => fail sdk.invalid("The loader's message can't be read: ${e.format_in(input)}") }
+    let old = if session.is_empty() { Session {} } else { unpack(session) }
+    let s = old.clone()
+    let restored = asked is .Open { state, .. } && !state.is_null()
+    if asked is .Open { state, .. } && restored { s.state = state.clone() }
+    let page = s.state.read<P>() catch { sdk.Error { code, message } => {
+        // What another version left behind doesn't have to fit.
+        if !restored { fail sdk.error(code, "The page's state needs a default for every field: $message") }
+        sdk.obj().read<P>()?
+    } }
+    let before = if session.is_empty() { blank() } else { draw<P, M>(page, old, if asked is .Event(event) { .Some(event.clone()) } else { .None }) }
+    let effects = Effects {}
+    let Drawn { out: shown, hit, own, misfit, .. } = move before
+    if misfit.is_some() || hit.is_some() { s.wrong = move misfit }
+    s.now = now
+    let msg = apply<M>(mut s, asked, move hit, own)?
+    let cx: Cx<M> = Cx { data: s.data.clone(), next: s.next, path: s.path.clone(), now: s.now }
+    if asked is .Open { .. } | .Go(_) { page.opened(s.path, mut cx) }
+    if move msg is .Some(m) { page.update(move m, mut cx) }
+    for _ in 0..8 {
+        if !cx.went { break }
+        cx.went = false
+        effects.go = .Some(cx.path.clone())
+        page.opened(cx.path.clone(), mut cx)
+    }
+    settle(mut s, mut effects, move cx)
+    s.state = sdk.json(page)
+    let after = draw<P, M>(page, s, .None)
+    for w in after.watched { if !effects.live.contains(w) { effects.live.push(w.clone()) } }
+    forget(mut s, effects.live)
+    Step { session: pack(s), patch: ui.diff.diff(shown.view_of(), after.out.view_of()), effects: effects_text(effects), tree: (move after.out).into_vec() }
+}
+
+/// What a drawn page leaves for `step`. `own` is something in the frame around the page that was used.
+priv struct Drawn<M> { out: std.bytes.Bytes, watched: Vec<Watch> = [], hit: Option<M> = .None, own: str = "", misfit: Option<Wrong> = .None }
+priv fn blank<M>() -> Drawn<M> {
+    let out = std.bytes.Bytes.new()
+    ui.tree.close(mut out, ui.tree.open(mut out, "div", ""))
+    Drawn { out: move out }
+}
+priv fn draw<P: Page<M> + std.Json, M: std.Json>(page: P, s: Session, want: Option<Event>) -> Drawn<M> {
+    let data = s.data.clone()
+    for c in s.data.calls { if c.state is .New | .Sent { Page.expect<P>(Sent { id: c.id, tool: c.tool.clone(), input: c.input.clone() }, mut data) } }
+    let v: View<M> = new_view(data, s.path, s.now, want)
+    v.wrong = s.wrong.clone()
+    enter(mut v, "main")
+    page.view(mut v)
+    leave(mut v)
+    let own = frame(mut v, s)
+    finish_view(mut v)
+    let View { out, watched, hit, misfit, .. } = move v
+    Drawn { out: move out, watched: move watched, hit: move hit, own, misfit: move misfit }
+}
+
+/// Takes in what happened, and returns the message for `update`.
+priv fn apply<M: std.Json>(mut s: Session, asked: What, move hit: Option<M>, own: str) -> Option<M> fails { sdk.Error } {
+    let now = s.now
+    s.toasts.retain { t => t.until > now }
+    match asked {
+        .Open { path, .. } | .Go(path) => s.path = path.clone()
+        .Event(_) => {
+            if own != "" { dismiss(mut s, own) }
+            return move hit
+        }
+        .Time(name) => {
+            let msg: Option<M> = .None
+            for t in s.timers { if t.name == name { msg = .Some(t.msg.read<M>()?) } }
+            s.timers.retain { t => t.name != name }
+            return msg
+        }
+        .Live(live) => {
+            take(mut s.data, live)
+            s.offline = false
+        }
+        .Offline(offline) => s.offline = offline
+        .Call { id, value, error, link, live, .. } => {
+            take(mut s.data, live)
+            for i in 0..s.data.calls.len() {
+                if s.data.calls[i].id != id { continue }
+                if error is .Some(e) {
+                    s.data.calls[i].state = .Failed
+                    s.data.calls[i].error = .Some(e.clone())
+                    return .None
+                }
+                if link != "" {
+                    s.data.calls[i].state = .Waiting
+                    s.data.calls[i].link = link.clone()
+                    return .None
+                }
+                s.data.calls[i].state = .Done
+                s.data.calls[i].value = if value is .Some(x) { x.clone() } else { sdk.null() }
+                let then = s.data.calls[i].then.clone()
+                return if then.is_null() { .None } else { .Some(then.read<M>()?) }
+            }
+        }
+    }
+    .None
+}
+priv fn take(mut d: Data, live: Vec<Fresh>) {
+    for f in live {
+        let x = Answer { tool: f.tool.clone(), input: f.input.clone(), error: f.error.clone(), ..find_answer(d, f.tool, f.input) ?? Answer { tool: "", input: "", error: .None } }
+        if f.value is .Some(v) {
+            x.has = true
+            x.value = v.clone()
+            x.error = .None
+        }
+        d.answers.retain { a => a.tool != f.tool || a.input != f.input }
+        d.answers.push(move x)
+    }
+}
+/// Takes in what `update` asked for.
+priv fn settle<M>(mut s: Session, mut effects: Effects, move cx: Cx<M>) {
+    s.next = cx.next
+    s.path = cx.path.clone()
+    effects.again = cx.again
+    for c in cx.calls {
+        effects.calls.push(c.clone())
+        // Only the last call of a tool has something to say, once it's over.
+        s.data.calls.retain { o => is_open(o) || o.tool != c.tool }
+        s.data.calls.push(Call { state: .Sent, ..c.clone() })
+    }
+    for t in cx.timers {
+        effects.timers.push(t.clone())
+        s.timers.retain { o => o.name != t.name }
+        s.timers.push(t.clone())
+    }
+    for text in cx.notes {
+        s.toasts.push(Toast { id: s.next, text: text.clone(), until: s.now + TOAST_MS })
+        s.next += 1
+        // Any step drops what is over, so this one only has to happen.
+        effects.timers.push(Timer { name: "ui.toasts", ms: TOAST_MS.to_u64() + 50, msg: sdk.null() })
+    }
+}
+/// Drops answers that nothing shows, except the last few.
+priv fn forget(mut s: Session, live: Vec<Watch>) {
+    let shown = [is_watched(live, a) for a in s.data.answers]
+    let spare: u64 = 0
+    for x in shown { if !x { spare += 1 } }
+    let kept: Vec<Answer> = []
+    for i in 0..s.data.answers.len() {
+        if shown[i] || spare <= KEPT { kept.push(s.data.answers[i].clone()) } else { spare -= 1 }
+    }
+    s.data.answers = move kept
+}
+priv fn is_watched(live: Vec<Watch>, a: Answer) -> bool {
+    for w in live { if w.tool == a.tool && w.input == a.input { return true } }
+    false
+}
+
+// ---- Around every page: notes, failures nobody showed, and calls that wait for the owner ----
+
+/// Returns which of its buttons was pressed.
+priv fn frame<M>(mut v: View<M>, s: Session) -> str {
+    let used = ""
+    enter(mut v, "div")
+    v.attr("class", "toasts")
+    v.attr("role", "status")
+    if s.offline { v.el("p", "The connection was lost. Trying again.", [("class", "toast")]) }
+    for t in s.toasts {
+        v.key("t${t.id}")
+        v.el("p", t.text, [("class", "toast")])
+    }
+    for c in s.data.calls {
+        if c.state == .Waiting {
+            v.key("w${c.id}")
+            enter(mut v, "p")
+            v.attr("class", "toast wait")
+            v.el("span", "Waiting for your approval.")
+            v.el("a", "Look at it", [("href", c.link.clone()), ("target", "_blank")])
+            leave(mut v)
+        }
+        if c.state == .Failed && !v.told.contains(c.tool) && c.error is .Some(e) {
+            v.key("f${c.id}")
+            enter(mut v, "p")
+            v.attr("class", "toast no")
+            v.el("span", e.message)
+            enter(mut v, "button")
+            v.attr("type", "button")
+            v.attr("aria-label", "Dismiss")
+            v.put("×")
+            ui.tree.put_listener(mut v.out, "click")
+            if is_here(v, "click") { used = "${c.id}" }
+            leave(mut v)
+            leave(mut v)
+        }
+    }
+    leave(mut v)
+    used
+}
+priv fn dismiss(mut s: Session, call: str) { s.data.calls.retain { c => "${c.id}" != call } }

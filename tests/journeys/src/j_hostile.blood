@@ -1,0 +1,134 @@
+namespace journeys
+
+const AGENT_ROUTES: [(str, str); 20] = [
+    ("GET", "/api/whoami"), ("GET", "/api/capabilities"), ("GET", "/api/skills"), ("GET", "/api/skills/thews/thews"),
+    ("GET", "/api/tools"), ("GET", "/api/tools/ledger.list"), ("POST", "/api/call"), ("POST", "/api/execute"), ("POST", "/api/workflows"),
+    ("GET", "/api/runs/run_1"), ("POST", "/api/runs/run_1/cancel"), ("GET", "/api/apps"), ("POST", "/api/apps"), ("GET", "/api/apps/ledger"),
+    ("GET", "/api/apps/ledger/source"), ("PUT", "/api/apps/ledger/source"), ("GET", "/api/apps/ledger/revisions"), ("POST", "/api/apps/ledger/deploy"),
+    ("GET", "/api/apps/ledger/versions"), ("POST", "/api/apps/ledger/activate"),
+]
+const OWNER_ROUTES: [(str, str); 31] = [
+    ("GET", "/api/status"), ("POST", "/api/pair"), ("GET", "/api/runs"), ("GET", "/api/runs/run_1/steps"), ("PATCH", "/api/apps/ledger"),
+    ("DELETE", "/api/apps/ledger"), ("POST", "/api/apps/ledger/copy"), ("GET", "/api/approvals"), ("GET", "/api/approvals/a"),
+    ("POST", "/api/approvals/a"), ("GET", "/api/accounts"), ("POST", "/api/accounts"), ("PATCH", "/api/accounts/a"), ("DELETE", "/api/accounts/a"),
+    ("POST", "/api/accounts/a/signin"), ("POST", "/api/accounts/a/signin/finish"), ("POST", "/api/accounts/a/oauth"), ("POST", "/api/oauth"), ("GET", "/api/apps/ledger/links"),
+    ("POST", "/api/apps/ledger/links"), ("DELETE", "/api/apps/ledger/links"), ("GET", "/api/apps/ledger/schedules"), ("PATCH", "/api/apps/ledger/schedules/s"),
+    ("POST", "/api/apps/ledger/schedules/s/run"), ("GET", "/api/apps/ledger/webhooks"), ("PATCH", "/api/apps/ledger/webhooks/w"), ("GET", "/api/connections"),
+    ("POST", "/api/connections"), ("PUT", "/api/connections/c"), ("POST", "/api/connections/c/token"), ("DELETE", "/api/connections/c"),
+]
+
+/// Requests nobody should send, from other sites, other apps and people without a token.
+priv fn hostile(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    let copied = b.submit(b.open("/apps/ledger/settings")?, "/apps/ledger/copy", [head("slug", "private")])?
+    want(copied.status == 200, "copying an app answered ${copied.status}")?
+    if w.active("private")? == "" { b.deploy("private")? }
+    w.call("private.add", "{\"text\":\"mine\"}")?
+    let a = b.connect("laptop")?
+
+    // A name that resolves to this machine is still another site.
+    for host in ["evil.example:${w.port}", "127.0.0.1", "127.0.0.1:1", "localhost.evil.example:${w.port}", "evil.example"] {
+        for path in ["/", "/health", "/api/status", "/pair"] {
+            let r = send(Ask { port: w.port, path: path.clone(), host: host.clone(), headers: [head("Cookie", b.cookie), head("Authorization", "Bearer ${w.token}")] })?
+            same("GET $path for Host $host", "${r.status}", "421")?
+        }
+        let r = send(Ask { port: w.port, method: "POST", path: "/mcp", host: host.clone(), headers: [head("Content-Type", "application/json"), head("Authorization", "Bearer ${a.token}")], body: hello() })?
+        same("POST /mcp for Host $host", "${r.status}", "421")?
+    }
+    same("two Host headers", "${send(Ask { port: w.port, path: "/health", headers: [head("Host", "evil.example")] })?.status / 100}", "4")?
+
+    // Posts from other origins, with everything else right.
+    let settings = b.open("/apps/ledger/settings")?
+    let good = settings.form("/apps/ledger/settings")?.body([head("title", "Changed"), head("policy", "app")], "")?
+    let form_type = head("Content-Type", "application/x-www-form-urlencoded")
+    let bad: Vec<Vec<Head>> = [
+        [head("Origin", "http://evil.example")], [head("Origin", "null")], [head("Origin", "http://127.0.0.1:1")], [head("Origin", "https://127.0.0.1:${w.port}")]
+        [head("Sec-Fetch-Site", "cross-site")], [head("Sec-Fetch-Site", "same-site")]
+    ]
+    for more in bad {
+        let headers = more.clone()
+        headers.push(head("Cookie", b.cookie))
+        headers.push(form_type.clone())
+        let r = send(Ask { port: w.port, method: "POST", path: "/apps/ledger/settings", headers, body: good.clone() })?
+        same("a dashboard post with ${more[0].name}: ${more[0].value}", "${r.status}", "403")?
+    }
+    let evil = head("Origin", "http://evil.example")
+    let json = head("Content-Type", "application/json")
+    for (path, token) in [("/api/pair", w.token.clone()), ("/mcp", a.token.clone())] {
+        same("a cross-origin POST to $path", "${send(Ask { port: w.port, method: "POST", path: path.clone(), headers: [evil.clone(), json.clone(), head("Authorization", "Bearer $token")], body: hello() })?.status}", "403")?
+    }
+    let read = send(Ask { port: w.port, path: "/api/status", headers: [evil.clone(), head("Authorization", "Bearer ${w.token}")] })?
+    want(read.header("access-control-allow-origin") == "", "the API lets other sites read it")?
+
+    // CSRF tokens: missing, wrong and from someone else's session.
+    let other = w.sign_in()?
+    let foreign = value_of(other.open("/apps/ledger/settings")?.form("/apps/ledger/settings")?, "csrf")
+    let mine = value_of(settings.form("/apps/ledger/settings")?, "csrf")
+    want(foreign != mine && mine != "", "two sessions share a CSRF token")?
+    for (what, body) in [("no", good.replace("csrf=$mine", "x=1")), ("an empty", good.replace(mine, "")), ("a wrong", good.replace(mine, foreign))] {
+        same("a post with $what CSRF token", "${b.post("/apps/ledger/settings", body)?.status}", "403")?
+    }
+    same("the app after the refused posts", text(w.api("GET", "/api/apps/ledger")?, "title"), "Ledger")?
+    same("its policy after the refused posts", text(w.api("GET", "/api/apps/ledger")?, "policy"), "writes")?
+    want(b.post("/apps/ledger/settings", good)?.status == 200, "the right post was refused too")?
+    same("the app after the right post", text(w.api("GET", "/api/apps/ledger")?, "title"), "Changed")?
+
+    has("the private app's data", w.call("private.list")?.encode(), "mine")?
+
+    // No token, a wrong one, a cookie or two at once.
+    for (method, path) in AGENT_ROUTES { w.locked(b, method, path)? }
+    for (method, path) in OWNER_ROUTES {
+        w.locked(b, method, path)?
+        same("$method $path with an agent's token", "${w.api_as(a.token, method, path, "{}")?.status}", "403")?
+    }
+    w.locked(b, "POST", "/mcp")?
+    same("an API path that doesn't exist, without a token", "${send(Ask { port: w.port, path: "/api/nothing" })?.status}", "401")?
+    same("the app after every refused request", text(w.api("GET", "/api/apps/ledger")?, "title"), "Changed")?
+
+    // Shapes that break parsers.
+    for path in ["/assets/../server.json", "/assets/%2e%2e/server.json", "//evil.example/", "/apps/%00", "/apps/%ff", "/apps/ledger%2f..%2fprivate", "/activity/%27%3B--"] {
+        let r = b.open(path)?
+        want(r.status >= 300 && r.status < 500, "GET $path answered ${r.status}")?
+        lacks("GET $path", r.body, w.token)?
+    }
+    let nobody = Browser { port: w.port }
+    let next = nobody.open("/pair")?
+    let code = w.cli(["pair"])?.trim().clone()
+    let away = send(Ask { port: w.port, method: "POST", path: "/pair", headers: [form_type.clone()], body: next.form("/pair")?.body([head("code", param(code, "code")), head("next", "//evil.example/")], "")? })?
+    same("where pairing with a foreign next leads", away.header("location"), "/")?
+    want(send(Ask { port: w.port, path: "/${repeat("a", 20000)}" })?.status >= 400, "a 20 KB path was accepted")?
+    want(send(Ask { port: w.port, method: "POST", path: "/pair", headers: [form_type.clone()], body: "code=${repeat("a", 9000000)}" })?.status == 413, "a 9 MB body was accepted")?
+    same("deep JSON", "${w.api_as(w.token, "POST", "/api/call", repeat("[", 200000))?.status}", "400")?
+    same("guessing pairing codes", "${guess(nobody)? / 100}", "4")?
+    same("the server after all that", "${nobody.open("/health")?.status}", "200")?
+}
+priv fn value_of(f: Form, name: str) -> str {
+    for x in f.inputs { if x.name == name { return x.value.clone() } }
+    ""
+}
+priv fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+priv fn guess(b: Browser) -> u64 needs { Outside } fails { Bad } {
+    let last: u64 = 0
+    for i in 0..15 { last = b.post("/pair", "code=AAAAA-AAAA$i&next=/")?.status }
+    has("the page after many wrong codes", b.post("/pair", "code=AAAAA-AAAAA&next=/")?.main(), "Wait")?
+    last
+}
+/// Every way of asking without a valid token gets 401.
+pub fn World.locked(w: World, b: Browser, method: str, path: str) needs { Outside } fails { Bad } {
+    let json = head("Content-Type", "application/json")
+    let tries: Vec<(str, Vec<Head>)> = [
+        ("without a token", [json.clone()]), ("with a wrong token", [json.clone(), head("Authorization", "Bearer thews_${repeat("0", 64)}")])
+        ("with only the dashboard's cookie", [json.clone(), head("Cookie", b.cookie)]), ("with Basic", [json.clone(), head("Authorization", "Basic ${w.token}")])
+        ("with two tokens", [json.clone(), head("Authorization", "Bearer ${w.token}"), head("Authorization", "Bearer ${w.token}")])
+    ]
+    for (what, headers) in tries {
+        let r = send(Ask { port: w.port, method: method.clone(), path: path.clone(), headers: headers.clone(), body: if method == "GET" { "" } else { "{}" } })?
+        same("$method $path $what", "${r.status}", "401")?
+    }
+}

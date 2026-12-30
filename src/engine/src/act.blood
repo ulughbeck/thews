@@ -1,0 +1,538 @@
+/// Steps in a page: scripts of our own that find things and check them, and real input through the browser.
+namespace engine
+
+/// Runs one step and returns JSON.
+priv fn act(b: Browsers, page: str, op: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let s = step_of(op, args)?
+    let acts = !(s is .Mark | .WaitResponse { .. } | .Network { .. } | .Snapshot | .Text { .. } | .Screenshot { .. } | .Popups)
+    on_tab(b, page) { t =>
+        if acts { t.log.step += 1 }
+        if !(s is .Mark | .WaitResponse { .. }) { t.log.active = std.num.max(t.log.active, 0) }
+    }?
+    match s {
+        .Goto { url, ms } => return goto(b, page, url, ms)?
+        .Move { by, ms } => return travel(b, page, by, ms)?
+        .Click { selector, count, right, ms } => {
+            real_input(b, page, selector, .Click { count, button: if right { "right" } else { "left" } }, ms, right)?
+            settle(b, page, 5000)?
+        }
+        .Hover { selector, ms } => real_input(b, page, selector, .Hover, ms, false)?
+        .Press { selector, key, ms } => {
+            real_input(b, page, selector, .Press(key.clone()), ms, false)?
+            settle(b, page, 5000)?
+        }
+        .Fill { selector, text, ms } => point_out(b, page, run(b, page, on_element("$AIM$EDIT$FILL"), with_text(aim(selector), "text", text), ms)?)
+        .Select { selector, value, ms } => {
+            point_out(b, page, run(b, page, on_element("$AIM$SELECT"), with_text(aim(selector), "value", value), ms)?)
+            settle(b, page, 5000)?
+        }
+        .Scroll { selector, x, y, ms } => {
+            let _ = run(b, page, on_element(SCROLL), with_number(with_number(aim(selector), "x", x), "y", y), ms)?
+        }
+        .Drag { from, to, ms } => {
+            drag(b, page, from, to, ms)?
+            settle(b, page, 5000)?
+        }
+        .Wait { selector, ms } => { let _ = run_through(b, page, on_element(WAIT), aim(selector), ms)? }
+        .Idle { ms } => {
+            let until = now_ms() + ms.to_i64()
+            while !rests(b, page)? {
+                if now_ms() > until { fail core.fault("limit", "The page was still busy.") }
+                nap(50)
+            }
+        }
+        .Eval { code, args, ms } => return eval(b, page, code, args, ms)?
+        .Where => return place_info(b, page)?
+        .Snapshot { long } => return snapshot(elements(b, page, if long { 2000 } else { 200 })?)
+        .Text { selector, ms } => return run_through(b, page, on_element(READ), aim(selector), ms)?
+        .Screenshot { format, marks, full } => return screenshot(b, page, format, marks, full)?
+        .Network { .. } => return network(b, page)?
+        .ToolList => return tool_list(b, page)?
+        .ToolCall { name, input, ms } => return tool_call(b, page, name, input, ms)?
+        .Fetch { method, path, body, kind, ms } => {
+            let a = with_text(with_text(no_args(), "method", method), "path", path)
+            return run(b, page, on_element("$REQUEST$FETCH"), with_text(with_text(move a, "body", body), "type", kind), ms)?
+        }
+        .Upload { selector, files, ms } => {
+            let _ = run(b, page, on_element(PICK_FILES), aim(selector), ms)?
+            let node = node_of(b, page)?
+            give_files(b, page, "", "\"objectId\":${core.quote(node)}", files)?
+        }
+        .Download { selector, ms } => return download(b, page, selector, ms)?
+        .Mark => return "${facts(b, page)?.seq}"
+        .WaitResponse { want, ms } => return wait_response(b, page, want, ms)?
+        .Dialog { accept, text } => {
+            let said: Vec<Dialog> = []
+            on_tab(b, page) { t =>
+                t.answer = .Some(Reply { accept, text: text.clone() })
+                said = std.mem.take(mut t.said)
+            }?
+            return "[${std.text.join(["{\"kind\":${core.quote(d.kind)},\"text\":${core.quote(d.text)}}" for d in said], ",")}]"
+        }
+        .Size(size) => {
+            let fit = sane(size)
+            let _ = on_page(b, page, "Emulation.setDeviceMetricsOverride", metrics(fit, 1.0), 5000)?
+            let _ = on_page(b, page, "Emulation.setTouchEmulationEnabled", "{\"enabled\":${fit.touch},\"maxTouchPoints\":5}", 5000)?
+        }
+        .Popups => {
+            let out = with(b) { s => if s.place(page) is .Some((i, _)) { ["{\"page\":${core.quote(t.id)},\"url\":${core.quote(t.url)},\"title\":${core.quote(t.title)}}" for t in s.chromes[i].tabs if t.opener == page] } else { [] } }
+            return "[${std.text.join(out, ",")}]"
+        }
+    }
+    "null"
+}
+priv fn aim(selector: str) -> Args { if selector == "" { no_args() } else { with_text(no_args(), "selector", selector) } }
+
+// ---- Scripts ----
+
+const MOVED: str = "The page went to another address meanwhile."
+/// Runs a script and checks where the page is before trusting it with the result. The script stops itself after `ms`, and a page that
+/// doesn't answer even then is stuck. Our own scripts run in a world of their own, where the page can't change what they use.
+priv fn run(b: Browsers, page: str, script: Script, move args: Args, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    if !script.finds { return run_once(b, page, script, args, ms)? }
+    run_once(b, page, script, args.clone(), ms) catch { core.Fault { code, message } => {
+        // The page can say what comes closest, or what is in the way.
+        let odd = message.starts_with("No element match") || message.starts_with("The selector ") || message == "The element is covered by another element."
+        let more = if odd { run_once(b, page, on_page_script("$NAMES$NEAR"), args, 2000) ?? "" } else { "" }
+        fail core.fault(code, "$message${std.json.decode<str>(more) ?? ""}")
+    } }
+}
+priv fn run_once(b: Browsers, page: str, script: Script, move args: Args, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let at = if script.main { "" } else { ",\"contextId\":${world(b, page)?}" }
+    let code = "(async (a) => {\n${wrapped(script)}\n})(${core.quote(args_json(with_number(args, "ms", ms.to_i64())))})"
+    let got = try {
+        on_page(b, page, "Runtime.evaluate", "{\"expression\":${core.quote(code)}$at,\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}", ms + 3000)?
+    } catch {
+        core.Fault { code, message } => fail if code == "upstream" { core.fault("upstream", MOVED) } else if code == "limit" { core.fault("limit", "The page doesn't answer. It may be busy or show a dialog.") } else { core.Fault { code, message } }
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(got))
+    let thrown = c.opt_field("exceptionDetails") ?? .None
+    if thrown is .Some(e) {
+        let said = if (e.opt_field("exception") ?? .None) is .Some(x) { x.str_or("description", "") ?? "" } else { "" }
+        fail core.fault("upstream", core.cut(if said == "" { "The page refused the script." } else { said }, 500))
+    }
+    let value = try { c.field("result")?.str_or("value", "")? } catch { std.json.Bad { .. } => "" }
+    unwrap(b, page, value)?
+}
+/// Runs a script that only looks, and starts it again when the page goes to another address meanwhile.
+priv fn run_through(b: Browsers, page: str, script: Script, args: Args, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + ms.to_i64()
+    loop {
+        let left = std.num.max(until - now_ms(), 100).to_u64()
+        let got = try run(b, page, script, args.clone(), left)
+        if got is .Err(f) && f.message == MOVED && now_ms() < until {
+            nap(30)
+            continue
+        }
+        return got?
+    }
+}
+/// The number of the world for our scripts in the document that is shown now.
+priv fn world(b: Browsers, page: str) -> u64 fails { core.Fault } {
+    let target = facts(b, page)?.target
+    let got = on_page(b, page, "Page.createIsolatedWorld", "{\"frameId\":${core.quote(target)},\"worldName\":\"thews\"}", 10_000) catch {
+        core.Fault { code, message } => fail core.fault(code, if code == "upstream" { MOVED } else { message })
+    }
+    std.json.Cursor.new(std.bytes.of_str(got)).u64_or("executionContextId", 0) ?? 0
+}
+/// Opens the envelope that `wrapped` made. Code of the app's own runs beside the page's, so nothing in it is trusted.
+priv fn unwrap(b: Browsers, page: str, text: str) -> str fails { core.Fault } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let bad = core.fault("upstream", "The page returned something that isn't JSON.")
+    let url = c.str_or("url", "") catch { _ => fail bad }
+    check_place(b, page, url)?
+    try {
+        if c.opt_str("error")? is .Some(e) {
+            let code = c.str_or("code", "")?
+            let known = code is "not_found" | "invalid" | "denied" | "conflict" | "unsupported" | "limit" | "outcome_unknown" | "reconnect_required"
+            return failed(if known { code } else { "upstream" }, core.cut(e, 500))?
+        }
+        if c.opt_field("ok")? is .Some(x) { std.text.from_utf8_lossy(x.raw()?) } else { "null" }
+    } catch {
+        std.json.Bad { .. } => fail bad
+        core.Fault { code, message } => fail core.Fault { code, message }
+    }
+}
+priv fn failed(code: str, message: str) -> str fails { core.Fault } { fail core.fault(code, message) }
+/// The proxy already keeps everything else out, so this is about pages without a site, such as Chromium's own error page.
+priv fn check_place(b: Browsers, page: str, url: str) fails { core.Fault } {
+    let (profile, _) = where_is(b, page)?
+    let r = page_rules(b, profile, page)
+    if may_show(r, url) || (url == "about:blank" && r.open) { return }
+    if url.starts_with("chrome-error:") { fail core.fault("upstream", "The page didn't load. Its site may be down, or not be one of the profile's hosts.") }
+    fail core.fault("denied", "The page is at ${core.cut(origin_text(url), 200)}, which is outside the allowed hosts.")
+}
+/// Runs the caller's own code in the page's world. It arrives as an expression or as a function body, and only the page can tell which.
+priv fn eval(b: Browsers, page: str, code: str, args: std.json.Value, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    run(b, page, own_code(code, true), with_json(no_args(), "args", args), ms) catch {
+        // What the code itself throws comes back in the envelope, so a bare syntax error means that nothing ran.
+        core.Fault { code: why, message } => {
+            if why != "upstream" || !message.starts_with(NEVER_RAN) { fail core.Fault { code: why, message } }
+            run(b, page, own_code(code, false), with_json(no_args(), "args", args), ms)?
+        }
+    }
+}
+
+// ---- Going places ----
+
+/// Waits for the document, and a little longer for the rest of it. The first answer decides whether the site could be reached.
+priv fn goto(b: Browsers, page: str, url: str, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let (profile, _) = where_is(b, page)?
+    let here = facts(b, page)?.url
+    let to = if here.starts_with("http") { net.resolve(here, url)? } else { net.parse(url)?.text() }
+    check_goal(page_rules(b, profile, page), to)?
+    let until = now_ms() + ms.to_i64()
+    let fragment = if (try url.find("#")) is .Ok(at) { url[at..].clone() } else { "" }
+    let got = on_page(b, page, "Page.navigate", "{\"url\":${core.quote("$to$fragment")}}", ms) catch { core.Fault { code, message } => {
+        if code == "limit" {
+            let _ = try on_page(b, page, "Page.stopLoading", "", 2000)
+            fail core.fault("limit", "${origin_text(to)} didn't answer in time.")
+        }
+        fail core.Fault { code, message }
+    } }
+    let why = text_in(got, "errorText")
+    if why == "net::ERR_ABORTED" { fail core.fault("conflict", "That address is a download or was replaced by another one before it opened.") }
+    if why == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" { fail core.fault("upstream", "$to answered with an error, such as 404, and an empty page. A request without the browser shows its status.") }
+    if why != "" { fail core.fault("upstream", "${origin_text(to)} couldn't be opened: ${why.replace("net::", "")}") }
+    let loader = text_in(got, "loaderId")
+    if loader != "" { arrive(b, page, loader, until)? }
+    place_info(b, page)?
+}
+priv fn check_goal(r: Rules, url: str) fails { core.Fault } {
+    let to = net.parse(url)?.text()
+    if !may_ask(r, to) { fail core.fault("denied", "${core.cut(origin_text(to), 200)} isn't one of the slot's hosts") }
+    if !may_show(r, to) { fail core.fault("denied", "pages open only at ${r.home} and what belongs to it, and ${core.cut(origin_text(to), 200)} doesn't") }
+}
+/// Waits until the document `loader` can be used. An address with only another `#` has no new one.
+priv fn arrive(b: Browsers, page: str, loader: str, until: i64) needs { std.sys.Clock } fails { core.Fault } {
+    let ready = 0i64
+    loop {
+        let f = facts(b, page)?
+        let here = f.loader == loader
+        let now = now_ms()
+        // Another document has already taken its place.
+        if !here && ready > 0 { return }
+        if here && f.loaded { return }
+        if here && f.dom && ready == 0 { ready = now }
+        if ready > 0 && now - ready > 3000 { return }
+        if now > until {
+            if here && f.dom { return }
+            fail core.fault("limit", "The page didn't load in time.")
+        }
+        nap(10)
+    }
+}
+@derive(std.Json)
+priv struct Arrived { url: str, title: str, status: u16, complete: bool }
+priv fn place_info(b: Browsers, page: str) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let (url, loaded, status) = ("", false, 0u16)
+    on_tab(b, page) { t =>
+        url = t.url.clone()
+        loaded = t.loaded
+        for e in t.log.entries { if e.kind == "Document" && e.url.split("#")[0] == t.url.split("#")[0] { status = e.status } }
+    }?
+    check_place(b, page, url)?
+    let title = run(b, page, on_page_script("return document.title.slice(0, 256);"), no_args(), 3000) catch { core.Fault { .. } => "\"\"" }
+    std.json.encode(Arrived { url, title: std.json.decode<str>(title) ?? "", status, complete: loaded })
+}
+priv fn travel(b: Browsers, page: str, by: i64, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let old = facts(b, page)?.loader
+    let until = now_ms() + ms.to_i64()
+    if by != 0 { go_by(b, page, by, until)? } else {
+        let _ = on_page(b, page, "Page.reload", "", 5000)?
+        while facts(b, page)?.loader == old {
+            if now_ms() > until { fail core.fault("limit", "The page didn't load in time.") }
+            nap(10)
+        }
+    }
+    let loader = facts(b, page)?.loader
+    // Going back within one document has no new one.
+    if loader != old { arrive(b, page, loader, until)? }
+    place_info(b, page)?
+}
+/// Goes back or forward and waits until that page is there, though not until it has loaded. While Chromium swaps one site's page for
+/// another's, it answers with an error or forgets what it was asked, so it's asked again. A page that only takes long isn't.
+priv fn go_by(b: Browsers, page: str, by: i64, until: i64) needs { std.sys.Clock } fails { core.Fault } {
+    let f = facts(b, page)?
+    let (old, starts) = (f.loader.clone(), f.starts)
+    let want: Option<u64> = .None
+    let again = 0i64
+    loop {
+        if facts(b, page)?.loader != old { return }
+        let got = try on_page(b, page, "Page.getNavigationHistory", "", 5000)
+        if got is .Err(e) && e.code != "upstream" { fail e.clone() }
+        if got is .Ok(text) {
+            let h = std.json.Value.parse(text) ?? std.json.Value.Null
+            let now = whole(h, "currentIndex", 0).to_i64()
+            let ids: Vec<u64> = []
+            if h.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(e) { ids.push(whole(e.to_owned(), "id", 0)) } } }
+            if want.is_none() {
+                let at = now + by
+                if at < 0 || at >= ids.len().to_i64() { fail core.fault("not_found", "There is no page to go ${if by < 0 { "back" } else { "forward" }} to.") }
+                want = .Some(ids[at.to_u64()])
+            }
+            let .Some(id) = want else { return }
+            if now >= 0 && now < ids.len().to_i64() && ids[now.to_u64()] == id { return }
+            if now_ms() >= again && (again == 0 || facts(b, page)?.starts == starts) {
+                if (try on_page(b, page, "Page.navigateToHistoryEntry", "{\"entryId\":$id}", 5000)) is .Err(e) && e.code != "upstream" { fail e.clone() }
+                again = now_ms() + 300
+            }
+        }
+        if now_ms() > until { fail core.fault("limit", "The page didn't load in time.") }
+        nap(20)
+    }
+}
+/// Gives what an action started a moment to begin, and a navigation the time to finish.
+priv fn settle(b: Browsers, page: str, ms: u64) needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + ms.to_i64()
+    nap(40)
+    loop {
+        let f = facts(b, page)?
+        if f.dom || f.asks || now_ms() > until { return }
+        nap(10)
+    }
+}
+
+// ---- Real input ----
+
+/// Where a page script found the target of real input.
+@derive(std.Json, Copy)
+priv struct Spot { x: f64, y: f64 }
+
+priv fn mouse(b: Browsers, page: str, kind: str, at: Spot, button: str, held: u64, clicks: u64) fails { core.Fault } {
+    let _ = on_page(b, page, "Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${at.x},\"y\":${at.y},\"button\":\"$button\",\"buttons\":$held,\"clickCount\":$clicks}", 10_000)?
+}
+/// Remembers where the page's owner did something, for a person who watches.
+priv fn show_hand(b: Browsers, page: str, at: Spot, clicks: u64) {
+    // An element that isn't drawn has no place.
+    if at.x <= 0.0 && at.y <= 0.0 { return }
+    on_tab(b, page) { t =>
+        let before = if t.hand is .Some(h) { h.clicks } else { 0u64 }
+        t.hand = .Some(Hand { at, clicks: before + clicks })
+    } ?? ()
+}
+/// The same for a script that says where its element is.
+priv fn point_out(b: Browsers, page: str, found: str) { if (try std.json.decode<Spot>(found)) is .Ok(at) { show_hand(b, page, at, 0) } }
+priv fn click_at(b: Browsers, page: str, at: Spot, count: u64, button: str) fails { core.Fault } {
+    let held = if button == "right" { 2u64 } else { 1 }
+    show_hand(b, page, at, count)
+    mouse(b, page, "mouseMoved", at, "none", 0, 0)?
+    for n in 1..=count {
+        mouse(b, page, "mousePressed", at, button, held, n)?
+        mouse(b, page, "mouseReleased", at, button, 0, n)?
+    }
+}
+priv fn press(b: Browsers, page: str, k: Key) fails { core.Fault } {
+    let _ = on_page(b, page, "Input.dispatchKeyEvent", k.down(false), 10_000)?
+    let _ = on_page(b, page, "Input.dispatchKeyEvent", k.up(), 10_000)?
+}
+priv enum Input { Click { count: u64, button: str }, Hover, Press(Key) }
+priv fn send_input(b: Browsers, page: str, what: Input, at: Spot) fails { core.Fault } {
+    match what {
+        .Click { count, button } => click_at(b, page, at, count, button)?
+        .Hover => {
+            show_hand(b, page, at, 0)
+            mouse(b, page, "mouseMoved", at, "none", 0, 0)?
+        }
+        .Press(k) => {
+            show_hand(b, page, at, 0)
+            press(b, page, k)?
+        }
+    }
+}
+/// Checks the element with a script and then uses the real mouse or keyboard on it. Once the input has been sent there is no second
+/// attempt of any kind, because the first may have worked. With `quiet`, nobody asks where it landed.
+priv fn real_input(b: Browsers, page: str, selector: str, what: Input, ms: u64, quiet: bool) needs { std.sys.Clock } fails { core.Fault } {
+    let (name, typed) = match what { .Click { .. } => ("click", ""), .Hover => ("hover", ""), .Press(k) => ("press", k.text.clone()) }
+    let found = run_through(b, page, on_element("$AIM$EDIT$LOCATE"), with_text(with_text(aim(selector), "for", name), "key", typed), ms)?
+    let at = std.json.decode<Spot>(found) catch { _ => fail core.fault("upstream", "The page sent a bad position.") }
+    let sent = try send_input(b, page, what, at)
+    // The input can replace the document, and then there is nothing left to ask.
+    let landed = if sent.is_ok() { run(b, page, on_page_script(LANDED), no_args(), 6000) catch { core.Fault { code, .. } => if code == "upstream" || code == "conflict" { "\"left\"" } else { "" } } } else { "" }
+    if quiet || landed == "\"there\"" || landed == "\"left\"" { return }
+    if (try facts(b, page)) is .Ok(f) && f.asks { return }
+    fail core.fault("outcome_unknown", if landed == "\"elsewhere\"" { "The page moved, and the $name reached another element." } else { "The page didn't confirm the $name." })
+}
+/// Takes one element to another. Pages with their own mouse handling see the moves, and HTML drag and drop gets its events too.
+priv fn drag(b: Browsers, page: str, from: str, to: str, ms: u64) needs { std.sys.Clock } fails { core.Fault } {
+    let start = spot(b, page, from, ms)?
+    let _ = on_page(b, page, "Input.setInterceptDrags", "{\"enabled\":true}", 5000)?
+    on_tab(b, page) { t => t.dragged = "" }?
+    mouse(b, page, "mouseMoved", start, "none", 0, 0)?
+    show_hand(b, page, start, 1)
+    mouse(b, page, "mousePressed", start, "left", 1, 1)?
+    let end = spot(b, page, to, ms)?
+    for i in 1u64..=8 { mouse(b, page, "mouseMoved", between(start, end, i.to_f64() / 8.0), "left", 1, 0)? }
+    show_hand(b, page, end, 0)
+    nap(30)
+    let data = facts(b, page)?.dragged
+    if data != "" { for kind in ["dragEnter", "dragOver", "drop"] {
+        let _ = on_page(b, page, "Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":${end.x},\"y\":${end.y},\"data\":$data}", 5000)?
+    } }
+    mouse(b, page, "mouseReleased", end, "left", 0, 1)?
+    let _ = on_page(b, page, "Input.setInterceptDrags", "{\"enabled\":false}", 5000)?
+}
+priv fn between(a: Spot, b: Spot, part: f64) -> Spot { Spot { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part } }
+priv fn spot(b: Browsers, page: str, selector: str, ms: u64) -> Spot needs { std.sys.Clock } fails { core.Fault } {
+    let found = run_through(b, page, on_element("$AIM$EDIT$LOCATE"), with_text(with_text(aim(selector), "for", "drag"), "key", ""), ms)?
+    std.json.decode<Spot>(found) catch { _ => fail core.fault("upstream", "The page sent a bad position.") }
+}
+
+// ---- Pictures ----
+
+const MAX_PICTURE: u64 = 20_971_520
+@derive(std.Json)
+priv struct Shot { mimeType: str, width: u64, height: u64, base64: str, marks: Vec<Mark> = [] }
+/// A page that isn't in front sometimes never draws the frame that a picture waits for: about 3 in 100 did when this was measured, and
+/// none that was brought to the front before.
+priv fn capture(b: Browsers, page: str, params: str) -> str fails { core.Fault } {
+    defer give_back_front(b, page)
+    for ms in [8000u64, 15_000] {
+        let _ = on_page(b, page, "Page.bringToFront", "", 3000)?
+        let got = try on_page(b, page, "Page.captureScreenshot", params, ms)
+        if !(got is .Err(f) && f.code == "limit") { return got? }
+    }
+    fail core.fault("limit", "The browser didn't draw the page in time.")
+}
+priv fn screenshot(b: Browsers, page: str, format: str, marks: bool, full: bool) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let marked = if marks { mark(elements(b, page)?) } else { [] }
+    if marks {
+        let boxes = ["[${f.box[0]},${f.box[1]},${f.box[2]},${f.box[3]}]" for f in marked]
+        let _ = run(b, page, on_page_script(DRAW_MARKS), with_json(no_args(), "boxes", std.json.Value.parse("[${std.text.join(boxes, ",")}]") ?? .Null), 5000)?
+    }
+    let quality = if format == "png" { "" } else { ",\"quality\":80" }
+    let got = try capture(b, page, "{\"format\":\"$format\"$quality,\"captureBeyondViewport\":$full}")
+    if marks { let _ = try run(b, page, on_page_script(REMOVE_MARKS), no_args(), 5000) }
+    let data = text_in(got?, "data")
+    if data.len() > MAX_PICTURE / 3 * 4 { fail core.fault("limit", "The picture is too large. Use jpeg, or not the full page.") }
+    let size = run(b, page, on_page_script(if full { "const e = document.documentElement; return [e.scrollWidth, e.scrollHeight];" } else { "return [innerWidth, innerHeight];" }), no_args(), 3000)?
+    let wide = std.json.decode<Vec<u64>>(size) ?? [0, 0]
+    std.json.encode(Shot { mimeType: "image/$format", width: wide.get_cloned(0) ?? 0, height: wide.get_cloned(1) ?? 0, base64: data, marks: marks_of(marked) })
+}
+
+// ---- Files ----
+
+/// The element that a script of ours kept, as the protocol names it.
+priv fn node_of(b: Browsers, page: str) -> str fails { core.Fault } {
+    let got = on_page(b, page, "Runtime.evaluate", "{\"expression\":\"window.thewsPicked\",\"contextId\":${world(b, page)?}}", 5000)?
+    let id = try { std.json.Cursor.new(std.bytes.of_str(got)).field("result")?.str_or("objectId", "")? } catch { std.json.Bad { .. } => "" }
+    if id == "" { fail core.fault("conflict", MOVED) }
+    id
+}
+/// Hands files to a file input. The page sees a file's name, so each gets it on the way: a link beside the browser's other data.
+priv fn give_files(b: Browsers, page: str, session: str, target: str, files: Vec<FileAt>) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let bad = core.fault("internal", "The file couldn't be handed to the browser.")
+    let dir = with(b) { s => if s.place(page) is .Some((i, _)) { s.chromes[i].dir.clone() } else { "" } }
+    if dir == "" { fail gone() }
+    let paths: Vec<str> = []
+    for f in files {
+        let folder = "$dir/up/${core.uid("f")}"
+        std.sys.Fs.make_dir_all(folder) catch { _ => fail bad }
+        let at = "$folder/${plain_name(f.name)}"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(f.path), std.path.OsPath.from_str(at)) catch { _ => { let _ = std.sys.Fs.copy_file(f.path, at) catch { _ => fail bad } } }
+        paths.push(core.quote(at))
+    }
+    let (profile, own) = where_is(b, page)?
+    let _ = call(b, profile, if session == "" { own } else { session }, "DOM.setFileInputFiles", "{\"files\":[${std.text.join(paths, ",")}],$target}", 30_000)?
+}
+/// Clicks and waits for the file that this starts. The result has the path where it is now, which only the host may see.
+priv fn download(b: Browsers, page: str, selector: str, ms: u64) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let before = with(b) { s => if s.place(page) is .Some((i, _)) { [f.id.clone() for f in s.chromes[i].files] } else { [] } }
+    real_input(b, page, selector, .Click { count: 1, button: "left" }, 5000, true)?
+    let until = now_ms() + ms.to_i64()
+    let started = now_ms()
+    loop {
+        let found = with(b) { s =>
+            let .Some((i, _)) = s.place(page) else { return Option<(Download, str)>.None }
+            for f in s.chromes[i].files { if !before.contains(f.id) && (f.tab == page || f.tab == "") { return Option<(Download, str)>.Some((f.clone(), s.chromes[i].dir.clone())) } }
+            Option<(Download, str)>.None
+        }
+        if found is .Some((f, dir)) {
+            if f.state == "completed" { return "{\"name\":${core.quote(f.name)},\"url\":${core.quote(f.url)},\"size\":${f.got},\"path\":${core.quote("$dir/files/${f.id}")}}" }
+            if f.state == "canceled" { fail core.fault("upstream", "The download broke off.") }
+        } else if now_ms() - started > 15_000 { fail core.fault("not_found", "The click started no download.") }
+        if now_ms() > until { fail core.fault("limit", "The download took too long.") }
+        nap(20)
+    }
+}
+
+// ---- What pages return ----
+
+const NAMED_TAGS: str = "button,summary,textarea,select,img,nav,main,form,dialog,p,li,th,td,input,a[href],h1,h2,h3,h4,h5,h6"
+
+/// An element as the snapshot script describes it. `box` is left, top, width and height.
+@derive(std.Json)
+priv struct Found { tag: str, type: str = "", role: str = "", many: bool = false, edit: bool = false, name: str = "", selector: str, box: Vec<f64> = [] }
+@derive(std.Json)
+priv struct Raw { title: str = "", nodes: Vec<Found> = [], truncated: bool = false, size: Vec<f64> = [] }
+@derive(std.Json)
+priv struct Node { role: str, name: str, selector: str }
+@derive(std.Json)
+priv struct Snapshot { title: str, nodes: Vec<Node>, truncated: bool }
+@derive(std.Json)
+priv struct Mark { mark: u64, role: str, name: str, selector: str }
+
+priv fn elements(b: Browsers, page: str, most: i64 = 200) -> Raw needs { std.sys.Clock } fails { core.Fault } {
+    let text = run(b, page, on_page_script("$NAMES$SNAPSHOT"), with_number(with_text(no_args(), "tags", NAMED_TAGS), "most", most), 5000)?
+    std.json.decode<Raw>(text) catch { _ => fail core.fault("upstream", "The page sent a bad snapshot.") }
+}
+
+/// The usable elements in view, at most 100, in the order of their numbers.
+priv fn mark(r: Raw) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if r.size.len() != 2 { return out }
+    for f in r.nodes {
+        let usable = match role_of(f) {
+            "button" | "link" | "textbox" | "searchbox" | "combobox" | "listbox" | "checkbox" | "radio" | "switch" | "slider" | "spinbutton" | "tab" | "menuitem" | "option" => true
+            _ => false
+        }
+        if !usable || f.box.len() != 4 || out.len() >= 100 { continue }
+        let (x, y, w, h) = (f.box[0], f.box[1], f.box[2], f.box[3])
+        if w >= 1.0 && h >= 1.0 && x + w > 0.0 && y + h > 0.0 && x < r.size[0] && y < r.size[1] { out.push(f.clone()) }
+    }
+    out
+}
+priv fn marks_of(marked: Vec<Found>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for i in 0..marked.len() { out.push(Mark { mark: i + 1, role: role_of(marked[i]), name: marked[i].name.clone(), selector: marked[i].selector.clone() }) }
+    out
+}
+
+/// The role that assistive technology would report.
+priv fn role_of(f: Found) -> str {
+    let own = f.role.split(" ")[0].clone()
+    if own != "" { return own }
+    match f.tag {
+        "button" | "summary" => "button"
+        "input" => match f.type {
+            "radio" | "checkbox" => f.type.clone()
+            "button" | "reset" | "submit" | "file" | "image" => "button"
+            "number" => "spinbutton"
+            "range" => "slider"
+            "search" => "searchbox"
+            _ => "textbox"
+        }
+        "textarea" => "textbox"
+        "select" => if f.many { "listbox" } else { "combobox" }
+        "a" => "link"
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading"
+        "img" => "img"
+        "nav" => "navigation"
+        "main" | "form" | "dialog" => f.tag.clone()
+        "p" => "paragraph"
+        "li" => "listitem"
+        "th" => "columnheader"
+        "td" => "cell"
+        _ => if f.edit { "textbox" } else { "" }
+    }
+}
+
+priv fn snapshot(r: Raw) -> str {
+    let nodes: Vec<Node> = []
+    for f in r.nodes {
+        let role = role_of(f)
+        if role != "" && role != "none" && role != "presentation" { nodes.push(Node { role, name: f.name.clone(), selector: f.selector.clone() }) }
+    }
+    std.json.encode(Snapshot { title: r.title.clone(), nodes, truncated: r.truncated })
+}
+

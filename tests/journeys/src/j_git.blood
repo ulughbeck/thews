@@ -1,0 +1,207 @@
+namespace journeys
+
+/// A folder that the real `git` works in, signed in with one token.
+priv struct Clone { dir: str, home: str }
+
+/// Runs `git` the way someone at a terminal would, without any of this computer's own settings.
+priv fn git_in(dir: str, home: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=$home", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=Ann", "GIT_AUTHOR_EMAIL=ann@home", "GIT_COMMITTER_NAME=Ann", "GIT_COMMITTER_EMAIL=ann@home", "LC_ALL=C"])
+    let o = std.sys.Process.run_status(cmd) catch { e => fail wrong("git has to be installed for this: $e") }
+    Ran { code: "${o.status}", out: o.stdout.clone(), err: o.stderr.clone() }
+}
+priv fn Clone.git(c: Clone, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Bad } { git_in(c.dir, c.home, args)? }
+priv fn Ran.good(r: Ran) -> bool { r.code == "${std.sys.Exit.Code { code: 0 }}" }
+/// The same for a command that has to work. Returns everything it said.
+priv fn Clone.ok(c: Clone, args: Vec<str>) -> str needs { std.sys.Process } fails { Bad } {
+    let r = c.git(args)?
+    want(r.good(), "git ${std.text.join(args, " ")} ended with ${r.code}: ${r.out}${r.err}")?
+    "${r.out}${r.err}"
+}
+/// The same for one that must be refused.
+priv fn Clone.no(c: Clone, args: Vec<str>, because: str) needs { std.sys.Process } fails { Bad } {
+    let r = c.git(args)?
+    want(!r.good(), "git ${std.text.join(args, " ")} wasn't refused: ${r.out}${r.err}")?
+    has("git ${std.text.join(args, " ")}", "${r.out}${r.err}", because)?
+}
+priv fn Clone.commit(c: Clone, path: str, text: str, message: str) needs { std.sys.Process, std.sys.Fs } fails { Bad } {
+    write("${c.dir}/$path", text)?
+    let _ = c.ok(["add", "-A"])?
+    let _ = c.ok(["commit", "-qm", message.clone()])?
+}
+priv fn Clone.head(c: Clone) -> str needs { std.sys.Process } fails { Bad } { c.ok(["rev-parse", "HEAD"])?.trim() }
+
+/// The token is in the address here, so nothing has to answer Git's question for a password.
+priv fn address(w: World, token: str, app: str) -> str { "http://me:$token@127.0.0.1:${w.port}/git/$app" }
+priv fn cloned(w: World, token: str, app: str, name: str) -> Clone needs { Outside } fails { Bad } {
+    let c = Clone { dir: "${w.dir}/$name", home: "${w.dir}/home" }
+    let r = git_in(w.dir, c.home, ["clone", "-q", address(w, token, app), name.clone()])?
+    want(r.good(), "git clone ended with ${r.code}: ${r.err}")?
+    c
+}
+priv fn World.at(w: World, app: str) -> str needs { Outside } fails { Bad } { text(w.api("GET", "/api/apps/$app")?, "revision") }
+
+/// Clone, pull and push with the real `git`. Pushing saves, and only deploys when it's told to.
+priv fn git(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    let one = w.source("ledger")?
+    b.make("ledger", one)?
+    b.make("private", one)?
+    let agent = b.connect("My laptop", ["ledger"])?
+
+    // A clone has the same source and the same history as the dashboard.
+    let c = cloned(w, agent.token, "ledger", "desk")?
+    same("the cloned source", read_file("${c.dir}/app.blood"), one)?
+    same("the newest commit", c.head()?, w.at("ledger")?)?
+    same("the branch", c.ok(["branch", "--show-current"])?.trim(), "main")?
+    let _ = c.ok(["fsck", "--strict", "--full"])?
+
+    // A push saves. What runs stays.
+    let active = w.active("ledger")?
+    let two = one.replace("Keeps lines of text.", "Keeps lines, edited with Git.")
+    write("${c.dir}/README.md", "# Ledger\n")?
+    write("${c.dir}/.gitignore", "*.tmp\n")?
+    c.commit("app.blood", two, "Say Git\n\nAnd why.")?
+    let pushed = c.ok(["push"])?
+    has("what a push says", pushed, "remote: Saved 1 commit. Nothing is deployed yet.")?
+    same("the newest revision", w.at("ledger")?, c.head()?)?
+    same("the active version after a push", w.active("ledger")?, active)?
+    let page = b.open("/apps/ledger/history")?
+    has("the history", page.main(), "Say Git")?
+    has("who pushed", page.main(), "My laptop")?
+    let detail = b.open("/apps/ledger/history/${c.head()?}")?
+    has("the pushed commit's changes", detail.main(), "edited with Git")?
+    has("the source page", b.open("/apps/ledger/source")?.body, "/git/ledger")?
+
+    // A save in the dashboard comes back with a pull.
+    let three = two.replace("edited with Git.", "edited in the dashboard.")
+    b.deploy("ledger", three)?
+    let _ = c.ok(["pull", "-q", "--ff-only"])?
+    same("the pulled source", read_file("${c.dir}/app.blood"), three)?
+    same("the pulled commit", c.head()?, w.at("ledger")?)?
+    has("the author of a dashboard save", c.ok(["log", "-1", "--format=%an <%ae>"])?, "Owner <owner@thews>")?
+
+    // Both sides changed something. Git refuses, merges and pushes the merge.
+    let saved = agent.manage("apps_save", "{\"slug\":\"ledger\",\"files\":[{\"path\":\"skills/keep/SKILL.md\",\"text\":${quote("---\nname: keep\ndescription: Keeps.\n---\n\nKeep it.\n")}}]}")?
+    want(!saved.failed, "an agent's save: ${cut(saved.text, 300)}")?
+    c.commit(".gitignore", "*.tmp\n*.log\n", "Ignore logs")?
+    c.no(["push"], "rejected")?
+    let _ = c.ok(["pull", "-q", "--no-rebase", "--no-edit"])?
+    want(read_file("${c.dir}/skills/keep/SKILL.md").contains("Keep it."), "the merge lost the skill")?
+    let _ = c.ok(["push", "-q"])?
+    same("the merge", w.at("ledger")?, c.head()?)?
+    let _ = c.ok(["fsck", "--strict", "--full"])?
+
+    // The history can't be rewritten or lost, and there's one branch.
+    let here = c.head()?
+    let _ = c.ok(["commit", "-q", "--amend", "-m", "Rewritten"])?
+    c.no(["push", "--force"], "can't be rewritten")?
+    let _ = c.ok(["reset", "-q", "--hard", here.clone()])?
+    c.no(["push", "--force", "origin", "HEAD~1:main"], "can't be rewritten")?
+    c.no(["push", "origin", "HEAD:other"], "Thews keeps one branch, main")?
+    c.no(["push", "origin", ":main"], "main can't be deleted")?
+    let _ = c.ok(["tag", "-a", "v1", "-m", "One"])?
+    c.no(["push", "origin", "v1"], "Thews keeps one branch, main")?
+    same("the newest revision after refused pushes", w.at("ledger")?, here)?
+
+    limits(w, c, here)?
+    deploys(w, b, c, three)?
+    scope_of_git(w, agent.token)?
+    long_history(w)?
+}
+
+/// What an app's source can't hold is refused with the commit and the file.
+priv fn limits(w: World, c: Clone, here: str) needs { Outside } fails { Bad } {
+    let cases: Vec<(str, str, str)> = [(".env", "KEY=1", "bad file path: .env"), ("notes.txt", std.text.repeat("x", 1_048_577), "over 1 MB")]
+    for (path, text, because) in cases {
+        c.commit(path, text, "Add $path")?
+        let bad = c.head()?
+        let _ = c.ok(["rm", "-q", path.clone()])?
+        let _ = c.ok(["commit", "-qm", "Remove it"])?
+        c.no(["push"], because)?
+        c.no(["push"], bad[0..10].clone())?
+        let _ = c.ok(["reset", "-q", "--hard", here.clone()])?
+    }
+    std.sys.Fs.write("${c.dir}/logo.png", [137, 80, 78, 71, 0, 255]) catch { e => fail wrong("can't write: $e") }
+    let _ = c.ok(["add", "-A"])?
+    let _ = c.ok(["commit", "-qm", "Add a picture"])?
+    c.no(["push"], "logo.png isn't text")?
+    let _ = c.ok(["reset", "-q", "--hard", here.clone()])?
+    let ln = std.sys.command("/bin/ln")
+    ln.args = ["-s", "/etc/passwd", "${c.dir}/skills/link.md"]
+    let _ = std.sys.Process.run_status(ln) catch { e => fail wrong("ln: $e") }
+    let _ = c.ok(["add", "-A"])?
+    let _ = c.ok(["commit", "-qm", "Add a link"])?
+    c.no(["push"], "link.md is a link")?
+    let _ = c.ok(["reset", "-q", "--hard", here.clone()])?
+    same("the newest revision after bad pushes", w.at("ledger")?, here)?
+}
+
+/// `-o deploy` builds and deploys too.
+priv fn deploys(w: World, b: Browser, c: Clone, source: str) needs { Outside } fails { Bad } {
+    let active = w.active("ledger")?
+    c.commit("app.blood", "$source\nfn broken() -> u64 { nothing_here }\n", "Break it")?
+    let broken = c.ok(["push", "-o", "deploy"])?
+    has("a push that doesn't build", broken, "It didn't build")?
+    has("its compiler message", broken, "nothing_here")?
+    same("the active version after a failed build", w.active("ledger")?, active)?
+    same("the source after a failed build", w.at("ledger")?, c.head()?)?
+
+    let weaker = source.replace("\"Adds a line.\", .Write", "\"Adds a line.\", .Read")
+    c.commit("app.blood", weaker, "Say it only reads")?
+    let held = c.ok(["push", "-o", "deploy"])?
+    has("an agent's push", held, "Deployed.")?
+    want(w.active("ledger")? != active, "an agent's push didn't deploy")?
+    active = w.active("ledger")?
+
+    // So does the owner's own token.
+    let mine = cloned(w, w.token, "ledger", "mine")?
+    mine.commit("app.blood", source.replace("in the dashboard.", "by the owner."), "Mine")?
+    has("the owner's push", mine.ok(["push", "-o", "deploy"])?, "Deployed.")?
+    want(w.active("ledger")? != active, "the owner's push didn't deploy")?
+}
+
+/// A token reaches only its own apps, and a wrong one reaches nothing. Neither learns which apps there are.
+priv fn scope_of_git(w: World, token: str) needs { Outside } fails { Bad } {
+    let home = "${w.dir}/home"
+    for (who, app, because) in [(token.clone(), "private", "not found"), (token.clone(), "missing", "not found"), ("thews_wrong", "ledger", "Authentication failed"), ("", "ledger", "could not read")] {
+        let r = git_in(w.dir, home, ["clone", "-q", if who == "" { "http://127.0.0.1:${w.port}/git/$app" } else { address(w, who, app) }, "nothing"])?
+        want(!r.good(), "a clone of $app worked")?
+        has("the refused clone of $app", r.err, because)?
+    }
+    lacks("the server's log", w.log(), token)?
+}
+
+/// Hundreds of commits, in a push that Git splits into chunks, and a clone that has to ask in more than one round.
+priv fn long_history(w: World) needs { Outside } fails { Bad } {
+    let c = cloned(w, w.token, "private", "long")?
+    let old = cloned(w, w.token, "private", "old")?
+    let script = std.bytes.Bytes.new()
+    for i in 0u64..300 {
+        let text = "---\nname: note${i % 40}\ndescription: x\n---\nNote $i\n${std.text.repeat("line of note $i\n", 40)}"
+        script.push_str("commit refs/heads/main\ncommitter Ann <ann@home> ${1700000000 + i} +0000\ndata <<END\nCommit $i\nEND\n")
+        if i == 0 { script.push_str("from refs/heads/main^0\n") }
+        script.push_str("M 100644 inline skills/note${i % 40}/SKILL.md\ndata ${text.len()}\n$text\n")
+    }
+    write("${w.dir}/long.txt", std.text.from_utf8_lossy(script))?
+    let sh = std.sys.command("/bin/sh")
+    sh.args = ["-c", "git fast-import --quiet < ../long.txt && git reset -q --hard"]
+    sh.cwd = c.dir.clone()
+    sh.env = .Some(["PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=${c.home}"])
+    let made = std.sys.Process.run_status(sh) catch { e => fail wrong("git fast-import: $e") }
+    same("making a long history", made.stderr, "")?
+    let _ = c.ok(["-c", "http.postBuffer=2000", "push", "-q"])?
+    same("the end of a long history", w.at("private")?, c.head()?)?
+
+    // The old clone has commits of its own, so the two sides have to look for a common one.
+    for i in 0u64..60 { let _ = old.ok(["commit", "-q", "--allow-empty", "-m", "Local $i"])? }
+    let _ = old.ok(["pull", "-q", "--no-rebase", "--no-edit"])?
+    let _ = old.ok(["push", "-q"])?
+    same("the merge of two long histories", w.at("private")?, old.head()?)?
+    let fresh = cloned(w, w.token, "private", "fresh")?
+    let _ = fresh.ok(["fsck", "--strict", "--full"])?
+    same("the number of commits", fresh.ok(["rev-list", "--count", "HEAD"])?.trim(), "362")?
+}

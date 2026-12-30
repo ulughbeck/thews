@@ -1,0 +1,339 @@
+namespace host
+
+const LIVE_STATES: str = "'queued','running','waiting','sleeping'"
+/// Unfinished runs, including ones that wait for the owner. The last ones are kept for the owner, so nobody else can lock
+/// them out. `system` runs, such as schedules and webhooks, count for their app.
+const MAX_ACTIVE: i64 = 1000
+const MAX_OTHERS: i64 = 800
+const MAX_PER_CONNECTION: i64 = 100
+const MAX_PER_APP: i64 = 200
+const MAX_DEPTH: i64 = 8
+const MAX_INPUT: u64 = 262_144
+const MAX_RESULT: u64 = 8_388_608
+
+/// `parked` names the nested run this one waits for. A run that is `running` and not parked belongs to a worker.
+priv struct RunRow {
+    id: str, kind: Kind, app: str, slug: str, version: str, module: str, name: str, input: str, sealed: host.vault.Sealed
+    status: State, result: str, error: str, code: str, via: str, parent: str, caller: core.Caller
+    created: i64, finished: i64, approval: str, wake: i64, parked: str, depth: i64, hops: i64, leash: Leash, accounts: str
+    /// When a worker first took it, in microseconds, or 0.
+    taken: i64 = 0
+}
+const RUN_COLS: str = "id,kind,app,slug,version,module,name,input,sealed,status,result,error,code,via,parent,caller,created,finished,approval,wake,parked,depth,hops,leash,accounts,taken"
+
+priv fn run_of(r: Row) -> RunRow fails { core.Fault } {
+    let nobody = core.Caller { kind: "agent", id: "", apps: ["-"], approvals: "deny" }
+    RunRow {
+        id: r.s(0), kind: kind_from(r.s(1))?, app: r.s(2), slug: r.s(3), version: r.s(4), module: r.s(5), name: r.s(6), input: r.s(7), sealed: host.vault.stored(r.s(8))
+        status: state_from(r.s(9))?, result: r.s(10), error: r.s(11), code: r.s(12), via: r.s(13), parent: r.s(14)
+        caller: std.json.decode<core.Caller>(r.s(15)) ?? nobody
+        created: r.i(16), finished: r.i(17), approval: r.s(18), wake: r.i(19), parked: r.s(20), depth: r.i(21), hops: r.i(22), leash: leash_from(r.s(23)), accounts: r.s(24), taken: r.i(25)
+    }
+}
+priv fn show_run(r: RunRow) -> core.Run {
+    core.Run {
+        id: r.id.clone(), kind: kind_text(r.kind), app: r.slug.clone(), version: r.version.clone(), name: r.name.clone(), input: veil(r.input)
+        status: state_text(r.status), result: r.result.clone(), error: r.error.clone(), via: r.via.clone(), parent: r.parent.clone()
+        created: iso(r.created), finished: iso(r.finished), approval: r.approval.clone(), wake: iso(r.wake), code: r.code.clone()
+        reads: r.leash != .Free, accounts: [a.clone() for a in r.accounts.split(" ") if !a.is_empty()]
+    }
+}
+
+priv fn find_run(mut d: bsqlite.Database, id: str) -> RunRow needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT $RUN_COLS FROM runs WHERE id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such run") }
+    run_of(r)?
+}
+priv fn run_row(c: Core, id: str) -> RunRow needs { std.sys.Fs } fails { core.Fault } { with_db(c) { d => find_run(mut d, id)? }? }
+
+/// What a new run starts with. With `ask` it waits for approval first, and `title` and `detail` say what for.
+priv struct Draft {
+    kind: Kind, app: str = "", slug: str = "", version: str = "", module: str = "", name: str = "", input: str = "{}"
+    via: str, parent: str = "", caller: core.Caller, depth: i64 = 0, hops: i64 = 0, leash: Leash = .Free
+    ask: bool = false, title: str = "", detail: str = "", running: bool = false
+    /// Nobody has to answer: the connection's mode did.
+    passed: bool = false
+    /// The tool's own rule still has to look at the input.
+    undecided: bool = false
+}
+
+/// Runs from an older version may have a sealed input next to a redacted one.
+priv fn raw_input(r: RunRow) -> host.vault.Plain needs { core.Vault } fails { core.Fault } {
+    if r.sealed.is_empty() { host.vault.plain(r.input) } else { r.sealed.open("run:${r.id}")? }
+}
+
+priv fn need_room(mut d: bsqlite.Database, x: Draft) needs { std.sys.Fs } fails { core.Fault } {
+    let owner = x.caller.kind == "owner"
+    if unfinished(mut d, "", [])? >= (if owner { MAX_ACTIVE } else { MAX_OTHERS }) { fail core.fault("limit", "too many runs are unfinished. Wait for some to end") }
+    if owner { return }
+    if x.caller.kind == "agent" && unfinished(mut d, "AND caller_id=?", [txt(x.caller.id)])? >= MAX_PER_CONNECTION {
+        fail core.fault("limit", "this connection has $MAX_PER_CONNECTION unfinished runs. Wait for some to end, or cancel them")
+    }
+    if !x.app.is_empty() && unfinished(mut d, "AND app=? AND who<>'owner'", [txt(x.app)])? >= MAX_PER_APP {
+        fail core.fault("limit", "${x.slug} has $MAX_PER_APP unfinished runs. Wait for some to end")
+    }
+}
+priv fn unfinished(mut d: bsqlite.Database, more: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    if one(mut d, "SELECT count(*) FROM runs WHERE status IN ($LIVE_STATES) $more", params)? is .Some(r) { r.i(0) } else { 0 }
+}
+priv fn insert_run(mut d: bsqlite.Database, id: str, x: Draft, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    need_room(mut d, x)?
+    let status = if x.ask { State.Waiting } else if x.running { State.Running } else { State.Queued }
+    let approval = if x.ask { core.uid("apr") } else { "" }
+    let _ = run(mut d, "INSERT INTO runs($RUN_COLS,caller_id,who) VALUES(?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,0,'',?,?,?,'',?,?,?)", [
+        txt(id), txt(kind_text(x.kind)), txt(x.app), txt(x.slug), txt(x.version), txt(x.module), txt(x.name), txt(x.input), txt(""), txt(state_text(status)),
+        txt(x.via), txt(x.parent), txt(enc(x.caller)), int(at), txt(approval), int(x.depth), int(x.hops), txt(leash_text(x.leash)),
+        // One that starts on its caller's worker is taken as it's made.
+        int(if x.running { at * 1000 } else { 0 }), txt(x.caller.id), txt(x.caller.kind)
+    ])?
+    if x.undecided { let _ = run(mut d, "UPDATE runs SET undecided=1 WHERE id=?", [txt(id)])? }
+    if x.ask { insert_approval(mut d, approval, id, -1, .Approval, x.slug, x.name, x.title, x.detail, "", at)? }
+    if x.passed {
+        let passed = core.uid("apr")
+        insert_approval(mut d, passed, id, -1, .Approval, x.slug, x.name, x.title, x.detail, "", at)?
+        let _ = run(mut d, "UPDATE approvals SET status='automatic', answered=?, by=? WHERE id=?", [int(at), txt(x.caller.id), txt(passed)])?
+    }
+}
+priv fn insert_approval(mut d: bsqlite.Database, id: str, run_id: str, seq: i64, kind: Request, app: str, tool: str, title: str, detail: str, schema: str, at: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "INSERT INTO approvals(id,run,seq,kind,app,tool,title,detail,schema,status,created,answered) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0)",
+        [txt(id), txt(run_id), int(seq), txt(request_text(kind)), txt(app), txt(tool), txt(title), txt(detail), txt(schema), int(at)])?
+}
+
+/// Ends a run once. Returns false when it had already ended.
+priv fn settle_in(mut d: bsqlite.Database, id: str, end: Ending, at: i64) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    let (status, result, code, error) = match end {
+        .Done(value) => (State.Done, value.clone(), "", "")
+        .Failed { code, message } => (State.Failed, "", code.clone(), message.clone())
+        .Denied(why) => (State.Denied, "", "denied", why.clone())
+        .Unknown(why) => (State.Unknown, "", "outcome_unknown", why.clone())
+    }
+    let n = run(mut d, "UPDATE runs SET status=?, result=?, code=?, error=?, finished=?, approval='', wake=0, parked='' WHERE id=? AND status IN ($LIVE_STATES)",
+        [txt(state_text(status)), txt(result), txt(code), txt(error), int(at), txt(id)])?
+    if n == 0 { return false }
+    let _ = run(mut d, "UPDATE approvals SET status='cancelled', answered=? WHERE run=? AND status='pending'", [int(at), txt(id)])?
+    wake_parent(mut d, id)?
+    true
+}
+/// Queues the run that waited for `child`. Ancestors above it show as running again.
+priv fn wake_parent(mut d: bsqlite.Database, child: str) needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(p) = one(mut d, "SELECT id FROM runs WHERE parked=? AND status IN ($LIVE_STATES)", [txt(child)])? else { return }
+    let _ = run(mut d, "UPDATE runs SET status='queued', approval='', wake=0, parked='' WHERE id=?", [txt(p.s(0))])?
+    mirror_up(mut d, p.s(0))?
+}
+/// Shows a nested run's pause on every run that waits for it.
+priv fn mirror_up(mut d: bsqlite.Database, from: str) needs { std.sys.Fs } fails { core.Fault } {
+    let child = find_run(mut d, from)?
+    for i in 0..(MAX_DEPTH + 2).to_u64() {
+        let .Some(p) = one(mut d, "SELECT id FROM runs WHERE parked=? AND status IN ($LIVE_STATES)", [txt(child.id)])? else { return }
+        let status = if child.status is .Waiting | .Sleeping { child.status } else { State.Running }
+        let _ = run(mut d, "UPDATE runs SET status=?, approval=?, wake=? WHERE id=?", [txt(state_text(status)), txt(child.approval), int(child.wake), txt(p.s(0))])?
+        child = find_run(mut d, p.s(0))?
+    }
+}
+/// Leaves a run waiting for a nested one, or queues it when that one has ended in the meantime.
+priv fn park(c: Core, id: str, child: str) needs { std.sys.Fs } fails { core.Fault } {
+    atomically(c) { d => try {
+        let ended = is_final(find_run(mut d, child)?.status)
+        let _ = run(mut d, "UPDATE runs SET status=?, parked=? WHERE id=? AND status='running'", [txt(if ended { "queued" } else { "running" }), txt(if ended { "" } else { child }), txt(id)])?
+        if !ended { mirror_up(mut d, child)? }
+    } }?
+    nudge(c)
+}
+priv fn settle(c: Core, id: str, end: Ending) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let at = now_ms()
+    atomically(c) { d => try { let _ = settle_in(mut d, id, end, at)? } }?
+    drop_replies(c, id)
+    nudge(c)
+}
+
+/// Takes the oldest queued run.
+priv fn claim(c: Core) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let wall = now_us()
+    with_db(c) { d => claim_next(mut d, wall)? }?
+}
+/// One statement, so a crash leaves the run either queued or running. `taken` keeps the first time.
+priv fn claim_next(mut d: bsqlite.Database, wall: i64) -> Option<str> needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT id FROM runs WHERE status='queued' ORDER BY n LIMIT 1", [])? else { return .None }
+    let _ = run(mut d, "UPDATE runs SET status='running', taken=CASE WHEN taken=0 THEN ? ELSE taken END WHERE id=?", [int(wall), txt(r.s(0))])?
+    .Some(r.s(0))
+}
+priv fn claim_one(c: Core, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    exec(c, "UPDATE runs SET status='running', taken=CASE WHEN taken=0 THEN ? ELSE taken END WHERE id=? AND status='queued'", [int(now_us()), txt(id)])? > 0
+}
+
+/// Ends a run and everything it started, whether it's executing, paused or queued.
+priv fn stop_run(c: Core, id: str, code: str, why: str) needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    // Ending it first matters: a worker registers its process and then checks that the run is still going.
+    settle_stopped(c, id, code, why)?
+    let handle: Option<u64> = with_live(c) { l => l.handles.lookup(id) }
+    if handle is .Some(h) { core.Runner.stop(h) }
+    core.Runner.end_programs(id, .None)
+    drop_sockets(c, id)
+    for r in rows(c, "SELECT id FROM runs WHERE parent=? AND status IN ($LIVE_STATES)", [txt(id)])? { stop_run(c, r.s(0), code, why)? }
+}
+/// A write that is under way can't be taken back, so a run stopped in the middle of one ends as unknown.
+priv fn settle_stopped(c: Core, id: str, code: str, why: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let at = now_ms()
+    atomically(c) { d => try {
+        if one(mut d, "SELECT 1 FROM steps WHERE run=? AND status='started'", [txt(id)])?.is_some() {
+            let _ = settle_in(mut d, id, .Unknown("$why while a change was under way, so it may have gone through"), at)?
+        } else { let _ = settle_in(mut d, id, .Failed { code: code.clone(), message: why.clone() }, at)? }
+    } }?
+    nudge(c)
+}
+priv fn is_closing(c: Core) -> bool { with_live(c) { l => l.closing } }
+
+/// Agents see the runs they started, including nested ones.
+priv fn visible_run(c: Core, who: core.Caller, id: str) -> RunRow needs { std.sys.Fs } fails { core.Fault } {
+    let r = run_row(c, id)?
+    if who.kind == "agent" && (r.caller.kind != "agent" || r.caller.id != who.id) { fail core.fault("not_found", "there is no such run") }
+    r
+}
+/// What a caller may look at: its own runs, and what an app did by itself when the caller may change that app. Stopping such a run or
+/// answering for it is something else.
+priv fn readable_run(c: Core, who: core.Caller, id: str) -> RunRow needs { std.sys.Fs } fails { core.Fault } {
+    let r = run_row(c, id)?
+    if who.kind == "agent" && r.caller.kind == "system" && !r.slug.is_empty() && (try may_change(who, r.slug)).is_ok() { return r }
+    visible_run(c, who, id)?
+}
+priv fn cancel(c: Core, who: core.Caller, id: str) needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if is_final(visible_run(c, who, id)?.status) { fail core.fault("conflict", "the run has already ended") }
+    stop_run(c, id, "conflict", "cancelled")?
+}
+
+/// Waits until a run ends or pauses. With `from`, a pause for that same approval doesn't count.
+priv fn wait_run(c: Core, id: str, wait_ms: u64, from: Option<str>) -> core.Run needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let until = std.sys.Clock.now() + std.num.min(wait_ms, 600_000) * 1_000_000
+    let nap: i64 = 2
+    loop {
+        let r = run_row(c, id)?
+        if is_final(r.status) { return show_run(r) }
+        if from is .Some(old) {
+            if r.status == .Waiting && r.approval != old { return show_run(r) }
+        } else if r.status is .Waiting | .Sleeping { return show_run(r) }
+        if std.sys.Clock.now() >= until { return show_run(r) }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 50)
+    }
+}
+priv fn wait(c: Core, who: core.Caller, id: str, wait_ms: u64) -> core.Run needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let r = readable_run(c, who, id)?
+    wait_run(c, id, wait_ms, .Some(r.approval))?
+}
+
+/// The IDs of the rows whose name has `q`, each between spaces.
+priv fn ids_named(c: Core, sql: str, q: str) -> str needs { std.sys.Fs } fails { core.Fault } { " ${std.text.join([r.s(0) for r in rows(c, "$sql LIKE '%'||?||'%' ESCAPE '^' LIMIT 100", [txt(q)])?], " ")} " }
+priv fn runs(c: Core, f: core.RunFilter) -> Vec<core.Run> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let n = if f.limit == 0 { 100 } else { std.num.min(f.limit, 1000) }
+    let q = core.lower(core.cut(f.q.trim(), 200))
+    if q.starts_with("run_") { return [show_run(run_of(r)?) for r in rows(c, "SELECT $RUN_COLS FROM runs WHERE id=?", [txt(q)])?] }
+    let since: i64 = if f.hours == 0 { 0 } else { now_ms() - std.num.min(f.hours, 100_000).to_i64() * 3_600_000 }
+    let effect = match f.effect { "reads" => "AND leash<>'free'", "changes" => "AND leash='free'", _ => "" }
+    // A search looks through the tool, the app, who called it and the accounts that it used.
+    let like = q.replace("^", "^^").replace("%", "^%").replace("_", "^_")
+    let apps = if q.is_empty() { "" } else { ids_named(c, "SELECT uid FROM apps WHERE lower(title)", like)? }
+    let callers = if q.is_empty() { "" } else { ids_named(c, "SELECT id FROM connections WHERE lower(name)", like)? }
+    let used = if q.is_empty() { "" } else { std.text.join([" OR instr(accounts,'$id ')>0" for id in ids_named(c, "SELECT id FROM accounts WHERE lower(label)", like)?.split(" ") if !id.is_empty()], "") }
+    let matches = "instr(lower(slug||'.'||name),?4)>0 OR via=?4 OR instr(?6,' '||app||' ')>0 OR instr(?7,' '||via||' ')>0$used"
+    let sql = "SELECT $RUN_COLS FROM runs WHERE (?1='' OR slug=?1) AND (?2='' OR status=?2) AND (?3='' OR via=?3) AND (?4='' OR $matches) AND created>=?5 $effect ORDER BY n DESC LIMIT ?8"
+    [show_run(run_of(r)?) for r in rows(c, sql, [txt(f.app), txt(f.status), txt(f.via), txt(q), int(since), txt(apps), txt(callers), int(n.to_i64())])?]
+}
+/// Records that a run uses an account, for its page and the search.
+priv fn uses(c: Core, ctx: Ctx, a: AccountRow) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let _ = exec(c, "UPDATE runs SET accounts=accounts||?||' ' WHERE id=? AND instr(accounts,?)=0", [txt(a.id), txt(ctx.run.id), txt(a.id)])?
+    touch(c, a)?
+}
+priv fn run_steps(c: Core, id: str) -> Vec<core.RunStep> needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run_row(c, id)?
+    let out: Vec<core.RunStep> = []
+    for r in rows(c, "SELECT seq,op,detail,status,at,child FROM steps WHERE run=? ORDER BY seq LIMIT 5000", [txt(id)])? {
+        let step = core.RunStep { seq: r.i(0).to_u64(), op: r.s(1), detail: r.s(2), status: r.s(3), at: iso(r.i(4)) }
+        let calls: Vec<Started> = if step.op == "tools.all" { std.json.decode<Vec<Started>>(r.s(5)) ?? [] } else { [] }
+        if calls.is_empty() {
+            out.push(move step)
+            continue
+        }
+        // Calls that were made together are shown one by one.
+        let names = step.detail.split(", ")
+        for i in 0..calls.len() {
+            let found = row(c, "SELECT slug,name,status FROM runs WHERE id=?", [txt(calls[i].run)])?
+            let (name, how) = if found is .Some(x) { ("${x.s(0)}.${x.s(1)}", match x.s(2) { "done" => "done", "failed" | "denied" | "unknown" => "failed", _ => "child" }) } else { (names.get_cloned(i) ?? "", if calls[i].run.is_empty() { "failed" } else { step.status.clone() }) }
+            out.push(core.RunStep { op: "tools.call", detail: name, status: how, ..step.clone() })
+        }
+    }
+    out
+}
+
+const APPROVAL_COLS: str = "id,run,kind,app,tool,title,detail,schema,status,created,answered,by"
+priv fn approval_of(r: Row) -> core.Approval {
+    core.Approval { id: r.s(0), run: r.s(1), kind: r.s(2), app: r.s(3), tool: r.s(4), title: r.s(5), detail: r.s(6), schema: r.s(7), status: r.s(8), created: iso(r.i(9)), answered: iso(r.i(10)), answered_by: r.s(11) }
+}
+priv fn approvals(c: Core, status: str) -> Vec<core.Approval> needs { std.sys.Fs } fails { core.Fault } {
+    [approval_of(r) for r in rows(c, "SELECT $APPROVAL_COLS FROM approvals WHERE (?1='' OR status=?1) ORDER BY n DESC LIMIT 500", [txt(status)])?]
+}
+priv fn approval(c: Core, id: str) -> core.Approval needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT $APPROVAL_COLS FROM approvals WHERE id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such request") }
+    let a = approval_of(r)
+    describe_subject(c, mut a)?
+    a
+}
+/// Adds what the request is about, from the version that the run is pinned to. The active one may be newer and say
+/// something else.
+priv fn describe_subject(c: Core, mut a: core.Approval) needs { std.sys.Fs } fails { core.Fault } {
+    let r = run_row(c, a.run)?
+    if r.version.is_empty() { return }
+    let .Some(v) = row(c, "SELECT manifest,by FROM versions WHERE id=?", [txt(r.version)])? else { return }
+    let m = read_manifest(v.s(0))?
+    a.version = r.version.clone()
+    a.by = v.s(1)
+    if r.kind == .Tool { a.subject = find_tool_def(m, r.name) }
+    if r.kind == .Workflow {
+        for w in m.workflows { if w.name == r.name { a.subject = .Some(core.ToolDef { name: w.name.clone(), title: w.title.clone(), description: w.description.clone(), effect: w.effect.clone() }) } }
+    }
+}
+
+/// How long a request waits for an answer.
+const APPROVAL_MS: i64 = 604_800_000
+priv fn expire_requests(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    for r in rows(c, "SELECT id,run FROM approvals WHERE status='pending' AND created<=? LIMIT 200", [int(now - APPROVAL_MS)])? {
+        atomically(c) { d => try {
+            if run(mut d, "UPDATE approvals SET status='expired', answered=? WHERE id=? AND status='pending'", [int(now), txt(r.s(0))])? == 0 { return .Ok(()) }
+            let _ = settle_in(mut d, r.s(1), .Denied("nobody answered this request within 7 days"), now)?
+        } }?
+        nudge(c)
+    }
+}
+
+/// Exactly one answer wins. The rest get a conflict.
+priv fn answer_request(c: Core, who: core.Caller, id: str, text: str) -> core.Run needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = approval(c, id)?
+    let r = visible_run(c, who, a.run)?
+    let .Some(by) = host.permit.answerer(who, passes_on(mode_of(who))) else {
+        fail core.fault("denied", "this connection's requests are answered in the dashboard")
+    }
+    if a.kind == "approval" && text != "approve" && text != "deny" { fail core.fault("invalid", "answer approve or deny") }
+    let refused = text == "deny"
+    let reply = "{\"error\":{\"code\":\"denied\",\"message\":\"the owner declined to answer\"}}"
+    if a.kind == "input" && !refused {
+        let v = parse_json(text, "the answer")?
+        check_schema(parse_json(if a.schema.is_empty() { "{}" } else { a.schema }, "the schema")?, v, "answer")?
+        if text.len() > MAX_INPUT { fail core.fault("limit", "the answer is too long") }
+        reply = ok_reply(v.encode())
+    }
+    let at = now_ms()
+    let wall = now_us()
+    atomically(c) { d => try {
+        let state = if refused { "denied" } else if a.kind == "input" { "answered" } else { "approved" }
+        if run(mut d, "UPDATE approvals SET status=?, answered=?, by=? WHERE id=? AND status='pending'", [txt(state), int(at), txt(by.name()), txt(id)])? != 1 {
+            fail core.fault("conflict", "this request was already answered")
+        }
+        if a.kind == "approval" && refused {
+            let _ = settle_in(mut d, a.run, .Denied("the owner denied this"), at)?
+            return .Ok(())
+        }
+        if a.kind == "input" { end_paused(mut d, a.run, reply, wall)? }
+        let _ = run(mut d, "UPDATE runs SET status='queued', approval='' WHERE id=? AND status='waiting'", [txt(a.run)])?
+        mirror_up(mut d, a.run)?
+    } }?
+    nudge(c)
+    show_run(run_row(c, a.run)?)
+}

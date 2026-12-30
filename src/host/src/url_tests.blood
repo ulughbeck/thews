@@ -1,0 +1,15 @@
+namespace host
+
+test "origin rules for slots" {
+    let shut = Outbound {}
+    assert (try check_rule("https://*.com", shut)).is_err()
+    assert (try check_rule("http://a.com", shut)).is_err()
+    assert (try check_rule("https://a.com/x", shut)).is_err()
+    check_rule("https://*.a.com", shut)?
+    check_rule("http://127.0.0.1:9", Outbound { listed: ["http://127.0.0.1:9"] })?
+    check_rule("http://nas.local:9", Outbound { any: true })?
+    assert (try check_rule("http://nas.local:9/x", Outbound { any: true })).is_err()
+}
+test "credential parameters are hidden in addresses" {
+    assert hush("https://a.test/p?access_token=S1&q=2") == "https://a.test/p?access_token=[redacted]&q=2"
+}

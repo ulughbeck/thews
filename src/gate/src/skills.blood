@@ -1,0 +1,60 @@
+namespace gate
+
+/// Thews' own skills, under the app name `thews`. `file` is empty for the skill itself, or one of its extra files.
+pub shareable service gate.Skills {
+    fn list() -> Vec<core.SkillInfo>
+    fn read(name: str, file: str) -> str fails { core.Fault }
+    /// All of a skill's files as they are, its `SKILL.md` first.
+    fn files(name: str) -> Vec<core.SourceFile> fails { core.Fault }
+}
+
+priv const FOLDER: str = "apps/thews/skills"
+priv const NAMES: [str; 4] = ["thews", "app-authoring", "code-mode", "sites"]
+
+/// Reads the skills from the built-in app's folder on each use, so edits show up without a restart, and agents have them before that
+/// app is built.
+pub layer Skills.Dir(root: str): gate.Skills needs { std.sys.Fs } {
+    fn list() -> Vec<core.SkillInfo> {
+        let out: Vec<core.SkillInfo> = []
+        for n in NAMES {
+            let text = std.sys.Fs.read_text("$root/$FOLDER/$n/SKILL.md") ?? ""
+            if text != "" { out.push(core.SkillInfo { app: "thews", name: n.clone(), description: core.read_skill(text).description }) }
+        }
+        out
+    }
+    fn read(name: str, file: str) -> str fails { core.Fault } { own_skill(root, name, file)? }
+    fn files(name: str) -> Vec<core.SourceFile> fails { core.Fault } {
+        let out: Vec<core.SourceFile> = [core.SourceFile { path: core.SKILL_FILE, text: own_skill(root, name, "")? }]
+        for f in beside(root, name) { out.push(core.SourceFile { path: f.clone(), text: own_skill(root, name, f)? }) }
+        if name != AUTHORING { return out }
+        let all = usable(root)
+        for f in [LANGUAGE, "api.md"] { out.push(core.SourceFile { path: f.clone(), text: own_skill(root, name, f)? }) }
+        for s in spaces_of(all) { out.push(core.SourceFile { path: "api/$s.md", text: reference(all, s)? }) }
+        out
+    }
+}
+priv const AUTHORING: str = "app-authoring"
+/// Blood's own reference, which comes with its compiler.
+priv const LANGUAGE: str = "language.md"
+/// The files in a skill's folder besides its SKILL.md.
+priv fn beside(root: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name.clone() for e in std.sys.Fs.list("$root/$FOLDER/$name") ?? [] if e.name.ends_with(".md") && e.name != core.SKILL_FILE]
+    out.sort()
+    out
+}
+priv fn own_skill(root: str, name: str, file: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let known = false
+    for n in NAMES { if n == name { known = true } }
+    if !known { fail core.fault("not_found", "No skill has that name. Call skills with {} to list them.") }
+    if name == AUTHORING {
+        if file == "api.md" { return reference(usable(root), "")? }
+        if file.starts_with("api/") { return reference(usable(root), std.text.strip_suffix(file[4..], ".md") ?? file[4..].clone())? }
+        if file == LANGUAGE { return std.sys.Fs.read_text("$root/.tools/share/skill/references/language.md") ?? fail core.fault("not_found", "Blood's reference is missing from this installation.") }
+    }
+    let has = beside(root, name)
+    if file != "" && !has.contains(file) {
+        if name == AUTHORING { has.push(LANGUAGE.clone()); has.push("api.md"); has.push("one for each namespace, such as api/sdk.http.md") }
+        fail core.fault("not_found", if has.is_empty() { "That skill has no other files." } else { "That skill has no such file. It has ${std.text.join(has, ", ")}." })
+    }
+    std.sys.Fs.read_text("$root/$FOLDER/$name/${if file == "" { core.SKILL_FILE.clone() } else { file.clone() }}") ?? fail core.fault("not_found", "The skill $name is missing from this installation.")
+}

@@ -1,0 +1,45 @@
+/// What a collector gets, and what happens when it doesn't answer.
+namespace host
+
+test "a trace has names, times and parents, and nothing of what was sent" {
+    provide { FakeVault } {
+        let t = core.Trace { spans: [
+            core.Span { kind: "run", run: "run_a", op: "tool", detail: "shop.sell", status: "done", began: 1_000_000, took: 900_000 }
+            core.Span { kind: "step", depth: 1, run: "run_a", op: "tools.call", detail: "bank.pay secret-1", status: "failed", began: 1_100_000, took: 500_000 }
+            core.Span { kind: "run", depth: 2, run: "run_b", op: "tool", detail: "bank.pay", status: "failed", code: "upstream", began: 1_150_000, took: 400_000 }
+            core.Span { kind: "step", depth: 1, run: "run_a", seq: 1, op: "http.fetch", detail: "GET https://api.example/secret-2", host: "api.example", status: "done", began: 1_700_000, took: 100_000 }
+        ] }
+        let body = otlp_body("run_a", "1", t)
+        assert !body.contains("secret") && body == otlp_body("run_a", "1", t)
+        let v = std.json.Value.parse(body)?
+        let spans = list_of(list_of(list_of(v, "resourceSpans")[0], "scopeSpans")[0], "spans")
+        assert gets(spans[0], "name") == "shop.sell" && gets(spans[1], "name") == "tools.call"
+        assert spans.len() == 4 && gets(spans[0], "parentSpanId") == ""
+        assert [gets(spans[i], "parentSpanId") == gets(spans[p], "spanId") for (i, p) in [(1u64, 0u64), (2, 1), (3, 0)]] == [true, true, true]
+        assert gets(spans[3], "startTimeUnixNano") == "1700000000" && gets(spans[3], "endTimeUnixNano") == "1800000000" && body.contains("\"message\":\"upstream\"")
+        assert gets(spans[0], "traceId").len() == 32 && gets(spans[0], "spanId").len() == 16
+    }
+}
+test "the settings" {
+    assert collector("", "a=b")?.url == "" && collector("http://localhost:4318", "")?.url == "http://localhost:4318/v1/traces"
+    let c = collector("https://o.example/in/v1/traces", "x-key=a=b, y=2")?
+    assert c.url == "https://o.example/in/v1/traces" && c.headers.len() == 2 && c.headers[0].value == "a=b"
+    assert (try collector("nonsense", "")).is_err() && (try collector("https://o.example", "novalue")).is_err()
+}
+test "each finished run is sent once, and again when the collector was away" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        for (path, sends) in [("/hook", 1u64), ("/vanish", 2)] {
+            let c = open(Options { collector: collector("https://api.test$path", "x-key=k1")?, ..options() })?
+            defer close(move c)
+            install(c, "shop$sends", "ops", EAR)?
+            let _ = ask_for(c, core.owner(), "shop$sends.tell", telling("sold"))?
+            with_fake(f) { x => x.sent.clear() }
+            let _ = try send_traces(c)
+            let _ = try send_traces(c)
+            let sent = with_fake(f) { x => [l.clone() for l in x.sent if l.contains("resourceSpans")] }
+            assert sent.len() == sends && sent[0].contains("x-key=k1")
+        }
+    }
+}

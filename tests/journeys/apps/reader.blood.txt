@@ -1,0 +1,99 @@
+/// Reads and posts to the fixture's site with one of several profiles.
+namespace app
+
+const A: str = "SITE_A"
+const B: str = "SITE_B"
+const SLOT: str = "site"
+
+@derive(std.Json, sdk.Schema)
+pub struct Input { account: str, text: str = "" }
+@derive(std.Json, sdk.Schema)
+pub struct EnterInput { account: str, user: str, password: str }
+
+fn reads() -> Vec<str> { ["notes", "page", "json", "cross", "other", "circle", "raw", "raw_login", "browser"] }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        let tools: Vec<sdk.ToolDef> = [sdk.tool<Input, sdk.Json>(n, "Reads.", .Read) for n in reads()]
+        tools.push(sdk.tool<Input, sdk.Json>("add", "Adds a note.", .Write))
+        tools.push(sdk.tool<Input, sdk.Json>("expire", "Ends the session on the site.", .Write))
+        tools.push(sdk.tool<EnterInput, sdk.Json>("enter", "Signs in as the site's own page would.", .Write))
+        tools.push(sdk.tool<EnterInput, sdk.Json>("form", "Tries to fill in the login form.", .Write))
+        sdk.Manifest {
+            title: "Reader", tools
+            accounts: [sdk.SlotDef { name: SLOT, title: "Site", provider: "reader-site", hosts: [A], methods: [sdk.auth.browser()], many: true }]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        if name == "enter" { return enter(input.read()?)? }
+        if name == "form" { return form(input.read()?)? }
+        let i: Input = input.read()?
+        if name == "add" { return add(i)? }
+        if name == "expire" { return expire(i)? }
+        // Failures are the answer here, so a test can look at their codes.
+        let r = try look(name, i)
+        match r {
+            .Ok(x) => x.clone()
+            .Err(e) => sdk.obj().set("error", e.code).set("message", e.message)
+        }
+    }
+}
+
+fn shown(p: sdk.site.Page) -> sdk.Json {
+    sdk.obj().set("url", p.url).set("status", p.status).set("text", p.text).set("needs_js", p.needs_js).set("js_reason", p.js_reason)
+}
+fn raw(url: str, account: str) -> sdk.Json needs { sdk.Read } fails { sdk.Error } {
+    let args = sdk.obj().set("slot", SLOT).set("account", account).set("method", "GET").set("url", url).set("headers", sdk.obj()).set("body", "")
+    let r = sdk.Read.op("site.fetch", args)?
+    let headers = ""
+    for h in r.get("headers").items() { headers.push("${h.get("name").as_str()?}: ${h.get("value").as_str()?}\n") }
+    sdk.obj().set("status", r.get("status")).set("headers", headers).set("body", r.get("body"))
+}
+fn look(name: str, i: Input) -> sdk.Json needs { sdk.Read } fails { sdk.Error } {
+    let who = i.account.clone()
+    match name {
+        "notes" => shown(sdk.site.get(SLOT, "$A/notes", account: who)?)
+        "page" => shown(sdk.site.get(SLOT, "$A${i.text}", account: who)?)
+        "json" => sdk.site.get_json(SLOT, "$A${i.text}", account: who)?
+        "cross" => shown(sdk.site.get(SLOT, "$A/redirect/cross", account: who)?)
+        "other" => shown(sdk.site.get(SLOT, "$B/notes", account: who)?)
+        "circle" => shown(sdk.site.get(SLOT, "$A/redirect/loop", account: who)?)
+        "raw" => raw("$A/notes", who)?
+        "raw_login" => raw("$A/login", who)?
+        "browser" => sdk.json(sdk.browser.open(SLOT, "/app", account: who)?.snapshot()?)
+        _ => fail sdk.no("tool", name)
+    }
+}
+fn enter(i: EnterInput) -> sdk.Json needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let page = raw("$A/login", i.account)?.get("body").as_str()?
+    let csrf = page.split("name=\"csrf\" value=\"").get_cloned(1) ?? fail sdk.error("upstream", "The form has no token")
+    let headers = Map.new()
+    headers.insert("Content-Type", "application/x-www-form-urlencoded")
+    let r = sdk.site.fetch(sdk.http.Request {
+        slot: SLOT, account: i.account.clone(), method: "POST", url: "$A/login", headers
+        body: "csrf=${csrf.split("\"")[0]}&username=${i.user}&password=${i.password}"
+    })?
+    sdk.obj().set("text", r.body)
+}
+fn form(i: EnterInput) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let fields = Map.new()
+    fields.insert("username", i.user.clone())
+    fields.insert("password", i.password.clone())
+    shown(sdk.site.submit(SLOT, "$A/login", 0u64, fields, account: i.account.clone())?)
+}
+fn add(i: Input) -> sdk.Json needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    let page = sdk.site.get(SLOT, "$A/notes", account: i.account.clone())?
+    for f in page.forms {
+        for x in f.fields {
+            if x.name != "text" { continue }
+            let fields = Map.new()
+            fields.insert("text", i.text.clone())
+            return shown(sdk.site.submit(SLOT, page.url, f.index, fields, account: i.account.clone())?)
+        }
+    }
+    fail sdk.error("upstream", "There's no notes form at ${page.url}")
+}
+fn expire(i: Input) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let r = sdk.site.fetch(sdk.http.Request { slot: SLOT, account: i.account.clone(), method: "POST", url: "$A/expire-session" })?
+    sdk.obj().set("status", r.status)
+}

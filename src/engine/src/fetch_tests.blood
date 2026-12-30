@@ -1,0 +1,77 @@
+/// Getting the browser, from a server of the test's own.
+namespace engine
+
+test "missing libraries are named with how to get them" {
+    assert missing_libraries("\tlibnss3.so => /lib/libnss3.so (0x1)\n\tlibc.so.6 => /lib/libc.so.6 (0x2)\n") == ""
+    let text = missing_libraries("\tlibnss3.so => not found\n\tlibnspr4.so => not found\n\tlibnss3.so => not found\n\tlibodd.so.1 => not found\n")
+    assert text.contains("libnss3.so, libnspr4.so, libodd.so.1.") && text.contains("sudo apt install libnss3 libnspr4 fonts-liberation")
+}
+
+/// Answers requests, one after the other: `/moved` leads to `/file`, `/away` to another host, and anything else is the file.
+priv fn hand_out(raw: i32, file: Vec<u8>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let listener = std.os.from_raw(raw)
+    while !stop.load(.SeqCst) {
+        let c = std.sys.Net.accept_nonblocking(listener) catch { _ => { std.sys.Clock.sleep(std.time.millis(5)); continue } }
+        let _ = std.sys.Net.set_nonblocking(c, false) ?? ()
+        let head = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(head).contains("\r\n\r\n") { if (std.sys.Net.recv_upto(c, mut head, 4096) ?? 0) == 0 { break } }
+        let asked = std.text.from_utf8_lossy(head)
+        let out = std.bytes.Bytes.new()
+        if asked.starts_with("GET /moved ") { out.push_str("HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+        else if asked.starts_with("GET /away ") { out.push_str("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+        else {
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${file.len()}\r\nConnection: close\r\n\r\n")
+            out.push_bytes(file)
+        }
+        let at = 0u64
+        while at < out.len() { at += std.sys.Net.send_from(c, out, at) catch { _ => break } }
+        std.sys.Net.close_quiet(move c)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+priv fn sh(script: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code { code: 0 }
+}
+
+test "the browser is downloaded, checked and unpacked, or not there at all" { provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+    let dir = std.test.TempDir.with_prefix("fetch")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let d = dir.path()
+    // The same layout as a real one, with a script for a browser.
+    let made = if std.os.target() is .MacOs {
+        sh("mkdir -p '$d/in/Helium.app/Contents/MacOS' && printf '#!/bin/sh\\necho hi\\n' > '$d/in/$INSIDE' && chmod +x '$d/in/$INSIDE' && hdiutil create -quiet -srcfolder '$d/in' -format UDZO '$d/file.dmg' && mv '$d/file.dmg' '$d/file'")
+    } else { sh("mkdir -p '$d/in/helium-x' && printf '#!/bin/sh\\necho hi\\n' > '$d/in/helium-x/$INSIDE' && chmod +x '$d/in/helium-x/$INSIDE' && tar -cJf '$d/file' -C '$d/in' helium-x") }
+    assert made
+    let file = std.sys.Fs.read("$d/file")?
+    let sum = hash_of("$d/file")
+    let (raw, port) = listen()?
+    let stop_now = std.sync.Atomic.new(false)
+    let good = Release { name: "Helium", version: "9.9", chromium: "9", url: "http://127.0.0.1:$port/moved", sha256: sum, size: file.len(), folder: "helium-9.9", inside: INSIDE.clone() }
+    let b = open_browsers(choose(Config { places: ["$d/place"], data_dir: "$d/profiles" })?)
+    scope {
+        let t = fork { hand_out(raw, file, stop_now) }
+        for (what, r, says) in [
+            ("another hash", Release { sha256: "00", ..good.clone() }, "isn't the one that Thews knows")
+            ("a larger file", Release { size: file.len() - 1, ..good.clone() }, "couldn't be downloaded")
+            ("another host", Release { url: "http://127.0.0.1:$port/away", ..good.clone() }, "couldn't be downloaded")
+            ("nobody there", Release { url: "http://127.0.0.1:1/x", ..good.clone() }, "Check this computer's connection")
+        ] {
+            let got = try fetch_release(b, r, "$d/place")
+            if !(got is .Err(f) && f.message.contains(says)) { std.test.fail_msg("$what: ${if got is .Err(f) { f.message.clone() } else { "it worked" }}") }
+            // Nothing is left of it, so the next try starts anew.
+            assert (std.sys.Fs.list("$d/place") ?? []).is_empty()
+        }
+        if (try fetch_release(b, good, "$d/place")) is .Err(f) { std.test.fail_msg(f.message.clone()) }
+        stop_now.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move t)
+    }
+    release(move b)
+    // Blood Browser comes as one packed program.
+    std.sys.Fs.write("$d/packed", std.compress.gzip.compress(std.bytes.of_str("#!/bin/sh\necho ho\n")))?
+    std.sys.Fs.make_dir_all("$d/unpacked/out")?
+    unpack(Release { url: "https://x.example/b.gz", inside: "blood-browser", ..good }, "$d/packed", "$d/unpacked")?
+    assert output("$d/unpacked/out/blood-browser", []) == "ho"
+    assert std.sys.Fs.read_text("$d/place/helium-9.9/$INSIDE")? == "#!/bin/sh\necho hi\n" && std.sys.Fs.list("$d/place")?.len() == 1
+} }

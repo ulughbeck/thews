@@ -1,0 +1,51 @@
+/// The timeline's scale: waits don't stretch it, and no bar leaves it.
+namespace dash
+
+priv fn work(from: u64, took: u64) -> core.Span { core.Span { kind: "step", depth: 1, began: from, took } }
+priv fn wait(from: u64, took: u64) -> core.Span { core.Span { kind: "wait", depth: 1, op: "ask", began: from, took } }
+
+test "a long wait leaves room for the work around it" {
+    let hour: u64 = 3_600_000_000
+    let s = scale_of([core.Span { kind: "run", began: 1_000_000, took: hour + 2_000_000 }, work(1_000_000, 1_000_000), wait(2_000_000, hour), work(hour + 2_000_000, 1_000_000)])
+    assert s.busy == 2_000_000 && s.pauses.len() == 1
+    assert place(s, 1_000_000) == 0 && place(s, 2_000_000) == 494 && place(s, hour + 2_000_000) == 506 && place(s, hour + 3_000_000) == 1000
+}
+test "work beside a wait stays on the scale" {
+    let s = scale_of([core.Span { kind: "run", began: 100, took: 1000 }, wait(100, 1000), work(300, 200)])
+    assert s.busy == 200 && s.pauses.len() == 2
+}
+test "services that answer at the same time count once" {
+    let a = core.Span { host: "a.example", ..work(10, 5000) }
+    let b = core.Span { host: "a.example", ..work(1010, 5000) }
+    assert totals([a, b, wait(7000, 9000)]) == [("waiting for you", 9000), ("a.example", 6000)]
+}
+test "lengths read well" {
+    assert [lasted(x) for x in [300u64, 850_000, 4_250_000, 180_000_000, 7_200_000_000, 259_200_000_000]] == ["<1 ms", "850 ms", "4.2 s", "3 min", "2 h", "3 days"]
+}
+test "bars stay inside the picture and keep their order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let spans: Vec<core.Span> = [core.Span { kind: "run", began: 1, took: 70_000 }]
+    for _ in 0..rng.below(12) {
+        let from = rng.below(65_000) + 1
+        let took = rng.below(5_000)
+        spans.push(if rng.below(3) == 0 { wait(from, took) } else { work(from, took) })
+    }
+    let s = scale_of(spans)
+    let last: u64 = 0
+    for t in 0..200u64 {
+        let at = place(s, t * 400)
+        assert at >= last && at <= 1000
+        last = at
+    }
+}
+test "a called tool is one row, and an address starts with its server" {
+    let page = timeline(core.Trace { spans: [
+        core.Span { kind: "run", began: 1, took: 9000 }
+        core.Span { kind: "step", depth: 1, op: "tools.call", detail: "bank.pay", began: 1, took: 9000 }
+        core.Span { kind: "run", depth: 2, run: "run_b", op: "tool", detail: "bank.pay", began: 1, took: 9000 }
+        core.Span { kind: "step", depth: 3, op: "http.fetch", detail: "GET https://a.example/x", host: "a.example", began: 1, took: 8000 }
+        core.Span { kind: "step", depth: 1, op: "kv.get", detail: "k", began: 9001, took: 10 }
+    ] }).text()
+    assert !page.contains("tools.call") && page.contains("GET a.example/x")
+    assert page.contains("<span class='tn d1'><strong class='mono'>bank.pay") && page.contains("<span class='tn d2'><strong class='mono'>http.fetch") && page.contains("<span class='tn d1'><strong class='mono'>kv.get")
+}

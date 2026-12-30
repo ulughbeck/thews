@@ -1,0 +1,139 @@
+/// Locks the current process down and then becomes another program. Linux only.
+///
+/// It needs no privileges, no container options and no other program: Landlock limits files and TCP, and a seccomp filter
+/// refuses system calls that reach other processes, open sockets or could undo the limits. Neither can be lifted again,
+/// and everything the program starts inherits both.
+namespace confine
+
+/// One instruction of the kernel's filter machine.
+@derive(Copy, Eq, Show)
+pub struct Op { code: u16, yes: u8, no: u8, k: u32 }
+priv const LOAD: u16 = 0x20
+priv const AND: u16 = 0x54
+priv const EQUAL: u16 = 0x15
+priv const AT_LEAST: u16 = 0x35
+priv const RETURN: u16 = 0x06
+priv const ALLOW: u32 = 0x7fff0000
+priv const KILL: u32 = 0x80000000
+priv const REFUSE: u32 = 0x00050001
+/// "There's no such call", so that a program falls back to an older one.
+priv const UNKNOWN: u32 = 0x00050026
+/// Where the filter's input holds the call's number, the processor type and the low half of argument `i`.
+priv const NUMBER: u32 = 0
+priv const MACHINE: u32 = 4
+priv fn argument(i: u32) -> u32 { 16 + 8 * i }
+
+/// The processor types with a table here. Any other is refused before anything runs.
+@derive(Copy, Eq, Show)
+pub enum Machine { Arm64, X64 }
+priv fn audit_id(m: Machine) -> u32 { match m { .Arm64 => 0xC00000B7, .X64 => 0xC000003E } }
+
+/// Calls that are always refused, by what they would allow. File contents are Landlock's job. What it doesn't cover on
+/// every kernel is here: changing modes, owners, times and attributes, and truncating by name.
+priv fn refused(m: Machine) -> Vec<u32> {
+    match m {
+        .Arm64 => [
+            198, // socket
+            129, 130, 131, 138, 240, // kill, tkill, tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo
+            117, 270, 271, 272, // ptrace, process_vm_readv, process_vm_writev, kcmp
+            194, 196, 190, 186, 180, // shmget, shmat, semget, msgget, mq_open
+            40, 39, 41, 51, 97, 268, 60, // mount, umount2, pivot_root, chroot, unshare, setns, quotactl
+            217, 218, 219, 241, 280, 282, // add_key, request_key, keyctl, perf_event_open, bpf, userfaultfd
+            238, 239, 264, 265, // migrate_pages, move_pages, name_to_handle_at, open_by_handle_at
+            140, 118, 119, 122, 274, 30, // setpriority, sched_set*, ioprio_set
+            45, 53, 54, 5, 6, 14, 15 // truncate, fchmodat, fchownat, setxattr, lsetxattr, removexattr, lremovexattr
+        ]
+        .X64 => [
+            41, 62, 200, 234, 129, 297, 101, 310, 311, 312, 29, 30, 64, 68, 240
+            165, 166, 155, 161, 272, 308, 179, 248, 249, 250, 298, 321, 323, 256, 279, 303, 304
+            141, 142, 144, 203, 314, 251
+            76, 90, 92, 94, 268, 260, 188, 189, 197, 198
+            132, 235, 261 // utime, utimes, futimesat
+        ]
+    }
+}
+/// From here on, both processors number calls the same way, and new ones appear with every kernel. Only these are allowed:
+/// close_range, faccessat2, epoll_pwait2, futex_waitv. That leaves out io_uring, which would sidestep this filter, and
+/// clone3 and openat2, whose arguments a filter can't read.
+priv const SHARED_FROM: u32 = 424
+priv const SHARED_OK: [u32; 4] = [436, 439, 441, 449]
+/// The namespace flags of clone.
+priv const NEW_NAMESPACES: u32 = 0x7E020000
+
+/// What a program with a way to one port needs on top, in the order arm64, x86-64: socket, kill, and its threads' tgkill.
+priv fn network_calls(m: Machine) -> (u32, u32, u32) { match m { .Arm64 => (198, 129, 131), .X64 => (41, 62, 234) } }
+/// sendto, sendmsg and sendmmsg can open a connection by themselves, which older versions of Landlock don't see.
+priv fn sending(m: Machine) -> [(u32, u32); 3] { match m { .Arm64 => [(206, 3), (211, 2), (269, 3)], .X64 => [(44, 3), (46, 2), (307, 3)] } }
+priv const FAST_OPEN: u32 = 0x20000000
+
+/// The whole filter for a processor type. With `network`, TCP sockets are allowed, whose reach Landlock limits, and no other ones.
+/// Signals too, because a browser ends its own pages. From Linux 6.12 on, Landlock keeps those inside.
+pub fn filter(m: Machine, network: bool) -> Vec<Op> {
+    let f: Vec<Op> = []
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: MACHINE })
+    unless(mut f, audit_id(m), KILL)
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: NUMBER })
+    // The second set of numbers that x86-64 has for 32-bit pointers.
+    if m == .X64 { on(mut f, AT_LEAST, 0x40000000, UNKNOWN) }
+    for n in SHARED_OK { on(mut f, EQUAL, n, ALLOW) }
+    on(mut f, AT_LEAST, SHARED_FROM, UNKNOWN)
+    let (socket, kill, tgkill) = network_calls(m)
+    for n in refused(m) { if !network || !(n == socket || n == kill || n == tgkill) { on(mut f, EQUAL, n, REFUSE) } }
+    if network {
+        tcp_only(mut f, socket)
+        for (n, i) in sending(m) { test_arg(mut f, n, i, FAST_OPEN, FAST_OPEN) }
+    }
+    let (openat, clone, prlimit, utimensat) = match m { .Arm64 => (56u32, 220u32, 261u32, 88u32), .X64 => (257u32, 56u32, 302u32, 280u32) }
+    // Before Linux 6.2, Landlock let a file that is only opened for reading be emptied. 0x203 is the access mode and O_TRUNC.
+    test_arg(mut f, openat, 2, 0x203, 0x200)
+    if m == .X64 { test_arg(mut f, 2, 1, 0x203, 0x200) }
+    // Another process's limits. 0 means its own.
+    unless_zero(mut f, prlimit, 0, 0xffffffff)
+    // Times of a file by name. By descriptor, the name is null.
+    unless_zero(mut f, utimensat, 1, 0xffffffff)
+    unless_zero(mut f, clone, 0, NEW_NAMESPACES)
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: ALLOW })
+    f
+}
+/// Ends with `verdict` when the loaded value matches.
+priv fn on(mut f: Vec<Op>, kind: u16, k: u32, verdict: u32) {
+    f.push(Op { code: kind, yes: 0, no: 1, k })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: verdict })
+}
+/// Ends with `verdict` when the loaded value isn't `k`.
+priv fn unless(mut f: Vec<Op>, k: u32, verdict: u32) {
+    f.push(Op { code: EQUAL, yes: 1, no: 0, k })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: verdict })
+}
+/// For call `n`: refuses it when argument `i` masked with `mask` is `bad`, and allows it otherwise.
+priv fn test_arg(mut f: Vec<Op>, n: u32, i: u32, mask: u32, bad: u32) {
+    f.push(Op { code: EQUAL, yes: 0, no: 5, k: n })
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: argument(i) })
+    f.push(Op { code: AND, yes: 0, no: 0, k: mask })
+    f.push(Op { code: EQUAL, yes: 0, no: 1, k: bad })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: REFUSE })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: ALLOW })
+}
+/// For `socket`: allows an IPv4 stream whose protocol is TCP or the usual one, which is TCP too.
+priv fn tcp_only(mut f: Vec<Op>, n: u32) {
+    f.push(Op { code: EQUAL, yes: 0, no: 10, k: n })
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: argument(0) })
+    f.push(Op { code: EQUAL, yes: 0, no: 7, k: 2 })
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: argument(1) })
+    f.push(Op { code: AND, yes: 0, no: 0, k: 15 })
+    f.push(Op { code: EQUAL, yes: 0, no: 4, k: 1 })
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: argument(2) })
+    f.push(Op { code: EQUAL, yes: 1, no: 0, k: 0 })
+    f.push(Op { code: EQUAL, yes: 0, no: 1, k: 6 })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: ALLOW })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: REFUSE })
+}
+/// For call `n`: allows it only when argument `i` masked with `mask` is 0.
+priv fn unless_zero(mut f: Vec<Op>, n: u32, i: u32, mask: u32) {
+    f.push(Op { code: EQUAL, yes: 0, no: 5, k: n })
+    f.push(Op { code: LOAD, yes: 0, no: 0, k: argument(i) })
+    f.push(Op { code: AND, yes: 0, no: 0, k: mask })
+    f.push(Op { code: EQUAL, yes: 1, no: 0, k: 0 })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: REFUSE })
+    f.push(Op { code: RETURN, yes: 0, no: 0, k: ALLOW })
+}

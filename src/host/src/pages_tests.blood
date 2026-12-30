@@ -1,0 +1,254 @@
+namespace host
+
+const PAGE_APP: str = "{\"title\":\"P\",\"ui\":true,\"calls\":[\"other\"],\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"},{\"name\":\"careful\",\"effect\":\"write\",\"approval\":\"always\"}]}"
+priv fn say_key(op: str, k: str) -> str { say(op, "{\"key\":\"$k\",\"value\":1}") }
+priv fn say_sql(op: str, text: str) -> str { say(op, "{\"sql\":${core.quote(text)}}") }
+/// A page's query or call of the tool that runs these ops.
+priv fn query(ops: Vec<str>, known: bool) -> str { "{\"tool\":\"read\",\"input\":${core.quote(ops_input(ops))},\"known\":$known}" }
+priv fn write_ops(ops: Vec<str>) -> str { "{\"tool\":\"write\",\"input\":${core.quote(ops_input(ops))},\"touched\":true}" }
+priv fn queries(all: Vec<str>) -> Vec<PageQuery> fails { std.json.Bad } { std.json.decode("[${std.text.join(all, ",")}]")? }
+priv fn page_for(c: Core, app: str) -> (AppRow, str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let tok = page_token(c, app, pair(c, new_pair_code(c)?)?)?
+    let _ = next_turn(c, tok)
+    (app_row(c, app)?, tok)
+}
+
+test "a page's token is for one app, and ends with the session" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        install(c, "plain", "ops", OPS_APP)?
+        let session = pair(c, new_pair_code(c)?)?
+        assert (try page_token(c, "plain", session)).err() is .Some(e) && e.code == "unsupported"
+        let tok = page_token(c, "p", session)?
+        let (version, p) = page(c, tok)?
+        assert version == app_row(c, "p")?.active && p.module == "ops.wasm"
+        assert (try page(c, "nope")).is_err() && (try page_ask(c, "nope", "call", "{}")).is_err()
+        assert (try page_ask(c, tok, "delete", "{}")).is_err() && (try page_ask(c, tok, "call", "{")).is_err()
+        // Only this app's own tools, not even those of apps that it calls.
+        assert page_ask(c, tok, "call", "{\"tool\":\"plain.read\"}")?.contains("not_found")
+        // The database has no token that works.
+        assert row(c, "SELECT token||session FROM pages", [])? is .Some(r) && !r.s(0).contains(tok) && !r.s(0).contains(session)
+        // Files that the app keeps, by their name and no other way.
+        assert ask_for(c, core.owner(), "p.write", ops_input([say("file.put", "{\"name\":\"a/b.png\",\"text\":\"hi\",\"type\":\"image/png\"}")]))?.status == "done"
+        assert page_file(c, tok, "a/b.png")? == ("image/png", std.bytes.of_str("hi"))
+        for name in ["", "b.png", "../data.db", "a/../a/b.png"] { assert (try page_file(c, tok, name)).err() is .Some(e) && e.code == "not_found" }
+        // Using it keeps it alive.
+        for _ in 0..3 {
+            advance(t, PAGE_MS - 1000)
+            let _ = page(c, tok)?
+        }
+        advance(t, PAGE_MS + 1)
+        assert (try page(c, tok)).err() is .Some(e) && e.code == "denied"
+        let again = page_token(c, "p", session)?
+        end_session(c, session)?
+        assert (try page(c, again)).is_err()
+        assert page_ask(c, again, "live", "{}")?.contains("\"gone\"")
+    }
+}
+test "a live query runs again when what it read has changed, and only then" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        install(c, "other", "ops", PAGE_APP)?
+        let (a, tok) = page_for(c, "p")?
+        let make = ask_for(c, core.owner(), "p.write", ops_input([say_sql("sql.exec", "create table t (x integer)"), say_sql("sql.exec", "create table u (x integer)")]))?
+        assert make.status == "done"
+        let one: Vec<str> = [say_key("kv.get", "a")]
+        let many: Vec<str> = [say("kv.list", "{\"prefix\":\"n/\"}")]
+        let table: Vec<str> = [say_sql("sql.query", "select count(*) as n from t")]
+        let nested: Vec<str> = [say("tools.call", "{\"path\":\"other.read\",\"input\":${ops_input([say_key("kv.get", "a")])}}")]
+        let fresh = queries([query(one, false), query(many, false), query(table, false), query(nested, false)])?
+        assert parse_json(news(c, a, tok, fresh)?, "news")?.len() == 4
+        let known = queries([query(one, true), query(many, true), query(table, true), query(nested, true)])?
+        assert news(c, a, tok, known)? == "[]"
+        // What is changed, where, and which query has news.
+        let cases: Vec<(str, str, str)> = [
+            ("p", say_key("kv.set", "b"), ""), ("p", say_key("kv.set", "a"), "kv.get"), ("p", say_key("kv.set", "n/1"), "kv.list"), ("p", say_key("kv.set", "n"), "")
+            ("p", say_sql("sql.exec", "insert into u values (1)"), ""), ("p", say_sql("sql.exec", "insert into \"T\" values (1)"), "sql.query"), ("other", say_key("kv.set", "a"), "tools.call")
+        ]
+        for x in cases {
+            assert ask_for(c, core.owner(), "${x.0}.write", ops_input([x.1.clone()]))?.status == "done"
+            let got = news(c, a, tok, known)?
+            if x.2 == "" { assert got == "[]" } else { assert parse_json(got, "news")?.len() == 1 && got.contains(x.2) }
+            assert news(c, a, tok, known)? == "[]"
+        }
+        // The same answer again isn't news.
+        assert ask_for(c, core.owner(), "p.write", ops_input([say_key("kv.set", "a")]))?.status == "done"
+        assert news(c, a, tok, known)? == "[]"
+        // Looking doesn't fill the history.
+        assert runs(c, core.RunFilter { via: "page", limit: 100 })?.is_empty()
+        assert row(c, "SELECT count(*) FROM runs WHERE name='read'", [])? is .Some(r) && r.i(0) == 0
+    }
+}
+test "a query can't change or ask anything" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        let (a, tok) = page_for(c, "p")?
+        for tool in ["write", "careful"] { assert news(c, a, tok, queries([query([say_key("kv.set", "a")], false).replace("\"read\"", "\"$tool\"")])?)?.contains("denied") }
+        assert news(c, a, tok, queries([query([say("ask", "{\"title\":\"?\"}")], false)])?)?.contains("can't show its answer")
+        assert approvals(c, "pending")?.is_empty()
+        assert news(c, a, tok, queries([query([say_key("kv.get", "a")], false)])?)?.contains("[null]")
+    }
+}
+test "a call brings the news along, and one that waits for the owner says where" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        let (a, tok) = page_for(c, "p")?
+        let q = query([say_key("kv.get", "a")], true)
+        let _ = news(c, a, tok, queries([q.clone()])?)?
+        assert page_ask(c, tok, "call", write_ops([say_key("kv.set", "a")]).replace("\"touched\":true", "\"touched\":false"))?.contains("denied")
+        // Nobody works in this test, so the call takes longer than others would wait for it.
+        let slow = parse_json(page_ask(c, tok, "call", write_ops([say_key("kv.set", "a")]))?, "answer")?
+        pump(c)?
+        assert page_ask(c, tok, "wait", "{\"run\":${getj(slow, "run")}}")? == "{\"value\":[null],\"live\":[]}"
+        assert news(c, a, tok, queries([q])?)?.contains("\"value\":[1]")
+        let waits = parse_json(page_ask(c, tok, "call", write_ops([say_key("kv.set", "b")]).replace("\"write\"", "\"careful\""))?, "answer")?
+        assert gets(waits, "link").contains("/approvals/apr_")
+        let _ = answer_request(c, core.owner(), gets(waits, "link").split("/approvals/")[1], "deny")?
+        assert page_ask(c, tok, "wait", "{\"run\":${getj(waits, "run")},\"link\":${getj(waits, "link")}}")?.contains("\"code\":\"denied\"")
+        // Someone else's run isn't the page's to wait for.
+        let foreign = call(c, core.owner(), "p.read", "{}", 0)?
+        assert (try page_ask(c, tok, "wait", "{\"run\":\"${foreign.id}\"}")).err() is .Some(e) && e.code == "not_found"
+    }
+}
+test "a page that an agent looks at has the agent's rights, and ends with the look" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        let a = app_row(c, "p")?
+        let who = core.Caller { approvals: "browser", ..agent() }
+        let tok = "look-1"
+        with_live(c) { l => l.looks.insert(tok.clone(), AgentLook { app: a.uid.clone(), who: who.clone() }) }
+        assert page(c, tok)?.0 == a.active
+        // Whatever the page says, nothing was clicked yet.
+        assert page_ask(c, tok, "call", write_ops([say_key("kv.set", "a")]))?.contains("denied")
+        with_live(c) { l => { let _ = l.looks.modify(tok) { mut k => k.acts = true } } }
+        let slow = parse_json(page_ask(c, tok, "call", write_ops([say_key("kv.set", "a")]))?, "answer")?
+        let its = run_row(c, gets(slow, "run"))?
+        assert its.via == who.id && its.caller.id == who.id
+        let calls = if look_of(c, tok) is .Some(l) { l.calls.clone() } else { [] }
+        // This app asks before every change of an agent's, and the look doesn't wait for the person.
+        assert calls == [its.id] && its.status == .Waiting && !at_work(c, calls)?
+        let _ = answer_request(c, core.owner(), its.approval, "approve")?
+        assert at_work(c, calls)?
+        pump(c)?
+        assert page_ask(c, tok, "wait", "{\"run\":${getj(slow, "run")}}")? == "{\"value\":[null],\"live\":[]}"
+        assert !at_work(c, calls)?
+        // An agent that may not ask can't do it here either.
+        with_live(c) { l => { let _ = l.looks.modify(tok) { mut k => k.who.approvals = "deny" } } }
+        assert page_ask(c, tok, "call", write_ops([say_key("kv.set", "b")]).replace("\"write\"", "\"careful\""))?.contains("may not ask for")
+        // It has shown everything once its open request found nothing new.
+        with_live(c) { l => { let _ = l.looks.modify(tok) { mut k => k.still = 7 } } }
+        let _ = next_turn(c, tok)
+        assert look_of(c, tok) is .Some(l) && l.still == 0
+        with_live(c) { l => { let _ = l.looks.remove(tok) } }
+        assert (try page(c, tok)).err() is .Some(e) && e.code == "denied"
+        // An app without a page has nothing to look at.
+        install(c, "plain", "ops", OPS_APP)?
+        assert (try find_tool(c, page_reach(c, a, tok), "plain.read")).is_err()
+    }
+}
+
+test "SQL touches the tables that it names" {
+    let t = Tables { names: ["notes", "tags"] }
+    assert named("SELECT * FROM Notes n JOIN \"tags\" ON 1", t) == [Area.Table("notes"), Area.Table("tags")]
+    assert named("select 'notes_old' from other", t).is_empty()
+    assert named("drop table notes", t) == [Area.Database] && named("select name from sqlite_master", t) == [Area.Database]
+    assert named("select 1", Tables { tangled: true }) == [Area.Database]
+}
+
+struct Dice { n: u64 }
+@overflow(wrap)
+priv fn roll(mut d: Dice, below: u64) -> u64 {
+    d.n = d.n * 6364136223846793005 + 1442695040888963407
+    (d.n >> 33) % below
+}
+/// Random changes and random queries, in a plain database, one with a cascade, one with a view and one with a trigger. Whenever a
+/// query would answer something else than the page was told, the page has to hear it.
+test "no change is missed" (seed: u64) {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        let (a, tok) = page_for(c, "p")?
+        let setup: Vec<str> = [say_sql("sql.exec", "create table t (id integer primary key, x integer)"), say_sql("sql.exec", "create table u (id integer primary key, y integer)")]
+        let (cascade, view_, trigger) = (seed % 4 == 1, seed % 4 == 2, seed % 4 == 3)
+        if cascade { setup.push(say_sql("sql.exec", "create table w (id integer primary key, y integer references t(id) on delete cascade)")) }
+        if view_ { setup.push(say_sql("sql.exec", "create view big as select * from t where x > 5")) }
+        if trigger { setup.push(say_sql("sql.exec", "create trigger tr after insert on u begin insert into t (x) values (9); end")) }
+        assert ask_for(c, core.owner(), "p.write", ops_input(setup))?.status == "done"
+        let looks: Vec<str> = [
+            say_key("kv.get", "a"), say_key("kv.get", "a/1"), say("kv.list", "{\"prefix\":\"a\"}"), say("kv.list", "{\"prefix\":\"\"}"), say_sql("sql.query", "select * from t")
+            say_sql("sql.query", "select count(*) as n from u"), say_sql("sql.query", if view_ { "select count(*) as n from big" } else { "select 1" })
+            say_sql("sql.query", if cascade { "select count(*) as n from w" } else { "select 2" }), say("file.info", "{\"name\":\"f\"}"), say("file.list", "{\"prefix\":\"f\"}")
+        ]
+        let known = queries([query([l.clone()], true) for l in looks])?
+        let told: Map<str, str> = Map.new()
+        let d = Dice { n: seed + 7 }
+        for _ in 0..40 {
+            let k = ["a", "a/1", "b"][roll(mut d, 3)]
+            let n = roll(mut d, 9)
+            let op = match roll(mut d, 9) {
+                0 | 1 => say("kv.set", "{\"key\":\"$k\",\"value\":$n}")
+                2 => say("kv.delete", "{\"key\":\"$k\"}")
+                3 => say_sql("sql.exec", "insert into t (x) values ($n)")
+                4 => say_sql("sql.exec", "insert into u (y) values (1)")
+                5 | 8 => say_sql("sql.exec", "delete from t where id % 3 = ${n % 3}")
+                6 => say_sql("sql.exec", if cascade { "insert into w (y) select id from t" } else { "update t set x = x + 1" })
+                _ => say("file.put", "{\"name\":\"f$n\",\"text\":\"$n\"}")
+            }
+            let _ = ask_for(c, core.owner(), "p.write", ops_input([op]))?
+            for x in std.json.decode<Vec<Heard>>(news(c, a, tok, known)?)? { told.insert(x.input.clone(), x.value.encode()) }
+            for l in looks {
+                let now = ask_for(c, core.owner(), "p.read", ops_input([l.clone()]))?
+                assert told.lookup(ops_input([l.clone()])) == .Some(std.json.Value.parse(now.result)?.encode())
+            }
+        }
+    }
+}
+@derive(std.Json) struct Heard { input: str, value: std.json.Value }
+
+test "a live file list notices downloads, including a partly failed batch" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "p", "ops", PAGE_APP)?
+        let (a, tok) = page_for(c, "p")?
+        let ops: Vec<str> = [say("file.list", "{\"prefix\":\"docs/\"}")]
+        let _ = news(c, a, tok, queries([query(ops, false)])?)?
+        let known = queries([query(ops, true)])?
+        let save = "{\"url\":\"https://api.test/raw\",\"save\":\"docs/a\"}"
+        let bad = save.replace("/raw", "/gone").replace("docs/a", "docs/missing")
+        let batch = "{\"calls\":[$bad,${save.replace("docs/a", "docs/b")}]}"
+        for (op, name) in [(say("http.fetch", save), "docs/a"), (say("http.all", batch), "docs/b")] {
+            assert ask_for(c, core.owner(), "p.write", ops_input([op.clone()]))?.status == "done"
+            let update = news(c, a, tok, known)?
+            assert update.contains(name) && !update.contains("docs/missing")
+            assert news(c, a, tok, known)? == "[]"
+        }
+    }
+}

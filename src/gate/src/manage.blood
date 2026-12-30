@@ -1,0 +1,62 @@
+/// The tool for looking after what a connection started. Building apps and setting them up is the built-in app's.
+namespace gate
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunsArgs { action: str, run: str = "", app: str = "", status: str = "", name: str = "", @std.Json(raw) input: str = "{}", limit: u64 = 20 }
+@derive(std.Json)
+priv struct RunLine {
+    run: str, kind: str, @std.Json(omit_empty) path: str, status: str, created: str, @std.Json(omit_empty) finished: str,
+    @std.Json(omit_empty) error: str, @std.Json(omit_empty) request: str
+}
+@derive(std.Json)
+priv struct RunLines { runs: Vec<RunLine> }
+@derive(std.Json)
+priv struct RunView { run: RunLine, @std.Json(raw) input: str, steps: Vec<core.RunStep>, @std.Json(omit_empty) more: Option<u64> = .None }
+@derive(std.Json)
+priv struct FlowLine { app: str, name: str, title: str, description: str, effect: str }
+@derive(std.Json)
+priv struct FlowLines { workflows: Vec<FlowLine> }
+
+priv fn run_line(r: core.Run) -> RunLine {
+    let path = if r.app == "" { "" } else if r.kind == "tool" { "${r.app}.${r.name}" } else { "${r.app} ${r.name}" }
+    RunLine { run: r.id.clone(), kind: r.kind.clone(), path, status: r.status.clone(), created: r.created.clone(), finished: r.finished.clone(), error: core.cut(r.error, 300), request: r.approval.clone() }
+}
+priv fn runs_tool(t: Turn, a: RunsArgs) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } fails { core.Fault } {
+    match a.action {
+        "list" => {
+            if a.limit == 0 || a.limit > 100 { fail core.fault("invalid", "limit must be 1 to 100.") }
+            reply_json(std.json.encode(RunLines { runs: [run_line(r) for r in core.Host.runs(core.RunFilter { app: a.app.clone(), status: a.status.clone(), via: t.who.id.clone(), limit: a.limit })] }))
+        }
+        "show" => {
+            let r = core.Host.wait(t.who, a.run, 0)?
+            let steps = core.Host.run_steps(r.id)?
+            let all = steps.len()
+            steps.truncate(200)
+            reply_json(std.json.encode(RunView { run: run_line(r), input: if r.input.len() > 20000 { core.quote("${core.cut(r.input, 20000)}…") } else { r.input.clone() }, steps, more: if all > 200 { .Some(all - 200) } else { .None } }))
+        }
+        "stop" => {
+            core.Host.cancel(t.who, a.run)?
+            one_run(t, core.Host.wait(t.who, a.run, 0)?, 0)
+        }
+        "workflows" => {
+            let out: Vec<FlowLine> = []
+            for x in visible_apps(t.who) {
+                if (a.app != "" && x.slug != a.app) || x.active == "" { continue }
+                if x.manifest is .Some(m) { for w in m.workflows { out.push(FlowLine { app: x.slug.clone(), name: w.name.clone(), title: w.title.clone(), description: core.cut(w.description, 500), effect: w.effect.clone() }) } }
+            }
+            reply_json(std.json.encode(FlowLines { workflows: out }))
+        }
+        "start" => {
+            visible(t.who, a.app)?
+            let r = core.Host.start_workflow(t.who, a.app, a.name, a.input)?
+            // Workflows can take days, so this only looks whether it has to ask first.
+            render_now(t, r)
+        }
+        _ => fail core.fault("invalid", "action must be list, show, stop, workflows or start.")
+    }
+}
+/// The state of a run as it is, without waiting for its end.
+priv fn render_now(t: Turn, r: core.Run) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+    if r.status == "waiting" { one_run(t, r, 0) } else { render(t, Job { slots: [Slot { path: "", run: .Some(r.clone()) }] }) }
+}

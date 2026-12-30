@@ -1,0 +1,322 @@
+namespace mail
+
+priv const DEEPEST: u64 = 20
+priv const MOST_PARTS: u64 = 1000
+
+/// Reads a message. What a sender did wrong is read as well as it can be: only something without any headers fails. The first text and the
+/// first HTML are `text` and `html`, and everything else is one of the `files`, also a message inside this one.
+pub fn read(data: [u8]) -> Mail fails { BadMail } {
+    let (head, body) = split(data)
+    if head.is_empty() { fail bad("this isn't a mail message: it has no headers") }
+    let m = Mail {}
+    for (label, raw) in head {
+        match std.text.ascii_lower_str(label) {
+            "from" => m.from = addresses(raw).get_cloned(0) ?? ""
+            "to" => m.to = addresses(raw)
+            "cc" => m.cc = addresses(raw)
+            "bcc" => m.bcc = addresses(raw)
+            "reply-to" => m.reply_to = addresses(raw)
+            "subject" => m.subject = unworded(raw)
+            "date" => m.date = date_of(raw)
+            "message-id" => m.id = ids(raw).get_cloned(0) ?? ""
+            "references" => m.answers = ids(raw)
+            "in-reply-to" => { if m.answers.is_empty() { m.answers = ids(raw) } }
+            "mime-version" | "content-type" | "content-transfer-encoding" | "content-disposition" => {}
+            _ => m.headers.push((label.clone(), unworded(raw)))
+        }
+    }
+    let left = MOST_PARTS
+    take_part(mut m, head, body, 0, mut left)
+    m
+}
+/// The value of one of the `headers`, or empty.
+pub fn Mail.header(m: Mail, name: str) -> str {
+    for (label, value) in m.headers { if std.text.eq_ignore_ascii_case(label, name) { return value.clone() } }
+    ""
+}
+
+/// The headers, with lines that go on put together, and the rest.
+priv fn split(data: [u8]) -> (Vec<(str, str)>, [u8]) from { data } {
+    let out: Vec<(str, str)> = []
+    let at = 0u64
+    while at < data.len {
+        let end = at
+        while end < data.len && data[end] != '\n' { end += 1 }
+        let stop = if end > at && data[end - 1] == '\r' { end - 1 } else { end }
+        let line = std.text.from_utf8_lossy(data[at..stop])
+        let after = std.num.min(end + 1, data.len)
+        if line.is_empty() { return (out, data[after..]) }
+        if (line.starts_with(" ") || line.starts_with("\t")) && !out.is_empty() { out[out.len() - 1].1.push(" ${line.trim()}") } else {
+            // The line that a mailbox file puts in front of a message has no colon.
+            let colon = line.find(":") ?? 0
+            if colon == 0 { if !line.starts_with("From ") { return (out, data[at..]) } } else { out.push((line[0..colon].trim().clone(), line[colon + 1..].trim().clone())) }
+        }
+        at = after
+    }
+    (out, data[data.len..])
+}
+priv fn field(head: Vec<(str, str)>, name: str) -> str {
+    for (label, value) in head { if std.text.eq_ignore_ascii_case(label, name) { return value.clone() } }
+    ""
+}
+
+// ---- Parts ----
+
+priv fn take_part(mut m: Mail, head: Vec<(str, str)>, body: [u8], depth: u64, mut left: u64) {
+    if left == 0 { return }
+    left -= 1
+    let (kind, more) = parameters(field(head, "content-type"))
+    if kind.is_empty() { kind = "text/plain" }
+    let line = find(more, "boundary")
+    if kind.starts_with("multipart/") && !line.is_empty() && depth < DEEPEST {
+        for (from, to) in parts_of(body, line) {
+            let (inner, rest) = split(body[from..to])
+            take_part(mut m, inner, rest, depth + 1, mut left)
+        }
+        return
+    }
+    let (place, about) = parameters(field(head, "content-disposition"))
+    let data = decoded(body, std.text.ascii_lower_str(field(head, "content-transfer-encoding").trim()))
+    let called = find(about, "filename")
+    if called.is_empty() { called = find(more, "name") }
+    let id = ids(field(head, "content-id")).get_cloned(0) ?? ""
+    if place != "attachment" && called.is_empty() && id.is_empty() {
+        let set = find(more, "charset")
+        if kind == "text/plain" && m.text.is_empty() {
+            m.text = readable(data, set).replace("\r\n", "\n")
+            return
+        }
+        if kind == "text/html" && m.html.is_empty() {
+            m.html = readable(data, set).replace("\r\n", "\n")
+            return
+        }
+    }
+    // An empty text between others is nothing that someone attached.
+    if data.is_empty() && called.is_empty() && kind.starts_with("text/") { return }
+    m.files.push(File { name: called, kind, data, id })
+}
+/// Where the parts between the lines `--line` begin and end, up to `--line--`.
+priv fn parts_of(body: [u8], line: str) -> Vec<(u64, u64)> {
+    let mark = std.bytes.of_str("--$line")
+    let out: Vec<(u64, u64)> = []
+    let from: Option<u64> = .None
+    let at = 0u64
+    while at < body.len {
+        let end = at
+        while end < body.len && body[end] != '\n' { end += 1 }
+        if end - at >= mark.len() && body[at..at + mark.len()] == mark.view_of() {
+            let rest = std.text.from_utf8_lossy(body[at + mark.len()..end]).trim().clone()
+            if rest.is_empty() || rest == "--" {
+                if from is .Some(a) {
+                    // The line break before the mark belongs to it.
+                    let stop = if at > a && body[at - 1] == '\n' { at - 1 } else { at }
+                    if stop > a && body[stop - 1] == '\r' { stop -= 1 }
+                    out.push((a, stop))
+                }
+                if rest == "--" { return out }
+                from = .Some(std.num.min(end + 1, body.len))
+            }
+        }
+        at = end + 1
+    }
+    if from is .Some(a) && a < body.len { out.push((a, body.len)) }
+    out
+}
+priv fn decoded(data: [u8], how: str) -> Vec<u8> {
+    match how {
+        "base64" => unbase(data)
+        "quoted-printable" => unquoted_bytes(data, false)
+        _ => data.to_vec()
+    }
+}
+/// Base64 with anything else in between, such as line breaks. What's after its end doesn't count.
+priv fn unbase(data: [u8]) -> Vec<u8> {
+    let kept = ""
+    for b in data {
+        if b == '=' { break }
+        if std.text.is_ascii_alnum(b) || b == '+' || b == '/' { std.text.push_scalar(mut kept, b.to_u32()) }
+    }
+    // One character alone holds less than a byte.
+    if kept.len() % 4 == 1 { kept = kept[0..kept.len() - 1].clone() }
+    std.enc.base64_decode_vec(kept, .StandardNoPad) ?? []
+}
+/// `=41` is a byte, and a `=` at the end of a line joins it with the next. In a header `_` is a space.
+priv fn unquoted_bytes(data: [u8], header: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < data.len {
+        let b = data[i]
+        if b == '=' {
+            if i + 2 < data.len && std.enc.hex_nibble(data[i + 1]) is .Some(high) && std.enc.hex_nibble(data[i + 2]) is .Some(low) {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+            let end = i + 1
+            while end < data.len && (data[end] == ' ' || data[end] == '\t' || data[end] == '\r') { end += 1 }
+            if end >= data.len || data[end] == '\n' {
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(if header && b == '_' { ' ' } else { b })
+        i += 1
+    }
+    out.into_vec()
+}
+/// Bytes as text. Old Western alphabets are read as Windows does, and other ones than UTF-8 as well as that goes.
+priv fn readable(data: [u8], set: str) -> str {
+    let old = std.text.ascii_lower_str(set) is "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "iso-8859-15"
+    if !old && !(set.is_empty() && (try std.bytes.validate_utf8(data)).is_err()) { return std.text.from_utf8_lossy(data) }
+    let out = ""
+    for b in data { std.text.push_scalar(mut out, if b < 128 || b > 159 { b.to_u32() } else { std.text.windows_1252_char(b) }) }
+    out
+}
+
+// ---- Headers ----
+
+/// Follows a text from its start and knows what's inside quotes. There a backslash takes the next character as it is.
+priv struct Quotes { open: bool = false, taken: bool = false }
+priv fn Quotes.around(mut q: Quotes, c: u8) -> bool {
+    if q.taken { q.taken = false } else if q.open && c == '\\' { q.taken = true } else if c == '"' {
+        q.open = !q.open
+        return true
+    }
+    q.open
+}
+/// `text/plain; charset="utf-8"` as its first word, in small letters, and the rest by name.
+priv fn parameters(s: str) -> (str, Vec<(str, str)>) {
+    let pieces: Vec<str> = []
+    let from = 0u64
+    let q = Quotes {}
+    for i in 0..=s.len() {
+        if i < s.len() && (q.around(s.byte(i)) || s.byte(i) != ';') { continue }
+        pieces.push(s[from..i].trim().clone())
+        from = i + 1
+    }
+    let out: Vec<(str, str)> = []
+    for i in 1..pieces.len() {
+        let eq = pieces[i].find("=") ?? continue
+        out.push((std.text.ascii_lower_str(pieces[i][0..eq].trim()), unquoted(pieces[i][eq + 1..].clone())))
+    }
+    (std.text.ascii_lower_str(pieces[0]), out)
+}
+/// A parameter by its name. It can be in pieces, `name*0*=` and `name*1=`, and say its alphabet: `UTF-8''caf%C3%A9`.
+priv fn find(list: Vec<(str, str)>, name: str) -> str {
+    let whole = ""
+    let coded = false
+    for i in 0u64..100 {
+        let found = false
+        for (key, value) in list {
+            if key == "$name*$i" || key == "$name*$i*" || (i == 0 && key == "$name*") {
+                if i == 0 { coded = key.ends_with("*") }
+                whole.push(value)
+                found = true
+                break
+            }
+        }
+        if !found { break }
+    }
+    if whole.is_empty() {
+        for (key, value) in list { if key == name { return unworded(value) } }
+        return ""
+    }
+    if !coded { return whole }
+    let first = whole.find("'") ?? return whole
+    let second = whole.find_from("'", first + 1) ?? return whole
+    let coded_text = whole[second + 1..].clone()
+    let raw = std.bytes.of_str(coded_text.replace("=", "=3D").replace("%", "="))
+    readable(unquoted_bytes(raw, false), whole[0..first].clone())
+}
+/// Text with `=?UTF-8?B?..?=` in it. Between two of these a space means nothing, and a character can start in one and end in the next.
+priv fn unworded(s: str) -> str {
+    let out = ""
+    let bytes: Vec<u8> = []
+    let set = ""
+    let after = false
+    let at = 0u64
+    while at < s.len() {
+        let start = s.find_from("=?", at) ?? s.len()
+        if start < s.len() && word_at(s, start) is .Some(w) {
+            let joined = after && s[at..start].trim().is_empty()
+            if !joined || w.1 != set {
+                out.push(readable(bytes, set))
+                bytes.clear()
+                if !joined { out.push(s[at..start]) }
+                set = w.1.clone()
+            }
+            for b in w.2 { bytes.push(b) }
+            after = true
+            at = w.0
+            continue
+        }
+        out.push(readable(bytes, set))
+        bytes.clear()
+        after = false
+        let end = std.num.min(start + 2, s.len())
+        out.push(s[at..end])
+        at = end
+    }
+    out.push(readable(bytes, set))
+    out
+}
+/// Where the word at `at` ends, its alphabet and its bytes.
+priv fn word_at(s: str, at: u64) -> Option<(u64, str, Vec<u8>)> {
+    let a = (try s.find_from("?", at + 2)).ok()?
+    let b = (try s.find_from("?", a + 1)).ok()?
+    let end = (try s.find_from("?=", b + 1)).ok()?
+    let data = std.bytes.of_str(s[b + 1..end])
+    let bytes = match s[a + 1..b] { "B" | "b" => unbase(data), "Q" | "q" => unquoted_bytes(data, true), _ => return .None }
+    // A language can stand after the alphabet: `utf-8*en`.
+    let set = s[at + 2..a].clone()
+    if (try set.find("*")).ok() is .Some(star) { set = set[0..star].clone() }
+    .Some((end + 2, set, bytes))
+}
+/// Addresses between commas, each as `Name <address>` or alone. A group's name goes, and its members stay.
+priv fn addresses(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let q = Quotes {}
+    let inside = false
+    for i in 0..=s.len() {
+        if i < s.len() {
+            let c = s.byte(i)
+            let quoted = q.around(c)
+            if !quoted && c == '<' { inside = true }
+            if !quoted && c == '>' { inside = false }
+            if !quoted && !inside && c == ':' { from = i + 1 }
+            if quoted || inside || (c != ',' && c != ';') { continue }
+        }
+        if from < i {
+            let one = s[from..i].trim().clone()
+            let (who, at) = (unworded(name(one)), email(one))
+            if !at.is_empty() { out.push(if who.is_empty() { at } else { "$who <$at>" }) }
+        }
+        from = i + 1
+    }
+    out
+}
+priv fn ids(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("<", " ").replace(">", " ").split(" ") { if !w.trim().is_empty() { out.push(w.trim().clone()) } }
+    out
+}
+/// `Wed, 1 Jul 2026 09:00:00 +0200 (CEST)` as RFC 3339 in UTC, or empty.
+priv fn date_of(s: str) -> str {
+    let w = [x.clone() for x in s.replace(",", " ").replace("\t", " ").split(" ") if !x.is_empty()]
+    if !w.is_empty() && !std.text.is_ascii_digit(w[0].byte(0)) { let _ = w.remove(0) ?? "" }
+    if w.len() < 4 { return "" }
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let low = std.text.ascii_lower_str(w[1])
+    let month = 0u64
+    for i in 0u64..12 { if low.starts_with(months[i * 3..i * 3 + 3]) { month = i + 1 } }
+    let year = std.num.parse_u64(w[2]) ?? return ""
+    if w[2].len() < 4 { year += if year < 50 { 2000 } else { 1900 } }
+    let clock = if w[3].len() == 5 { "${w[3]}:00" } else { w[3].clone() }
+    let zone = w.get_cloned(4) ?? "+0000"
+    let digits = std.num.parse_u64(if zone.len() == 5 { zone[1..] } else { "" }) ?? 0
+    let t = std.time.parse_rfc3339("$year-${two(month)}-${two(std.num.parse_u64(w[0]) ?? 0)}T${clock}Z") ?? return ""
+    let away = (digits / 100 * 3600 + digits % 100 * 60).to_i64() + (match zone { "EDT" => -14_400, "EST" | "CDT" => -18_000, "CST" | "MDT" => -21_600, "MST" | "PDT" => -25_200, "PST" => -28_800, _ => 0 })
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - (if zone.starts_with("-") { -away } else { away }) * 1_000_000_000 })
+}
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,0 +1,11 @@
+Package {
+    name: "runner", caps: [.Clock, .Env, .Fs, .Process, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "core"
+            source: .Path { path: "../core" }
+            caps: [.Clock, .Random]
+        }
+    ]
+}

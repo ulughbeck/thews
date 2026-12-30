@@ -1,0 +1,44 @@
+namespace dash
+
+/// The workflows on the left, and the runs of one or of all on the right. `?name=` picks one.
+priv fn workflows_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    if !v.live { return show_app(c, v, .Automation, "", no_version(v, "run its workflows")) }
+    let name = val(c.query, "name")
+    let picked: Option<core.WorkflowDef> = .None
+    let names = html""
+    for w in v.m.workflows {
+        if w.name == name { picked = .Some(w.clone()) }
+        names.add(html"<a href='${v.base}/workflows?name=${enc(w.name)}'${if w.name == name { html" aria-current='page'" } else { html"" }}><strong>${titled(w.title, w.name)}</strong>${if w.description.is_empty() { html"" } else { html"<small>${w.description}</small>" }}</a>")
+    }
+    if !name.is_empty() && picked.is_none() { fail core.fault("not_found", "This app has no workflow with that name.") }
+    if v.m.workflows.is_empty() { names = html"<p class='muted small pad'>This version has no workflows.</p>" }
+    let side = html"${strip(html"<a class='row' href='${v.base}/automation'>${icon(.Left)}Automation</a>", html"")}<nav class='fill items' aria-label='Workflows'><a href='${v.base}/workflows'${if name.is_empty() { html" aria-current='page'" } else { html"" }}><strong>All runs</strong></a>$names</nav>"
+    let runs = [r.clone() for r in core.Host.runs(core.RunFilter { app: v.app.slug.clone(), limit: 200 }) if kind_of(r) == .Workflow && (name.is_empty() || r.name == name)]
+    let rows = html""
+    for r in runs { rows.add(workflow_run(c, v, r)) }
+    let list = if rows.is_empty() { html"<p class='muted'>No runs yet. They show up here after a workflow starts.</p>" } else { html"<div class='wruns'><div class='wrun-h'><span>Workflow</span><span>Status</span><span>Started</span></div>$rows</div>" }
+    let head = if picked is .Some(w) {
+        let start = form(c, "${v.base}/workflows", "f", html"${hidden("name", w.name)}${input(Input { name: "json", label: "Input as JSON", value: "{}", kind: "area", mono: true, extra: html" rows='4' spellcheck='false'" })}<div class='row'>${submit("Start workflow", "s")}</div>")
+        html"<div><div class='row'><h2 class='big'>${titled(w.title, w.name)}</h2>${effect_words(core.ToolDef { name: w.name.clone(), effect: w.effect.clone(), approval: w.approval.clone() })}</div>${if w.description.is_empty() { html"" } else { html"<p class='muted'>${w.description}</p>" }}</div><details class='act'><summary>Start…</summary>$start</details>"
+    } else { html"<h2 class='big'>Recent runs</h2>" }
+    let main = html"<div class='fill pad'><div class='stack'>$head$list</div></div>"
+    show_app(c, v, .Automation, "", panes(false, "Workflows", side, main, true))
+}
+/// One run, which opens to show how it went.
+priv fn workflow_run(c: Ctx, v: AppView, r: core.Run) -> html.Html {
+    let about = ""
+    let title = r.name.clone()
+    for w in v.m.workflows { if w.name == r.name {
+        about = w.description.clone()
+        title = titled(w.title, w.name)
+    } }
+    let now = state_of(r)
+    let result = match now {
+        .Done => if r.result.is_empty() || r.result == "null" { html"<p>It finished without a result.</p>" } else { html"<h3>Result</h3>${code(pretty(r.result))}" }
+        .Failed | .Denied | .Unknown => html"<p class='bad pre wrap'>${if r.error.is_empty() { "It gave no reason." } else { r.error.clone() }}</p>"
+        .Waiting => html"<p>It waits for your answer. ${if r.approval.is_empty() { html"" } else { html"<a class='u' href='/approvals/${enc(r.approval)}'>Open the request</a>" }}</p>"
+        .Sleeping => if r.wake.is_empty() { html"<p>It continues later.</p>" } else { html"<p>It continues ${when(c.now, r.wake)}.</p>" }
+        .Queued | .Running => html"<p>It's running.</p>"
+    }
+    html"<details class='grp wrun'><summary><span><strong>${title}</strong>${if about.is_empty() { html"" } else { html"<small>${about}</small>" }}</span><span>${state_pill(now)}</span><span class='muted small'>${when(c.now, r.created)}</span></summary><div class='wrun-b'>$result<p><a class='u small' href='/activity/${enc(r.id)}'>Input and steps</a></p></div></details>"
+}

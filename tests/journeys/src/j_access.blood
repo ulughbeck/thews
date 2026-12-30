@@ -1,0 +1,128 @@
+namespace journeys
+
+const PROMPTING: str = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":{\"form\":{},\"url\":{}}},\"clientInfo\":{\"name\":\"journeys\",\"version\":\"1\"}}"
+
+/// Who says yes, and where: the app decides when to ask, the connection where, and the owner changes both at any time.
+priv fn access(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("till", w.source("till")?)?
+    b.make("ledger", w.source("ledger")?)?
+    policy(b, "till", "app")?
+
+    // The app's own rule, answered through the agent.
+    let a = b.connect("model", [], "model")?
+    same("a small payment", a.done("till.pay", "{\"amount\":5}")?.encode(), "5")?
+    let refused = a.call("till.pay", "{\"amount\":500}")?
+    same("a payment that's too large", text(refused.value, "error.code"), "denied")?
+    let held = a.call("till.pay", "{\"amount\":50}")?
+    let (run, _) = paused(held)?
+    let request = text(held.value, "request.id")
+    has("what the agent is told", text(held.value, "instructions"), "Never answer on the user's behalf")?
+    want(a.ask("resume", "{\"run\":${quote(run)},\"request\":\"apr_other\",\"response\":{\"action\":\"accept\"}}")?.failed, "an answer to another request was taken")?
+    let yes = a.ask("resume", "{\"run\":${quote(run)},\"request\":${quote(request)},\"response\":{\"action\":\"accept\",\"content\":{}}}")?
+    same("the payment after the answer", at(yes.value, "value").encode(), "55")?
+    has("who answered, on the request's page", b.open("/approvals/$request")?.main(), "passed on an answer")?
+
+    // In automatic mode the app's request is answered, and what the owner marked still asks.
+    let auto = b.connect("robot", [], "automatic")?
+    same("a refund in automatic mode", auto.done("till.refund", "{\"amount\":1}")?.encode(), "56")?
+    has("the automatic answer in the history", b.open("/activity?q=refund")?.main(), "Approved automatically")?
+    let _ = paused(auto.call("ledger.add", "{\"text\":\"x\"}")?)?
+    same("a picture", text(parse("a picture", auto.post(tool_call(3, "call", "{\"calls\":{\"path\":\"till.picture\"}}"))?.body)?, "result.content.1.type"), "image")?
+
+    prompts(w, b)?
+    events(w, b, a)?
+    builds(w, b, a)?
+}
+priv fn policy(b: Browser, app: str, value: str) needs { Outside } fails { Bad } {
+    same("setting when $app asks", "${b.submit(b.open("/apps/$app/settings")?, "/apps/$app/settings", [head("policy", value)])?.status}", "200")?
+}
+
+/// The client's own prompts, cancelling and news, over `thews mcp`.
+priv fn prompts(w: World, b: Browser) needs { Outside } fails { Bad } {
+    let native = b.connect("prompts", [], "native")?
+    let id = ""
+    for c in items(w.api("GET", "/api/connections")?, "") { if text(c, "name") == "prompts" { id = text(c, "id") } }
+    let p = w.stdio(native.token)?
+    let r = try prompt_steps(w, b, id, mut p)
+    let _ = p.close()
+    r?
+}
+priv fn prompt_steps(w: World, b: Browser, id: str, mut p: Pipe) needs { Outside } fails { Bad } {
+    has("initialize", p.ask(rpc(1, "initialize", PROMPTING))?, "\"listChanged\":true")?
+    p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    let ask = parse("a prompt", p.ask(tool_call(2, "call", "{\"calls\":{\"path\":\"till.pay\",\"input\":{\"amount\":44}}}"))?)?
+    same("what the client is asked", "${text(ask, "method")} ${text(ask, "params.mode")}", "elicitation/create form")?
+    has("the prompt's text", text(ask, "params.message"), "\"amount\": 44")?
+    let paid = read_told("the call after the prompt", p.ask("{\"jsonrpc\":\"2.0\",\"id\":${quote(text(ask, "id"))},\"result\":{\"action\":\"accept\",\"content\":{}}}")?)?
+    same("the payment", at(paid.value, "value").encode(), "100")?
+    let form = parse("a form", p.ask(tool_call(3, "call", "{\"calls\":{\"path\":\"till.ask\"}}"))?)?
+    same("the form's field", text(form, "params.requestedSchema.properties.name.type"), "string")?
+    let named = read_told("the call after the form", p.ask("{\"jsonrpc\":\"2.0\",\"id\":${quote(text(form, "id"))},\"result\":{\"action\":\"accept\",\"content\":{\"name\":\"Ann\"}}}")?)?
+    same("the answered question", text(named.value, "value"), "Hello Ann")?
+
+    // Giving a call up ends its run.
+    p.tell(tool_call(4, "call", "{\"calls\":{\"path\":\"till.spin\"}}"))?
+    nap(1500)
+    p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":4}}")?
+    let end = now_ms() + 15_000
+    loop {
+        let last = items(w.api("GET", "/api/runs?app=till&limit=1&via=$id")?, "")[0].clone()
+        if text(last, "status") == "failed" { break }
+        if now_ms() > end { fail wrong("a cancelled call is still ${text(last, "status")}") }
+        nap(200)
+    }
+    // Less access shows at once, and the client hears that its tools changed.
+    let changed = b.submit(b.open("/connections/$id")?, "/connections/$id", [head("scope", "some"), head("app", "ledger"), head("tools:ledger", "some"), head("tool:ledger", "list"), head("app", "till"), head("tools:till", "some"), head("tool:till", "total")])?
+    same("saving the connection", "${changed.status}", "200")?
+    has("the news", p.next("news about tools")?, "notifications/tools/list_changed")?
+    let list = p.ask(tool_call(5, "search", "{\"query\":\"ledger till\",\"limit\":50}"))?
+    has("what is left", list, "till.total")?
+    lacks("the tools after the change", list, "till.pay")?
+    lacks("the tools after the change", list, "ledger.add")?
+}
+
+/// A client of the current revision subscribes to an event, and its address gets it.
+priv fn events(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    let about = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    let listed = a.modern("events/list", "{$about}")?
+    has("the events", listed, "\"name\":\"till.paid\"")?
+    let ask = "{\"name\":\"till.paid\",\"delivery\":{\"mode\":\"webhook\",\"url\":\"${w.a}/PATH\",\"secret\":\"whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"},$about}"
+    has("an address that doesn't answer the challenge", a.modern("events/subscribe", ask.replace("PATH", "api/reflect"))?, "-32015")?
+    has("subscribing", a.modern("events/subscribe", ask.replace("PATH", "ear"))?, "\"refreshBefore\"")?
+    let before = w.count("POST", "/ear")?
+    let _ = a.done("till.pay", "{\"amount\":2}")?
+    let end = now_ms() + 15_000
+    while w.count("POST", "/ear")? == before { if now_ms() > end { fail wrong("the event never arrived") } else { nap(200) } }
+    let id = ""
+    for c in items(w.api("GET", "/api/connections")?, "") { if text(c, "name") == "model" { id = text(c, "id") } }
+    let page = b.open("/connections/$id")?.main()
+    has("the connection's page", page, "till: paid")?
+    lacks("the connection's page", page, "Last delivery failed")?
+}
+
+/// Building and managing apps.
+priv fn builds(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    let user = b.connect("user", [], "model", false)?
+    want(user.call("thews.apps_list")?.failed, "a connection without the right to manage apps managed them")?
+    same("its deploys", "${w.api_as(user.token, "POST", "/api/apps/ledger/deploy")?.status}", "403")?
+
+    // An app without accounts works as soon as its agent has deployed it.
+    let made = a.manage("apps_create", "{\"slug\":\"mine\",\"files\":[{\"path\":\"app.blood\",\"text\":${quote(w.source("ledger")?.replace("ui: true", "ui: false").replace("sdk.json(wipe()?)", "sdk.json(sdk.http.send_json<sdk.Json, sdk.Json>(\"POST\", \"http://127.0.0.1:${w.a_port}/echo\", sdk.obj())?)"))}}]}")?
+    want(!made.failed, "creating an app: ${cut(made.text, 400)}")?
+    let live = a.manage("apps_deploy", "{\"slug\":\"mine\"}")?
+    want(at(live.value, "active").as_bool() == .Some(true), "the agent's app isn't live: ${cut(live.text, 1200)}")?
+    same("its write tool", text(a.done("mine.add", "{\"text\":\"one\"}")?, "text"), "one")?
+
+    // Changes that ask, answered through the agent.
+    let held = a.manage("apps_rename", "{\"slug\":\"mine\",\"title\":\"Renamed\"}")?
+    let (run, _) = paused(held)?
+    let done = a.ask("resume", "{\"run\":${quote(run)},\"request\":${quote(text(held.value, "request.id"))},\"response\":{\"action\":\"accept\"}}")?
+    same("renaming", text(done.value, "value.title"), "Renamed")?
+    let gone = a.manage("apps_delete", "{\"slug\":\"mine\"}")?
+    let _ = paused(gone)?
+    b.answer("/approvals/${text(gone.value, "request.id")}", "approve")?
+    same("deleting", text(a.resume(text(gone.value, "run"))?.value, "value.deleted"), "mine")?
+    has("the agent's runs", a.ask("runs", "{\"action\":\"list\"}")?.text, "\"path\":\"thews.apps_rename\"")?
+}

@@ -1,0 +1,152 @@
+namespace dash
+
+test "schedules are made, changed and removed" {
+    let list = get("/apps/desk/automation").body
+    assert list.contains("daily at 08:00, UTC") && list.contains("Next <time") && list.contains("Account required") && list.contains("Changed by you")
+    let new = get("/apps/desk/new-schedule?tool=search_issues").body
+    // The computer's own zone, and nine in the morning, are where a new one starts.
+    assert new.contains("value='Europe/Berlin'") && new.contains("value='09:00'") && new.contains("desk.search_issues")
+    assert get("/apps/desk/new-schedule").body.contains("new-schedule?tool=whoami")
+    assert get("/apps/desk/new-schedule?tool=nope").status == 404
+    let made = post("/apps/desk/new-schedule?tool=search_issues", "title=Mornings&way=days&at=09%3A05&day=1&day=5&n=1&unit=60&cron=&zone=Asia%2FTashkent&approvals=skip&mode=form&action=send&in/query=outage&in/limit=20")
+    assert made.log == ["save_schedule desk||Mornings|search_issues|{\"every_seconds\":0,\"cron\":\"5 9 * * 1,5\",\"zone\":\"Asia/Tashkent\"}|{\"query\":\"outage\",\"limit\":20}|skip"]
+    assert made.res.status == 303
+    let every = post("/apps/desk/schedules/stale", "way=every&n=2&unit=3600&zone=UTC&approvals=ask&mode=json&action=send&json=%7B%7D")
+    assert every.log == ["save_schedule desk|stale|||{\"every_seconds\":7200,\"cron\":\"\",\"zone\":\"\"}|{}|ask"]
+    for bad in ["way=every&n=x&unit=60", "way=every&n=0&unit=60", "way=days&at=25%3A00", "way=cron&cron=", "way=no", "way=days&at=09%3A00&day=9"] {
+        let r = post("/apps/desk/schedules/stale", "$bad&zone=UTC&approvals=ask&mode=json&action=send&json=%7B%7D")
+        if r.res.status != 400 || !r.log.is_empty() { dbg(bad.clone()) }
+        assert r.res.status == 400 && r.log.is_empty() && r.res.body.contains("role='alert'")
+    }
+    // What was typed stays when an input is wrong.
+    let typo = post("/apps/desk/new-schedule?tool=search_issues", "title=Mine&way=cron&cron=0+9+*+*+*&zone=UTC&approvals=ask&mode=form&action=send&in/limit=x")
+    assert typo.res.status == 400 && typo.res.body.contains("value='Mine'") && typo.res.body.contains("value='0 9 * * *'")
+    assert post("/apps/desk/schedules", "name=search_issues.1&action=drop").log == ["drop_schedule desk|search_issues.1"]
+    assert get("/apps/desk/schedules/search_issues.1").body.contains("value='09:30'") && get("/apps/desk/schedules/none").status == 404
+}
+test "schedule times go into the form and come back" {
+    for t in [
+        core.Timing { every_seconds: 60 }, core.Timing { every_seconds: 5400 }, core.Timing { every_seconds: 7200 }, core.Timing { every_seconds: 86400 }, core.Timing { cron: "30 7 * * *", zone: "UTC" }
+        core.Timing { cron: "0 9 * * 1,2,3,4,5", zone: "Europe/Berlin" }, core.Timing { cron: "*/5 * 1 * *", zone: "UTC" }, core.Timing { cron: "5 0 * * 0", zone: "UTC" }
+    ] {
+        let back = timing_in(times_of(t))?
+        if back != t { dbg("${std.json.encode(t)} ${std.json.encode(back)}") }
+        assert back == t
+    }
+    assert times_of(core.Timing { cron: "0 9 * * MON-FRI" }).days == ["1", "2", "3", "4", "5"]
+}
+test "webhooks are set up step by step" {
+    let page = get("/apps/desk/webhooks/tracker_events").body
+    assert page.contains("hooks/h_7d1f0c52b9") && page.contains("One is saved") && page.contains("Only this computer can reach")
+    assert post("/apps/desk/webhooks/ping", "action=on").log == ["set_webhook desk|ping|true|"]
+    assert post("/apps/desk/webhooks/tracker_events", "action=secret&secret=+s3cret+").log == ["set_webhook desk|tracker_events|true|s3cret"]
+    let none = post("/apps/desk/webhooks/tracker_events", "action=secret&secret=")
+    assert none.res.status == 400 && none.log.is_empty()
+    // A secret that Thews made shows only when it's asked for, and never in an address.
+    assert !get("/apps/desk/webhooks/chat").body.contains("thews-made-secret")
+    let shown = post("/apps/desk/webhooks/chat", "action=show")
+    assert shown.res.status == 200 && shown.res.body.contains("thews-made-secret") && shown.res.body.contains("https://chat.example/apps")
+    let own = get("/apps/desk/automation").body
+    assert own.contains("The tracker answered 403.") && own.contains("Registered")
+    assert post("/apps/desk/webhooks/pulls", "action=retry&account=acc_2").log == ["retry_webhook desk|pulls|acc_2"]
+    assert post("/apps/desk/webhooks/nope", "action=on").res.status == 404
+}
+test "an app's settings are filled in on its page" {
+    let page = get("/apps/desk/settings").body
+    assert page.contains("This app needs settings") && page.contains("Goes only to chat.example") && !page.contains("thews-made-value")
+    assert get("/apps/desk").body.contains("Fill in Team to use this app.") && !get("/apps/notes").body.contains("to use this app") && !get("/apps/notes/settings").body.contains("This app's settings")
+    let r = post("/apps/desk/setup", "set.team=Core&set.size=long&set.limit=&on.digest=1&set.digest=true&set.chat_key=")
+    // Empty means back to the default, except for a secret, which stays.
+    assert r.log == ["set_setting desk|team|Core", "set_setting desk|size|long", "set_setting desk|limit|(default)", "set_setting desk|digest|true"]
+    assert post("/apps/desk/setup", "set.team=&set.size=short&set.limit=50&on.digest=1").log.is_empty()
+    assert post("/apps/desk/setup", "action=clear%3Achat_key").log == ["set_setting desk|chat_key|(default)"]
+    assert post("/apps/desk/setup", "action=make%3Aseal").log == ["set_setting desk|seal|(default)"]
+    assert post("/apps/desk/setup", "action=show%3Aseal").res.body.contains("thews-made-value")
+    let checked = post("/apps/desk/setup", "set.team=Core&action=check%3Ateam")
+    assert checked.log[0] == "set_setting desk|team|Core" && checked.res.body.contains("The team doesn&#39;t exist.")
+    let d = fake()
+    d.broken = "set_setting"
+    d.message = "Team is too long"
+    let bad = ask(d, sample("/apps/desk/setup", "set.team=My+long+team&set.chat_key=s3cret-typed"))
+    assert bad.res.status == 400 && bad.res.body.contains("Team is too long") && bad.res.body.contains("value='My long team'") && !bad.res.body.contains("s3cret-typed")
+    assert post("/apps/desk/programs", "id=mcp%3A1").log == ["stop_app_program desk|mcp:1"]
+}
+test "skills are read from the source and written back" {
+    let files: Vec<core.SourceFile> = [
+        core.SourceFile { path: "app.blood", text: "x" }, core.SourceFile { path: "skills/b/more/deep.md", text: "Deep" }, core.SourceFile { path: "skills/b/SKILL.md", text: "---\r\nname: x\r\nlicense: MIT\r\ndescription: About b\r\n---\r\n\r\nBody\r\n" }
+        core.SourceFile { path: "skills/a/SKILL.md", text: "Just text" }
+    ]
+    let all = skill_sources(files)
+    assert all.len() == 2 && all[0].name == "a" && all[0].text == "Just text"
+    assert all[1].about == "About b" && all[1].text == "Body" && all[1].files[0].path == "more/deep.md"
+    assert skill_files(all[1])?[0].text == "---\nname: b\ndescription: About b\nlicense: MIT\n---\n\nBody\n"
+    let grown = skill_from([core.Field { name: "about", value: "A" }, core.Field { name: "text", value: "T" }, core.Field { name: "path.new", value: "x.md" }, core.Field { name: "text.new", value: "X" }], "a", .Some(all[0].clone()))
+    assert [f.path.clone() for f in skill_files(grown)?] == ["skills/a/SKILL.md", "skills/a/x.md"]
+}
+test "skills are edited, saved and deployed in one step" {
+    let read = get("/apps/desk/skills/triage").body
+    assert read.contains("Search before you open an issue") && !read.contains("Save and deploy") && read.contains("skills/triage?edit=1") && read.split(" tokens").len() == 2
+    let page = get("/apps/desk/skills/triage?edit=1").body
+    assert page.contains("Search before you open an issue") && page.contains("Save and deploy") && page.contains("name='base' value='rev_3'")
+    let r = post("/apps/desk/skills/triage", "base=rev_3&about=How+to+sort&text=New+text&action=deploy")
+    assert r.res.status == 303 && to(r.res) == "/apps/desk/skills/triage?done=deployed"
+    assert r.log.len() == 2 && r.log[0].starts_with("save_source desk") && r.log[1].starts_with("deploy")
+    assert post("/apps/desk/skills/triage", "base=rev_3&about=How+to+sort&text=New&action=save").log.len() == 1
+    let new = post("/apps/desk/new-skill", "base=rev_3&name=start&about=First&text=Hi&action=deploy")
+    assert new.res.status == 303
+    for bad in ["name=Bad+Name&about=x&text=y", "name=triage&about=x&text=y", "name=ok&about=&text=y"] {
+        let b = post("/apps/desk/new-skill", "base=rev_3&$bad&action=deploy")
+        assert b.res.status >= 400 && b.log.is_empty() && b.res.body.contains("Save and deploy")
+    }
+    assert post("/apps/desk/skills/triage", "base=rev_3&action=delete").res.status == 303
+    assert post("/apps/desk/skills/none", "base=rev_3&action=delete").res.status == 404
+    let d = fake()
+    d.build_log = "app.blood:1:1 no such name"
+    let broken = ask(d, sample("/apps/desk/skills/triage", "base=rev_3&about=How&text=Kept+text&action=deploy"))
+    assert broken.res.status == 422 && broken.res.body.contains("no such name") && broken.res.body.contains("Kept text")
+}
+test "many tools stay easy to find" {
+    let d = fake()
+    let many: Vec<core.ToolDef> = []
+    for i in 0u64..500 { many.push(core.ToolDef { name: "${["issues", "pulls", "users", "teams", "repos"][i % 5]}_op_$i", title: "Operation $i", description: if i == 321 { "Rotates the *zebra* key." } else { "Does something." } }) }
+    many.push(core.ToolDef { name: "alone" })
+    for a in mut d.apps { if a.slug == "desk" { if a.manifest is .Some(m) { a.manifest = .Some(core.Manifest { tools: many.clone(), ..m.clone() }) } } }
+    let page = ask(d, sample("/apps/desk/tools/pulls_op_1", "")).res.body
+    assert page.contains("<span>Issues</span><span class='n'>100</span>") && page.split("<details class='grp'").len() == 6 && page.split("<details class='grp' open>").len() == 2
+    let found = ask(d, sample("/apps/desk/tools?q=ZEBRA", "")).res.body
+    assert found.contains("1 of 501") && found.contains("pulls_op_321") && !found.contains("pulls_op_326")
+    assert ask(d, sample("/apps/desk/tools?q=nothing+like+it", "")).res.body.contains("No matching tools")
+}
+test "schemas read like sentences" {
+    let s = "{\"type\":\"object\",\"required\":[\"to\"],\"properties\":{\"to\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/P\"},\"description\":\"Who gets **it**.\"},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9,\"default\":3},\"k\":{\"enum\":[\"a\",\"b\"]}},\"$$defs\":{\"P\":{\"type\":\"object\",\"properties\":{\"mail\":{\"type\":\"string\",\"format\":\"email\"}}}}}"
+    let h = shape(s, "Nothing.").text()
+    assert h.contains("List of object") && h.contains("<strong>it</strong>") && h.contains("Whole number from 1 to 9") && h.contains("Starts as <code>3</code>") && h.contains("One of: a, b") && h.contains("Email address")
+    assert h.split("<span class='opt'>Optional</span>").len() == 4
+    assert shape("{}", "Nothing.").text().contains("Nothing.") && shape("{\"type\":\"array\",\"items\":{\"type\":\"number\"}}", "x").text().contains("List of number")
+}
+test "Markdown keeps its shape and nothing else" {
+    let h = markdown("# Head\nOne *two*\nthree `a<b` **bold** [x](https://a.test/?q=\"1) [y](javascript:alert(1)) [z\n\n- a\n  more\n- b\n1. c\n\n```\n<raw> **no**\n```\n| a | b |\n|---|---|\n| 1 | 2 |").text()
+    assert h.contains("<p class='mdh'>Head</p><p>One <em>two</em> three <code>a&lt;b</code> <strong>bold</strong>")
+    assert h.contains("href='https://a.test/?q=&quot;1'") && !h.contains("href='javascript") && h.contains("<ul><li>a more</li><li>b</li>")
+    assert h.contains("&lt;raw&gt; **no**") && h.contains("<th>a</th><th>b</th></tr><tr><td>1</td>")
+    for odd in ["", "* a *", "**a*b", "`", "**", "[", "](", "[a](", "```", "|", "#", "1.", "- "] { let _ = markdown(odd) }
+}
+test "icons are pictures that can't run anything" {
+    assert get("/apps/desk/icon?v=1").status == 404
+    let d = fake()
+    for a in mut d.apps { if a.manifest is .Some(m) { a.manifest = .Some(core.Manifest { icon: "data:image/png;base64,iVBORw==", icon_dark: "data:image/svg+xml;base64,PHN2Zy8+", ..m.clone() }) } }
+    let own = ask(d, sample("/apps/desk/icon", "")).res
+    assert own.content_type == "image/png" && own.bytes.len() == 4 && (core.header(own.headers, "content-security-policy") ?? "").contains("sandbox")
+    let dark = ask(d, sample("/apps/desk/icon?dark=1", "")).res
+    assert dark.content_type == "image/svg+xml" && dark.bytes == std.bytes.of_str("<svg/>")
+    assert ask(d, sample("/", "")).res.body.contains("prefers-color-scheme: dark")
+}
+test "a local server's command and variables become one line" {
+    let r = post("/add/program", "title=Files&slug=files&command=npx+-y+files&vars=TOKEN%3Da+b%27c%0D%0A%0D%0AX%3D1")
+    assert r.log[0].contains("TOKEN='a b'\\''c' X='1' npx -y files")
+    assert post("/add/program", "title=Files&slug=files&command=npx&vars=oops").res.status == 400
+    assert !post("/add/program", "title=Files&slug=files&command=npx&vars=TOKEN%3Dgone%0D%0Aoops").res.body.contains("gone")
+}
+test "names in a sentence" {
+    assert listed(["Team"]) == "Team" && listed(["Team", "Key"]) == "Team and Key" && listed(["Team", "Key", "Zone"]) == "Team, Key and Zone"
+}

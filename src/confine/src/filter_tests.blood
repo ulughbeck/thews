@@ -1,0 +1,70 @@
+namespace confine
+
+/// What the kernel would answer for a call, worked out by the kernel's own rules for these instructions.
+priv fn verdict(f: Vec<Op>, machine: u32, n: u32, args: [u32]) -> u32 {
+    let a: u32 = 0
+    let i: u64 = 0
+    loop {
+        let o = f[i]
+        i += 1
+        match o.code {
+            RETURN => return o.k
+            AND => a &= o.k
+            LOAD => a = if o.k == NUMBER { n } else if o.k == MACHINE { machine } else {
+                let at = ((o.k - 16) / 8).to_u64()
+                if at < args.len() { args[at] } else { 0 }
+            }
+            EQUAL => i += (if a == o.k { o.yes } else { o.no }).to_u64()
+            AT_LEAST => i += (if a >= o.k { o.yes } else { o.no }).to_u64()
+            _ => assert false
+        }
+    }
+}
+priv fn asks(m: Machine, n: u32, args: [u32]) -> u32 { verdict(filter(m, false), audit_id(m), n, args) }
+
+test "each processor refuses what it must and allows what a compiler needs" {
+    for m in [Machine.Arm64, Machine.X64] {
+        for n in refused(m) { assert asks(m, n, []) == REFUSE }
+        for n in SHARED_OK { assert asks(m, n, []) == ALLOW }
+        // io_uring, clone3, openat2, pidfd_send_signal, and whatever a later kernel adds.
+        for n in [425u32, 435, 437, 424, 500, 0x3fffffff] { assert asks(m, n, []) == UNKNOWN }
+        // Code for another processor type would mean other numbers.
+        assert verdict(filter(m, false), 0x40000003, 1, []) == KILL
+        assert filter(m, true).len() < 256
+    }
+    assert asks(.X64, 0x40000001, []) == UNKNOWN
+    // read, write, mmap, execve, exit_group, socketpair-free pipes
+    for n in [63u32, 64, 222, 221, 94, 59] { assert asks(.Arm64, n, []) == ALLOW }
+    for n in [0u32, 1, 9, 59, 231, 293] { assert asks(.X64, n, []) == ALLOW }
+}
+test "calls that depend on an argument" {
+    for (m, openat, clone, prlimit, utimensat) in [(Machine.Arm64, 56u32, 220u32, 261u32, 88u32), (.X64, 257, 56, 302, 280)] {
+        // Reading, writing, and writing after emptying. Emptying what is opened for reading is refused.
+        for flags in [0u32, 1, 0x241, 0x202, 0x80000] { assert asks(m, openat, [0, 0, flags]) == ALLOW }
+        for flags in [0x200u32, 0x80200] { assert asks(m, openat, [0, 0, flags]) == REFUSE }
+        assert asks(m, prlimit, [0]) == ALLOW && asks(m, prlimit, [1]) == REFUSE
+        assert asks(m, utimensat, [3, 0]) == ALLOW && asks(m, utimensat, [3, 4096]) == REFUSE
+        // A thread, a child, and each kind of namespace.
+        assert asks(m, clone, [0x3d0f00]) == ALLOW && asks(m, clone, [17]) == ALLOW
+        for bit in [0x20000u32, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000] { assert asks(m, clone, [17 | bit]) == REFUSE }
+    }
+    assert asks(.X64, 2, [0, 0x200]) == REFUSE && asks(.X64, 2, [0, 0x241]) == ALLOW
+}
+priv fn online(m: Machine, n: u32, args: [u32]) -> u32 { verdict(filter(m, true), audit_id(m), n, args) }
+test "with a way to one port, only TCP sockets and signals are allowed on top" {
+    for m in [Machine.Arm64, Machine.X64] {
+        let (socket, kill, tgkill) = network_calls(m)
+        // A TCP socket, also with the flags for closing on exec and not waiting.
+        for args in [[2u32, 1, 0], [2, 1, 6], [2, 0x80801, 6]] { assert online(m, socket, args) == ALLOW }
+        // Unix sockets, IPv6, UDP, raw packets, netlink, and TCP's many-path cousin, which Landlock doesn't see.
+        for args in [[1u32, 1, 0], [10, 1, 6], [2, 2, 0], [2, 2, 17], [2, 3, 6], [16, 3, 0], [2, 1, 262]] { assert online(m, socket, args) == REFUSE }
+        assert online(m, kill, [1, 9]) == ALLOW && online(m, tgkill, [1, 1, 9]) == ALLOW
+        for n in refused(m) { if n != socket && n != kill && n != tgkill { assert online(m, n, []) == REFUSE } }
+        for (n, i) in sending(m) {
+            let args: Vec<u32> = [0, 0, 0, 0]
+            assert online(m, n, args) == ALLOW
+            args[i.to_u64()] = 0x20004000
+            assert online(m, n, args) == REFUSE
+        }
+    }
+}

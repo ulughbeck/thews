@@ -1,0 +1,121 @@
+namespace dash
+
+/// A first app that builds as it is. It's checked against the SDK by hand when either changes.
+priv const STARTER: str = r#"namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct GreetInput {
+    /// Who to greet.
+    name: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct Greeting { text: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "My app"
+            description: "Says hello."
+            tools: [sdk.tool<GreetInput, Greeting>("greet", "Greets someone by name.", .Read)]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "greet" => {
+                let i: GreetInput = input.read()?
+                sdk.json(Greeting { text: "Hello, ${i.name}!" })
+            }
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+"#
+
+priv fn way(from: Origin, glyph: Glyph, title: str, text: str) -> html.Html {
+    html"<a class='li' href='${href(.AddFrom(from))}'><div class='cell'><span class='icon'>${icon(glyph)}</span><div><strong>$title</strong><p class='muted small'>$text</p></div></div>${icon(.Right)}</a>"
+}
+priv fn agent_prompt(want: str, address: str) -> str {
+    let what = if want.trim().is_empty() { "Ask me what the app should do." } else { "What it should do: ${want.trim()}" }
+    "Help me build a new Thews app.\n\n$what\n\nRead Thews' app authoring skill first. Ask me anything you need, including which accounts it uses. Then write the app, deploy it and help me connect my accounts.\n\nIf you aren't connected to Thews yet, connect to its MCP server at $address/mcp first. The docs are at $address/docs."
+}
+priv fn add_form(c: Ctx, from: Origin, problem: html.Html, status: u16) -> core.Res needs { core.Host } {
+    let title = val(c.form, "title")
+    let slug = val(c.form, "slug")
+    let names = html"${input(Input { name: "title", label: "Name", value: title, extra: html" maxlength='100'" })}${input(Input { name: "slug", label: "ID", value: slug, optional: true, mono: true, hint: "Used in tool names. Leave it empty to make one from the name.", extra: html" maxlength='48' autocapitalize='none' spellcheck='false'" })}"
+    let head = ""
+    let about = ""
+    let body = html""
+    match from {
+        .Scratch => {
+            head = "Create from scratch"
+            about = "Describe the app and let your agent build it, or write it yourself."
+            let want = val(c.query, "want")
+            let address = core.Host.status().address
+            let text = if has(c.form, "source") { unix(val(c.form, "source")) } else { STARTER }
+            let ask = html"<section class='box p'><h2>Ask your agent</h2><form class='f gapup' action='/add/scratch'><div class='fld'><label for='want'>What should it do?</label><textarea id='want' name='want' rows='3' placeholder='Every Monday, summarize my open issues and post them to the team channel.'>\n${html.raw(want)}</textarea></div><div class='row'>${submit("Update prompt", "o s")}</div></form><div class='fld gapup'><span class='lab'>Send this to your agent</span><pre class='code copy' tabindex='0'>${agent_prompt(want, address)}</pre><p class='hint'>Click the text to select all of it, then copy.</p></div></section>"
+            let write = form(c, "/add/scratch", "f", html"$names<div class='fld'><label for='source'>app.blood</label><textarea class='mono box src' id='source' name='source' spellcheck='false' wrap='off'>\n${html.raw(text)}</textarea><p class='hint'>This starter builds as it is. You can add more files after you create the app.</p></div><div class='row'>${submit("Create app", "")}</div>")
+            body = html"$ask<section class='box p'><h2>Write it yourself</h2><div class='gapup'>$write</div></section>"
+        }
+        .Program => {
+            head = "Create from a local MCP server"
+            about = "Thews starts the program, asks it for its tools and makes an app of them. It runs as you, with all your files."
+            let command = input(Input { name: "command", label: "Command", kind: "area", value: val(c.form, "command"), mono: true, hint: "As in its instructions: npx -y @scope/server, or the JSON for other clients. Nothing in it is run by a shell.", extra: html" rows='4' spellcheck='false' autocapitalize='none' placeholder='npx -y @modelcontextprotocol/server-filesystem /Users/me/Documents'" })
+            let vars = input(Input { name: "vars", label: "Variables", kind: "area", value: "", mono: true, optional: true, hint: "One on each line, such as GITHUB_TOKEN=ghp_… They become secret settings of the app. They aren't part of its source, and agents never see them.", extra: html" rows='3' spellcheck='false' autocapitalize='none' autocomplete='off'" })
+            body = html"<section class='box p'>${form(c, "/add/program", "f", html"$command$vars$names<div class='row'>${submit("Start it and create the app", "")}</div><p class='hint'>The first start can take a minute, while the program is downloaded.</p>")}</section>"
+        }
+        .Mcp | .OpenApi | .Graphql => {
+            let (title, text, label, sample) = match from {
+                .OpenApi => ("Create from an OpenAPI document", "Each operation in the document becomes a tool. OpenAPI 3 and Swagger 2 work, as JSON or YAML.", "Document URL", "https://example.com/openapi.json")
+                .Graphql => ("Create from a GraphQL endpoint", "Each query and mutation becomes a tool.", "Endpoint URL", "https://example.com/graphql")
+                _ => ("Create from an MCP server", "Turn a remote MCP server into an app by its URL. If it wants a sign-in, that comes next.", "Server URL", "https://example.com/mcp")
+            }
+            head = title
+            about = text
+            let url = input(Input { name: "url", label, kind: "url", value: val(c.form, "url"), extra: html" placeholder='$sample'" })
+            let only = if from != .OpenApi { html"" } else { input(Input { name: "only", label: "Only paths that start with", value: val(c.form, "only"), optional: true, mono: true, hint: "For a large API, such as /repos. Leave it empty for all of them." }) }
+            body = html"<section class='box p'>${form(c, href(.AddFrom(from)), "f", html"$url$names$only<div class='row'>${submit("Create app", "")}</div>")}</section>"
+        }
+    }
+    show(c, Page { title: head.clone(), nav: .Apps, status, body: frame(html"<div class='narrow'>${back("/add", "Add app")}${heading(head, about, html"")}$problem$body</div>") })
+}
+
+priv fn add_post(c: Ctx, from: Origin) -> core.Res needs { core.Host } {
+    try {
+        let title = val(c.form, "title").trim()
+        if title.is_empty() { fail core.fault("invalid", "Enter a name for the app.") }
+        let given = val(c.form, "slug").trim()
+        let slug = if given.is_empty() { core.slugify(title) } else { given }
+        if !core.slug_ok(slug) { fail bad_slug() }
+        let a = match from {
+            .Scratch => core.Host.create_app(core.owner(), slug, title, [core.SourceFile { path: "app.blood", text: unix(val(c.form, "source")) }])?
+            .Program => {
+                let a = core.Host.import_app(core.owner(), slug, title, "program", program_line(val(c.form, "command"), unix(val(c.form, "vars"))))?
+                let built = core.Host.deploy(core.owner(), a.slug, "")?
+                return go("/apps/${enc(a.slug)}${if built.ok { "" } else { "/source" }}?done=created")
+            }
+            .Mcp | .OpenApi | .Graphql => {
+                let url = val(c.form, "url").trim()
+                if web_host(url).is_empty() { fail core.fault("invalid", "Enter a full web address that starts with https://.") }
+                return arrive(core.Host.begin_import(core.owner(), slug, title, origin_name(from), url, val(c.form, "only").trim())?)?
+            }
+        }
+        go("/apps/${enc(a.slug)}${if a.active.is_empty() { "/source" } else { "" }}?done=created")
+    } catch {
+        core.Fault { code, message } => add_form(c, from, fault_notice(core.fault(code, message)), problem(code).status)
+    }
+}
+/// The command with its variables in front, quoted as in a shell. Pasted JSON takes them into its `env`.
+priv fn program_line(command: str, vars: str) -> str fails { core.Fault } {
+    let list: Vec<str> = []
+    for l in vars.lines() { if !l.trim().is_empty() { list.push(l.trim().clone()) } }
+    for l in list { if (l.find("=") ?? 0) == 0 { fail core.fault("invalid", "Write each variable as NAME=value.") } }
+    if list.is_empty() { return command.trim() }
+    if command.trim().starts_with("{") { fail core.fault("invalid", "Put the variables into the env part of the JSON, or paste the command itself.") }
+    let quoted: Vec<str> = []
+    for l in list {
+        let eq = l.find("=") ?? 0
+        let value = l[eq + 1..l.len()].clone()
+        quoted.push("${l[0..eq]}='${value.replace("'", "'\\''")}'")
+    }
+    "${std.text.join(quoted, " ")} ${command.trim()}"
+}

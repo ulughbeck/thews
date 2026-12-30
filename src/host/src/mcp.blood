@@ -1,0 +1,98 @@
+namespace host
+
+const MCP_VERSION: str = "2025-06-18"
+/// How the fault for a server that wants an account starts. Import tells it from an address it can't reach by this.
+const MCP_LOCKED: str = "the MCP server wants a sign-in"
+
+/// A remote MCP server reached over streamable HTTP. Each op opens its own session.
+priv struct Remote { url: str, session: str = "", version: str = "", title: str = "", instructions: str = "", can: Vec<str> = [] }
+
+priv fn mcp_post(c: Core, mut s: Sender, r: Remote, body: str) -> core.HttpRes needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }, core.Field { name: "Accept", value: "application/json, text/event-stream" }]
+    if !r.session.is_empty() { headers.push(core.Field { name: "Mcp-Session-Id", value: r.session.clone() }) }
+    if !r.version.is_empty() { headers.push(core.Field { name: "MCP-Protocol-Version", value: r.version.clone() }) }
+    send(c, mut s, core.HttpReq { method: "POST", url: r.url.clone(), headers, body: body.clone() })?
+}
+/// Sends one request and returns its `result` as JSON text.
+priv fn mcp_ask(c: Core, mut s: Sender, mut r: Remote, id: u64, method: str, params: str) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let res = mcp_post(c, mut s, r, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${core.quote(method)},\"params\":$params}")?
+    if res.status == 401 { fail core.fault(if s.account.is_some() { "reconnect_required" } else { "denied" }, "$MCP_LOCKED (401)") }
+    if res.status >= 300 { fail core.fault("upstream", "the MCP server answered ${res.status}") }
+    if core.header(res.headers, "mcp-session-id") is .Some(x) && r.session.is_empty() { r.session = x.clone() }
+    let kind = core.lower(core.header(res.headers, "content-type") ?? "")
+    let .Some(v) = mcp_answer(if kind.contains("event-stream") { sse_data(res.body) } else { [res.body.clone()] }, id) else { fail core.fault("upstream", "the MCP server didn't answer the request") }
+    if v.get_view("error") is .Some(e) { fail core.fault("upstream", "the MCP server refused: ${core.cut(gets(e, "message"), 500)}") }
+    getj(v, "result")
+}
+priv fn mcp_answer(texts: Vec<str>, id: u64) -> Option<std.json.Value> {
+    for t in texts {
+        let v = std.json.Value.parse(t) catch { e => continue }
+        if v.get_view("method").is_none() && getn(v, "id", id + 1) == id { return .Some(v) }
+    }
+    .None
+}
+/// The data of every event in a server-sent event stream.
+priv fn sse_data(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for raw in body.split("\n") {
+        let l = std.text.trim_end(raw)
+        if l.is_empty() {
+            if !now.is_empty() { out.push(now.clone()) }
+            now = ""
+        } else if l.starts_with("data:") {
+            if !now.is_empty() { now.push("\n") }
+            now.push(std.text.trim_start(l[5..l.len()]))
+        }
+    }
+    if !now.is_empty() { out.push(now) }
+    out
+}
+priv fn hello_params(c: Core) -> str { "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"thews\",\"version\":${core.quote(c.opt.version)}}}" }
+/// The first message of a session.
+priv fn hello_message(c: Core) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":${hello_params(c)}}" }
+/// What a server says it has beside tools.
+priv fn abilities(hello: std.json.Value) -> Vec<str> { if hello.get_view("capabilities") is .Some(x) && x is .Object { keys, .. } { [keys.get(i).clone() for i in 0..keys.len()] } else { [] } }
+priv fn mcp_open(c: Core, mut s: Sender, url: str) -> Remote needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let r = Remote { url: url.clone() }
+    let hello = parse_json(mcp_ask(c, mut s, mut r, 1, "initialize", hello_params(c))?, "the MCP server's greeting")?
+    r.version = gets(hello, "protocolVersion")
+    r.instructions = gets(hello, "instructions")
+    r.can = abilities(hello)
+    if hello.get_view("serverInfo") is .Some(info) { r.title = if gets(info, "title").is_empty() { gets(info, "name") } else { gets(info, "title") } }
+    if r.version.is_empty() || !header_name_ok(r.version) { r.version = MCP_VERSION }
+    let _ = mcp_post(c, mut s, r, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    r
+}
+priv fn mcp_tools(c: Core, mut s: Sender, url: str) -> Vec<std.json.Value> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let r = mcp_open(c, mut s, url)?
+    mcp_list(c, mut s, mut r, "tools/list", "tools")?
+}
+/// All pages of one of a server's lists, which is at `key`.
+priv fn mcp_list(c: Core, mut s: Sender, mut r: Remote, method: str, key: str) -> Vec<std.json.Value> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let out: Vec<std.json.Value> = []
+    let cursor = ""
+    for page in 0u64..100 {
+        let v = parse_json(mcp_ask(c, mut s, mut r, page + 2, method, if cursor.is_empty() { "{}" } else { "{\"cursor\":${core.quote(cursor)}}" })?, "the list of $key")?
+        for t in list_in(v, key) { out.push(t.clone()) }
+        cursor = gets(v, "nextCursor")
+        if cursor.is_empty() || out.len() > MAX_IMPORT { break }
+    }
+    out
+}
+priv fn mcp_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
+    if s.account is .Some(a) { uses(c, ctx, a)? }
+    let out = try mcp_steps(c, mut s, op, args)
+    let hide = sender_forms(s)
+    if out is .Ok(text) { check_keys(text, hide)? }
+    veiled(out, hide)?
+}
+priv fn mcp_steps(c: Core, mut s: Sender, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let url = gets(args, "url")
+    if op == "mcp.list" { return "[${std.text.join([t.encode() for t in mcp_tools(c, mut s, url)?], ",")}]" }
+    let r = mcp_open(c, mut s, url)?
+    let input = getj(args, "input")
+    if input == "null" || input == "\"\"" { input = "{}" }
+    mcp_ask(c, mut s, mut r, 2, "tools/call", "{\"name\":${core.quote(gets(args, "tool"))},\"arguments\":$input}")?
+}

@@ -1,0 +1,73 @@
+namespace host
+
+/// `address` is the origin the server listens on. `programs` lets apps start programs here. `keep_runs` bounds finished runs in history.
+pub struct Options {
+    data_dir: str, own_dir: str = "", address: str = "http://127.0.0.1:0", out: Outbound = Outbound {}, programs: bool = false
+    /// Every address people and programs use for this server. Empty means only `address`.
+    origins: Vec<str> = []
+    /// The address that always works on this computer.
+    here: str = "http://127.0.0.1:0"
+    /// The address of the catalog. One of the operator's own can also have addresses that they allowed, and `catalog_out` says which.
+    catalog: str = "", catalog_out: Outbound = Outbound {}, keep_runs: u64 = 1000, version: str = core.VERSION
+    /// Where the traces of finished runs go.
+    collector: Collector = Collector {}
+}
+
+/// A person's sign-in in the dashboard. `open` once its browser is.
+pub struct Signin { size: core.ViewSize = core.ViewSize {}, open: bool = false, expires: i64 = 0 }
+
+/// What lives only as long as the process.
+pub struct Memory {
+    handles: Map<str, u64>, leases: Map<str, i64>, signins: Map<str, Signin>,
+    pages: Map<str, OpenPage> = Map.new(), looks: Map<str, AgentLook> = Map.new(), pair_failures: Vec<i64> = [], registrations: Vec<i64> = [], swept: i64 = 0, due: i64 = 0,
+    /// Lists of requests that `http.all` is working on.
+    batches: Map<str, Batch> = Map.new()
+    /// Open WebSockets by their number.
+    sockets: Map<u64, HeldSocket> = Map.new()
+    closing: bool = false, changes: Changes = Changes {}, locals: Map<str, Local> = Map.new(), synced: i64 = 0, wanted: i64 = 0, watches: Map<str, Watching> = Map.new()
+}
+
+pub struct Core {
+    db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    live: std.sync.Shared<std.sync.Mutex<Memory>>
+    /// One item for each time something was queued. Full means enough workers will look anyway.
+    work: std.sync.Channel<u64>
+    lock: std.sync.Shared<std.sync.Mutex<std.os.Fd>>
+    opt: Options
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+/// Empty for zero, which stands for "never".
+priv fn iso(ms: i64) -> str {
+    if ms <= 0 { "" } else { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+}
+
+/// Runs one group of statements under the database lock. Keep service calls other than storage outside.
+priv fn with_db<T>(c: Core, body: (mut bsqlite.Database) -> T from { body } fails E) -> T from body fails E {
+    std.sync.Shared.with_mutex(c.db, body)?
+}
+priv fn with_live<T>(c: Core, body: (mut Memory) -> T from { body } fails E) -> T from body fails E {
+    std.sync.Shared.with_mutex(c.live, body)?
+}
+/// Commits when the body succeeds, rolls back when it fails.
+priv fn atomically(c: Core, body: (mut bsqlite.Database) -> Result<(), core.Fault>) needs { std.sys.Fs } fails { core.Fault } {
+    let r: Result<(), core.Fault> = std.sync.Shared.with_mutex(c.db) { d => tx(mut d, body) }
+    r?
+}
+priv fn rows(c: Core, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Row> needs { std.sys.Fs } fails { core.Fault } {
+    with_db(c) { d => all(mut d, sql, params)? }?
+}
+priv fn row(c: Core, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<Row> needs { std.sys.Fs } fails { core.Fault } {
+    with_db(c) { d => one(mut d, sql, params)? }?
+}
+priv fn exec(c: Core, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    with_db(c) { d => run(mut d, sql, params)? }?
+}
+/// Makes `tick` look again no later than `at`. Call it after saving whatever becomes due then.
+priv fn due_by(c: Core, at: i64) { with_live(c) { l => l.due = std.num.min(l.due, at) } }
+/// Wakes one worker.
+priv fn nudge(c: Core) { let _ = c.work.try_send(1) }
+/// Waits for work, or for the time to pass.
+priv fn await_work(c: Core, ms: i64) -> bool {
+    c.work.recv_timeout((ms * 1_000_000).to_u64()).is_ok()
+}

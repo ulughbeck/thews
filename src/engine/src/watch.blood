@@ -1,0 +1,107 @@
+/// Pages that stay open and say when something changes. They only give hints: what the change means is for the app to read.
+namespace engine
+
+const MAX_SIGNALS: u64 = 64
+const GROUP_MS: i64 = 250
+
+/// What to look at: a CSS `selector`, desktop `notifications`, replies from a path and WebSocket messages at one, on the page's own site.
+@derive(std.Json)
+pub struct Sources { selector: str = "", notifications: bool = false, response_path: str = "", socket_path: str = "" }
+/// `key` is the name of the function that our script in the page calls, which the page can't guess. `count` numbers the signals, and
+/// `lost` says that older ones were dropped.
+struct Watch { key: str = "", sources: Sources = Sources {}, signals: Vec<Signal> = [], count: u64 = 0, lost: bool = false, last: Map<str, i64> = Map.new() }
+/// `source`: selector, notification, response or socket.
+@derive(std.Json)
+priv struct Signal { id: str, source: str, at: i64 }
+
+/// Prepares a page, before it goes anywhere.
+priv fn begin_watch(b: Browsers, page: str, sources: Sources) needs { std.sys.Random } fails { core.Fault } {
+    let key = core.uid("thews")
+    on_tab(b, page) { t => t.watch = Watch { key: key.clone(), sources: sources.clone() } }?
+    let _ = on_page(b, page, "Runtime.enable", "", 5000)?
+    if sources.selector != "" {
+        // In a world of its own, so the page sees nothing of it.
+        let _ = on_page(b, page, "Runtime.addBinding", "{\"name\":${core.quote(key)},\"executionContextName\":\"thews\"}", 5000)?
+        let script = "(${SEE_CHANGES})(${core.quote(key)}, ${core.quote(sources.selector)})"
+        let _ = on_page(b, page, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote(script)},\"worldName\":\"thews\"}", 5000)?
+    }
+    if sources.notifications {
+        let _ = on_page(b, page, "Runtime.addBinding", "{\"name\":${core.quote("${key}n")}}", 5000)?
+        let _ = on_page(b, page, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${core.quote("(${SEE_NOTIFICATIONS})(${core.quote("${key}n")})")}}", 5000)?
+    }
+}
+/// Everything since the last call, as `{"events":[{"id","source","at"}],"gap"}`. Fails once the page is gone.
+priv fn signals(b: Browsers, page: str) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let (list, lost) = with(b) { s =>
+        let (i, k) = s.place(page) ?? fail gone()
+        if s.chromes[i].tabs[k].crashed { fail gone() }
+        (std.mem.take(mut s.chromes[i].tabs[k].watch.signals), std.mem.replace(mut s.chromes[i].tabs[k].watch.lost, false))
+    }?
+    // The browser's events carry a clock that only counts. The app gets the time of day.
+    let ahead = std.sys.Clock.wall().ns / 1_000_000 - now_ms()
+    for i in 0..list.len() { list[i].at += ahead }
+    "{\"events\":${std.json.encode(list)},\"gap\":$lost}"
+}
+
+fn Tab.signal(mut t: Tab, name: str, _payload: str, now: i64) {
+    let source = if name == t.watch.key { "selector" } else if name == "${t.watch.key}n" { "notification" } else { "" }
+    t.note(source, now)
+}
+fn Tab.watch_network(mut t: Tab, method: str, p: std.json.Cursor, now: i64) fails { std.json.Bad } {
+    if t.watch.key == "" { return }
+    let want = t.watch.sources.clone()
+    let home = origin_text(t.url)
+    if method == "Network.webSocketFrameReceived" && want.socket_path != "" {
+        let id = p.str_or("requestId", "")?
+        for s in t.log.sockets { if s.id == id {
+            if path_text(s.url) == want.socket_path && origin_text(s.url).replace("wss://", "https://").replace("ws://", "http://") == home { t.note("socket", now) }
+            return
+        } }
+    }
+    // A reply that the page never reads doesn't finish, so its start counts.
+    if method == "Network.responseReceived" && want.response_path != "" {
+        let .Some(i) = t.log.entry(p.str_or("requestId", "")?) else { return }
+        let e = t.log.entries[i].clone()
+        if (e.kind is "XHR" | "Fetch") && e.status >= 200 && e.status < 300 && path_text(e.url) == want.response_path && origin_text(e.url) == home { t.note("response", now) }
+    }
+}
+/// Adds a signal, unless there was one like it a moment ago.
+fn Tab.note(mut t: Tab, source: str, now: i64) {
+    if source == "" || t.watch.key == "" { return }
+    if now - (t.watch.last.lookup(source) ?? 0) < GROUP_MS && t.watch.signals.any({ x => x.source == source }) { return }
+    t.watch.last.insert(source.clone(), now)
+    t.watch.count += 1
+    t.watch.signals.push(Signal { id: "${t.id}-${t.watch.count}", source: source.clone(), at: now })
+    if t.watch.signals.len() > MAX_SIGNALS {
+        let _ = try t.watch.signals.remove(0)
+        t.watch.lost = true
+    }
+}
+
+const SEE_CHANGES: str = r#"(key, selector) => {
+  const tell = globalThis[key];
+  if (window !== window.top || typeof tell !== 'function') return;
+  const near = (n) => (n.nodeType === 1 ? n : n.parentElement)?.closest(selector);
+  const has = (n) => n.nodeType === 1 && (n.matches(selector) || n.querySelector(selector));
+  let waits = false;
+  const watch = () => new MutationObserver((list) => {
+    if (waits || !list.some((m) => near(m.target) || [...m.addedNodes, ...m.removedNodes].some(has))) return;
+    waits = true;
+    tell('change');
+    setTimeout(() => { waits = false; }, 250);
+  }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watch, { once: true });
+  else watch();
+}"#
+const SEE_NOTIFICATIONS: str = r#"(key) => {
+  const tell = window[key];
+  delete window[key];
+  if (window !== window.top || typeof tell !== 'function' || typeof Notification !== 'function') return;
+  window.Notification = new Proxy(Notification, {
+    construct(target, args, self) {
+      const made = Reflect.construct(target, args, self);
+      tell('notification');
+      return made;
+    },
+  });
+}"#

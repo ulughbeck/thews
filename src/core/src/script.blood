@@ -1,0 +1,16 @@
+/// The one way that a script gets into one of our documents: written into it, with its hash in the document's policy, so that
+/// the browser runs exactly this text and nothing else, whatever ends up beside it.
+namespace core
+
+/// What to write into the document.
+pub fn script_tag(script: str) -> str {
+    // Inside a script element only its end means something to HTML.
+    assert !lower(script).contains("</script") && !script.contains("<!--")
+    "<script>$script</script>"
+}
+/// What allows it, for `script-src` in the document's `Content-Security-Policy`.
+pub fn script_source(script: str) -> str {
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(script), mut hash)
+    "'sha256-${std.enc.base64_str(hash, .Standard)}'"
+}

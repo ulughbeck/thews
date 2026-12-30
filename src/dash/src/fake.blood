@@ -1,0 +1,533 @@
+namespace dash
+
+/// A stand-in `core.Host` with made-up apps, for tests and sample pages. The session is `demo-session`, the pairing
+/// code `demo-code`. `log` records every change, and `broken` makes the named operation fail once.
+pub struct Fake {
+    apps: Vec<core.App>, files: Map<str, Vec<core.SourceFile>>, revisions: Vec<core.Revision>, versions: Vec<core.Version>
+    accounts: Vec<core.Account>, links: Vec<core.Link>, runs: Vec<core.Run>, spans: Vec<core.Span>, approvals: Vec<core.Approval>
+    schedules: Vec<core.Schedule>, webhooks: Vec<core.Webhook>, connections: Vec<core.Connection>, settings: Vec<core.Setting> = sample_settings()
+    status: core.Status, authorize: str = "https://tracker.example/oauth/authorize?client_id=abc&state=s1"
+    build_log: str = "", broken: str = "", code: str = "invalid", message: str = "It didn't work.", log: Vec<str> = []
+    /// Whether signing in with OAuth needs no client.
+    automatic: bool = false
+}
+/// One gray pixel, which stands for a page.
+const SCREEN: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mM4AwAA0ADPpJ0RfAAAAABJRU5ErkJggg=="
+/// The time the sample data is written for.
+pub const FAKE_NOW: str = "2026-12-24T16:30:00Z"
+
+/// A connection's access in one line.
+priv fn said(x: core.Connection) -> str {
+    let limits = ["${l.app}${if l.accounts is .Some(ids) { "@${std.text.join(ids, "+")}" } else { "" }}${if l.tools is .Some(names) { "=${std.text.join(names, "+")}" } else { "" }}" for l in x.limits]
+    "${x.name}|${std.text.join(x.apps, ",")}|${std.text.join(limits, ",")}|${x.approvals}|${x.tools}${if x.manage { "|manage" } else { "" }}${if x.expires.is_empty() { "" } else { "|${x.expires}" }}"
+}
+pub layer FakeHost(state: std.sync.Shared<std.sync.Mutex<Fake>>): core.Host {
+    fn status() -> core.Status { std.sync.Shared.with_mutex(state) { mut s => s.status.clone() } }
+    fn apps() -> Vec<core.App> { std.sync.Shared.with_mutex(state) { mut s => s.apps.clone() } }
+    fn app(slug: str) -> core.App fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => find_app(s, slug)? } }
+    fn create_app(_who: core.Caller, slug: str, title: str, files: Vec<core.SourceFile>) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "create_app", "$slug|$title|${files.len()}")?
+            core.App { slug: slug.clone(), title: title.clone() }
+        }
+    }
+    fn import_app(_who: core.Caller, slug: str, title: str, kind: str, url: str) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "import_app", "$slug|$title|$kind|$url")?
+            core.App { slug: slug.clone(), title: title.clone(), active: "v" }
+        }
+    }
+    fn copy_app(slug: str, new_slug: str) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "copy_app", "$slug|$new_slug")?
+            core.App { slug: new_slug.clone(), title: "Copy" }
+        }
+    }
+    fn update_app(slug: str, title: str, policy: str) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "update_app", "$slug|$title|$policy")?
+            find_app(s, slug)?
+        }
+    }
+    fn ask_before(slug: str, tools: Vec<str>) -> core.App fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if !tools.is_empty() { note(mut s, "ask_before", "$slug|${std.text.join(tools, ",")}")? }
+            find_app(s, slug)?
+        }
+    }
+    fn delete_app(slug: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "delete_app", slug)? } }
+    fn source(slug: str, revision: str) -> Vec<core.SourceFile> fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let a = find_app(s, slug)?
+            s.files.lookup(if revision.is_empty() { a.revision } else { revision.clone() }) ?? []
+        }
+    }
+    fn save_source(_who: core.Caller, slug: str, files: Vec<core.SourceFile>, text: str, base: str) -> core.Revision fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let now = find_app(s, slug)?.revision
+            if !base.is_empty() && base != now { fail core.fault("conflict", "The source is at $now, not $base.") }
+            note(mut s, "save_source", "$slug|$text|$base|${std.text.join([f.path.clone() for f in files], ",")}")?
+            s.files.insert(now.clone(), files.clone())
+            core.Revision { id: "rev_new", note: text.clone(), created: FAKE_NOW.clone() }
+        }
+    }
+    fn revisions(_slug: str) -> Vec<core.Revision> fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => s.revisions.clone() } }
+    fn known_revisions(_slug: str, _ids: Vec<str>) -> Vec<str> fails { core.Fault } { [] }
+    fn git_pack(_slug: str, _wants: Vec<str>, _haves: Vec<str>) -> Vec<u8> fails { core.Fault } { [] }
+    fn git_push(_who: core.Caller, _slug: str, _from: str, _to: str, _pack: Vec<u8>) -> Vec<core.Revision> fails { core.Fault } { [] }
+    fn deploy(who: core.Caller, slug: str, revision: str) -> core.Built fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "deploy", "${who.kind}|$slug|$revision")?
+            let m: Option<core.Manifest> = .None
+            for a in s.apps { if a.slug == slug { m = a.manifest.clone() } }
+            core.Built { ok: s.build_log.is_empty(), log: s.build_log.clone(), manifest: m }
+        }
+    }
+    fn versions(_slug: str) -> Vec<core.Version> fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => s.versions.clone() } }
+    fn activate(who: core.Caller, slug: str, version: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "activate", "${who.kind}|$slug|$version")? } }
+    fn undo_version(slug: str, version: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "undo_version", "$slug|$version")? } }
+
+    fn accounts() -> Vec<core.Account> { std.sync.Shared.with_mutex(state) { mut s => s.accounts.clone() } }
+    fn add_account(app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "add_account", "$app|$slot|$method|$label|${std.text.join(["${f.name}=${f.value}" for f in fields], ",")}")?
+            core.Account { id: "acc_new", provider: "tracker", method: method.clone(), label: label.clone() }
+        }
+    }
+    fn rename_account(id: str, label: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "rename_account", "$id|$label")? } }
+    fn delete_account(id: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "delete_account", id)? } }
+    fn links(app: str) -> Vec<core.Link> fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => [l.clone() for l in s.links if l.app == app] } }
+    fn link(app: str, slot: str, account: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "link", "$app|$slot|$account")? } }
+    fn unlink(app: str, slot: str, account: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "unlink", "$app|$slot|$account")? } }
+    fn oauth_start(app: str, slot: str, method: str, label: str, client_id: str, _client_secret: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "oauth_start", "$app|$slot|$method|$label|$client_id")?
+            s.authorize.clone()
+        }
+    }
+    fn oauth_again(account: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "oauth_again", account)?
+            s.authorize.clone()
+        }
+    }
+    fn oauth_return(answer: Vec<core.Field>) -> core.Connected fails { core.Fault } {
+        let sent = val(answer, "state")
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if sent != "s1" { fail core.fault("not_found", "This sign-in has ended.") }
+            note(mut s, "oauth_return", sent)?
+            core.Connected { account: .Some(s.accounts[0].clone()) }
+        }
+    }
+    fn oauth_setup(_link: str, _app: str, _slot: str, _method: str) -> core.OAuthSetup fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => core.OAuthSetup { automatic: s.automatic, redirect: "${s.status.address}/oauth/callback", scopes: "read" } }
+    }
+    fn oauth_clients() -> Vec<core.OAuthClient> { [core.OAuthClient { id: "cli_1", kind: "entered", client_id: "abc-123", provider: "tracker.example", used: "2026-12-24T10:00:00Z" }] }
+    fn delete_oauth_client(id: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "delete_oauth_client", id)? } }
+    fn connect_link(_who: core.Caller, app: str, slot: str, account: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "connect_link", "$app|$slot|$account")?
+            "${s.status.address}/connect/link_1"
+        }
+    }
+    /// `link_1` is for an account, `link_mcp` for an import, and the rest are in the state that they're named after.
+    fn connect_page(link: str) -> core.ConnectPage fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let desk = find_app(s, "desk")?
+            let m = desk.manifest.clone() ?? core.Manifest { title: "" }
+            let mcp = link == "link_mcp"
+            let site = link.starts_with("link_site")
+            let now = if mcp || site || link == "link_1" { "pending" } else { link[5..].clone() }
+            core.ConnectPage {
+                state: core.ConnectState { link: "${s.status.address}/connect/$link", app: "desk", slot: "tracker", state: now.clone(), account: if link == "link_site2" { "acc_3" } else { "" }, label: "Work", error: if now == "failed" { "it has no tools" } else { "" } }
+                title: desk.title, by: "Laptop", slot: if site { core.SlotDef { name: "site", provider: "shop", hosts: ["https://shop.example"], methods: [core.AuthMethod { name: "browser", kind: "browser" }] } } else { m.accounts[0].clone() }, importing: if mcp { "https://mcp.example.com/mcp" } else { "" }
+            }
+        }
+    }
+    fn connect_cancel(link: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "connect_cancel", link)? } }
+    fn connect(x: core.ConnectForm) -> core.Connected fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "connect", "${if x.link.is_empty() { "${x.app}|${x.slot}" } else { x.link.clone() }}|${x.method}|${x.label}|${x.client_id}|${std.text.join(["${f.name}=${f.value}" for f in x.fields], ",")}")?
+            if x.method == "oauth" { return core.Connected { go: s.authorize.clone() } }
+            core.Connected { account: .Some(core.Account { id: "acc_new", provider: "tracker", method: x.method.clone(), label: x.label.clone(), site: if x.method == "browser" { "https://shop.example" } else { "" }, state: if x.method == "browser" { "signin" } else { "ready" } }) }
+        }
+    }
+    fn check_account(id: str) -> core.Account fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "check_account", id)?
+            s.accounts[0].clone()
+        }
+    }
+    fn begin_import(_who: core.Caller, slug: str, title: str, kind: str, url: str, only: str) -> core.Imported fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "begin_import", "$slug|$title|$kind|$url|$only")?
+            if url.contains("locked") { core.Imported { link: "${s.status.address}/connect/link_mcp" } } else { core.Imported { app: .Some(core.App { slug: slug.clone(), title: title.clone() }) } }
+        }
+    }
+    fn catalog() -> core.Catalog { std.sync.Shared.with_mutex(state) { mut s => if s.broken == "catalog" { core.Catalog { problem: "the list of apps is damaged: x" } } else { core.Catalog { entries: sample_catalog() } } } }
+    fn add_from_catalog(_who: core.Caller, entry: str, slug: str, title: str) -> core.Imported fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "add_from_catalog", "$entry|$slug|$title")?
+            if entry == "locked" { return core.Imported { link: "${s.status.address}/connect/link_mcp" } }
+            if s.apps.find_index({ a => a.slug == slug || (slug.is_empty() && a.slug == entry) }).is_some() { fail core.fault("conflict", "there is already an app called $entry") }
+            core.Imported { app: .Some(core.App { slug: if entry == "tracker" { "desk" } else { slug.clone() }, title: title.clone(), entry: entry.clone() }) }
+        }
+    }
+    fn signin_start(account: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "signin_start", account)? } }
+    fn signin_look(account: str, mark: u64, wait_ms: u64) -> core.Sight fails { core.Fault } { core.Sight { mark, about: "{}" } }
+    fn signin_file(account: str, name: str, data: Vec<u8>, done: bool) fails { core.Fault } {}
+    fn signin_download(account: str, file: str) -> (str, Vec<u8>) fails { core.Fault } { ("ré\"port.pdf", std.bytes.of_str("$account $file")) }
+    fn signin_hand(account: str, op: str, args: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "signin_hand", "$account $op $args")? } }
+    fn open_profiles(run: str) -> Vec<str> { if run == "run_4" { ["acc_3"] } else { [] } }
+    fn signin_cancel(account: str) { std.sync.Shared.with_mutex(state) { mut s => s.log.push("signin_cancel $account") } }
+    fn signin_finish(account: str) -> core.Account fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "signin_finish", account)?
+            s.accounts[0].clone()
+        }
+    }
+
+    fn search(_who: core.Caller, _query: str, _limit: u64) -> Vec<core.ToolInfo> { [] }
+    fn describe(_who: core.Caller, path: str) -> core.ToolInfo fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for a in s.apps { if a.manifest is .Some(m) { for t in m.tools { if "${a.slug}.${t.name}" == path { return core.ToolInfo { path: path.clone(), app: a.slug.clone(), tool: t.clone() } } } } }
+            fail core.fault("not_found", "No such tool.")
+        }
+    }
+    fn call(who: core.Caller, path: str, input: str, _wait_ms: u64) -> core.Run fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "call", "${who.kind}|$path|$input")?
+            s.runs[0].clone()
+        }
+    }
+    fn execute(_who: core.Caller, _source: str, _wait_ms: u64) -> core.Run fails { core.Fault } { fail core.fault("unsupported", "Not in the sample.") }
+    fn wait(_who: core.Caller, run: str, _wait_ms: u64) -> core.Run fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => find_run(s, run)? } }
+    fn cancel(_who: core.Caller, run: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "cancel", run)? } }
+    fn skills(_who: core.Caller) -> Vec<core.AppSkill> { [] }
+
+    fn runs(f: core.RunFilter) -> Vec<core.Run> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<core.Run> = []
+            for r in s.runs { if (f.app.is_empty() || r.app == f.app) && (f.status.is_empty() || r.status == f.status) && (f.via.is_empty() || r.via == f.via) && "${r.app}.${r.name}".contains(f.q) && (f.effect != "reads" || r.reads) && out.len() < f.limit { out.push(r.clone()) } }
+            out
+        }
+    }
+    fn run(id: str) -> core.Run fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => find_run(s, id)? } }
+    fn run_steps(_id: str) -> Vec<core.RunStep> fails { core.Fault } { [] }
+    fn trace(_id: str, _limit: u64) -> core.Trace fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => core.Trace { spans: s.spans.clone() } } }
+    fn approvals(status: str) -> Vec<core.Approval> { std.sync.Shared.with_mutex(state) { mut s => [a.clone() for a in s.approvals if status.is_empty() || a.status == status] } }
+    fn approval(id: str) -> core.Approval fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for a in s.approvals { if a.id == id { return a.clone() } }
+            fail core.fault("not_found", "This request no longer exists.")
+        }
+    }
+    fn answer(who: core.Caller, id: str, text: str) -> core.Run fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "answer", "${who.kind}|$id|$text")?
+            s.runs[0].clone()
+        }
+    }
+
+    fn schedules(_app: str) -> Vec<core.Schedule> fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => s.schedules.clone() } }
+    fn set_schedule(app: str, name: str, enabled: bool) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "set_schedule", "$app|$name|$enabled")? } }
+    fn run_schedule(app: str, name: str) -> core.Run fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "run_schedule", "$app|$name")?
+            s.runs[0].clone()
+        }
+    }
+    fn start_workflow(_who: core.Caller, app: str, name: str, input: str) -> core.Run fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "start_workflow", "$app|$name|$input")?
+            s.runs[0].clone()
+        }
+    }
+    fn watches(app: str) -> Vec<core.Watch> fails { core.Fault } {
+        if app != "watch" { return [] }
+        [
+            core.Watch { watcher: "price", slot: "browser", account: "acc_3", label: "Harbor sign-in", state: "watching", run: "run_1" }
+            core.Watch { watcher: "price", slot: "browser", account: "acc_2", label: "Other", state: "off" }
+        ]
+    }
+    fn set_watch(app: str, watcher: str, account: str, on: bool) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "set_watch", "$app|$watcher|$account|$on")? } }
+    fn webhooks(_app: str) -> Vec<core.Webhook> fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => s.webhooks.clone() } }
+    fn set_webhook(app: str, name: str, enabled: bool, secret: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "set_webhook", "$app|$name|$enabled|$secret")? } }
+    fn webhook_secret(app: str, name: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => note(mut s, "webhook_secret", "$app|$name")? }
+        "thews-made-secret"
+    }
+    fn retry_webhook(app: str, name: str, account: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "retry_webhook", "$app|$name|$account")? } }
+    fn save_schedule(app: str, e: core.ScheduleEdit) -> core.Schedule fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => note(mut s, "save_schedule", "$app|${e.name}|${e.title}|${e.tool}|${std.json.encode(e.timing)}|${e.input}|${e.approvals}")? }
+        core.Schedule { app: app.clone(), name: e.name.clone() }
+    }
+    fn drop_schedule(app: str, name: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "drop_schedule", "$app|$name")? } }
+    fn time_zone() -> str { "Europe/Berlin" }
+    fn settings(app: str) -> Vec<core.Setting> fails { core.Fault } { if app == "desk" { std.sync.Shared.with_mutex(state) { mut s => s.settings.clone() } } else { [] } }
+    fn set_setting(app: str, name: str, value: Option<str>) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "set_setting", "$app|$name|${value ?? "(default)"}")? } }
+    fn reveal_setting(app: str, name: str) -> str fails { core.Fault } { "thews-made-value" }
+    fn check_setting(app: str, name: str) -> core.Run fails { core.Fault } { core.Run { id: "run_1", kind: "setting", app: app.clone(), name: name.clone(), status: "failed", error: "The team doesn't exist." } }
+    fn app_programs(app: str) -> Vec<core.AppProgram> { if app == "desk" { [core.AppProgram { id: "mcp:1", command: "npx -y tracker-mcp", started: "2026-12-24T16:00:00Z", used: "2026-12-24T16:20:00Z" }] } else { [] } }
+    fn stop_app_program(app: str, id: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "stop_app_program", "$app|$id")? } }
+    fn deliver(_key: str, _req: core.Req) -> core.Res fails { core.Fault } { fail core.fault("not_found", "No such webhook.") }
+
+    fn connections() -> Vec<core.Connection> { std.sync.Shared.with_mutex(state) { mut s => s.connections.clone() } }
+    fn add_connection(x: core.Connection) -> core.NewConnection fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "add_connection", said(x))?
+            core.NewConnection { connection: core.Connection { id: "con_new", ..x.clone() }, token: "thews_sample_4f1c9a7be2" }
+        }
+    }
+    fn update_connection(x: core.Connection) -> core.Connection fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => note(mut s, "update_connection", "${x.id}|${said(x)}")? }
+        x.clone()
+    }
+    fn renew_connection(id: str) -> core.NewConnection fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => note(mut s, "renew_connection", id)? }
+        core.NewConnection { connection: core.Connection { id: id.clone(), name: "Renewed" }, token: "thews_sample_again" }
+    }
+    fn delete_connection(id: str) fails { core.Fault } { std.sync.Shared.with_mutex(state) { mut s => note(mut s, "delete_connection", id)? } }
+    fn authenticate(_token: str) -> core.Caller fails { core.Fault } { fail core.fault("denied", "Not in the sample.") }
+    fn register_client(_name: str, _redirects: Vec<str>) -> core.Client fails { core.Fault } { fail core.fault("unsupported", "Not in the sample.") }
+    fn client(id: str, redirect: str) -> core.Client fails { core.Fault } {
+        if !id.starts_with("client_") { fail core.fault("not_found", "this program isn't registered here any more") }
+        if !redirect.ends_with("/callback") { fail core.fault("denied", "Sketch asked to be answered at an address that it didn't register") }
+        core.Client { id: id.clone(), name: "Sketch <b>", redirects: [redirect.clone()] }
+    }
+    fn allow_client(x: core.Consent) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s => note(mut s, "allow_client", "${x.client}|${x.redirect}|${x.challenge}|${x.resource}|${said(x.access)}|${x.connection}")? }
+        "code-1"
+    }
+    fn redeem_code(_client: str, _code: str, _redirect: str, _verifier: str, _resource: str) -> core.Tokens fails { core.Fault } { fail core.fault("unsupported", "Not in the sample.") }
+    fn renew_tokens(_client: str, _refresh: str, _resource: str) -> core.Tokens fails { core.Fault } { fail core.fault("unsupported", "Not in the sample.") }
+    fn forget_token(_token: str) {}
+    fn signed_in(_token: str) -> core.Caller fails { core.Fault } { fail core.fault("denied", "Not in the sample.") }
+    fn pair(code: str) -> str fails { core.Fault } { if code == "demo-code" { "demo-session" } else { fail core.fault("denied", "Wrong code.") } }
+    fn session(token: str) -> bool { token == "demo-session" }
+    fn form_token(session: str, sent: Option<str>) -> str {
+        if sent is .Some(value) && value != csrf_for(session) { return "" }
+        csrf_for(session)
+    }
+    fn end_session(token: str) { std.sync.Shared.with_mutex(state) { mut s => s.log.push("end_session $token") } }
+    fn new_pair_code() -> str { "demo-code" }
+
+    fn page_token(app: str, _session: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            note(mut s, "page_token", app)?
+            "ptok"
+        }
+    }
+    fn page(token: str) -> (str, core.PageFiles) fails { core.Fault } {
+        if token != "ptok" { fail core.fault("not_found", "This app page has expired.") }
+        ("ver_1", core.PageFiles { title: "Notes", style: "main{}", script: "go()", module: "0a1b.wasm", wasm: "aGk=", assets: [core.PageAsset { name: "dot.svg", kind: "image/svg+xml", base64: "PHN2Zy8+" }] })
+    }
+    fn app_file(app: str, name: str) -> (str, Vec<u8>) fails { core.Fault } { if name == "a/report.xlsx" { ("text/html", std.bytes.of_str(app)) } else { fail core.fault("not_found", "there is no such file") } }
+    fn page_file(token: str, name: str) -> (str, Vec<u8>) fails { core.Fault } {
+        if token != "ptok" || name != "a b.html" { fail core.fault("not_found", "There's no such file.") }
+        ("text/html", std.bytes.of_str("<script>"))
+    }
+    fn page_ask(token: str, what: str, body: str) -> str fails { core.Fault } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if token != "ptok" { fail core.fault("not_found", "This app page has expired.") }
+            note(mut s, "page_ask", "$what|$body")?
+            "{\"live\":[]}"
+        }
+    }
+}
+
+priv fn note(mut s: Fake, op: str, text: str) fails { core.Fault } {
+    if s.broken == op {
+        s.broken = ""
+        fail core.fault(s.code, s.message)
+    }
+    s.log.push("$op $text")
+}
+priv fn find_app(s: Fake, slug: str) -> core.App fails { core.Fault } {
+    for a in s.apps { if a.slug == slug { return a.clone() } }
+    fail core.fault("not_found", "There's no app named $slug.")
+}
+priv fn find_run(s: Fake, id: str) -> core.Run fails { core.Fault } {
+    for r in s.runs { if r.id == id { return r.clone() } }
+    fail core.fault("not_found", "This run no longer exists.")
+}
+
+// ---- Sample data ----
+
+priv const NOTES_SOURCE: str = r#"namespace app
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Issue desk"
+            tools: [sdk.tool<NewIssue, Issue>("create_issue", "Opens an issue.", .Write)]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "create_issue" => create(input.read()?)?
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+
+priv fn create(i: NewIssue) -> sdk.Json needs { sdk.Host } fails { sdk.Error } {
+    let r: Issue = sdk.http.send_json("POST", "https://api.tracker.example/issues", i, slot: "tracker")?
+    sdk.json(r)
+}
+"#
+
+pub fn fake() -> Fake {
+    let desk = core.Manifest {
+        title: "Issue desk", description: "Finds, opens and closes issues in your tracker.", ui: true
+        tools: [
+            core.ToolDef {
+                name: "create_issue", title: "Create issue", effect: "write"
+                description: "Opens an issue in a project.\nLabels that don't exist yet are created."
+                input: "{\"type\":\"object\",\"required\":[\"project\",\"title\",\"priority\"],\"properties\":{\"project\":{\"enum\":[\"web\",\"mobile\",\"infra\"],\"description\":\"Where the issue goes.\"},\"title\":{\"type\":\"string\",\"description\":\"One line.\"},\"body\":{\"type\":\"string\",\"maxLength\":8000},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5,\"default\":3},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"notify\":{\"type\":\"boolean\",\"title\":\"Notify watchers\"},\"assignee\":{\"type\":\"object\",\"required\":[\"email\"],\"properties\":{\"email\":{\"type\":\"string\",\"format\":\"email\"},\"role\":{\"type\":\"string\"}}}},\"additionalProperties\":false}"
+                output: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"}}}"
+            }
+            core.ToolDef { name: "search_issues", title: "Search issues", description: "Finds issues by text, newest first.", input: "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":20}}}" }
+            core.ToolDef { name: "close_issue", title: "Close issue", description: "Closes an issue with a comment.", effect: "write", input: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"comment\":{\"type\":\"string\"}}}" }
+            core.ToolDef { name: "delete_project", title: "Delete project", description: "Deletes a project and every issue in it.", effect: "destructive", approval: "always", input: "{\"type\":\"object\",\"required\":[\"project\"],\"properties\":{\"project\":{\"type\":\"string\"}}}" }
+            core.ToolDef { name: "whoami", title: "Who am I", description: "Says which account is in use.", unchecked: true }
+        ]
+        accounts: [
+            core.SlotDef {
+                name: "tracker", title: "Tracker", provider: "tracker", hosts: ["https://api.tracker.example"]
+                methods: [
+                    core.AuthMethod { name: "token", title: "Access token", kind: "bearer", guide: "1. Open Tracker and go to Settings, then API.\n2. Choose New token and give it the issues scope.\n3. Copy the token here. Tracker shows it once.", fields: [core.FieldDef { name: "token", title: "Token", description: "Starts with trk_." }] }
+                    core.AuthMethod { name: "oauth", title: "Sign in", kind: "oauth2", scopes: "issues:read issues:write", authorize_url: "https://tracker.example/oauth/authorize", token_url: "https://tracker.example/oauth/token" }
+                ]
+            }
+            core.SlotDef { name: "status", title: "Status page", provider: "statuspage", hosts: ["https://status.example"], methods: [core.AuthMethod { name: "browser", kind: "browser" }], optional: true, many: true }
+        ]
+        skills: [core.SkillDef { name: "triage", description: "How this team sorts new issues.", text: "# Triage\n\nSearch before you open an issue. Priority 1 is an outage.\nAsk before you close anything someone else opened." }]
+        workflows: [core.WorkflowDef { name: "weekly_report", title: "Weekly report", description: "Collects closed issues, waits for your comments, then posts the summary." }]
+    }
+    let watch = core.Manifest { title: "Price watch", tools: [core.ToolDef { name: "check", description: "Reads the price on a product page." }], accounts: [core.SlotDef { name: "shop", title: "Harbor Shop", provider: "harbor", hosts: ["https://shop.example"], methods: [core.AuthMethod { name: "profile", kind: "browser" }] }], watchers: [core.WatcherDef { name: "price", title: "Price changes", account: "shop", url: "/lamp", selector: "#price" }] }
+    let jot = core.Manifest { title: "Notes", tools: [core.ToolDef { name: "add", description: "Saves a note.", effect: "write" }], ui: true }
+    let before: Vec<core.SourceFile> = [core.SourceFile { path: "app.blood", text: NOTES_SOURCE.replace("Opens an issue.", "Makes an issue.").replace(", slot: \"tracker\"", "") }]
+    let after: Vec<core.SourceFile> = [
+        core.SourceFile { path: "app.blood", text: NOTES_SOURCE.clone() }
+        core.SourceFile { path: "skills/triage/SKILL.md", text: "---\nname: triage\ndescription: How to sort issues.\n---\n\n# Triage\n\nSearch before you open an issue. Priority 1 is an outage.\nAsk before you close anything someone else opened.\n" }
+    ]
+    let files: Map<str, Vec<core.SourceFile>> = Map.new()
+    files.insert("rev_3", after.clone())
+    files.insert("rev_2", [core.SourceFile { path: "app.blood", text: before[0].text.clone() }, after[1].clone()])
+    files.insert("rev_1", before)
+    Fake {
+        apps: [
+            core.App { slug: "desk", title: "Issue desk", description: desk.description.clone(), active: "ver_2", revision: "rev_3", created: "2026-12-01T09:12:00Z", manifest: .Some(desk.clone()) }
+            core.App { slug: "notes", title: "Notes", description: "A place to jot things down.", active: "ver_9", revision: "rev_3", policy: "destructive", created: "2026-12-10T10:00:00Z", manifest: .Some(jot) }
+            core.App { slug: "watch", title: "Price watch", active: "ver_8", revision: "rev_3", created: "2026-12-18T10:00:00Z", manifest: .Some(watch) }
+            core.App { slug: "digest", title: "Morning digest", revision: "rev_3", created: "2026-12-24T15:00:00Z" }
+        ]
+        files
+        revisions: [
+            core.Revision { id: "rev_3", note: "Send the tracker token", created: "2026-12-24T14:05:00Z", by: "con_1", parent: "rev_2" }
+            core.Revision { id: "rev_2", note: "Add the triage skill", created: "2026-12-22T09:40:00Z", by: "owner", parent: "rev_1" }
+            core.Revision { id: "rev_1", note: "", created: "2026-12-01T09:12:00Z" }
+        ]
+        versions: [
+            core.Version { id: "ver_3", revision: "rev_3", created: "2026-12-24T14:06:00Z", manifest: desk.clone(), by: "con_1" }
+            core.Version { id: "ver_2", revision: "rev_2", created: "2026-12-22T09:41:00Z", active: true, manifest: desk.clone(), by: "owner", copied: "2026-12-22T09:41:00Z" }
+            core.Version { id: "ver_1", revision: "rev_1", created: "2026-12-01T09:13:00Z", manifest: desk, by: "owner" }
+        ]
+        accounts: [
+            core.Account { id: "acc_1", provider: "tracker", method: "token", label: "Work", hosts: ["https://api.tracker.example"], created: "2026-12-01T09:20:00Z", used: "2026-12-24T16:21:00Z" }
+            core.Account { id: "acc_2", provider: "tracker", method: "oauth", kind: "oauth2", label: "Personal", state: "expired", hosts: ["https://api.tracker.example"], created: "2026-11-02T08:00:00Z", used: "2026-12-12T11:00:00Z" }
+            core.Account { id: "acc_3", provider: "harbor", method: "profile", label: "Harbor sign-in", state: "signin", site: "https://shop.example", hosts: ["https://shop.example"], created: "2026-12-18T10:05:00Z" }
+        ]
+        links: [core.Link { app: "desk", slot: "tracker", account: "acc_1" }, core.Link { app: "desk", slot: "tracker", account: "acc_2" }, core.Link { app: "watch", slot: "shop", account: "acc_3" }]
+        runs: [
+            core.Run { id: "run_1", kind: "tool", app: "desk", version: "ver_2", name: "create_issue", input: "{\"project\":\"web\",\"title\":\"Login button does nothing\",\"priority\":2,\"labels\":[\"bug\",\"login\"]}", status: "done", result: "{\"id\":\"WEB-218\",\"url\":\"https://tracker.example/WEB-218\"}", via: "dashboard", created: "2026-12-24T16:21:00Z", finished: "2026-12-24T16:21:01.420Z" }
+            core.Run { id: "run_2", kind: "tool", app: "desk", version: "ver_2", name: "delete_project", input: "{\"project\":\"old-site\"}", status: "waiting", approval: "apr_1", via: "con_1", created: "2026-12-24T16:28:00Z" }
+            core.Run { id: "run_3", kind: "execute", input: "{\"source\": \"pub fn main() needs { sdk.Host } {\\n    let open = tools.call(\\\"desk.search_issues\\\", sdk.obj().set(\\\"query\\\", \\\"login\\\"))\\n    sdk.done(open)\\n}\"}", status: "running", via: "con_1", created: "2026-12-24T16:29:40Z" }
+            core.Run { id: "run_4", kind: "workflow", app: "desk", name: "weekly_report", status: "waiting", approval: "apr_2", via: "dashboard", created: "2026-12-24T09:00:00Z" }
+            core.Run { id: "run_5", kind: "tool", app: "desk", name: "search_issues", reads: true, accounts: ["acc_1"], input: "{\"query\":\"login\"}", status: "failed", error: "Tracker returned 503.\nIt says: maintenance until 17:00.", via: "run_3", parent: "run_3", created: "2026-12-24T16:29:41Z", finished: "2026-12-24T16:29:52Z" }
+            core.Run { id: "run_6", kind: "schedule", app: "watch", name: "hourly", status: "sleeping", wake: "2026-12-24T17:00:00Z", created: "2026-12-24T16:00:00Z" }
+            core.Run { id: "run_7", kind: "tool", app: "notes", name: "add", input: "{\"text\":\"Buy stamps\"}", status: "denied", via: "con_2", created: "2026-12-23T18:00:00Z", finished: "2026-12-23T18:02:00Z" }
+            core.Run { id: "run_8", kind: "webhook", app: "desk", name: "tracker_events", status: "unknown", created: "2026-12-20T07:30:00Z", finished: "2026-12-20T07:30:09Z" }
+        ]
+        // An hour of waiting for an answer in a run that worked for four seconds.
+        spans: [
+            core.Span { kind: "run", run: "run_1", op: "tool", detail: "desk.create_issue", status: "done", began: 1_000_000, took: 3_604_200_000 }
+            core.Span { kind: "app", depth: 1, run: "run_1", op: "start", began: 1_000_000, took: 60_000 }
+            core.Span { kind: "step", depth: 1, run: "run_1", seq: 0, op: "kv.get", detail: "last", status: "done", began: 1_060_000, took: 300 }
+            core.Span { kind: "step", depth: 1, run: "run_1", seq: 1, op: "http.all", detail: "GET https://api.tracker.example/labels, GET https://api.tracker.example/people", status: "done", began: 1_070_000, took: 900_000 }
+            core.Span { kind: "part", depth: 2, run: "run_1", seq: 1, op: "http.fetch", detail: "GET https://api.tracker.example/labels", host: "api.tracker.example", status: "done", began: 1_070_000, took: 400_000 }
+            core.Span { kind: "part", depth: 2, run: "run_1", seq: 1, op: "http.fetch", detail: "GET https://api.tracker.example/people", host: "api.tracker.example", status: "done", began: 1_071_000, took: 899_000 }
+            core.Span { kind: "step", depth: 1, run: "run_1", seq: 2, op: "tools.call", detail: "notes.add", status: "done", began: 2_000_000, took: 1_200_000 }
+            core.Span { kind: "run", depth: 2, run: "run_5", op: "tool", detail: "notes.add", status: "failed", code: "upstream", began: 2_010_000, took: 1_180_000 }
+            core.Span { kind: "step", depth: 3, run: "run_5", seq: 0, op: "http.fetch", detail: "POST https://notes.example/v2/items", host: "notes.example", status: "failed", began: 2_100_000, took: 1_050_000 }
+            core.Span { kind: "wait", depth: 1, run: "run_1", seq: 3, op: "ask", detail: "Post it to the team?", status: "done", began: 3_250_000, took: 3_600_000_000 }
+            core.Span { kind: "step", depth: 1, run: "run_1", seq: 4, op: "http.fetch", detail: "POST https://api.tracker.example/issues", host: "api.tracker.example", status: "done", began: 3_603_260_000, took: 1_850_000 }
+        ]
+        approvals: [
+            core.Approval { id: "apr_1", run: "run_2", app: "desk", tool: "delete_project", title: "Delete project", detail: "{\"project\":\"old-site\"}", created: "2026-12-24T16:28:00Z", version: "ver_3", by: "con_1", subject: .Some(core.ToolDef { name: "delete_project", description: "Deletes a project and everything in it, as this version says.", effect: "destructive" }) }
+            core.Approval { id: "apr_2", run: "run_4", kind: "input", app: "desk", title: "Anything to add to the weekly report?", detail: "12 issues were closed this week.\nThe summary goes to #team when you answer.", schema: "{\"type\":\"object\",\"required\":[\"send\"],\"properties\":{\"comment\":{\"type\":\"string\",\"maxLength\":2000,\"description\":\"Goes at the top.\"},\"send\":{\"type\":\"boolean\",\"title\":\"Post it now\"}}}", created: "2026-12-24T09:00:20Z" }
+            core.Approval { id: "apr_3", run: "run_7", app: "notes", tool: "add", detail: "{\"text\":\"Buy stamps\"}", status: "denied", created: "2026-12-23T18:00:00Z", answered: "2026-12-23T18:02:00Z" }
+        ]
+        schedules: [
+            core.Schedule { app: "desk", name: "stale", title: "Nudge stale issues", rule: "daily at 08:00, UTC", enabled: true, next: "2026-12-25T08:00:00Z", last: "run_1", timing: core.Timing { cron: "0 8 * * *" }, upcoming: ["2026-12-25T08:00:00Z", "2026-12-26T08:00:00Z", "2026-12-27T08:00:00Z"] }
+            core.Schedule { app: "desk", name: "sync", rule: "every 15 min", timing: core.Timing { every_seconds: 900 }, needs: "Account required: Tracker", enabled: true, changed: true }
+            core.Schedule { app: "desk", name: "search_issues.1", title: "Look for outages", tool: "search_issues", rule: "Monday to Friday at 09:30, Europe/Berlin", timing: core.Timing { cron: "30 9 * * 1,2,3,4,5", zone: "Europe/Berlin" }, input: "{\"query\":\"outage\"}", approvals: "ask" }
+        ]
+        webhooks: [
+            core.Webhook { app: "desk", name: "tracker_events", title: "Tracker events", url: "http://127.0.0.1:7433/hooks/h_7d1f0c52b9", verify: "hmac-sha256", has_secret: true, enabled: true }
+            core.Webhook { app: "desk", name: "ping", url: "http://127.0.0.1:7433/hooks/h_02ab77e1c4", last: "run_8" }
+            core.Webhook { app: "desk", name: "pulls", title: "Pull requests", verify: "hmac-sha256", has_secret: true, made: true, enabled: true, account: "tracker", links: [core.HookLink { account: "acc_1", label: "Work", state: "active" }, core.HookLink { account: "acc_2", label: "Side", state: "failed", error: "The tracker answered 403.", run: "run_8" }] }
+            core.Webhook { app: "desk", name: "chat", title: "Chat", url: "http://127.0.0.1:7433/hooks/h_99", verify: "hmac-sha256", made: true, guide: "1. Open **Chat**, then *Apps*.\n2. Choose [New app](https://chat.example/apps)." }
+        ]
+        connections: [
+            core.Connection { id: "con_1", name: "Claude Code", created: "2026-12-02T09:00:00Z", used: "2026-12-24T16:29:40Z" }
+            core.Connection { id: "con_2", name: "Night agent", apps: ["notes", "desk"], limits: [core.Limit { app: "desk", accounts: .Some(["acc_1"]), tools: .Some(["search_issues"]) }], approvals: "deny", created: "2026-12-15T09:00:00Z" }
+        ]
+        status: core.Status {
+            version: core.VERSION, address: "http://127.0.0.1:7433", data_dir: "/Users/sam/.thews", engine: "ready", apps: 4, pending: 3
+            capabilities: [
+                core.Capability { name: "site.get", path: "browser-free", state: "available", note: "Reads a page's text, links and forms." }
+                core.Capability { name: "site.submit", path: "browser-free", state: "available", note: "Submits a form with the profile's cookies." }
+                core.Capability { name: "browser", path: "browser", state: "available", note: "Helium 0.23.4.1" }
+                core.Capability { name: "watchers", path: "browser", state: "available", note: "Pages that stay open and tell the app what changes" }
+            ]
+        }
+    }
+}
+
+priv fn csrf_for(session: str) -> str { std.enc.hex_32(std.hash.blake3(session)) }
+
+/// A signed-in request to the sample. `body` empty means GET.
+pub fn sample(path: str, body: str) -> core.Req {
+    let at = path.find("?") ?? path.len()
+    let headers: Vec<core.Field> = [core.Field { name: "Cookie", value: "$COOKIE=demo-session" }, core.Field { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+    core.Req {
+        method: if body.is_empty() { "GET" } else { "POST" }, path: path[0..at].clone(), query: if at < path.len() { path[at + 1..].clone() } else { "" }
+        headers, body: if body.is_empty() { "" } else { "csrf=${csrf_for("demo-session")}&$body" }
+    }
+}
+
+priv fn sample_settings() -> Vec<core.Setting> {
+    [
+        core.Setting { def: core.SettingDef { name: "team", title: "Team", description: "Its name in the tracker's address.", check: true }, missing: true }
+        core.Setting { def: core.SettingDef { name: "size", title: "Report size", kind: "choice", choices: ["short", "long"], default: "short" }, value: "short" }
+        core.Setting { def: core.SettingDef { name: "limit", title: "Issues at once", kind: "number", min: .Some(1.0), max: .Some(100.0), default: "20" }, value: "50", set: true }
+        core.Setting { def: core.SettingDef { name: "digest", title: "Send a digest", description: "Every morning.", kind: "switch", default: "false" }, value: "false" }
+        core.Setting { def: core.SettingDef { name: "chat_key", title: "Chat key", kind: "secret", hosts: ["https://chat.example"], optional: true }, set: true }
+        core.Setting { def: core.SettingDef { name: "seal", title: "Signing key", description: "Signs links in reports.", kind: "generated" } }
+    ]
+}
+
+/// One entry for each way to sign in, and more than the first page shows.
+priv fn sample_catalog() -> Vec<core.CatalogEntry> {
+    let base = core.CatalogEntry { id: "tracker", slug: "tracker", title: "Tracker", description: "Issues and boards.", site: "tracker.dev", auth: "oauth", kind: "mcp", url: "https://mcp.tracker.example/mcp" }
+    let out: Vec<core.CatalogEntry> = [
+        base.clone()
+        core.CatalogEntry { id: "locked", slug: "locked", title: "Locked", description: "Sends email.", auth: "", site: "", ..base.clone() }
+        core.CatalogEntry { id: "mailbox", slug: "mailbox", title: "Mailbox", description: "Reads your email.", kind: "openapi", auth: "mixed", ..base.clone() }
+        core.CatalogEntry { id: "forecast", slug: "forecast", title: "Forecast", description: "The weather <b>everywhere</b>.", auth: "none", url: "https://weather.example/mcp", ..base.clone() }
+    ]
+    for i in 1..80 { out.push(core.CatalogEntry { id: "more-$i", slug: "more-$i", title: "More $i", description: "One more.", auth: "token", ..base.clone() }) }
+    out
+}

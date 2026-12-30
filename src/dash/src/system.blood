@@ -1,0 +1,20 @@
+namespace dash
+
+// ---- Settings ----
+
+priv fn engine_name(kind: str) -> str {
+    match kind { "ready" => "Ready", "missing" => "Not downloaded yet", "fetching" => "Being downloaded", "broken" => "It doesn't work", _ => "Turned off" }
+}
+
+priv fn server_page(c: Ctx) -> core.Res needs { core.Host } {
+    let s = core.Host.status()
+    // What the browser says about itself: its version, or what's wrong with it.
+    let more = ""
+    let bad = html""
+    for x in s.capabilities {
+        if x.name == "browser" { more = x.note.clone() } else if x.state != "available" && x.path != "browser" && !x.note.is_empty() { bad.add(notice(.Warn, x.name, x.note)) }
+    }
+    let facts = html"<dl class='kv'><dt>Version</dt><dd>${s.version}</dd><dt>Address</dt><dd class='mono'>${s.address}</dd><dt>MCP address</dt><dd class='mono'>${s.address}/mcp</dd><dt>Data folder</dt><dd class='mono'>${s.data_dir}</dd><dt>Browser</dt><dd>${engine_name(s.engine)}${if more.is_empty() { html"" } else { html"<p class='small muted wrap'>$more</p>" }}</dd><dt>Apps</dt><dd>${s.apps}</dd><dt>Waiting for you</dt><dd>${s.pending}</dd></dl>"
+    let out = form(c, "/signout", "", submit("Sign out", "o"))
+    show(c, Page { title: "Settings", nav: .Settings, body: frame(html"<div class='narrow'>${heading("Settings", "", html"")}$bad<section class='box p'><h2>This server</h2>$facts</section><section class='box p'><h2>Sign out</h2><p class='hint'>This ends the session in this browser. Apps, schedules and agents keep working. To come back, run <code>thews pair</code> in a terminal.</p><div class='gapup'>$out</div></section></div>") })
+}

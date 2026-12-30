@@ -1,0 +1,14 @@
+/// WebSockets that apps open to services. It's apart from `net` because of `http`, whose rights nothing but the server should have.
+/// Of that it uses only the WebSocket client without I/O: the handshake and the frames.
+Package {
+    name: "socket"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // Its layer works on net's libcurl. It has no C of its own.
+    ffi: Ffi {}
+}

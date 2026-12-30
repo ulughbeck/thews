@@ -1,0 +1,60 @@
+namespace journeys
+
+/// Waiting work, apps, accounts, data and connections outlive the server, however it stops.
+priv fn restart(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    b.make("remote", w.source("remote")?)?
+    b.add_token("remote", "bearer", "Alice", "fixture-bearer-alice")?
+    let a = b.connect("laptop")?
+    w.call("ledger.add", "{\"text\":\"before\"}")?
+
+    let lines = "before"
+    for (signal, name) in [(15i32, "SIGTERM"), (9i32, "SIGKILL")] {
+        // One call, and one program that has already written its first line.
+        let (run, link) = paused(a.call("ledger.add", "{\"text\":\"$name\"}")?)?
+        let (far, farlink) = paused(a.call("remote.add", "{\"text\":\"remote $name\"}")?)?
+        let end = w.halt(signal)?
+        if signal == 15 { same("how SIGTERM ended the server", "$end", "${std.sys.Exit.Code { code: 0 }}")? }
+        w.serve()?
+        same("the session after $name", "${b.open("/")?.status}", "200")?
+        same("the ledger after $name", w.lines()?, lines)?
+        same("the run after $name", text(w.api("GET", "/api/runs/$run")?, "status"), "waiting")?
+        b.answer(link, "approve")?
+        b.answer(farlink, "approve")?
+        same("the resumed run after $name", text(a.resume(run)?.value, "status"), "done")?
+        same("the resumed remote run after $name", text(a.resume(far)?.value, "status"), "done")?
+        lines.push(",$name")
+        same("the ledger after approval following $name", w.lines()?, lines)?
+        same("POSTs that reached the API after $name", "${w.count("POST", "/api/notes")?}", if signal == 15 { "1" } else { "2" })?
+        // Once more, now that everything has settled.
+        let _ = w.halt(signal)?
+        w.serve()?
+        nap(1500)
+        same("the ledger after another $name", w.lines()?, lines)?
+        same("POSTs after another $name", "${w.count("POST", "/api/notes")?}", if signal == 15 { "1" } else { "2" })?
+    }
+
+    // A kill in the middle of a change: nobody can know whether it went through, so it must not be repeated.
+    let slow = w.api("POST", "/api/call", "{\"path\":\"remote.slow_add\",\"input\":{\"ms\":4000},\"wait_ms\":0}")?
+    let end = now_ms() + 30_000
+    while w.count("POST", "/slow")? == 0 || !w.steps_of(text(slow, "id"))?.contains("started") {
+        want(now_ms() < end, "the slow change never started")?
+        nap(50)
+    }
+    let _ = w.halt(9)?
+    w.serve()?
+    let after = w.reaches(text(slow, "id"), "unknown")?
+    want(text(after, "error") != "", "a run with an unknown outcome doesn't say so")?
+    nap(5000)
+    same("requests of the interrupted change", "${w.count("POST", "/slow")? + w.count("GET", "/slow")?}", "1")?
+    has("the dashboard's run page", b.open("/activity/${text(slow, "id")}")?.main(), "may have gone through")?
+
+    same("apps", "${items(w.api("GET", "/api/apps")?, "").len()}", "3")?
+    same("accounts", text(w.api("GET", "/api/accounts")?, "0.label"), "Alice")?
+    has("a call with the old account", w.call("remote.list")?.encode(), "remote SIGKILL")?
+    same("connections", text(w.api("GET", "/api/connections")?, "0.name"), "laptop")?
+    same("the old connection's token", "${a.done("ledger.list")?.len()}", "3")?
+}
+pub fn World.steps_of(w: World, run: str) -> str needs { Outside } fails { Bad } { w.api("GET", "/api/runs/$run/steps")?.encode() }

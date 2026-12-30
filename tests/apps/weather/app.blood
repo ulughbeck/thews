@@ -1,0 +1,104 @@
+/// Weather from Open-Meteo, a public JSON API that needs no key for personal use.
+namespace app
+
+const PLACES: str = "https://geocoding-api.open-meteo.com/v1/search"
+const WEATHER: str = "https://api.open-meteo.com/v1/forecast"
+
+@derive(std.Json, sdk.Schema)
+pub struct PlaceInput {
+    /// A town, such as `Tashkent` or `Paris, France`. Leave it out for the home town in the app's settings.
+    place: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct ForecastInput {
+    /// A town, such as `Tashkent` or `Paris, France`. Leave it out for the home town in the app's settings.
+    place: str = ""
+    /// How many days, up to 16.
+    days: u64 = 3
+}
+@derive(std.Json, sdk.Schema)
+pub struct Now { place: str, time: str, weather: str, temperature: f64, feels_like: f64, wind_kmh: f64, unit: str }
+@derive(std.Json, sdk.Schema)
+pub struct Day { day: str, weather: str, low: f64, high: f64, rain_percent: f64 }
+@derive(std.Json, sdk.Schema)
+pub struct Forecast { place: str, unit: str, days: Vec<Day> }
+
+/// The parts of the API's answers that are used here. Fields that aren't listed are ignored.
+@derive(std.Json)
+struct Place { name: str, country: str = "", latitude: f64, longitude: f64 }
+@derive(std.Json)
+struct Places { results: Vec<Place> = [] }
+@derive(std.Json)
+struct Current { time: str, temperature_2m: f64, apparent_temperature: f64, weather_code: u64, wind_speed_10m: f64 }
+@derive(std.Json)
+struct CurrentReply { current: Current }
+@derive(std.Json)
+struct Daily { time: Vec<str>, weather_code: Vec<u64>, temperature_2m_min: Vec<f64>, temperature_2m_max: Vec<f64>, precipitation_probability_max: Vec<Option<f64>> }
+@derive(std.Json)
+struct DailyReply { daily: Daily }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Weather", description: "The weather now and in the next days, anywhere."
+            settings: [
+                sdk.settings.text("home", title: "Home town", description: "For questions that don't name a place.", optional: true)
+                sdk.settings.choice("unit", ["celsius", "fahrenheit"], title: "Temperatures", default: "celsius")
+            ]
+            tools: [
+                sdk.tool<PlaceInput, Now>("now", "The weather in a place right now.", .Read)
+                sdk.tool<ForecastInput, Forecast>("forecast", "The weather in a place day by day.", .Read)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "now" => sdk.json(now(input.read()?)?)
+            "forecast" => sdk.json(forecast(input.read()?)?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+
+pub fn now(i: PlaceInput) -> Now needs { sdk.Read } fails { sdk.Error } {
+    let p = find(i.place)?
+    let unit: str = sdk.settings.get("unit")?
+    let c = sdk.http.get_json<CurrentReply>("${at(p, unit)}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m")?.current
+    Now { place: named(p), time: c.time.clone(), weather: words(c.weather_code), temperature: c.temperature_2m, feels_like: c.apparent_temperature, wind_kmh: c.wind_speed_10m, unit }
+}
+pub fn forecast(i: ForecastInput) -> Forecast needs { sdk.Read } fails { sdk.Error } {
+    if i.days < 1 || i.days > 16 { fail sdk.invalid("`days` must be from 1 to 16") }
+    let p = find(i.place)?
+    let unit: str = sdk.settings.get("unit")?
+    let d = sdk.http.get_json<DailyReply>("${at(p, unit)}&forecast_days=${i.days}&daily=weather_code,temperature_2m_min,temperature_2m_max,precipitation_probability_max")?.daily
+    let days: Vec<Day> = []
+    for n in 0..d.time.len() {
+        if n >= d.weather_code.len() || n >= d.temperature_2m_min.len() || n >= d.temperature_2m_max.len() || n >= d.precipitation_probability_max.len() { break }
+        days.push(Day { day: d.time[n].clone(), weather: words(d.weather_code[n]), low: d.temperature_2m_min[n], high: d.temperature_2m_max[n], rain_percent: d.precipitation_probability_max[n] ?? 0.0 })
+    }
+    Forecast { place: named(p), unit, days }
+}
+
+priv fn find(place: str) -> Place needs { sdk.Read } fails { sdk.Error } {
+    let name = place.trim().clone()
+    if name == "" { name = sdk.settings.find<str>("home")? ?? "" }
+    if name == "" { fail sdk.invalid("Name a place, or ask the person to set their home town in the app's settings") }
+    let found = sdk.http.get_json<Places>("$PLACES?count=1&name=${escape(name)}")?.results.clone()
+    if found.is_empty() { fail sdk.not_found("There's no place called '$name'. Try the town's name with its country, such as Paris, France") }
+    found[0].clone()
+}
+priv fn at(p: Place, unit: str) -> str { "$WEATHER?latitude=${p.latitude}&longitude=${p.longitude}&timezone=auto&temperature_unit=$unit" }
+priv fn named(p: Place) -> str { if p.country == "" { p.name.clone() } else { "${p.name}, ${p.country}" } }
+priv fn escape(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+/// The API has WMO weather codes.
+pub fn words(code: u64) -> str {
+    match code {
+        0 => "clear", 1 => "mostly clear", 2 => "partly cloudy", 3 => "overcast", 45 | 48 => "fog", 51 | 53 | 55 => "drizzle", 56 | 57 => "freezing drizzle"
+        61 | 63 | 65 => "rain", 66 | 67 => "freezing rain", 71 | 73 | 75 | 77 => "snow", 80 | 81 | 82 => "showers", 85 | 86 => "snow showers", 95 => "thunderstorm", 96 | 99 => "thunderstorm with hail"
+        _ => "unknown"
+    }
+}

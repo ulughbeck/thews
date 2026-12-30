@@ -1,0 +1,112 @@
+namespace host
+
+/// New York, Berlin, Dublin, Lord Howe and Nuuk as rules alone, the way new zone files end.
+priv const NEW_YORK: str = "EST5EDT,M3.2.0,M11.1.0"
+priv const BERLIN: str = "CET-1CEST,M3.5.0,M10.5.0/3"
+priv const DUBLIN: str = "IST-1GMT0,M10.5.0,M3.5.0/1"
+priv const LORD_HOWE: str = "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"
+priv const NUUK: str = "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"
+
+priv fn ruled(text: str) -> time.TimeZone fails { time.TzError } { time.TimeZone.parse(made_zone([], [0], text))? }
+priv fn at_utc(text: str) -> i64 { (std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000 }
+/// The next few times as text in UTC.
+priv fn coming(rule: str, z: time.TimeZone, from: str, n: u64) -> str fails { core.Fault } {
+    let c = parse_cron(rule)?
+    let at = at_utc(from)
+    let out: Vec<str> = []
+    for _ in 0..n {
+        at = cron_next(c, z, at) ?? break
+        out.push(iso(at * 1000)[0..16].clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "cron fields take lists, ranges, steps and names" {
+    assert coming("0 9 * * MON-FRI", time.TimeZone.utc(), "2026-12-25T10:00:00Z", 3)? == "2026-12-28T09:00 2026-12-29T09:00 2026-12-30T09:00"
+    assert coming("*/20 8-9 * * *", time.TimeZone.utc(), "2026-01-01T08:25:00Z", 4)? == "2026-01-01T08:40 2026-01-01T09:00 2026-01-01T09:20 2026-01-01T09:40"
+    assert coming("5/25 0 1 jan,JUL *", time.TimeZone.utc(), "2026-01-01T00:30:00Z", 3)? == "2026-01-01T00:55 2026-07-01T00:05 2026-07-01T00:30"
+    assert coming("0 0 29 2 *", time.TimeZone.utc(), "2096-03-01T00:00:00Z", 1)? == "2104-02-29T00:00"
+    // Two limited day fields mean either.
+    assert coming("0 0 13 * 5", time.TimeZone.utc(), "2026-11-01T00:00:00Z", 3)? == "2026-11-06T00:00 2026-11-13T00:00 2026-11-20T00:00"
+    assert coming("0 0 * * 7", time.TimeZone.utc(), "2026-12-25T00:00:00Z", 1)? == coming("0 0 * * sun", time.TimeZone.utc(), "2026-12-25T00:00:00Z", 1)?
+    // The very minute it runs isn't its next one.
+    assert coming("30 6 * * *", time.TimeZone.utc(), "2026-01-01T06:30:00Z", 1)? == "2026-01-02T06:30"
+    for bad in ["", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * 32 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "a * * * *", "1- * * * *", ",1 * * * *", "* * 30 2 *", "* * 31 4,6 *", "-1 * * * *", "+1 * * * *"] {
+        assert (try parse_cron(bad)).is_err()
+    }
+}
+test "a schedule follows the clocks on the wall" {
+    // 09:00 in New York is 14:00 in winter and 13:00 in summer.
+    assert coming("0 9 * * *", ruled(NEW_YORK)?, "2026-03-06T15:00:00Z", 3)? == "2026-03-07T14:00 2026-03-08T13:00 2026-03-09T13:00"
+    assert coming("0 9 * * *", ruled(BERLIN)?, "2026-10-23T08:00:00Z", 3)? == "2026-10-24T07:00 2026-10-25T08:00 2026-10-26T08:00"
+    assert coming("0 9 1 1,7 *", ruled(DUBLIN)?, "2026-01-01T00:00:00Z", 2)? == "2026-01-01T09:00 2026-07-01T08:00"
+    assert coming("0 9 1 1,7 *", ruled(LORD_HOWE)?, "2026-01-02T00:00:00Z", 2)? == "2026-06-30T22:30 2026-12-31T22:00"
+}
+test "a time that the clocks skip runs once, when they jump" {
+    let z = ruled(NEW_YORK)?
+    assert coming("30 2 * * *", z, "2026-03-07T08:00:00Z", 2)? == "2026-03-08T07:00 2026-03-09T06:30"
+    assert coming("*/10 2 * * *", z, "2026-03-08T00:00:00Z", 2)? == "2026-03-08T07:00 2026-03-09T06:00"
+    // One that runs every hour just goes on.
+    assert coming("30 * * * *", z, "2026-03-08T06:00:00Z", 3)? == "2026-03-08T06:30 2026-03-08T07:30 2026-03-08T08:30"
+}
+test "a time that comes twice runs once" {
+    let z = ruled(NEW_YORK)?
+    assert coming("30 1 * * *", z, "2026-10-31T12:00:00Z", 2)? == "2026-11-01T05:30 2026-11-02T06:30"
+    assert coming("30 1 * * *", z, "2026-11-01T05:30:00Z", 1)? == "2026-11-02T06:30"
+    assert coming("30 * * * *", z, "2026-11-01T04:00:00Z", 4)? == "2026-11-01T04:30 2026-11-01T05:30 2026-11-01T06:30 2026-11-01T07:30"
+    // In Nuuk the repeated hour is before midnight.
+    assert coming("30 23 * * *", ruled(NUUK)?, "2026-10-24T12:00:00Z", 2)? == "2026-10-25T00:30 2026-10-26T01:30"
+}
+
+// ---- Zone files ----
+
+priv fn put(mut out: Vec<u8>, n: i64, size: u64) { for i in 0..size { out.push(((n >> ((size - 1 - i) * 8).to_i64()) & 255).to_u8()) } }
+priv fn made_zone(changes: Vec<(i64, u8)>, offsets: Vec<i64>, footer: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for wide in [false, true] {
+        for b in std.bytes.of_str("TZif2") { out.push(b) }
+        for _ in 0..15 { out.push(0) }
+        let n = if wide { changes.len().to_i64() } else { 0 }
+        for x in [0i64, 0, 0, n, if wide { offsets.len().to_i64() } else { 1 }, 4] { put(mut out, x, 4) }
+        if wide {
+            for x in changes { put(mut out, x.0, 8) }
+            for x in changes { out.push(x.1) }
+        }
+        for x in (if wide { offsets.clone() } else { [0i64].to_vec() }) {
+            put(mut out, x, 4)
+            put(mut out, 0, 2)
+        }
+        for b in std.bytes.of_str("ABC\0") { out.push(b) }
+    }
+    for b in std.bytes.of_str("\n$footer\n") { out.push(b) }
+    out
+}
+test "zones come from the computer's database by their name" {
+    provide { std.sys.MemFs } {
+        assert zone("UTC")?.offset_at(0).offset_secs == 0
+        assert (try zone("Europe/Berlin")).is_err()
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo/Europe")?
+        std.sys.Fs.write("/usr/share/zoneinfo/Europe/Berlin", made_zone([], [3600], BERLIN))?
+        assert zone("Europe/Berlin")?.offset_at(at_utc("2026-07-01T00:00:00Z")).offset_secs == 7200
+        assert (try zone("Mars/Base")) is .Err(f) && f.message == "there is no time zone called Mars/Base"
+        std.sys.Fs.write("/usr/share/zoneinfo/Europe/Odd", std.bytes.of_str("TZif2 and nothing more"))?
+        for bad in ["Europe/Paris", "Europe/Odd", "../Europe/Berlin", "/etc/passwd", "Europe/", "a b", "x\0y"] { assert (try zone(bad)).is_err() }
+    }
+}
+priv fn zone_op(name: str) -> str { say("zone.get", "{\"name\":\"$name\"}") }
+test "an app gets the file of a zone, and nothing else" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo/Europe")?
+        std.sys.Fs.write("/usr/share/zoneinfo/Europe/Berlin", made_zone([], [3600], BERLIN))?
+        std.sys.Fs.write("/usr/share/secret", std.bytes.of_str("no"))?
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", OPS_APP)?
+        let r = ask_for(c, core.owner(), "one.read", ops_input([zone_op("Europe/Berlin"), zone_op("../secret"), zone_op("Mars/Base"), zone_op("local")]))?.result
+        assert r.contains("[{\"name\":\"Europe/Berlin\",\"base64\":\"${std.enc.base64_str(made_zone([], [3600], BERLIN), .Standard)}\"},\"invalid: a time zone is a name") && r.contains("there is no time zone called Mars/Base")
+        // This made-up computer isn't set to one.
+        assert r.contains("{\"name\":\"UTC\"}")
+    }
+}

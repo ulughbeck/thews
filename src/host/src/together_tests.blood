@@ -1,0 +1,112 @@
+namespace host
+
+priv fn calls_of(list: Vec<(str, str)>) -> str { say("tools.all", "{\"calls\":[${std.text.join(["{\"path\":\"${x.0}\",\"input\":${x.1}}" for x in list], ",")}]}") }
+
+test "several calls each have their own answer, and run on as many workers as there are" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { std.sys.MemFs, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        install(c, "sad", "boom", OPS_APP)?
+        std.sync.Shared.with_mutex(f) { x => x.slow_ms = 300 }
+        let slow = ops_input([say("http.fetch", "{\"url\":\"https://a.test/echo\"}")])
+        let op = calls_of([("ops.read", slow.clone()), ("ops.none", "{}"), ("ops.read", slow.clone()), ("closed.read", "{}"), ("ops.read", slow.clone())])
+        let run_id = call(c, core.owner(), "ops.read", ops_input([op]), 0)?.id
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..4 { tasks.push_linear(fork { work(c) }) }
+            let ended = try wait_run(c, run_id, 20_000, .None)
+            stop(c)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            let r = ended?
+            assert r.status == "done"
+            let took = parse_json(r.result, "result")?.at_view(0) ?? fail core.fault("x", "none")
+            assert took.len() == 5
+            assert took.encode().starts_with("[{\"ok\":[{\"status\":200") && took.encode().contains("{\"error\":{\"code\":\"not_found\"")
+        }
+        // An agent hears of each of them.
+        let steps = ["${s.op} ${s.detail} ${s.status}" for s in run_steps(c, run_id)?]
+        assert std.text.join(steps, ", ") == "tools.call ops.read done, tools.call ops.none failed, tools.call ops.read done, tools.call closed.read failed, tools.call ops.read done"
+        let times = rows(c, "SELECT created,finished FROM runs WHERE parent<>''", [])?
+        assert times.len() == 3
+        let first: i64 = times[0].i(1)
+        for t in times { assert t.i(0) < first }
+    } }
+}
+test "calls that wait for the owner pause the caller, and nothing runs twice" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let op = calls_of([("ops.careful", ops_input([LOAD])), ("ops.read", ops_input([LOAD])), ("ops.careful", ops_input([LOAD]))])
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([op]))?
+        assert r.status == "waiting"
+        assert rows(c, "SELECT id FROM runs WHERE parent=? AND status='done'", [txt(r.id)])?.len() == 1
+        for _ in 0u64..2 {
+            let a = approvals(c, "pending")?
+            let _ = answer_request(c, core.owner(), a[0].id, "approve")?
+            pump(c)?
+        }
+        let end = show_run(run_row(c, r.id)?)
+        assert end.status == "done" && end.result == "[[{\"ok\":[null]},{\"ok\":[null]},{\"ok\":[null]}]]"
+        assert rows(c, "SELECT id FROM runs WHERE parent=?", [txt(r.id)])?.len() == 3
+        assert ask_for(c, core.owner(), "ops.read", ops_input([calls_of([("ops.write", "{}")]), calls_of([])]))?.result.contains("a read tool can only call other read tools")
+    }
+}
+test "a large answer is a file until the run ends, and a replay reads it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ops", "ops", OPS_APP)?
+        let big = core.quote(std.text.repeat("x", 300_000))
+        let r = ask_for(c, core.owner(), "ops.write", ops_input([say("kv.set", "{\"key\":\"a\",\"value\":$big}"), say("kv.get", "{\"key\":\"a\"}"), QUESTION]).replace("\"value\":$big", "\"value\":1"))?
+        assert r.status == "waiting"
+        // The input can't carry it, so it's put in the way a large reply would be.
+        let kept = keep_reply(c, r.id, 1, ok_reply(big))?
+        assert kept == "@file" && std.sys.Fs.exists(reply_path(c, r.id, 1))?
+        let _ = exec(c, "UPDATE steps SET reply=? WHERE run=? AND seq=1", [txt(kept), txt(r.id)])?
+        sweep_replies(c)?
+        let _ = answer_request(c, core.owner(), r.approval, "{\"n\":1}")?
+        pump(c)?
+        let end = show_run(run_row(c, r.id)?)
+        assert end.status == "done" && end.result.len() > 300_000
+        assert !(std.sys.Fs.exists(replies_dir(c, r.id))?)
+        assert keep_reply(c, "x", 1, "{\"ok\":[$big]}")? == "@file"
+        sweep_replies(c)?
+        assert (std.sys.Fs.list("${options().data_dir}/replies")?).is_empty()
+    }
+}
+test "one request of several that may have gone through makes the run's outcome unknown" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "strictall", PLAIN_APP)?
+        let calls = "{\"calls\":[{\"url\":\"https://a.test/echo\"},{\"method\":\"POST\",\"url\":\"https://a.test/X\"}]}"
+        assert ask_for(c, core.owner(), "one.write", calls.replace("/X", "/vanish"))?.status == "unknown"
+        assert ask_for(c, core.owner(), "one.write", calls.replace("/X", "/fail"))?.status == "failed"
+        // It was written down before any of them went out.
+        assert starts_first(.HttpAll, harm_of(.HttpAll, parse_json(calls, "x")?))
+        assert ask_for(c, core.owner(), "one.read", calls)?.error.contains("a read tool can only read")
+    }
+}
+test "answers that are too large together are left out, not lost in one failure" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "one", "ops", PLAIN_APP)?
+        let call = "{\"slot\":\"\",\"url\":\"https://a.test/big\"}"
+        let ctx = Ctx { run: run_row(c, ask_for(c, core.owner(), "one.read", ops_input([]))?.id)?, manifest: core.Manifest { title: "" } }
+        let out = parse_json(http_all(c, ctx, parse_json("{\"calls\":[$call,$call,$call]}", "x")?)?, "x")?
+        assert out.len() == 3 && out.at_view(0) is .Some(a) && a.get_view("ok").is_some() && out.at_view(2) is .Some(b) && b.encode().contains("the request was made")
+    }
+}

@@ -1,0 +1,85 @@
+/// Short notes in the app's own key-value store, with a page to read and add them.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct AddInput {
+    /// One line that says what the note is about.
+    title: str
+    /// Markdown or plain text.
+    body: str = ""
+    tags: Vec<str> = []
+}
+@derive(std.Json, sdk.Schema)
+pub struct FindInput {
+    /// Text to look for in titles, bodies and tags. Empty lists every note.
+    query: str = ""
+    limit: u64 = 50
+}
+@derive(std.Json, sdk.Schema)
+pub struct IdInput { id: str }
+@derive(std.Json, sdk.Schema)
+pub struct Note { id: str, title: str, body: str, tags: Vec<str>, created: str }
+/// What subscribers of `added` get.
+@derive(std.Json)
+pub struct Added { id: str, title: str }
+
+pub const FIND: sdk.Tool<FindInput, Vec<Note>> = sdk.Tool { name: "find" }
+pub const ADD: sdk.Tool<AddInput, Note> = sdk.Tool { name: "add" }
+pub const DELETE: sdk.Tool<IdInput, Note> = sdk.Tool { name: "delete" }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Notes", description: "Write short notes and find them again.",
+            tools: [
+                FIND.def("Lists notes, newest first, or searches them.", .Read),
+                sdk.tool<IdInput, Note>("get", "Reads one note.", .Read),
+                ADD.def("Saves a note and tells subscribed apps.", .Write),
+                DELETE.def("Deletes a note for good and returns what it said.", .Destructive, approval: .Always)
+            ],
+            events: ["added"]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "find" => sdk.json(find(input.read()?)?),
+            "get" => sdk.json(get(input.read()?)?),
+            "add" => sdk.json(add(input.read()?)?),
+            "delete" => sdk.json(delete(input.read()?)?),
+            _ => fail sdk.no("tool", name),
+        }
+    }
+}
+
+// Keys end in the time and a random part, so key order is the order notes were written in.
+pub fn add(i: AddInput) -> Note needs { sdk.Host } fails { sdk.Error } {
+    let title = i.title.trim().clone()
+    if title == "" { fail sdk.invalid("Give the note a title") }
+    let created = sdk.now()?
+    let id = "${created.replace(":", "").replace("-", "")}-${sdk.random(4)?}"
+    let note = Note { id, title, body: i.body.clone(), tags: i.tags.clone(), created }
+    sdk.kv.set("note/${note.id}", note)?
+    sdk.publish("added", Added { id: note.id.clone(), title: note.title.clone() })?
+    note
+}
+pub fn get(i: IdInput) -> Note needs { sdk.Read } fails { sdk.Error } {
+    sdk.kv.get<Note>("note/${i.id}")? ?? fail sdk.not_found("There's no note '${i.id}'")
+}
+pub fn delete(i: IdInput) -> Note needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    let note = get(i)?
+    sdk.kv.delete("note/${i.id}")?
+    note
+}
+pub fn find(i: FindInput) -> Vec<Note> needs { sdk.Read } fails { sdk.Error } {
+    let hits: Vec<Note> = []
+    for e in sdk.kv.list("note/", 1000)? {
+        let note: Note = e.value.read()?
+        if matches(note, i.query) { hits.push(note) }
+    }
+    hits.sort_by { a, b => b.id.cmp(a.id) }
+    hits.slice(0, std.num.min(hits.len(), i.limit))
+}
+priv fn matches(n: Note, query: str) -> bool {
+    let q = sdk.lower(query)
+    sdk.lower("${n.title}\n${n.body}\n${std.text.join(n.tags, "\n")}").contains(q)
+}

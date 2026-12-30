@@ -1,0 +1,55 @@
+namespace server
+
+/// What a running server leaves in `DATA/server.json`, mode 0600, for commands on this machine.
+@derive(std.Json)
+pub struct Running { address: str, port: u16, listen: str = "127.0.0.1", token: str, pid: u32 }
+priv struct Http { status: u16, body: str }
+
+priv fn running(data: str) -> Running needs { std.sys.Fs } fails { core.Fault } {
+    let text = std.sys.Fs.read_text("$data/server.json") catch { _ => fail offline() }
+    std.json.decode<Running>(text) catch { _ => fail offline() }
+}
+priv fn offline() -> core.Fault { core.fault("offline", "Thews isn't running. Start it first") }
+
+/// Where to connect from this computer. A server on every address also answers on the loopback one.
+priv fn near(r: Running) -> std.sys.SocketAddr {
+    match try std.sys.IpAddr.parse(r.listen) {
+        .Ok(.V4(ip)) => if r.listen == "0.0.0.0" { std.sys.SocketAddr.localhost(r.port) } else { .V4 { ip, port: r.port } }
+        .Ok(.V6(ip)) => if r.listen == "::" { std.sys.SocketAddr.localhost(r.port) } else { .V6 { ip, port: r.port } }
+        .Err(_) => std.sys.SocketAddr.localhost(r.port)
+    }
+}
+
+/// One request to this machine's server.
+priv fn send(r: Running, token: str, method: str, target: str, headers: str, body: str) -> Http needs { std.sys.Net } fails { core.Fault } {
+    let head = "$method $target HTTP/1.1\r\nHost: 127.0.0.1:${r.port}\r\nAuthorization: Bearer $token\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n$headers\r\n"
+    let rx = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Net.connect(near(r), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "$head$body")?
+        while std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 {
+            if rx.len() > http.MAX_REPLY_BODY { fail core.fault("limit", "The reply is too large.") }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail offline()
+        core.Fault { code, message } => fail core.fault(code, message)
+    }
+    let reply = http.parse_reply(rx.view_of(), false) catch { _ => fail core.fault("internal", "The server closed the connection without a full reply.") }
+    Http { status: reply.status, body: std.text.from_utf8_lossy(reply.body) }
+}
+
+@derive(std.Json)
+priv struct Failure { error: core.Fault }
+
+/// An owner request to the API. Returns the body, or fails with the server's fault.
+priv fn ask(data: str, method: str, target: str, body: str) -> str needs { std.sys.Net, std.sys.Fs } fails { core.Fault } {
+    let r = running(data)?
+    let h = send(r, r.token, method, target, "", body)?
+    if h.status == 200 { return h.body }
+    let f = std.json.decode<Failure>(h.body) catch { _ => fail core.fault("internal", "The server answered with status ${h.status}.") }
+    fail f.error
+}
+priv fn read<T: std.Json>(body: str) -> T fails { core.Fault } {
+    std.json.decode<T>(body) catch { _ => fail core.fault("internal", "The server's reply isn't what this version of Thews expects.") }
+}

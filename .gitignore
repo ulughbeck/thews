@@ -1,0 +1,6 @@
+.tools/
+.tmp/
+.blood/
+.local/
+bin/
+.DS_Store

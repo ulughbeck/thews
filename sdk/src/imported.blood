@@ -1,0 +1,158 @@
+/// Tools that come from a list instead of code: those of an MCP server, an OpenAPI document or a GraphQL schema. Thews writes the
+/// list into `tools.blood` when it imports one, and writes it again when the list changes.
+namespace sdk.imported
+
+/// One tool of a list. `call` says how to make the call, in the way of its kind. `account` is the name of the input that picks
+/// one of several accounts, or empty.
+@derive(std.Json)
+pub struct Row {
+    name: str, title: str = "", description: str = "", effect: sdk.Effect = .Write, approval: sdk.Approval = .Auto, unchecked: bool = false
+    input: sdk.Json, output: sdk.Json = sdk.null(), account: str = "", call: sdk.Json = sdk.null()
+}
+
+/// The manifest's entries for a list. `table` has one JSON object on each line.
+pub fn tools(table: Vec<str>) -> Vec<sdk.ToolDef> {
+    let out: Vec<sdk.ToolDef> = []
+    for part in table {
+        for line in part.lines() {
+            let r = std.json.decode<Row>(line) catch { std.json.Bad { .. } => continue }
+            out.push(sdk.ToolDef {
+                name: r.name.clone(), title: r.title.clone(), description: r.description.clone(), effect: r.effect, approval: r.approval
+                unchecked: r.unchecked, input: r.input.text.clone(), output: if r.output.is_null() { "" } else { r.output.text.clone() }
+            })
+        }
+    }
+    out
+}
+/// Only the line of the tool is read, so a long list doesn't slow down a call.
+pub fn find(table: Vec<str>, name: str) -> Row fails { sdk.Error } {
+    let mark = "{\"name\":${std.json.encode(name)},"
+    for part in table {
+        for line in part.lines() {
+            if !line.starts_with(mark) { continue }
+            return std.json.decode<Row>(line) catch { std.json.Bad { .. } => fail sdk.error("internal", "The list of tools is damaged. Refresh the tools") }
+        }
+    }
+    fail sdk.no("tool", name)
+}
+/// The account that the input names, and the input without it.
+pub fn account_of(r: Row, input: sdk.Json) -> (str, sdk.Json) {
+    if r.account == "" { return ("", input.clone()) }
+    (input.get(r.account).as_str() ?? "", without(input, r.account))
+}
+pub fn without(j: sdk.Json, key: str) -> sdk.Json {
+    let out = sdk.obj()
+    for f in j.fields() { if f.name != key { out = sdk.Json.set(move out, f.name, f.value) } }
+    out
+}
+
+namespace sdk
+
+/// One member of a JSON object.
+pub struct Member { name: str, value: Json }
+/// The members of an object, in order. Anything else has none.
+pub fn Json.fields(j: Json) -> Vec<Member> {
+    let out: Vec<Member> = []
+    let v = std.json.Value.parse(j.text) catch { std.json.Bad { .. } => return out }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(Member { name: keys.get(i).clone(), value: Json { text: values.get(i).encode() } }) }
+    }
+    out
+}
+
+namespace sdk.mcp
+
+/// Calls the tool `name` of a list that Thews made from the server at `url`.
+pub fn route(url: str, table: Vec<str>, name: str, input: sdk.Json, slot: str = "") -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let r = sdk.imported.find(table, name)?
+    let (account, rest) = sdk.imported.account_of(r, input)
+    result(call(url, r.call.get("tool").as_str()?, rest, slot, account)?)?
+}
+/// What a tool answered: `content`, `structuredContent`, or both, as the server sent them. A text that only repeats the
+/// structured part is left out. MCP reports a tool's own failure inside a normal reply, which becomes a failure here.
+pub fn result(r: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    if r.get("isError").as_bool() ?? false {
+        let why = [b.get("text").as_str() ?? "" for b in r.get("content").items() if !b.get("text").is_null()]
+        fail sdk.error("upstream", if why.is_empty() { "The remote tool failed" } else { sdk.cut(std.text.join(why, "\n"), 4000) })
+    }
+    let structured = r.get("structuredContent")
+    let same = canonical(structured.text)
+    let kept = [b.clone() for b in r.get("content").items() if structured.is_null() || canonical(b.get("text").as_str() ?? "") != same]
+    let out = sdk.obj()
+    if !kept.is_empty() || structured.is_null() { out = sdk.Json.set(move out, "content", kept) }
+    if !structured.is_null() { out = sdk.Json.set(move out, "structuredContent", structured) }
+    if !r.get("_meta").is_null() { out = sdk.Json.set(move out, "_meta", r.get("_meta")) }
+    out
+}
+priv fn canonical(text: str) -> str {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "" }
+    v.encode()
+}
+
+/// GraphQL endpoints.
+namespace sdk.graphql
+
+@derive(std.Json) priv struct Arg { name: str, of: str }
+/// `op` is query or mutation. `select` has the fields to return when the caller names none, and is empty for a plain value.
+@derive(std.Json) priv struct Call { op: str, field: str, args: Vec<Arg> = [], select: str = "" }
+@derive(std.Json) priv struct Body { query: str, variables: sdk.Json }
+
+/// Calls the query or mutation `name` of a list that Thews made from the endpoint at `url`.
+pub fn route(url: str, table: Vec<str>, name: str, input: sdk.Json, slot: str = "") -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let r = sdk.imported.find(table, name)?
+    let (account, rest) = sdk.imported.account_of(r, input)
+    let c = r.call.read<Call>()?
+    let given = if rest.get("arguments").is_null() { sdk.obj() } else { rest.get("arguments") }
+    let query = document(c, given, rest.get("select").as_str() ?? "")?
+    send(url, query, given, Options { slot: slot.clone(), account })?.get(c.field)
+}
+priv fn document(c: Call, given: sdk.Json, select: str) -> str fails { sdk.Error } {
+    let head: Vec<str> = []
+    let pass: Vec<str> = []
+    let names = [f.name.clone() for f in given.fields()]
+    for a in c.args {
+        if !names.contains(a.name) { continue }
+        head.push("$$${a.name}: ${a.of}")
+        pass.push("${a.name}: $$${a.name}")
+    }
+    let fields = if c.select == "" { "" } else { " { ${if select.trim() == "" { c.select.clone() } else { selection(select)? }} }" }
+    "${c.op}${bracketed(head)} { ${c.field}${bracketed(pass)}$fields }"
+}
+priv fn bracketed(xs: Vec<str>) -> str { if xs.is_empty() { "" } else { "(${std.text.join(xs, ", ")})" } }
+/// Fields may nest, but can't close the operation and start another one.
+priv fn selection(text: str) -> str fails { sdk.Error } {
+    let depth: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if quoted {
+            if b == '\\' { i += 1 } else if b == '"' { quoted = false }
+        } else {
+            if b == '"' { quoted = true }
+            if b == '#' { fail sdk.invalid("`select` can't have comments") }
+            if b == '{' { depth += 1 }
+            if b == '}' {
+                if depth == 0 { fail sdk.invalid("`select` has a } too many") }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    if depth > 0 || quoted { fail sdk.invalid("`select` isn't complete. Write it like: id name items { id }") }
+    text.trim()
+}
+pub struct Options { slot: str = "", account: str = "", headers: Map<str, str> = Map.new() }
+/// Sends any operation and returns its `data`. Fails `upstream` with what the endpoint says is wrong.
+pub fn send<T: std.Json>(url: str, query: str, variables: T, o: Options = Options {}) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let headers = o.headers.clone()
+    headers.insert("content-type", "application/json")
+    headers.insert("accept", "application/json")
+    let body = std.json.encode(Body { query: query.clone(), variables: sdk.json(variables) })
+    let r = sdk.http.fetch(sdk.http.Request { slot: o.slot.clone(), account: o.account.clone(), method: "POST", url: url.clone(), headers, body })?
+    let got = sdk.raw(r.body) catch { sdk.Error { .. } => fail sdk.error("upstream", "The endpoint answered ${r.status} without JSON") }
+    let said = [e.get("message").as_str() ?? "an error without a message" for e in got.get("errors").items()]
+    if !said.is_empty() { fail sdk.error("upstream", sdk.cut(std.text.join(said, "; "), 2000)) }
+    if r.status >= 300 { fail sdk.error("upstream", "The endpoint answered ${r.status}") }
+    got.get("data")
+}

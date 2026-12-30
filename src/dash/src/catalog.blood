@@ -1,0 +1,104 @@
+/// The app catalog: finding an app, reading about it and adding it.
+namespace dash
+
+/// How many apps show before anyone searches, so that the other ways to add one stay close, and how many at a time after that.
+priv const FIRST: u64 = 12
+priv const MORE: u64 = 60
+
+priv fn add_page(c: Ctx) -> core.Res needs { core.Host } {
+    let q = val(c.query, "q").trim()
+    let all = core.Host.catalog()
+    let list = if !all.problem.is_empty() { notice(.Warn, "The app catalog isn't available", "${sentence(all.problem)} You can still add an app in the ways below.") } else { entry_list(c, all.entries, q) }
+    let own = html"${way(.Scratch, .Code, "From scratch", "Start from a small working app, or have your agent write it")}${way(.Mcp, .Plug, "From an MCP server", "Turn a remote MCP server into an app, by its address")}${way(.Program, .Tool, "From a local MCP server", "Use a server that runs as a program on this computer, such as npx or uvx")}${way(.OpenApi, .Book, "From an OpenAPI document", "Turn an API's description into tools")}${way(.Graphql, .Flow, "From a GraphQL endpoint", "Turn its queries and mutations into tools")}"
+    show(c, Page { title: "Add app", nav: .Apps, body: frame(html"${back("/", "Apps")}${heading("Add app", "Pick a service, or make an app of your own.", button("#own", "Make your own", "o"))}$list<h2 class='section' id='own'>Make your own</h2><div class='box list'>$own</div>") })
+}
+priv fn entry_list(c: Ctx, all: Vec<core.CatalogEntry>, q: str) -> html.Html needs { core.Host } {
+    let search = html"<form class='bar w' role='search' action='/add'><div><input type='search' name='q' value='${html.raw(q)}' maxlength='100' aria-label='Search the catalog' placeholder='Search ${all.len()} apps…'></div>${submit("Search", "o")}</form>"
+    let found = core.find_entries(all, q)
+    if found.is_empty() { return html"$search${empty("No matching apps", "Try fewer words. You can also add a service by its address, below.", button("/add", "Clear search", "o"))}" }
+    let shown = std.num.min(found.len(), std.num.parse_u64(val(c.query, "show")) ?? if q.is_empty() { FIRST } else { MORE })
+    let mine = core.Host.apps()
+    let cards = html""
+    for i in 0..shown { cards.add(entry_card(c, found[i], mine)) }
+    let more = if found.len() > shown { html"<p class='gapup'>${button("/add?show=${shown + MORE}${if q.is_empty() { "" } else { "&q=${enc(q)}" }}", "Show more", "o")}</p>" } else { html"" }
+    let count = if q.is_empty() { html"" } else { html"<p class='small muted gapdown' role='status'>${plural(found.len(), "app")}</p>" }
+    html"$search$count<ul class='cards'>$cards</ul>$more"
+}
+priv fn entry_picture(e: core.CatalogEntry, large: bool) -> html.Html { logo(if e.site.is_empty() { "" } else { core.logo_url(e.site) }, e.slug, e.title, large) }
+/// The apps that came from an entry, the newest first.
+priv fn added_from(e: core.CatalogEntry, mine: Vec<core.App>) -> Vec<core.App> {
+    let out = [a.clone() for a in mine if a.entry == e.id]
+    out.sort_by { a, b => std.text.cmp(b.created, a.created) }
+    out
+}
+priv fn entry_card(c: Ctx, e: core.CatalogEntry, mine: Vec<core.App>) -> html.Html {
+    let page = href(.Entry(e.id.clone()))
+    let here = added_from(e, mine)
+    let (state, act) = if !here.is_empty() { (html"<span>Added</span>", html"<a class='btn o s' href='/apps/${enc(here[0].slug)}'>Open<span class='sr'> ${here[0].title}</span></a>") }
+        else { (html"<span class='muted'>${e.signing()}</span>", form(c, page, "", html"<button class='btn o s'>Add<span class='sr'> ${e.title}</span></button>")) }
+    html"<li class='card'><div class='cell'>${entry_picture(e, false)}<div><strong><a href='$page'>${e.title}</a></strong><span class='muted small'>${e.source()}${if e.site.is_empty() { "" } else { " · ${e.site}" }}</span></div></div><p class='small gapup'>${e.description}</p><div class='row sp'>$state$act</div></li>"
+}
+
+priv fn find_entry(id: str) -> core.CatalogEntry needs { core.Host } fails { core.Fault } {
+    let all = core.Host.catalog()
+    if !all.problem.is_empty() { fail core.fault("unsupported", all.problem) }
+    for e in all.entries { if e.id == id { return e.clone() } }
+    fail core.fault("not_found", "The catalog has no such app.")
+}
+/// Where an entry's tools come from, for the person to judge.
+priv fn entry_source(e: core.CatalogEntry) -> html.Html {
+    match e.kind {
+        "mcp" => html"The service's own MCP server, <code>${web_host(e.url)}</code>"
+        "openapi" => html"The API's description at <code>${web_host(e.url)}</code>"
+        _ => html"The GraphQL endpoint at <code>${web_host(e.url)}</code>"
+    }
+}
+priv fn entry_page(c: Ctx, id: str, problem: html.Html, status: u16) -> core.Res needs { core.Host } fails { core.Fault } {
+    let e = find_entry(id)?
+    let here = added_from(e, core.Host.apps())
+    let links = html""
+    for a in here { links.add(html"<li><a class='u' href='/apps/${enc(a.slug)}'>${a.title}</a> <span class='mono muted'>${a.slug}</span></li>") }
+    let already = if here.is_empty() { html"" } else { html"<div class='note'><strong>You've added this already</strong><ul class='plainlist gapup'>$links</ul><p class='gapup'>You can add it again under another name, for example with another account.</p></div>" }
+    let signing = if e.signing().is_empty() { html"" } else { html"<dt>Signing in</dt><dd>${e.signing()}</dd>" }
+    let more = if e.docs().is_empty() { html"" } else { html"<dt>How to get access</dt><dd><a class='u' href='${e.docs()}' target='_blank' rel='noopener noreferrer'>${web_host(e.docs())}/${e.site}<span class='sr'>, in a new tab</span></a></dd>" }
+    let facts = html"<dl class='kv'>$signing<dt>Source</dt><dd>${entry_source(e)}</dd>$more</dl>"
+    let title = if has(c.form, "title") { val(c.form, "title") } else if here.is_empty() { e.title.clone() } else { "${e.title} ${here.len() + 1}" }
+    let slug = if has(c.form, "slug") { val(c.form, "slug") } else if here.is_empty() { e.slug.clone() } else { "" }
+    let names = html"${input(Input { name: "title", label: "Name", value: title, extra: html" maxlength='100'" })}${input(Input { name: "slug", label: "ID", value: slug, optional: true, mono: true, hint: "Used in tool names. Leave it empty to make one from the name.", extra: html" maxlength='48' autocapitalize='none' spellcheck='false'" })}"
+    let add = form(c, href(.Entry(e.id.clone())), "f", html"$names<div class='row'>${submit("Add app", "")}</div>")
+    let top = html"<header class='top'><div class='cell'>${entry_picture(e, true)}<div><h1>${e.title}</h1><p>${e.description}</p></div></div></header>"
+    show(c, Page { title: e.title.clone(), nav: .Apps, status, body: frame(html"<div class='narrow'>${back("/add", "Add app")}$top$problem$already<section class='box p'>$facts</section><section class='box p'>$add</section></div>") })
+}
+priv fn entry_post(c: Ctx, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    try {
+        let title = val(c.form, "title").trim()
+        let given = val(c.form, "slug").trim()
+        let slug = if given.is_empty() { core.slugify(title) } else { given }
+        if !slug.is_empty() && !core.slug_ok(slug) { fail bad_slug() }
+        arrive(core.Host.add_from_catalog(core.owner(), id, slug, title)?)?
+    } catch {
+        core.Fault { code, message } => entry_page(c, id, fault_notice(core.fault(code, message)), problem(code).status)?
+    }
+}
+priv fn bad_slug() -> core.Fault { core.fault("invalid", "Enter an ID that starts with a lowercase letter and has only lowercase letters, digits, hyphens and underscores.") }
+/// Makes a new app ready to use and leads to what the person has to do next: signing in first, connecting an account, or nothing.
+priv fn arrive(got: core.Imported) -> core.Res needs { core.Host } fails { core.Fault } {
+    let .Some(a) = got.app else {
+        let parts = got.link.split("/")
+        return go("/connect/${enc(parts[parts.len() - 1])}")
+    }
+    // The source is Thews' own, and the person asked for exactly this app.
+    let built = core.Host.deploy(core.owner(), a.slug, "")?
+    let base = "/apps/${enc(a.slug)}"
+    if !built.ok { return go("$base/source?done=created") }
+    let links = core.Host.links(a.slug) catch { core.Fault { .. } => [] }
+    if built.manifest is .Some(m) {
+        for s in m.accounts {
+            if s.optional || links.find_index({ l => l.slot == s.name }).is_some() { continue }
+            // An account that's already saved can be chosen on the tab.
+            let saved = core.Host.accounts().find_index({ x => x.provider == s.provider }).is_some()
+            return go("$base/accounts${if saved { "" } else { "/${enc(s.name)}" }}?done=created")
+        }
+    }
+    go("$base?done=created")
+}

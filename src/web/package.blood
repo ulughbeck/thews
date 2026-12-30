@@ -1,0 +1,15 @@
+/// Reads and submits server-rendered pages without a browser. Pure: no function has needs.
+Package {
+    name: "web"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep {
+            name: "core"
+            source: .Path {
+                path: "../core"
+            }
+            caps: [.Clock, .Random]
+        }
+        Dep { name: "dom", source: .Path { path: "../dom" } }
+    ]
+}

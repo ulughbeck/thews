@@ -1,0 +1,130 @@
+namespace net
+
+priv fn refused(url: str) -> bool needs { std.test.Asserts } {
+    let u = parse(url) catch { core.Fault { code, .. } => return code == "invalid" }
+    std.test.fail_msg("accepted $url as ${u.text()}")
+    false
+}
+priv fn canon(url: str) -> str {
+    let u = parse(url) catch { core.Fault { message, .. } => return message }
+    u.text()
+}
+priv fn follow(base: str, link: str) -> str {
+    resolve(base, link) catch { core.Fault { message, .. } => return "!$message" }
+}
+
+test "hostile URLs are refused" {
+    let bad = [
+        "", "example.com", "//example.com/", "ftp://example.com/", "file:///etc/passwd", "javascript:alert(1)",
+        "https:/example.com", "https:example.com", "https://", "https:///path", "https://?q", " https://example.com",
+        "https://example.com/a b", "https://exa mple.com/", "https://example.com/\r\nX: 1", "https://example.com/\t",
+        "https://example.com/\0", "https://example.com\\@evil.com/", "https://example.com/\\evil", "https:\\\\example.com",
+        "https://user@example.com/", "https://user:pw@example.com/", "https://example.com:80@evil.com/", "https://@example.com/",
+        "https://example.com:/", "https://example.com:0/", "https://example.com:080/", "https://example.com:65536/",
+        "https://example.com:99999999999999999999/", "https://example.com:8a/", "https://example.com:-1/", "https://example.com:+80/",
+        "https://.example.com/", "https://example..com/", "https://example.com./", "https://exam%70le.com/", "https://*.example.com/",
+        "https://exa,mple.com/", "https://example.com;x/", "https://127.1/", "https://127.0.1/", "https://2130706433/",
+        "https://0x7f000001/", "https://0x7f.0.0.1/", "https://0177.0.0.1/", "https://127.0.0.01/", "https://127.0.0.256/",
+        "https://127.0.0.0x1/", "https://1.2.3.4.5/", "https://1.2.3.4./", "https://foo.0x1/", "https://foo.1/", "https://0x/",
+        "https://[::1/", "https://::1/", "https://[]/", "https://[127.0.0.1]/", "https://[::1]x/", "https://[::1%25en0]/",
+        "https://[fe80::1%en0]/", "https://[:::1]/", "https://[1::2::3]/", "https://[::g]/", "https://x[::1]/"
+    ]
+    for u in bad { assert refused(u) }
+}
+
+test "URLs are put in one form" {
+    assert canon("HTTPS://Example.COM") == "https://example.com/"
+    assert canon("https://example.com:443/a?b=c#d") == "https://example.com/a?b=c"
+    assert canon("http://example.com:80/") == "http://example.com/"
+    assert canon("https://example.com:80/") == "https://example.com:80/"
+    assert canon("https://example.com?q=1") == "https://example.com/?q=1"
+    assert canon("https://example.com/a/./b/../c/%2e%2E/d") == "https://example.com/a/d"
+    assert canon("https://example.com/../../x/..") == "https://example.com/"
+    assert canon("https://example.com/a//b") == "https://example.com/a//b"
+    assert canon("https://example.com/é\"?q=ü") == "https://example.com/%C3%A9%22?q=%C3%BC"
+    assert canon("https://bücher.example/") == "https://xn--bcher-kva.example/"
+    assert canon("http://[0:0:0:0:0:0:0:1]:8080/") == "http://[::1]:8080/"
+    assert canon("https://[::FFFF:127.0.0.1]/") == "https://[::ffff:127.0.0.1]/"
+    assert canon("https://1.2.3.4/") == "https://1.2.3.4/"
+    // Fullwidth letters and dots must not hide an address or another host.
+    assert canon("https://１２７.0.0.1/") == "https://127.0.0.1/"
+    assert canon("https://ｅxample.com/") == "https://example.com/"
+    let u = parse("http://[::1]:81/p?q")?
+    assert u == Url { scheme: "http", host: "[::1]", port: 81, path: "/p", query: "q" }
+}
+
+test "links resolve like a browser's" {
+    let b = "https://example.com/a/b/c?x=1#f"
+    assert follow(b, "d") == "https://example.com/a/b/d"
+    assert follow(b, "./d?y=2#z") == "https://example.com/a/b/d?y=2"
+    assert follow(b, "../d") == "https://example.com/a/d"
+    assert follow(b, "../../../../d") == "https://example.com/d"
+    assert follow(b, "..") == "https://example.com/a/"
+    assert follow(b, "/d") == "https://example.com/d"
+    assert follow(b, "?y") == "https://example.com/a/b/c?y"
+    assert follow(b, "") == "https://example.com/a/b/c?x=1"
+    assert follow(b, "#top") == "https://example.com/a/b/c?x=1"
+    assert follow(b, "//other.com/d") == "https://other.com/d"
+    assert follow(b, "HTTP://other.com") == "http://other.com/"
+    assert follow(b, "\n my file.pdf ") == "https://example.com/a/b/my%20file.pdf"
+    assert follow(b, "a/b:c") == "https://example.com/a/b/a/b:c"
+    assert follow("https://example.com", "d") == "https://example.com/d"
+    for l in ["mailto:a@b.c", "javascript:alert(1)", "https:evil", "//u@evil.com/", "\\\\evil.com", "/\\evil.com", "a\nb", "data:,x"] {
+        assert follow(b, l).starts_with("!")
+    }
+}
+
+test "origins" {
+    assert origin_of("https://Example.com:443/x?y")? == "https://example.com"
+    assert origin_of("http://127.0.0.1:8080/")? == "http://127.0.0.1:8080"
+    assert (try origin_of("nope")).is_err()
+}
+
+test "allowed hosts" {
+    let exact_rules: Vec<str> = ["https://Example.com:443", "http://127.0.0.1:9", "https://api.test/"]
+    assert allowed("https://EXAMPLE.com/x", exact_rules)
+    assert allowed("https://example.com:443/", exact_rules)
+    assert allowed("http://127.0.0.1:9/a", exact_rules)
+    assert allowed("https://api.test/v1", exact_rules)
+    for u in ["http://example.com/", "https://example.com:444/", "https://www.example.com/", "https://example.com.evil.com/",
+        "https://evilexample.com/", "http://127.0.0.1/", "https://example.com@evil.com/", "junk", ""] {
+        assert !allowed(u, exact_rules)
+    }
+    let wild: Vec<str> = ["https://*.Example.com"]
+    assert allowed("https://a.example.com/", wild)
+    assert allowed("https://a.b.EXAMPLE.com:443/", wild)
+    for u in ["https://example.com/", "https://evilexample.com/", "https://a.example.com.evil.com/", "http://a.example.com/",
+        "https://a.example.com:8443/", "https://.example.com/", "https://example.com/?a.example.com"] {
+        assert !allowed(u, wild)
+    }
+    assert allowed("https://a.example.com:8443/", ["https://*.example.com:8443"])
+    assert !allowed("https://a.example.com/", [])
+}
+
+test "bad host rules never match" {
+    for r in ["*", "https://*", "https://*.com", "https://*.", "http://*.example.com", "https://a.*.example.com", "https://*example.com",
+        "https://*.*.example.com", "https://*.0.0.1", "https://*.1.2.3.4", "https://*.example.com/path", "https://example.com/path",
+        "https://example.com/?q", "https://example.com/#f", "example.com", "", "https://u@example.com"] {
+        assert !host_rule_ok(r)
+        assert !allowed("https://example.com/path", [r.clone()])
+        assert !allowed("https://a.b.example.com/", [r.clone()])
+    }
+    assert host_rule_ok("https://*.example.com")
+    assert host_rule_ok("http://127.0.0.1:8080")
+}
+
+test "only public unicast addresses are public" {
+    for a in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "100.63.255.255", "100.128.0.1", "172.15.255.255", "172.32.0.1", "11.0.0.0",
+        "192.167.255.255", "192.169.0.1", "169.253.0.1", "198.17.255.255", "198.20.0.1", "223.255.255.255",
+        "2606:4700:4700::1111", "2001:4860:4860::8888", "2a00:1450:4001:81b::200e", "2001:200::1"] {
+        assert public_address(a)
+    }
+    for a in ["0.0.0.0", "0.1.2.3", "10.0.0.1", "10.255.255.255", "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.255.255.254",
+        "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1", "198.18.0.1",
+        "198.19.255.255", "198.51.100.1", "203.0.113.1", "224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::127.0.0.1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "::ffff:0:8.8.8.8", "64:ff9b::7f00:1", "64:ff9b::808:808",
+        "64:ff9b:1::1", "100::1", "2001::1", "2001:10::1", "2001:db8::1", "2002:7f00:1::1", "3fff::1", "4000::1", "fc00::1",
+        "fd12:3456::1", "fe80::1", "febf::1", "fec0::1", "ff02::1", "", "localhost", "127.1", "1.1.1.1 "] {
+        assert !public_address(a)
+    }
+}

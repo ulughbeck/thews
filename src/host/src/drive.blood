@@ -1,0 +1,127 @@
+namespace host
+
+const LOST: str = "the host stopped or lost contact while a change was under way, so it may have gone through"
+/// Only against a loop that would fill the disk with its own record.
+const MAX_OPS: u64 = 1_000_000
+/// The largest body as Base64, and room for the rest of the answer. The runner's limits are above it.
+const MAX_REPLY: u64 = 35_651_584
+
+/// The run being executed and the manifest of the version it started with. `until` is when the step it's in has to be done, or 0.
+priv struct Ctx { run: RunRow, manifest: core.Manifest, until: i64 = 0 }
+
+/// What an op leads to. Everything but `Reply` stops the process until something outside the run happens.
+priv enum Next {
+    Reply(str)
+    Child(str)
+    Ask { title: str, detail: str, schema: str, seq: u64 }
+    Sleep { ms: i64, seq: u64 }
+    /// Someone else ended the run.
+    Left
+    /// The journal has a change that started and never finished.
+    Unknown
+}
+priv enum End {
+    Done(str)
+    Failed { code: str, message: str }
+    Unknown(str)
+    Paused(Next)
+}
+
+/// Runs until the guest finishes or pauses. The caller has already claimed the run.
+priv fn drive(c: Core, id: str) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { drive_run(c, id)? } catch {
+        core.Fault { code, message } => {
+            if !is_closing(c) { let _ = try settle(c, id, .Failed { code: code.clone(), message: core.cut(message, 4000) }) }
+        }
+    }
+}
+
+priv fn drive_run(c: Core, id: str) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let r = run_row(c, id)?
+    if r.status != .Running { return }
+    if r.kind == .Tool && !decide_input(c, r)? { return }
+    let entry = if r.kind == .Execute { "program" } else { kind_text(r.kind) }
+    let first = host.vault.plain("{\"entry\":${core.quote(entry)},\"name\":${core.quote(r.name)},\"input\":${raw_input(r)?.reveal()}}")
+    let manifest = if r.version.is_empty() { core.Manifest { title: "" } } else { manifest_of(c, r.version)? ?? core.Manifest { title: "" } }
+    let ctx = Ctx { run: r, manifest }
+    let p = start_process(c, id, ctx.run.module, first)?
+    let out = try { converse(c, ctx, p.handle)? } catch { core.Fault { code, message } => End.Failed { code, message } }
+    end_process(c, move p)
+    if is_closing(c) { return }
+    // A pause keeps them, for when the run goes on.
+    if !(out is .Paused(_)) {
+        core.Runner.end_programs(id, .None)
+        drop_sockets(c, id)
+        leave_pages(c, id)
+    }
+    match out {
+        .Done(value) => settle(c, id, .Done(value.clone()))?
+        .Failed { code, message } => settle(c, id, .Failed { code: code.clone(), message: core.cut(message, 4000) })?
+        .Unknown(why) => settle(c, id, .Unknown(core.cut(why, 4000)))?
+        .Paused(p) => pause(c, ctx, p)?
+    }
+    if ctx.run.kind is .Register | .Unregister { due_by(c, 0) }
+}
+
+priv fn pause(c: Core, ctx: Ctx, p: Next) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let id = ctx.run.id.clone()
+    match p {
+        .Child(child) => park(c, id, child)?
+        .Ask { title, detail, schema, seq } => {
+            let request = core.uid("apr")
+            let at = now_ms()
+            atomically(c) { d => try {
+                if run(mut d, "UPDATE runs SET status='waiting', approval=? WHERE id=? AND status='running'", [txt(request), txt(id)])? == 0 { return .Ok(()) }
+                insert_approval(mut d, request, id, seq.to_i64(), .Input, ctx.run.slug, ctx.run.name, title, detail, schema, at)?
+                mirror_up(mut d, id)?
+            } }?
+        }
+        .Sleep { ms, seq } => {
+            let wake = now_ms() + ms
+            atomically(c) { d => try {
+                let _ = run(mut d, "UPDATE runs SET status='sleeping', wake=? WHERE id=? AND status='running'", [int(wake), txt(id)])?
+                mirror_up(mut d, id)?
+            } }?
+            due_by(c, wake)
+        }
+        .Reply(_) | .Left | .Unknown => {}
+    }
+}
+
+priv fn converse(c: Core, ctx: Ctx, h: u64) -> End needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    // A cancel that came before the process was registered couldn't stop it.
+    if run_row(c, ctx.run.id)?.status != .Running { return .Paused(.Left) }
+    let ctx = ctx.clone()
+    for seq in 0..MAX_OPS {
+        let line = core.Runner.next(h)?
+        let .Some(text) = line else { return .Failed { code: "internal", message: "the app stopped without an answer" } }
+        let v = parse_json(text, "the app's message")?
+        let op = gets(v, "op")
+        let args = if v.get_view("args") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+        if op == "return" {
+            let value = getj(args, "value")
+            if value.len() > MAX_RESULT { return .Failed { code: "limit", message: "the result is over ${MAX_RESULT / 1_048_576} MB. Store it as a file, or return it in parts" } }
+            return .Done(value)
+        }
+        if op == "fail" {
+            let code = gets(args, "code")
+            // Passing on a change's uncertain outcome makes the whole run's outcome uncertain.
+            if code == UNSURE && row(c, "SELECT 1 FROM steps WHERE run=? AND unsure=1 LIMIT 1", [txt(ctx.run.id)])?.is_some() { return .Unknown(gets(args, "message")) }
+            return .Failed { code: fault_code(code), message: gets(args, "message") }
+        }
+        match step(c, ctx, seq, op, args)? {
+            .Reply(reply) => {
+                if op == "step.begin" { ctx.until = step_deadline(c, ctx, seq, args)? }
+                if op == "step.end" { ctx.until = 0 }
+                // The run may have been cancelled while the op was under way.
+                if is_closing(c) || run_row(c, ctx.run.id)?.status != .Running { return .Paused(.Left) }
+                core.Runner.reply(h, reply)?
+            }
+            .Unknown => return .Unknown(LOST)
+            other => return .Paused(other)
+        }
+    }
+    .Failed { code: "limit", message: "the run made too many host calls" }
+}
+/// Apps may use their own codes, but not ones that say something about this host's records.
+priv fn fault_code(s: str) -> str { if s.is_empty() || s == UNSURE { "failed" } else { core.cut(s, 60) } }

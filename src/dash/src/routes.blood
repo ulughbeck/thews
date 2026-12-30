@@ -1,0 +1,152 @@
+namespace dash
+
+/// Every signed-in page. `show_route` matches all of them, so adding one without a page doesn't compile.
+@derive(Eq)
+pub enum Route {
+    Apps, Add, AddFrom(Origin), App { slug: str, view: View }, Accounts, Account(str), Browser(str), BrowserFile { account: str, file: str }, Approval(str), Activity, Run(str)
+    Connections, NewConnection, Connection(str), Authorize, Settings
+    /// A connect link, which an agent may have handed over.
+    Link(str)
+    /// An app of the catalog, and its picture.
+    Entry(str)
+}
+/// Where a new app comes from.
+@derive(Copy, Eq)
+pub enum Origin { Scratch, Mcp, OpenApi, Graphql, Program }
+@derive(Eq)
+pub enum View {
+    Tools, Tool(str), Accounts, Connect(str), Skills, Skill(str), NewSkill, Automation, Workflows, Schedule(str), NewSchedule, Webhook(str)
+    Settings, Draft, Source, History, Revision(str), Versions, Version(str), Activity, Run(str), Icon
+    /// A file that the app keeps, to download.
+    File(str)
+    /// The app's own page in a window of its own, and what a browser has to know to install that.
+    Window, WindowAbout
+}
+
+/// Every change a form can ask for. `perform` matches all of them.
+@derive(Eq)
+pub enum Action {
+    SignOut, AddFrom(Origin), App { slug: str, act: Act }, Account { id: str, act: AccountAct }, Answer(str), Cancel(str), NewConnection, EditConnection(str), NewToken(str), DropConnection(str), Authorize
+    Link(str), CancelLink(str), DropClient(str), AddEntry(str)
+}
+@derive(Eq)
+pub enum Act { Link, Unlink, Connect(str), Run(str), Workflow, Schedule, Source, Activate(str), Undo(str), Settings, Copy, Delete
+    /// An empty name makes a new one.
+    SaveSchedule(str), Skill(str), Webhook(str), Setup, StopProgram
+}
+@derive(Copy, Eq)
+pub enum AccountAct { Rename, Renew, Check, Delete }
+
+priv fn origin_of(s: str) -> Option<Origin> {
+    match s { "scratch" => .Some(.Scratch), "mcp" => .Some(.Mcp), "openapi" => .Some(.OpenApi), "graphql" => .Some(.Graphql), "program" => .Some(.Program), _ => .None }
+}
+priv fn origin_name(o: Origin) -> str { match o { .Scratch => "scratch", .Mcp => "mcp", .OpenApi => "openapi", .Graphql => "graphql", .Program => "program" } }
+
+priv fn route_of(p: Vec<str>) -> Option<Route> {
+    let n = p.len()
+    if n == 0 { return .Some(.Apps) }
+    let one = p.get_cloned(1) ?? ""
+    let two = p.get_cloned(2) ?? ""
+    match p[0] {
+        "apps" => if view_of(p) is .Some(view) { .Some(.App { slug: one, view }) } else { .None }
+        "add" => if n == 1 { .Some(.Add) } else if n == 2 { if origin_of(one) is .Some(o) { .Some(.AddFrom(o)) } else { .None } } else if one != "catalog" { .None } else if n == 3 { .Some(.Entry(two)) } else { .None }
+        "accounts" => if n == 1 { .Some(.Accounts) } else if n == 2 { .Some(.Account(one)) } else if n == 3 && two == "browser" { .Some(.Browser(one)) } else if n == 5 && two == "browser" && p[3] == "file" { .Some(.BrowserFile { account: one, file: p[4].clone() }) } else { .None }
+        "approvals" => if n == 2 { .Some(.Approval(one)) } else { .None }
+        "activity" => if n == 1 { .Some(.Activity) } else if n == 2 { .Some(.Run(one)) } else { .None }
+        "connections" => if n == 1 { .Some(.Connections) } else if n > 2 { .None } else if one == "new" { .Some(.NewConnection) } else { .Some(.Connection(one)) }
+        "oauth" => if n == 2 && one == "authorize" { .Some(.Authorize) } else { .None }
+        "connect" => if n == 2 { .Some(.Link(one)) } else { .None }
+        "settings" => if n == 1 { .Some(.Settings) } else { .None }
+        _ => .None
+    }
+}
+priv fn view_of(p: Vec<str>) -> Option<View> {
+    if p.len() < 2 { return .None }
+    if p.len() == 2 { return .Some(.Tools) }
+    let item = p.get_cloned(3) ?? ""
+    if p.len() == 4 {
+        return match p[2] { "accounts" => .Some(.Connect(item)), "tools" => .Some(.Tool(item)), "history" => .Some(.Revision(item)), "versions" => .Some(.Version(item))
+            "skills" => .Some(.Skill(item)), "schedules" => .Some(.Schedule(item)), "webhooks" => .Some(.Webhook(item)), "files" => .Some(.File(item)), "activity" => .Some(.Run(item)), _ => .None }
+    }
+    if p.len() > 4 { return .None }
+    match p[2] {
+        "accounts" => .Some(.Accounts), "tools" => .Some(.Tools), "skills" => .Some(.Skills), "automation" => .Some(.Automation), "workflows" => .Some(.Workflows)
+        "draft" => .Some(.Draft), "activity" => .Some(.Activity), "source" => .Some(.Source), "history" => .Some(.History), "versions" => .Some(.Versions), "settings" => .Some(.Settings)
+        "new-skill" => .Some(.NewSkill), "new-schedule" => .Some(.NewSchedule), "icon" => .Some(.Icon), "window" => .Some(.Window), "manifest" => .Some(.WindowAbout), _ => .None
+    }
+}
+/// The address of a page. Paths in links come from here, so `route_of(href(r))` is always `r`.
+priv fn href(r: Route) -> str {
+    match r {
+        .Apps => "/", .Add => "/add", .AddFrom(o) => "/add/${origin_name(o)}", .Entry(id) => "/add/catalog/${enc(id)}"
+        .App { slug, view } => "/apps/${enc(slug)}${tail(view)}"
+        .Accounts => "/accounts", .Account(id) => "/accounts/${enc(id)}", .Browser(id) => "/accounts/${enc(id)}/browser", .BrowserFile { account, file } => "/accounts/${enc(account)}/browser/file/${enc(file)}", .Approval(id) => "/approvals/${enc(id)}"
+        .Activity => "/activity", .Run(id) => "/activity/${enc(id)}", .Connections => "/connections", .NewConnection => "/connections/new"
+        .Connection(id) => "/connections/${enc(id)}", .Authorize => "/oauth/authorize", .Settings => "/settings", .Link(id) => "/connect/${enc(id)}"
+    }
+}
+priv fn tail(v: View) -> str {
+    match v {
+        .Tools => "", .Accounts => "/accounts", .Connect(s) => "/accounts/${enc(s)}", .Tool(t) => "/tools/${enc(t)}", .Skills => "/skills"
+        .Automation => "/automation", .Workflows => "/workflows", .Draft => "/draft", .Activity => "/activity", .Run(r) => "/activity/${enc(r)}", .Source => "/source", .History => "/history", .Revision(r) => "/history/${enc(r)}"
+        .Versions => "/versions", .Version(x) => "/versions/${enc(x)}", .Settings => "/settings", .Skill(s) => "/skills/${enc(s)}", .NewSkill => "/new-skill"
+        .Schedule(s) => "/schedules/${enc(s)}", .NewSchedule => "/new-schedule", .Webhook(w) => "/webhooks/${enc(w)}", .Icon => "/icon"
+        .File(f) => "/files/${enc(f)}", .Window => "/window", .WindowAbout => "/manifest"
+    }
+}
+
+priv fn action_of(p: Vec<str>) -> Option<Action> {
+    let n = p.len()
+    if n == 0 { return .None }
+    let one = p.get_cloned(1) ?? ""
+    let two = p.get_cloned(2) ?? ""
+    match p[0] {
+        "signout" => if n == 1 { .Some(.SignOut) } else { .None }
+        "add" => if n == 2 { if origin_of(one) is .Some(o) { .Some(.AddFrom(o)) } else { .None } } else if n == 3 && one == "catalog" { .Some(.AddEntry(two)) } else { .None }
+        "apps" => if act_of(p) is .Some(act) { .Some(.App { slug: one, act }) } else { .None }
+        "accounts" => {
+            if n != 3 { return .None }
+            let act: AccountAct = match two { "rename" => .Rename, "renew" => .Renew, "check" => .Check, "delete" => .Delete, _ => return .None }
+            .Some(.Account { id: one, act })
+        }
+        "approvals" => if n == 2 { .Some(.Answer(one)) } else { .None }
+        "activity" => if n == 3 && two == "cancel" { .Some(.Cancel(one)) } else { .None }
+        "connections" => {
+            if n == 2 { return .Some(if one == "new" { .NewConnection } else { .EditConnection(one) }) }
+            if n != 3 { return .None }
+            match two { "delete" => .Some(.DropConnection(one)), "token" => .Some(.NewToken(one)), _ => .None }
+        }
+        "oauth" => if n == 2 && one == "authorize" { .Some(.Authorize) } else { .None }
+        "connect" => if n == 2 { .Some(.Link(one)) } else if n == 3 && two == "cancel" { .Some(.CancelLink(one)) } else { .None }
+        "clients" => if n == 3 && two == "delete" { .Some(.DropClient(one)) } else { .None }
+        _ => .None
+    }
+}
+priv fn act_of(p: Vec<str>) -> Option<Act> {
+    let item = p.get_cloned(3) ?? ""
+    if p.len() == 4 { return match p[2] { "accounts" => .Some(.Connect(item)), "tools" => .Some(.Run(item)), "versions" => .Some(.Activate(item))
+        "schedules" => .Some(.SaveSchedule(item)), "skills" => .Some(.Skill(item)), "webhooks" => .Some(.Webhook(item)), _ => .None } }
+    if p.len() == 5 && p[2] == "versions" && p[4] == "undo" { return .Some(.Undo(item)) }
+    if p.len() != 3 { return .None }
+    match p[2] {
+        "link" => .Some(.Link), "unlink" => .Some(.Unlink), "workflows" => .Some(.Workflow), "schedules" => .Some(.Schedule), "new-schedule" => .Some(.SaveSchedule("")), "new-skill" => .Some(.Skill(""))
+        "setup" => .Some(.Setup), "programs" => .Some(.StopProgram)
+        "source" => .Some(.Source), "settings" => .Some(.Settings), "copy" => .Some(.Copy), "delete" => .Some(.Delete), _ => .None
+    }
+}
+/// The page a form was on, for going back after a problem.
+priv fn from_page(a: Action) -> Route {
+    match a {
+        .SignOut => .Settings, .AddFrom(o) => .AddFrom(o), .AddEntry(id) => .Entry(id.clone()), .Account { id, .. } => .Account(id.clone()), .Answer(id) => .Approval(id.clone()), .Cancel(id) => .Run(id.clone())
+        .Link(id) | .CancelLink(id) => .Link(id.clone()), .DropClient(_) => .Accounts
+        .Authorize => .Connections, .NewConnection => .NewConnection, .EditConnection(id) | .NewToken(id) | .DropConnection(id) => .Connection(id.clone())
+        .App { slug, act } => {
+            let view: View = match act {
+                .Link | .Unlink => .Accounts, .Connect(s) => .Connect(s.clone()), .Run(t) => .Tool(t.clone()), .Workflow => .Workflows, .Schedule => .Automation
+                .Webhook(w) => .Webhook(w.clone()), .SaveSchedule(s) => if s.is_empty() { .Automation } else { .Schedule(s.clone()) }, .Skill(s) => if s.is_empty() { .NewSkill } else { .Skill(s.clone()) }
+                .Setup | .StopProgram => .Settings, .Source => .Source, .Activate(x) | .Undo(x) => .Version(x.clone()), .Settings | .Copy | .Delete => .Settings
+            }
+            .App { slug: slug.clone(), view }
+        }
+    }
+}

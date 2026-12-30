@@ -1,0 +1,156 @@
+/// How a page's session is kept between steps, and how the loader's messages are read. Written by hand, because the code that
+/// `std.Json` writes for a struct is ten times larger, and every page carries it.
+namespace ui
+
+priv struct Reader { b: Vec<u8>, at: u64 = 0 }
+priv fn num(mut r: Reader) -> u64 { ui.tree.get_num(r.b, mut r.at) }
+priv fn text(mut r: Reader) -> str {
+    let s = ui.tree.get_span(r.b, mut r.at)
+    ui.tree.text_at(r.b, s)
+}
+priv fn json(mut r: Reader) -> sdk.Json { sdk.Json { text: text(mut r) } }
+priv fn put(mut b: std.bytes.Bytes, s: str) { ui.tree.put_str(mut b, s) }
+priv fn put_error(mut b: std.bytes.Bytes, e: Option<sdk.Error>) {
+    put(mut b, if e is .Some(x) { x.code } else { "" })
+    put(mut b, if e is .Some(x) { x.message } else { "" })
+}
+/// A failure always has a code.
+priv fn error(mut r: Reader) -> Option<sdk.Error> {
+    let code = text(mut r)
+    let message = text(mut r)
+    if code == "" { .None } else { .Some(sdk.Error { code, message }) }
+}
+
+const STATES: [CallState; 5] = [.New, .Sent, .Waiting, .Done, .Failed]
+priv fn state_number(s: CallState) -> u64 { match s { .New => 0, .Sent => 1, .Waiting => 2, .Done => 3, .Failed => 4 } }
+
+/// The state comes first, so that the loader finds it.
+fn pack(s: Session) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put(mut b, s.state.text)
+    put(mut b, s.path)
+    ui.tree.put_num(mut b, s.now.to_u64())
+    ui.tree.put_num(mut b, s.next)
+    ui.tree.put_num(mut b, if s.offline { 1 } else { 0 })
+    ui.tree.put_num(mut b, s.data.answers.len())
+    for a in s.data.answers {
+        put(mut b, a.tool)
+        put(mut b, a.input)
+        ui.tree.put_num(mut b, if a.has { 1 } else { 0 })
+        put(mut b, a.value.text)
+        put_error(mut b, a.error)
+    }
+    ui.tree.put_num(mut b, s.data.calls.len())
+    for c in s.data.calls {
+        ui.tree.put_num(mut b, c.id)
+        ui.tree.put_num(mut b, state_number(c.state))
+        put(mut b, c.tool)
+        put(mut b, c.input)
+        put(mut b, c.then.text)
+        put(mut b, c.link)
+        put(mut b, c.value.text)
+        put_error(mut b, c.error)
+    }
+    ui.tree.put_num(mut b, s.timers.len())
+    for t in s.timers {
+        put(mut b, t.name)
+        put(mut b, t.msg.text)
+    }
+    ui.tree.put_num(mut b, s.toasts.len())
+    for t in s.toasts {
+        ui.tree.put_num(mut b, t.id)
+        ui.tree.put_num(mut b, t.until.to_u64())
+        put(mut b, t.text)
+    }
+    if s.wrong is .Some(w) {
+        put(mut b, w.why)
+        ui.tree.put_num(mut b, w.path.len())
+        for n in w.path { ui.tree.put_num(mut b, n) }
+    } else { put(mut b, "") }
+    (move b).into_vec()
+}
+/// Reads what `pack` wrote. The loader only ever hands back what it got.
+fn unpack(b: Vec<u8>) -> Session {
+    let r = Reader { b: b.clone() }
+    let s = Session { state: json(mut r), path: text(mut r) }
+    s.now = num(mut r).to_i64()
+    s.next = num(mut r)
+    s.offline = num(mut r) == 1
+    for _ in 0..num(mut r) {
+        s.data.answers.push(Answer { tool: text(mut r), input: text(mut r), has: num(mut r) == 1, value: json(mut r), error: error(mut r) })
+    }
+    for _ in 0..num(mut r) {
+        let id = num(mut r)
+        let state = STATES[num(mut r)]
+        s.data.calls.push(Call { id, state, tool: text(mut r), input: text(mut r), then: json(mut r), link: text(mut r), value: json(mut r), error: error(mut r) })
+    }
+    for _ in 0..num(mut r) { s.timers.push(Timer { name: text(mut r), msg: json(mut r) }) }
+    for _ in 0..num(mut r) {
+        let id = num(mut r)
+        s.toasts.push(Toast { id, until: num(mut r).to_i64(), text: text(mut r) })
+    }
+    let why = text(mut r)
+    if why != "" {
+        let path: Vec<u64> = []
+        for _ in 0..num(mut r) { path.push(num(mut r)) }
+        s.wrong = .Some(Wrong { path, why })
+    }
+    s
+}
+
+// ---- What the loader sends, as JSON ----
+
+priv fn part(c: std.json.Cursor, name: str) -> Option<sdk.Json> fails { std.json.Bad } {
+    match c.opt_field(name)? { .Some(x) => .Some(sdk.of_cursor(x)), .None => .None }
+}
+priv fn words(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { c.str_or(name, "")? }
+/// The elements of a list as text, and none when there's no such list.
+priv fn elements(c: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } { [x.text.clone() for x in (part(c, name)? ?? sdk.null()).items()] }
+priv fn failure(c: std.json.Cursor) -> Option<sdk.Error> fails { std.json.Bad } {
+    let .Some(e) = c.opt_field("error")? else { return .None }
+    .Some(sdk.Error { code: words(e, "code")?, message: words(e, "message")? })
+}
+priv fn fresh(c: std.json.Cursor) -> Vec<Fresh> fails { std.json.Bad } {
+    let out: Vec<Fresh> = []
+    for text in elements(c, "live")? {
+        let x = std.json.Cursor.new(text)
+        out.push(Fresh { tool: words(x, "tool")?, input: words(x, "input")?, value: part(x, "value")?, error: failure(x)? })
+    }
+    out
+}
+priv fn event(c: std.json.Cursor) -> Event fails { std.json.Bad } {
+    let e = Event {
+        kind: words(c, "kind")?, value: words(c, "value")?, checked: c.bool_or("checked", false)?, key: words(c, "key")?, x: c.f64_or("x", 0.0)?, y: c.f64_or("y", 0.0)?
+        form: part(c, "form")? ?? sdk.null()
+    }
+    for n in elements(c, "path")? { e.path.push(std.json.Cursor.new(n).as_u64()?) }
+    for text in elements(c, "files")? {
+        let f = std.json.Cursor.new(text)
+        e.files.push(File { name: words(f, "name")?, kind: words(f, "kind")?, size: f.u64_or("size", 0)?, base64: words(f, "base64")? })
+    }
+    e
+}
+fn read_input(text: str) -> Input fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    Input {
+        now: c.i64_or("now", 0)?
+        what: match words(c, "what")? {
+            "Open" => .Open { path: words(c, "path")?, state: part(c, "state")? ?? sdk.null() }
+            "Event" => .Event(event(c.field("event")?)?)
+            "Time" => .Time(words(c, "name")?)
+            "Go" => .Go(words(c, "path")?)
+            "Live" => .Live(fresh(c)?)
+            "Call" => .Call { id: c.u64_or("id", 0)?, value: part(c, "value")?, error: failure(c)?, link: words(c, "link")?, live: fresh(c)? }
+            _ => .Offline(c.bool_or("offline", false)?)
+        }
+    }
+}
+
+/// What the loader has to do, as JSON.
+fn effects_text(e: Effects) -> str {
+    let live = [("{\"tool\":${std.json.encode(w.tool)},\"input\":${std.json.encode(w.input)},\"every\":${w.every}}") for w in e.live]
+    let calls = [("{\"id\":${c.id},\"tool\":${std.json.encode(c.tool)},\"input\":${std.json.encode(c.input)}}") for c in e.calls]
+    let timers = [("{\"name\":${std.json.encode(t.name)},\"ms\":${t.ms}}") for t in e.timers]
+    let go = if e.go is .Some(path) { std.json.encode(path) } else { "null" }
+    "{\"live\":[${std.text.join(live, ",")}],\"calls\":[${std.text.join(calls, ",")}],\"timers\":[${std.text.join(timers, ",")}],\"go\":$go,\"again\":${e.again}}"
+}

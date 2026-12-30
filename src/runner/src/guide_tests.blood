@@ -1,0 +1,91 @@
+/// Every snippet in the guides that agents read has to work as written.
+namespace runner
+
+priv struct Snippet { kind: str, line: u64, text: str }
+priv fn snippets(doc: str) -> Vec<Snippet> {
+    let out: Vec<Snippet> = []
+    let open: Option<Snippet> = .None
+    let n: u64 = 0
+    for line in doc.lines() {
+        n += 1
+        if open is .Some(s) {
+            if line == "```" {
+                out.push(s.clone())
+                open = .None
+            } else { open = .Some(Snippet { text: "${s.text}$line\n", ..s.clone() }) }
+        }
+        else if line.starts_with("```") { open = .Some(Snippet { kind: line[3..].clone(), line: n, text: "" }) }
+    }
+    out
+}
+const PART: str = "namespace app\npub layer Main: sdk.App needs { sdk.Host } { fn manifest() -> sdk.Manifest { sdk.Manifest { title: \"Part\" } } }\n"
+
+/// Builds the snippets of files under the checkout, a few at a time, and says how many there were.
+fn try_guides(paths: Vec<str>) -> u64 needs { core.Runner, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let tests = std.sys.Fs.read_text("${fake.root()}/tests/apps/notes/app_tests.blood")?
+    let page_tests = std.sys.Fs.read_text("${fake.root()}/tests/apps/tasks/page_tests.blood")?
+    let all: Vec<(str, str, Vec<core.SourceFile>)> = []
+    for path in paths {
+        let app = ""
+        for s in snippets(std.sys.Fs.read_text("${fake.root()}/$path")?) {
+            let at = "$path:${s.line}"
+            let program = [core.SourceFile { path: "main.blood", text: s.text.clone() }]
+            match s.kind {
+                "blood app" => all.push((at, "app", fake.app(s.text)))
+                "blood part" => all.push((at, "app", fake.app("$PART${s.text}")))
+                "blood program" => all.push((at, "program", program.to_vec()))
+                // In a skill about programs: a whole one, a function of one or some lines of one.
+                "blood" => {
+                    if !s.text.contains("fn run(") { program[0].text = if s.text.contains("\nfn ") || s.text.starts_with("fn ") { "${s.text}\nfn run() -> u64 needs { sdk.Host } fails { sdk.Error } { sdk.sleep(1)?; 1 }\n" } else { "${s.text}\nsdk.null()\n" } }
+                    all.push((at, "program", program.to_vec()))
+                }
+                // The page of the app before it.
+                "blood page" => all.push((at, "app", [core.SourceFile { path: "app.blood", text: app.clone() }, core.SourceFile { path: "page.blood", text: s.text.clone() }]))
+                "blood pagetest" => assert page_tests.contains(s.text)
+                "blood test" => assert tests.contains(s.text)
+                // `appdb` tries these.
+                "sql" | "text" | "json" => {}
+                _ => { dbg("$at: unknown kind"); assert false }
+            }
+            if s.kind == "blood app" { app = s.text.clone() }
+        }
+    }
+    let bad = std.sync.Shared.new_mutex(0u64)
+    let lanes: Vec<u64> = [0, 1, 2, 3]
+    std.tasks.par_for(lanes) { lane => for i in 0..all.len() {
+        if i % 4 != lane { continue }
+        let b = core.Runner.build(all[i].1, all[i].2)
+        if !b.ok {
+            dbg("${all[i].0}: ${b.log}")
+            std.sync.Shared.with_mutex(bad) { mut n => n += 1 }
+        }
+    } }
+    let wrong = std.sync.Shared.with_mutex(bad) { n => n.clone() }
+    std.sync.Shared.release_mutex(move bad)
+    assert wrong == 0
+    all.len()
+}
+const GUIDE: str = "apps/thews/skills/app-authoring"
+test "the guide's snippets build: the SDK and storage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The compiler also checks functions that nothing calls.
+        let r = open(fake.config())?
+        defer close(move r)
+        assert !make(r, "app", fake.app("${PART}pub fn wrong() -> u64 { \"x\" }"))?.ok
+        provide { Local(r) } { assert try_guides(["$GUIDE/sdk.md", "$GUIDE/storage.md"])? > 7 }
+    }
+}
+test "the guide's snippets build: accounts, imports and programs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } { assert try_guides(["$GUIDE/accounts.md", "$GUIDE/imports.md", "apps/thews/skills/code-mode/SKILL.md"])? > 10 }
+    }
+}
+test "the guide's snippets build: pages, libraries, background and websites" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } { assert try_guides(["$GUIDE/pages.md", "$GUIDE/libraries.md", "$GUIDE/background.md", "$GUIDE/websites.md", "tests/apps/README.md"])? > 12 }
+    }
+}

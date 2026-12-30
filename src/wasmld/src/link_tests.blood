@@ -1,0 +1,129 @@
+/// Small programs in LLVM's language, which Clang turns into objects. Wasmtime runs what comes out.
+namespace wasmld
+
+const HEAD: str = "target triple = \"wasm32-unknown-unknown\"\n"
+/// Calls a function of another object directly and through the table, reads its data, and compares text that both have.
+const FIRST: str = """
+    @here = private constant [3 x i8] c"yes", align 1
+    @short = private unnamed_addr constant [3 x i8] c"es\\00", section ".rodata.str1.1", align 1
+    @calls = internal global [2 x ptr] [ptr @twice, ptr @own], align 4
+    @zeros = internal global [4 x i32] zeroinitializer, align 16
+    declare i32 @twice(i32)
+    declare i32 @fallback()
+    @number = external global i32
+    define weak i32 @choice() { ret i32 1000 }
+    define internal i32 @own(i32 %x) { %y = add i32 %x, 1
+      ret i32 %y }
+    define internal i32 @unused() { %x = call i32 @nowhere()
+      ret i32 %x }
+    declare i32 @nowhere()
+    define i32 @answer(i32 %which) {
+      %at = getelementptr [2 x ptr], ptr @calls, i32 0, i32 %which
+      %f = load ptr, ptr %at
+      %a = call i32 %f(i32 5)
+      %b = call i32 @twice(i32 100)
+      %n = load i32, ptr @number
+      %c = call i32 @choice()
+      %z = load i32, ptr getelementptr (i32, ptr @zeros, i32 3)
+      %s = load i8, ptr @short
+      %s2 = zext i8 %s to i32
+      %1 = add i32 %a, %b
+      %2 = add i32 %1, %n
+      %3 = add i32 %2, %c
+      %4 = add i32 %3, %z
+      %5 = add i32 %4, %s2
+      ret i32 %5
+    }
+    """
+const SECOND: str = """
+    @long = private unnamed_addr constant [4 x i8] c"yes\\00", section ".rodata.str1.1", align 1
+    @number = global i32 3000, align 4
+    @keep = global ptr @long
+    define i32 @twice(i32 %x) { %y = mul i32 %x, 2
+      ret i32 %y }
+    define i32 @choice() { ret i32 20000 }
+    """
+
+priv fn clang(dir: str, name: str, text: str, kind: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    std.sys.write_text("$dir/$name.ll", "$HEAD$text") ?? ()
+    let cmd = std.sys.command(std.sys.Env.var("BLOOD_CC") ?? "clang")
+    cmd.args = ["--target=wasm32-unknown-unknown", "-Oz", "-Wno-override-module", kind.clone(), "-c", "-o", "$dir/$name.o", "$dir/$name.ll"]
+    let done = std.sys.Process.run_status(cmd) catch { _ => return "Clang doesn't run" }
+    if !(done.status is .Code { code: 0 }) { std.sys.Stdio.eprintln(done.stderr) }
+    "$dir/$name.o"
+}
+priv fn made(dir: str, texts: Vec<str>, want: Want) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let objects: Vec<Object> = []
+        for i in 0..texts.len() {
+            let path = clang(dir, "o$i", texts[i], "-DX")
+            objects.push(read_object("o$i", std.sys.Fs.read(path)?)?)
+        }
+        std.sys.Fs.write("$dir/out.wasm", link(objects, want)?)?
+        "ok"
+    } catch {
+        Bad { why } => why
+        _ => ?
+    }
+}
+/// What a function of the module returns.
+priv fn call(dir: str, name: str, x: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("wasmtime")
+    cmd.args = ["run", "--invoke", name.clone(), "$dir/out.wasm", "$x"]
+    let done = std.sys.Process.run_status(cmd) catch { _ => return "Wasmtime doesn't run" }
+    if done.status is .Code { code: 0 } { done.stdout.trim() } else { done.stderr }
+}
+
+test "two objects become a module that runs" { provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("link")?
+    defer std.test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    let want = Want { stack: 65536, exports: ["answer"] }
+    // Twice 5 or 5 + 1, twice 100, the number, the strong choice over the weak one, zero, and the letter e.
+    assert made(dir, [FIRST, SECOND], want)? == "ok"
+    assert call(dir, "answer", 0) == "23311" && call(dir, "answer", 1) == "23307"
+    assert made(dir, [SECOND, FIRST], want)? == "ok"
+    assert call(dir, "answer", 0) == "23311"
+    let bytes = std.sys.Fs.read("$dir/out.wasm")?
+    let shown = std.text.from_utf8_lossy(bytes)
+    // "es" is the end of "yes". What nothing reaches isn't there, so it can also use what's missing.
+    assert !shown.contains("nowhere") && !shown.contains("unused") && shown.contains("twice")
+} }
+test "what doesn't fit together is refused by name" { provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("link")?
+    defer std.test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    let want = Want { stack: 65536, exports: ["answer"] }
+    assert made(dir, [FIRST], want)? == "no object has twice"
+    assert made(dir, [FIRST, SECOND, SECOND], want)?.starts_with("number is there twice, in o1") || made(dir, [FIRST, SECOND, SECOND], want)?.contains(" is there twice, in o1")
+    assert made(dir, [FIRST, SECOND.replace("@twice(i32 %x) {", "@twice(i32 %x, i64 %z) {")], want)? == "twice is called with other types than it has"
+    assert made(dir, [FIRST, SECOND], Want { entry: "_start", ..want.clone() })? == "no object has _start"
+    // The page's one function from outside.
+    assert made(dir, ["declare void @ui_put()\ndefine i32 @answer(i32 %x) { call void @ui_put()\nret i32 %x }"], Want { missing: true, ..want.clone() })? == "ok"
+    assert std.text.from_utf8_lossy(std.sys.Fs.read("$dir/out.wasm")?).contains("\x03env\x06ui_put")
+    assert made(dir, ["@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 1, ptr @f, ptr null }]\n@n = global i32 0\ndefine void @f() { store volatile i32 1, ptr @n\nret void }"], want)?.contains("before main")
+} }
+test "a damaged object is refused" { provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("link")?
+    defer std.test.TempDir.close_quiet(move t)
+    let whole = std.sys.Fs.read(clang(t.path().clone(), "a", FIRST, "-DX"))?
+    // Without its last sections, which are the relocations and the features, an object is still one.
+    let fine: u64 = 0
+    for n in 0..whole.len() + 1 { if (try read_object("a", whole[0..n].to_vec())).is_ok() { fine += 1 } }
+    assert fine >= 1 && fine <= 4
+} }
+test "bitcode goes through Clang, all of it at once" { provide { std.sys.Host } {
+    let t = std.test.TempDir.with_prefix("link")?
+    defer std.test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    let job = Job { out: "$dir/out.wasm", inputs: [clang(dir, "a", FIRST, "-flto=thin"), clang(dir, "b", SECOND, "-flto=thin")], want: Want { stack: 65536, exports: ["answer"] } }
+    assert is_bitcode(std.sys.Fs.read(job.inputs[0])?)
+    for made in [make(job)?, link(load(job, true)?, job.want)?] {
+        std.sys.Fs.write(job.out, made)?
+        assert call(dir, "answer", 0) == "23311"
+    }
+    assert !(std.sys.Fs.exists("$dir/out.wasm.o")?)
+} }
+test "options from a file" {
+    assert words("  a 'b c'\n\"d \\\" e\" f\\ g \"\"\n") == ["a", "b c", "d \" e", "f g", ""]
+}

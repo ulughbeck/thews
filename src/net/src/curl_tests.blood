@@ -1,0 +1,439 @@
+namespace net
+
+// A small loopback server. Only /keep leaves the connection open.
+
+priv fn get_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let want: u64 = 0
+    while want == 0 || b.len() < want {
+        if std.sys.Net.recv_upto(fd, mut b, 65536)? == 0 { break }
+        if want > 0 { continue }
+        let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if end == b.len() { continue }
+        let text = std.text.from_utf8_lossy(b.view_range(0, end))
+        let size: u64 = 0
+        for line in text.lines() {
+            if core.lower(line).starts_with("content-length:") { size = std.num.parse_u64(line[15..line.len()].trim()) ?? 0 }
+        }
+        want = end + 4 + size
+    }
+    b
+}
+
+priv fn reply(fd: std.os.Fd, head: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 $head\r\nConnection: close\r\n\r\n")
+    b.push_bytes(body)
+    std.sys.Net.send(fd, b)?
+}
+
+priv fn answer(fd: std.os.Fd, raw: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let split = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+    let req = if split < raw.len() && split < 4000 { std.text.from_utf8_lossy(raw) } else { "" }
+    let parts = req.split(" ")
+    let path = if parts.len() > 1 { parts[1].clone() } else { "" }
+    match path {
+        "/echo" => reply(fd, "200 OK", std.bytes.of_str(req))?,
+        "/redirect" => reply(fd, "302 Found\r\nLocation: /echo", b"moved")?,
+        "/cookies" => reply(fd, "200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2, c; Expires=Wed, 01 Jan 2031 00:00:00 GMT\r\nX-Empty:\r\nSet-Cookie: a=3", b"")?,
+        "/missing" => reply(fd, "404 Not Found", b"no")?,
+        "/interim" => std.sys.Net.send(fd, b"HTTP/1.1 103 Early Hints\r\nX-Early: 1\r\n\r\nHTTP/1.1 200 OK\r\nX-Final: 1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Trailer: 1\r\n\r\n")?,
+        "/body" => reply(fd, "200 OK", raw.view_range(split + 4, raw.len()))?,
+        "/refused" => reply(fd, "409 Conflict", b"not now")?,
+        "/latin" => reply(fd, "200 OK", b"caf\xe9")?,
+        "/length" => reply(fd, "200 OK\r\nContent-Length: 5000000", b"x")?,
+        "/large" => {
+            reply(fd, "200 OK", b"")?
+            let chunk = std.bytes.Bytes.new()
+            chunk.resize(65536, 'x')
+            for _ in 0u64..48 { std.sys.Net.send(fd, chunk)? }
+        }
+        "/bighead" => {
+            let long = std.bytes.Bytes.new()
+            long.resize(8000, 'h')
+            std.sys.Net.send(fd, b"HTTP/1.1 200 OK\r\n")?
+            for i in 0u64..40 { std.sys.Net.send(fd, std.bytes.of_str("X-$i: ${long.to_str() ?? ""}\r\n"))? }
+            std.sys.Net.send(fd, b"\r\n")?
+        }
+        "/gzip" => reply(fd, "200 OK\r\nContent-Encoding: gzip\r\nX-Kept: 1", gzip("squeezed squeezed squeezed"))?,
+        "/bomb" => {
+            let big = std.bytes.Bytes.new()
+            big.resize(4000000, 'z')
+            reply(fd, "200 OK\r\nContent-Encoding: gzip", gzip(big.to_str() ?? ""))?
+        }
+        "/brotli" => reply(fd, "200 OK\r\nContent-Encoding: br", b"???")?,
+        "/slow" => {
+            reply(fd, "200 OK", b"start")?
+            std.sys.Clock.sleep(std.time.millis(1500))
+            std.sys.Net.send(fd, b"end")?
+        }
+        "/pause" => {
+            std.sys.Clock.sleep(std.time.millis(300))
+            reply(fd, "200 OK", b"done")?
+        }
+        "/drop" => {}
+        _ => reply(fd, "400 Bad Request", b"")?
+    }
+}
+priv fn gzip(s: str) -> Vec<u8> { std.compress.gzip.compress(std.bytes.of_str(s)) }
+
+priv fn handle(move fd: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let req = get_request(fd) ?? std.bytes.Bytes.new()
+    let n = 0u64
+    while std.bytes.starts_with(req, b"GET /keep ") || std.bytes.starts_with(req, b"HEAD /keep ") || std.bytes.starts_with(req, b"POST /keep ") {
+        n += 1
+        let text = std.text.from_utf8_lossy(req)
+        let credentials = text.contains("Authorization:") || text.contains("Cookie:")
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Request: $n\r\nX-Auth: $credentials\r\nSet-Cookie: ignored=yes\r\n\r\n"
+        std.sys.Net.send(fd, std.bytes.of_str(answer)) catch { _ => return }
+        req = get_request(fd) ?? return
+    }
+    if std.bytes.starts_with(req, b"GET /stop ") { stop.store(true, .SeqCst) }
+    let _ = try answer(fd, req)
+}
+priv fn work(queue: std.sync.Channel<std.os.Fd>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let fd = queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        handle(move fd, stop)
+    }
+}
+const WORKERS: u64 = 60
+priv fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    scope {
+        let tasks = Vec.new_linear()
+        for _ in 0..WORKERS { tasks.push_linear(fork { work(queue, stop) }) }
+        while !stop.load(.SeqCst) {
+            let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+            match move queue.send(move fd) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+        std.sync.Channel.close(queue)
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+/// The second connection wakes the accept loop so it can see the flag.
+priv fn stop_server(port: u16) needs { std.sys.Net } {
+    for _ in 0u64..2 {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.send(fd, b"GET /stop HTTP/1.1\r\n\r\n")
+        let _ = get_request(fd) ?? std.bytes.Bytes.new()
+    }
+}
+
+priv fn at(port: u16, path: str) -> core.HttpReq { core.HttpReq { url: "http://127.0.0.1:$port$path" } }
+priv fn local(port: u16) -> core.NetPolicy {
+    core.NetPolicy { hosts: ["http://127.0.0.1:$port"], private: ["http://127.0.0.1:$port"], timeout_ms: 10000 }
+}
+/// The response as text, or the fault's code and message.
+priv fn try_fetch(req: core.HttpReq, policy: core.NetPolicy) -> str needs { core.Net } {
+    let r = core.Net.fetch(req, policy) catch { core.Fault { code, message } => return "$code: $message" }
+    "${r.status} ${r.body}"
+}
+priv fn count(fields: Vec<core.Field>, name: str) -> u64 {
+    let n: u64 = 0
+    for f in fields { if core.lower(f.name) == name { n += 1 } }
+    n
+}
+
+test "requests and responses over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, CurlNet } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve(listener) }
+            let problem = try {
+                check_basics(port)?
+                check_responses(port)?
+                check_limits(port)
+                ""
+            } catch { core.Fault { code, message } => "$code: $message" }
+            stop_server(port)
+            std.tasks.Task.join_ok(move server)
+            assert problem == ""
+        }
+    }
+}
+
+priv fn check_basics(port: u16) needs { core.Net, std.test.Asserts } fails { core.Fault } {
+    let get = try_fetch(core.HttpReq {
+        headers: [core.Field { name: "X-A", value: " 1 " }, core.Field { name: "X-Empty", value: "" }, core.Field { name: "Accept-Encoding", value: "br" }],
+        ..at(port, "/echo")
+    }, local(port))
+    assert get.starts_with("200 GET /echo HTTP/1.1\r\n")
+    assert get.contains("\r\nHost: 127.0.0.1:$port\r\n") && get.contains("\r\nX-A: 1\r\n") && get.contains("\r\nX-Empty:\r\n")
+    assert get.contains("\r\nAccept-Encoding: gzip\r\n") && !get.contains("br") && get.contains("\r\nUser-Agent: thews\r\n")
+    let post = try_fetch(core.HttpReq { method: "POST", body: "a=1\0é", ..at(port, "/echo") }, local(port))
+    assert post.starts_with("200 POST /echo") && post.contains("Content-Length: 6\r\n") && post.ends_with("\r\n\r\na=1\0é")
+    assert !post.contains("Content-Type") && !post.contains("Expect")
+    let empty = try_fetch(core.HttpReq { method: "PUT", ..at(port, "/echo") }, local(port))
+    assert empty.starts_with("200 PUT /echo") && empty.contains("Content-Length: 0\r\n")
+    let gone = try_fetch(core.HttpReq { method: "DELETE", ..at(port, "/echo") }, local(port))
+    assert gone.starts_with("200 DELETE /echo") && !gone.contains("Content-Length")
+    let head = core.Net.fetch(core.HttpReq { method: "HEAD", ..at(port, "/length") }, local(port))?
+    assert head.status == 200 && head.body == "" && (core.header(head.headers, "content-length") ?? "") == "5000000"
+}
+
+priv fn check_responses(port: u16) needs { core.Net, std.test.Asserts } fails { core.Fault } {
+    let moved = core.Net.fetch(at(port, "/redirect"), local(port))?
+    assert moved.status == 302 && moved.body == "moved" && (core.header(moved.headers, "location") ?? "") == "/echo"
+    assert moved.url == "http://127.0.0.1:$port/redirect"
+    let c = core.Net.fetch(at(port, "/cookies"), local(port))?
+    assert count(c.headers, "set-cookie") == 3
+    assert c.headers[1].value == "b=2, c; Expires=Wed, 01 Jan 2031 00:00:00 GMT"
+    assert (core.header(c.headers, "x-empty") ?? "?") == ""
+    assert !try_fetch(at(port, "/echo"), local(port)).contains("Cookie")
+    assert try_fetch(at(port, "/missing"), local(port)) == "404 no"
+    let i = core.Net.fetch(at(port, "/interim"), local(port))?
+    assert i.status == 200 && i.body == "hi" && count(i.headers, "x-final") == 1
+    assert count(i.headers, "x-early") == 0 && count(i.headers, "x-trailer") == 0
+    let z = core.Net.fetch(at(port, "/gzip"), local(port))?
+    assert z.body == "squeezed squeezed squeezed" && count(z.headers, "content-encoding") == 0 && count(z.headers, "x-kept") == 1
+    let l = core.Net.fetch(at(port, "/latin"), local(port))?
+    assert l.body == "" && l.bytes == b"caf\xe9".to_vec()
+}
+
+priv fn check_limits(port: u16) needs { core.Net, std.sys.Clock, std.test.Asserts } {
+    let small = core.NetPolicy { max_bytes: 100000, ..local(port) }
+    let too_big = "limit: the response is larger than 100000 bytes"
+    assert try_fetch(at(port, "/large"), small) == too_big
+    assert try_fetch(at(port, "/bomb"), small) == too_big
+    assert try_fetch(at(port, "/large"), core.NetPolicy { max_bytes: 3145728, ..local(port) }).len() == 3145732
+    assert try_fetch(at(port, "/large"), core.NetPolicy { max_bytes: 3145727, ..local(port) }).starts_with("limit: ")
+    assert try_fetch(at(port, "/missing"), core.NetPolicy { max_bytes: 0, ..local(port) }).starts_with("limit: ")
+    assert try_fetch(at(port, "/bighead"), local(port)) == "limit: the response headers are too large"
+    assert try_fetch(at(port, "/length"), local(port)).starts_with("upstream: ")
+    assert try_fetch(at(port, "/brotli"), local(port)).starts_with("upstream: ")
+    assert try_fetch(at(port, "/slow"), local(port)) == "200 startend"
+    let hurry = core.NetPolicy { timeout_ms: 300, ..local(port) }
+    let before = std.sys.Clock.now()
+    assert try_fetch(at(port, "/slow"), hurry) == "limit: the request timed out"
+    assert try_fetch(core.HttpReq { method: "POST", ..at(port, "/slow") }, hurry) == "outcome_unknown: the request timed out after it may have been sent"
+    assert std.sys.Clock.now() - before < 1200000000
+    assert try_fetch(at(port, "/drop"), local(port)).starts_with("upstream: ")
+    assert try_fetch(core.HttpReq { method: "POST", body: "x", ..at(port, "/drop") }, local(port)).starts_with("outcome_unknown: ")
+}
+
+test "refused before any connection" {
+    provide { std.sys.Host } { provide { std.sys.Dns.Memory, Curl, CurlNet } {
+        for x in [("localtest.example", "127.0.0.1"), ("private.example", "10.1.2.3"), ("mapped.example", "::ffff:8.8.8.8"), ("nat.example", "64:ff9b::808:808"), ("six.example", "::1")] {
+            std.sys.DnsTable.set(x.0, [x.1.clone()])
+        }
+        let any = core.NetPolicy { hosts: ["https://*.example", "https://localtest.example", "https://private.example", "https://mapped.example",
+            "https://nat.example", "https://six.example", "https://gone.example", "http://private.example", "https://127.0.0.1", "https://[::1]",
+            "https://[::ffff:127.0.0.1]", "https://169.254.169.254", "https://1.1.1.1"] }
+        for h in ["localtest.example", "private.example", "mapped.example", "nat.example", "six.example", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "169.254.169.254"] {
+            let host = if h == "[::ffff:127.0.0.1]" { "[::ffff:127.0.0.1]" } else { h.clone() }
+            assert try_fetch(core.HttpReq { url: "https://$h/?token=hunter2" }, any) == "denied: $host is a private or reserved address"
+        }
+        assert try_fetch(core.HttpReq { url: "https://gone.example/" }, any) == "upstream: could not find the address of gone.example"
+        assert try_fetch(core.HttpReq { url: "http://private.example/" }, any) == "denied: http://private.example needs https"
+        assert try_fetch(core.HttpReq { url: "https://other.test/?token=hunter2" }, any) == "denied: https://other.test is not an allowed origin"
+        // Listing a wildcard, another port or another scheme as private doesn't open the origin.
+        let near = core.NetPolicy { private: ["https://*.example", "https://private.example:444", "http://private.example"], ..any.clone() }
+        assert try_fetch(core.HttpReq { url: "https://private.example/" }, near).starts_with("denied: ")
+
+        let ok = "https://1.1.1.1/"
+        for f in [("Host", "x"), ("content-length", "1"), ("Transfer-Encoding", "chunked"), ("CONNECTION", "close"), ("Upgrade", "h2c"),
+            ("X-A", "hunter2\r\nX-B: 1"), ("X-A", "hunter2\nX-B: 1"), ("X-A", "hunter2\0"), ("X-A\r\nHost", "hunter2"), ("X A", "hunter2"), ("", "hunter2"), ("X:", "hunter2"), ("Host ", "hunter2"), ("Hé", "hunter2")] {
+            let said = try_fetch(core.HttpReq { url: ok.clone(), headers: [core.Field { name: f.0.clone(), value: f.1.clone() }] }, any)
+            assert said.starts_with("invalid: ") && !said.contains("hunter2")
+        }
+        for m in ["", "get", "CONNECT", "TRACE", "GET / HTTP/1.1\r\nX: 1", "G T"] {
+            assert try_fetch(core.HttpReq { method: m.clone(), url: ok.clone() }, any).starts_with("invalid: ")
+        }
+        assert try_fetch(core.HttpReq { url: "ftp://1.1.1.1/" }, any).starts_with("invalid: ")
+        assert try_fetch(core.HttpReq { url: ok.clone() }, core.NetPolicy { timeout_ms: 0, ..any.clone() }).starts_with("invalid: ")
+    } }
+}
+
+/// Answers `127.0.0.1` once and another address after that, as a rebinding attack does.
+priv layer Rebinding(asked: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let n = bump(asked)
+        if n == 1 { ["127.0.0.1"] } else { ["127.0.0.2"] }
+    }
+}
+priv fn bump(n: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(n) { mut v =>
+        v += 1
+        v
+    }
+}
+
+test "the connection goes to the checked address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let asked = std.sync.Shared.new_mutex(0u64)
+        scope {
+            let server = fork { serve(listener) }
+            // Only the pin can lead this name to the server, because no resolver knows it.
+            let origin = "http://pinned.invalid:$port"
+            let got = provide { Rebinding(asked), Curl, CurlNet } {
+                try_fetch(core.HttpReq { url: "$origin/echo" }, core.NetPolicy { hosts: [origin.clone()], private: [origin.clone()] })
+            }
+            assert got.contains("\r\nHost: pinned.invalid:$port\r\n")
+            assert bump(asked) == 2
+            stop_server(port)
+            std.tasks.Task.join_ok(move server)
+        }
+        std.sync.Shared.release_mutex(move asked)
+    }
+}
+
+test "many calls at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, CurlNet } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let server = fork { serve(listener) }
+            let before = std.sys.Clock.now()
+            scope {
+                let calls = Vec.new_linear()
+                for _ in 0u64..50 { calls.push_linear(fork { one_call(port, good) }) }
+                Vec.drain_with(move calls) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            // One after another these take 15 s. A call that held its task slot would leave only a few at a time.
+            let ms = (std.sys.Clock.now() - before) / 1000000
+            assert good.load(.SeqCst) == 50
+            assert ms < 1200
+            stop_server(port)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+priv fn one_call(port: u16, good: std.sync.Atomic<u64>) needs { core.Net } {
+    if try_fetch(at(port, "/pause"), local(port)) == "200 done" { let _ = good.fetch_add(1, .SeqCst) }
+}
+
+/// Every byte there is, `n` times over.
+priv fn all_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n * 256)
+    for _ in 0..n { for b in 0u64..256 { out.push(b.to_u8()) } }
+    out
+}
+test "bytes arrive as they were sent, from memory and from files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, CurlNet } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        scope {
+            let server = fork { serve(listener) }
+            let problem = try { check_bytes(port, dir.path()) catch { std.sys.IoError { path, kind } => fail core.fault("internal", "$path: $kind"), core.Fault { code, message } => fail core.Fault { code, message } } }
+            stop_server(port)
+            std.tasks.Task.join_ok(move server)
+            problem?
+        }
+    }
+}
+priv fn check_bytes(port: u16, dir: str) needs { core.Net, std.sys.Fs } fails { core.Fault, std.sys.IoError } {
+    let wide = core.NetPolicy { max_bytes: 30_000_000, ..local(port) }
+    let small = all_bytes(1)
+    let post = core.HttpReq { method: "POST", ..at(port, "/body") }
+    let r = core.Net.fetch(core.HttpReq { bytes: small.clone(), ..post.clone() }, wide)?
+    assert r.bytes == small && r.body == "" && r.size == 256
+    let r = core.Net.fetch(core.HttpReq { bytes: b"plain".to_vec(), ..post.clone() }, wide)?
+    assert r.body == "plain" && r.bytes.is_empty()
+    // 25 MB up from a file and down to another.
+    let big = all_bytes(100_000)
+    std.sys.Fs.write("$dir/up", big)?
+    let r = core.Net.fetch(core.HttpReq { file: "$dir/up", save: "$dir/down", ..post.clone() }, wide)?
+    assert r.saved && r.size == 25_600_000 && r.body == "" && r.bytes.is_empty()
+    assert std.sys.Fs.read("$dir/down")? == big
+    let r = core.Net.fetch(core.HttpReq { save: "$dir/none", ..at(port, "/refused") }, wide)?
+    assert !r.saved && r.status == 409 && r.body == "not now"
+    let r = core.Net.fetch(core.HttpReq { save: "$dir/empty", ..at(port, "/cookies") }, wide)?
+    assert r.saved && r.size == 0
+    assert try_fetch(core.HttpReq { save: "$dir/large", ..at(port, "/large") }, local(port)).starts_with("limit: the response is larger")
+    assert try_fetch(core.HttpReq { file: "$dir/nothing", ..post.clone() }, wide).starts_with("internal: can't open")
+    assert try_fetch(core.HttpReq { save: "$dir/no/folder", ..post.clone() }, wide).starts_with("internal: can't open")
+    assert try_fetch(core.HttpReq { method: "HEAD", file: "$dir/up", ..at(port, "/body") }, wide).starts_with("invalid: ")
+}
+
+test "a public certificate validates" {
+    provide { std.sys.Host, Curl, CurlNet } {
+        let said = try_fetch(core.HttpReq { url: "https://example.com/" }, core.NetPolicy { hosts: ["https://example.com"] })
+        // Offline is fine. A certificate failure isn't.
+        assert (said.starts_with("200 ") && said.contains("Example Domain")) ||
+            said.contains("could not find the address") || said.contains("could not connect") || said.contains("timed out")
+        let _ = dbg(core.cut(said, 60))
+    }
+}
+
+test "only reads reuse a checked connection, with fresh headers each time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve(listener) }
+            let result = provide { std.sys.Dns.Memory, CurlNet } { try check_reuse(port) }
+            stop_server(port)
+            std.tasks.Task.join_ok(move server)
+            assert result.is_ok()
+        }
+    }
+}
+priv fn check_reuse(port: u16) needs { core.Net, std.sys.DnsTable, std.test.Asserts } fails { core.Fault } {
+    let get = at(port, "/keep")
+    let alice = core.NetPolicy { account: "alice", ..local(port) }
+    let auth = core.HttpReq { headers: [core.Field { name: "Authorization", value: "Bearer first" }, core.Field { name: "Cookie", value: "a=1" }], ..get.clone() }
+    let first = core.Net.fetch(auth, alice)?
+    assert core.header(first.headers, "x-auth") == .Some("true")
+    for (req, n) in [
+        (core.HttpReq { method: "HEAD", ..get.clone() }, "2")
+        (core.HttpReq { method: "POST", ..get.clone() }, "1")
+        (core.HttpReq { headers: [core.Field { name: "X-HTTP-Method-Override", value: "DELETE" }], ..get.clone() }, "1")
+        (get.clone(), "3")
+    ] {
+        let r = core.Net.fetch(req, alice)?
+        assert core.header(r.headers, "x-request") == .Some(n.clone())
+        assert core.header(r.headers, "x-auth") == .Some("false")
+    }
+    let other = core.Net.fetch(get, core.NetPolicy { account: "bob", ..local(port) })?
+    assert core.header(other.headers, "x-request") == .Some("1")
+    let host = "pinned.invalid"
+    let origin = "http://$host:$port"
+    let req = core.HttpReq { url: "$origin/keep" }
+    let policy = core.NetPolicy { timeout_ms: 1500, hosts: [origin.clone()], private: [origin.clone()] }
+    std.sys.DnsTable.set(host, ["127.0.0.1"])
+    assert core.Net.fetch(req, policy)?.status == 200
+    std.sys.DnsTable.set(host, ["127.0.0.2"])
+    assert (try core.Net.fetch(req, policy)).is_err()
+}
+
+test "a busy connection still expires and the idle list stays small" {
+    provide { std.sys.Clock.Test, Curl } {
+        let pool = new_pool()
+        defer close_pool(move pool)
+        let plan = Plan { url: parse("https://example.test/")?, pin: "example.test:443:192.0.2.1", headers: [], deadline: 0 }
+        let until = std.sys.Clock.now() + KEEP_NS
+        for _ in 0..(MAX_IDLE + 1) {
+            let m = Curl.multi_init()
+            assert m != 0
+            keep(pool, m, plan, "", until)
+        }
+        assert std.sync.Shared.with_mutex(pool) { list => list.len() } == MAX_IDLE
+        std.sys.Clock.Test.advance(std.time.millis(59000))
+        let (m, end) = take(pool, plan, "")
+        assert m != 0 && end == until
+        keep(pool, m, plan, "", end)
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert take(pool, plan, "").0 == 0
+        assert std.sync.Shared.with_mutex(pool) { list => list.is_empty() }
+    }
+}

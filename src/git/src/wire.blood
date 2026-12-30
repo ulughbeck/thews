@@ -1,0 +1,42 @@
+/// The lines of Git's protocol. Each starts with its length in four hex digits, and `0000` ends a list.
+namespace git
+
+priv const MAX_LINE: u64 = 65516
+
+pub fn line(mut out: std.bytes.Bytes, text: str) {
+    out.push_hex(text.len() + 4, 4, .Lower)
+    out.push_str(text)
+}
+pub fn flush(mut out: std.bytes.Bytes) { out.push_str("0000") }
+/// Sends `data` on a channel beside others: 1 is the answer and 2 is what `git` shows after "remote:".
+pub fn band(mut out: std.bytes.Bytes, channel: u8, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + MAX_LINE - 1, data.len())
+        out.push_hex(to - at + 5, 4, .Lower)
+        out.push_byte(channel)
+        out.push_bytes(data[at..to])
+        at = to
+    }
+}
+
+/// `End` is the end of the input, which is also where a list may stop.
+@derive(Eq, Show)
+pub enum Line { Text(str), Flush, End }
+/// Reads one line without its line break and moves `at` behind it.
+pub fn next(src: [u8], mut at: u64) -> Line fails { core.Fault } {
+    let bad = core.fault("invalid", "this isn't what Git sends")
+    if at >= src.len() { return .End }
+    if at + 4 > src.len() { fail bad }
+    let n: u64 = 0
+    for i in 0u64..4 { n = n * 16 + (std.enc.hex_nibble(src[at + i]) ?? fail bad).to_u64() }
+    if n == 0 {
+        at += 4
+        return .Flush
+    }
+    if n < 5 || at + n > src.len() { fail bad }
+    let text = std.text.from_utf8_slice(src[at + 4..at + n]) catch { std.Malformed { .. } => fail bad }
+    at += n
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    .Text(text)
+}

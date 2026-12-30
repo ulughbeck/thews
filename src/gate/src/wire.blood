@@ -1,0 +1,42 @@
+namespace gate
+
+/// The open HTTP request behind an MCP message, for answers that come in parts and for noticing that nobody waits any more.
+pub shareable service gate.Wire {
+    /// Sends one server-sent event. The first one also starts the response. False once the client is gone.
+    fn event(data: str) -> bool
+    /// A comment, so that nothing on the way gives up on a quiet stream.
+    fn beat() -> bool
+    /// Whether an event went out, so the rest of the answer has to follow as events.
+    fn open() -> bool
+    /// Whether the client hung up, or the server is stopping.
+    fn gone() -> bool
+    /// Takes one of the places for streams that stay open for long. False when there's none left.
+    fn stay() -> bool
+}
+/// For requests that only get one whole answer.
+pub layer Wire.Plain: gate.Wire {
+    fn event(_data: str) -> bool { false }
+    fn beat() -> bool { false }
+    fn open() -> bool { false }
+    fn gone() -> bool { false }
+    fn stay() -> bool { false }
+}
+
+/// Notes between requests that belong together, such as that one was cancelled. Bounded, because anyone with a token can write them.
+pub shareable service gate.Marks {
+    fn raise(key: str)
+    fn up(key: str) -> bool
+    fn lower(key: str)
+}
+priv const MAX_MARKS: u64 = 1000
+pub layer Marks.Live: gate.Marks {
+    let marks: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn raise(key: str) {
+        std.sync.Shared.with_mutex(marks) { mut m =>
+            if m.len() >= MAX_MARKS { let _ = try m.remove(0) }
+            if !m.contains(key) { m.push(key.clone()) }
+        }
+    }
+    fn up(key: str) -> bool { std.sync.Shared.with_mutex(marks) { mut m => m.contains(key) } }
+    fn lower(key: str) { std.sync.Shared.with_mutex(marks) { mut m => m.retain({ k => k != key }) } }
+}

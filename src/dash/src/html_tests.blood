@@ -1,0 +1,17 @@
+namespace dash
+
+priv fn e(s: str) -> str { html"$s".text() }
+
+test "text is escaped and hidden characters are shown" {
+    assert e("<b a='x'>&\"") == "&lt;b a=&#39;x&#39;&gt;&amp;&quot;"
+    assert e("pay\u{202E}olleh") == "pay[U+202E]olleh"
+    assert e("a\u{0}b") == "a[U+0000]b"
+    assert e("naïve €\n") == "naïve €\n"
+}
+test "times" {
+    let now = std.time.parse_rfc3339("2026-12-24T12:00:00Z")?.ns
+    assert when(now, "2026-12-24T11:57:00Z").text().contains(">3 min ago<")
+    assert when(now, "2026-12-24T14:00:00Z").text().contains(">in 2 h<")
+    assert when(now, "2026-10-01T08:30:00Z").text().contains(">2026-10-01 08:30 UTC<")
+    assert when(now, "<x>").text() == "&lt;x&gt;"
+}

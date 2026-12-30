@@ -1,0 +1,102 @@
+/// Applying an app's migrations when one of its versions becomes the active one. They run before the switch, and both take effect
+/// together: if one can't, neither does. The app's database and the host's are two files, so after a crash right between the two
+/// commits the migrations may be there without the version. Nothing is lost then, and activating it again finds them applied.
+namespace host
+
+/// What a version still has to do to the app's database.
+priv fn todo_of(c: Core, a: AppRow, version: str) -> Vec<appdb.Migration> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let v = with_db(c) { d => version_in(mut d, a.uid, version)? }?
+    let all = appdb.migrations(source_of(c, a, v.revision)?)?
+    if all.is_empty() { return [] }
+    with_store(c, a.uid, .Data, false) { d => appdb.pending(mut d, all)? }?
+}
+/// What's wrong with the migrations of a source that is about to become a version, or an empty text. Only here one that was applied
+/// may not be missing: an older version that comes back can't know the newer ones.
+priv fn migration_problem(c: Core, a: AppRow, files: Vec<core.SourceFile>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let all = appdb.migrations(files)?
+        if !(std.sys.Fs.exists(store_path(c, a.uid, .Data)) ?? false) { return "" }
+        let (_, gone) = with_store(c, a.uid, .Data, false) { d => (appdb.pending(mut d, all)?, appdb.missing(mut d, all)?) }?
+        if gone.is_empty() { "" } else { "${std.text.join(gone, ", ")} was applied already and is missing. Put it back: a migration stays in the source for good" }
+    } catch { core.Fault { message, .. } => message }
+}
+
+/// Runs `body` in a transaction of the host's database, with the migrations done but not committed. They are kept unless
+/// `body` fails. When they could remove something, the data is copied first, for `undo_version`.
+priv fn switching(c: Core, a: AppRow, version: str, todo: Vec<appdb.Migration>, body: (mut bsqlite.Database) -> Result<(), core.Fault>) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if todo.is_empty() { return atomically(c) { d => body(mut d) }? }
+    let held = lease_store(c, a.uid, .Data)?
+    defer release(c, move held)
+    let copied = !a.active.is_empty() && todo.any({ m => m.can_lose() }) && has_rows(c, a.uid)?
+    if copied { copy_data(store_path(c, a.uid, .Data), copy_path(c, a.uid, version))? }
+    errdefer { std.sys.Fs.remove(copy_path(c, a.uid, version)) ?? () }
+    let db = open_soon(store_path(c, a.uid, .Data), .Write)?
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    appdb.begin_migration(mut db)?
+    // Closing the database undoes whatever isn't committed.
+    appdb.apply(mut db, todo, now_ms())?
+    atomically(c) { d =>
+        let went = try {
+            body(mut d)?
+            if copied { let _ = run(mut d, "INSERT OR REPLACE INTO copies(version,app,was,created) VALUES(?,?,?,?)", [txt(version), txt(a.uid), txt(a.active), int(now_ms())])? }
+        }
+        if went is .Ok(_) { try script(mut db, "COMMIT") } else { went }
+    }?
+    if copied { drop_copies(c, a.uid, KEPT_COPIES)? }
+}
+
+// ---- Undoing a version that removed data ----
+
+const KEPT_COPIES: u64 = 3
+priv fn copy_path(c: Core, uid: str, version: str) -> str { "${app_dir(c, uid)}/before-$version.db" }
+/// Whoever copies holds the lease and has closed the database, so the file is whole.
+priv fn copy_data(from: str, to: str) needs { std.sys.Fs } fails { core.Fault } {
+    std.sys.Fs.copy_file(from, "$to.new") catch { std.sys.IoError { .. } => fail core.fault("internal", "can't keep a copy of the app's data, so nothing was changed") }
+    std.sys.Fs.rename("$to.new", to) catch { std.sys.IoError { .. } => fail core.fault("internal", "can't keep a copy of the app's data, so nothing was changed") }
+}
+/// Whether there is any row that a migration could take away.
+priv fn has_rows(c: Core, uid: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let path = store_path(c, uid, .Data)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let db = open_soon(path, .Read)?
+    defer bsqlite.Database.close(move db)
+    for r in all(mut db, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'thews^_%' ESCAPE '^' AND name NOT LIKE 'sqlite^_%' ESCAPE '^'", [])? {
+        if one(mut db, "SELECT 1 FROM \"${r.s(0).replace("\"", "\"\"")}\" LIMIT 1", [])?.is_some() { return true }
+    }
+    false
+}
+/// Keeps the newest copies of an app and removes the others.
+priv fn drop_copies(c: Core, uid: str, keep: u64) needs { std.sys.Fs } fails { core.Fault } {
+    let old = rows(c, "SELECT version FROM copies WHERE app=? ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?", [txt(uid), int(keep.to_i64())])?
+    for r in old {
+        let _ = exec(c, "DELETE FROM copies WHERE version=?", [txt(r.s(0))])?
+        std.sys.Fs.remove(copy_path(c, uid, r.s(0))) ?? ()
+    }
+}
+/// The app gets its data from before `version` back, and the version that worked with it. Copies that were made later belong to
+/// what is undone, so they go.
+priv fn undo_version(c: Core, slug: str, version: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    let .Some(r) = row(c, "SELECT was,created FROM copies WHERE version=? AND app=?", [txt(version), txt(a.uid)])? else { fail core.fault("not_found", "there is no copy of the data from before this version") }
+    let (was, at) = (r.s(0), r.i(1))
+    let m = with_db(c) { d => version_in(mut d, a.uid, was)? }?.manifest
+    let keys = webhook_keys(m)?
+    let later = [x.s(0) for x in rows(c, "SELECT version FROM copies WHERE app=? AND created>=?", [txt(a.uid), int(at)])?]
+    let held = lease_store(c, a.uid, .Data)?
+    defer release(c, move held)
+    let data = store_path(c, a.uid, .Data)
+    let copy = copy_path(c, a.uid, version)
+    if !(std.sys.Fs.exists(copy) ?? false) { fail core.fault("not_found", "the copy of the data is gone") }
+    atomically(c) { d => try {
+        if find_app(mut d, slug)?.uid != a.uid { fail core.fault("conflict", "the app was replaced in the meantime") }
+        set_active(mut d, a.uid, was, m, keys)?
+        for x in later { let _ = run(mut d, "DELETE FROM copies WHERE version=?", [txt(x)])? }
+        for end in ["-wal", "-shm"] { std.sys.Fs.remove("$data$end") ?? () }
+        std.sys.Fs.rename(copy, data) catch { std.sys.IoError { .. } => fail core.fault("internal", "can't put the data back, so nothing was changed") }
+    } }?
+    for x in later { std.sys.Fs.remove(copy_path(c, a.uid, x)) ?? () }
+    note_origin(c, a.uid, was)?
+    retime(c, slug)?
+    due_by(c, 0)
+}

@@ -1,0 +1,176 @@
+namespace dash
+
+priv fn label_or(a: core.Account) -> str { if a.label.is_empty() { "Unnamed account" } else { a.label.clone() } }
+/// Opens the account's browser in a window of its own. There is nothing else to do: closing the window saves it.
+priv fn open_browser(a: core.Account, style: str) -> html.Html {
+    html"<a class='btn $style' target='_blank' href='${href(.Browser(a.id.clone()))}'>Open browser<span class='sr'> for ${label_or(a)}</span>${icon(.Out)}</a>"
+}
+priv fn account_kind(a: core.Account) -> str { if a.site.is_empty() { a.method.clone() } else { "Browser profile" } }
+
+// ---- An app's accounts ----
+
+priv fn accounts_tab(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    if !v.live { return show_app(c, v, .Accounts, "", no_version(v, "see which accounts it needs")) }
+    if v.m.accounts.is_empty() { return show_app(c, v, .Accounts, "", empty("No accounts required", "This app runs without a saved account.", html"")) }
+    let links = core.Host.links(v.app.slug)?
+    let all = core.Host.accounts()
+    let out = html""
+    for s in v.m.accounts {
+        let rows = html""
+        let free: Vec<Choice> = []
+        for a in all {
+            let linked = false
+            for l in links { if l.slot == s.name && l.account == a.id { linked = true } }
+            if linked {
+                let act = form(c, "${v.base}/unlink", "", html"${hidden("slot", s.name)}${hidden("account", a.id)}<button class='btn g s'>Unlink<span class='sr'> ${label_or(a)}</span></button>")
+                let renew = if !a.site.is_empty() { open_browser(a, "s") } else if account_state(a) is .Ready | .SignIn { html"" } else { form(c, "/accounts/${enc(a.id)}/renew", "", submit("Reconnect", "s")) }
+                rows.add(html"<li><div><a class='name u' href='/accounts/${enc(a.id)}'>${label_or(a)}</a> ${account_pill(a)}<p class='meta'>${account_kind(a)}${if a.owner.is_empty() || a.owner == a.label { "" } else { " · ${a.owner}" }}</p></div><div class='row'>$renew$act</div></li>")
+            } else if a.provider == s.provider || (!a.site.is_empty() && s.hosts.contains(a.site)) { free.push(Choice { value: a.id.clone(), label: label_or(a) }) }
+        }
+        let some = !rows.is_empty()
+        if !some { rows.add(html"<li><div class='${if s.optional { "muted" } else { "warn" }}'>No account linked</div></li>") }
+        let saved = if free.is_empty() { html"" } else {
+            form(c, "${v.base}/link", "bar", html"${hidden("slot", s.name)}<select name='account' aria-label='Saved accounts for ${slot_title(s)}'>${options(free)}</select>${submit(if some && !s.many { "Switch" } else { "Link" }, "o")}")
+        }
+        let need = "${if s.optional { "Optional" } else { "Required" }}, ${if s.many { "any number of accounts" } else { "one account" }}"
+        let hosts = if s.hosts.is_empty() || s.hosts.contains(core.ANYWHERE) { html"" } else { html"<p class='hint wrap'>Credentials are only sent to ${std.text.join(s.hosts, ", ")}.</p>" }
+        out.add(html"<section class='box'><h2 class='row sp'><span class='wrap'>${slot_title(s)}</span><span class='small muted'>$need</span></h2><ul class='list'>$rows</ul><div class='under'>$saved<div class='row'>${button("${v.base}/accounts/${enc(s.name)}", "Connect new account", if some { "o s" } else { "s" })}</div>$hosts</div></section>")
+    }
+    show_app(c, v, .Accounts, "", html"<div class='body t'><h2 class='big gapdown'>Accounts</h2>$out</div>")
+}
+priv fn options(all: Vec<Choice>) -> html.Html {
+    let out = html""
+    for o in all { out.add(html"<option value='${html.raw(o.value)}'>${o.label}</option>") }
+    out
+}
+
+// ---- Leaving for a provider ----
+
+/// Goes on to the provider's sign-in. A form's answer can't redirect there, because the policy lets forms go only to this server.
+priv fn leave(url: str, cancel: str) -> core.Res fails { core.Fault } {
+    let host = web_host(url)
+    if host.is_empty() { fail core.fault("invalid", "This app's sign-in address isn't a web address.") }
+    onward("Sign in", url, html"<h1>Opening $host…</h1><p>Sign in there. You'll come back here when you're done. ${html"<a class='u' href='$cancel'>Cancel</a>"}</p>", "Continue to $host")
+}
+/// A page that goes on by itself.
+priv fn onward(title: str, to: str, body: html.Html, press: str) -> core.Res {
+    door(title, 200, html"<meta http-equiv='refresh' content='0;url=$to'>", html"$body<a class='btn o' rel='noreferrer' href='$to'>$press</a>")
+}
+/// The host a browser would go to, or empty when the address isn't plain http or https.
+priv fn web_host(url: str) -> str {
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '\\' { return "" }
+    }
+    let from: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return "" }
+    let end = from
+    while end < url.len() && !"/?#".contains(url[end..end + 1].clone()) { end += 1 }
+    let host = url[from..end].clone()
+    if host.contains("@") { "" } else { host }
+}
+
+// ---- All accounts ----
+
+priv struct Uses { account: str, app: core.App }
+priv fn all_uses() -> Vec<Uses> needs { core.Host } {
+    let out: Vec<Uses> = []
+    for a in core.Host.apps() {
+        let links = core.Host.links(a.slug) catch { core.Fault { .. } => [] }
+        let seen: Vec<str> = []
+        for l in links {
+            if seen.contains(l.account) { continue }
+            seen.push(l.account.clone())
+            out.push(Uses { account: l.account.clone(), app: a.clone() })
+        }
+    }
+    out
+}
+priv fn chips(uses: Vec<Uses>, id: str) -> html.Html {
+    let out = html""
+    for u in uses { if u.account == id { out.add(html"<a class='chip' href='/apps/${enc(u.app.slug)}/accounts'>${u.app.title}</a>") } }
+    out
+}
+
+priv fn accounts_page(c: Ctx) -> core.Res needs { core.Host } {
+    let q = val(c.query, "q")
+    let all = core.Host.accounts()
+    let head = heading(html"Accounts${if all.is_empty() { html"" } else { html"<span class='n'>${all.len()}</span>" }}", "Saved sign-ins that your apps share. Apps never see the credentials.", html"")
+    if all.is_empty() {
+        return show(c, Page { title: "Accounts", nav: .Accounts, body: frame(html"$head${empty("No accounts yet", "Open an app to connect an account.", button("/", "Go to Apps", ""))}") })
+    }
+    let uses = all_uses()
+    let rows = html""
+    for a in all {
+        if !q.trim().is_empty() && !core.lower("${a.label} ${a.provider}").contains(core.lower(q.trim())) { continue }
+        let apps = chips(uses, a.id)
+        rows.add(html"<li><div class='cell'>${logo(a.logo(), a.provider, a.provider, false)}<div><a class='name u wrap' href='/accounts/${enc(a.id)}'>${label_or(a)}</a> ${account_pill(a)}<p class='meta'><span>${a.provider}</span><span>·</span><span>${account_kind(a)}</span><span>·</span><span>Added ${when(c.now, a.created)}</span></p></div></div><div class='row uses'>${if a.site.is_empty() { html"" } else { open_browser(a, "o s") }}${if apps.is_empty() { html"<span class='muted small'>No apps</span>" } else { apps }}</div></li>")
+    }
+    let search = html"<form class='bar' role='search' action='/accounts'><input type='search' name='q' value='${html.raw(q)}' aria-label='Search accounts' placeholder='Search accounts…'>${submit("Search", "o")}</form>"
+    let list = if rows.is_empty() { empty("No matching accounts", "Try another name or provider.", button("/accounts", "Clear search", "o")) } else { html"<ul class='box list'>$rows</ul>" }
+    show(c, Page { title: "Accounts", nav: .Accounts, body: frame(html"$head$search$list${clients_box(c)}") })
+}
+
+priv fn act_on_account(c: Ctx, id: str, act: AccountAct) -> core.Res needs { core.Host } fails { core.Fault } {
+    let here = href(.Account(id.clone()))
+    match act {
+        .Rename => {
+            let label = val(c.form, "label").trim()
+            if label.is_empty() { fail core.fault("invalid", "Enter a name for the account.") }
+            core.Host.rename_account(id, label)?
+            go("$here?done=saved")
+        }
+        .Renew => {
+            let all = core.Host.accounts()
+            let .Some(at) = all.find_index({ a => a.id == id }) else { fail core.fault("not_found", "This account no longer exists.") }
+            if !all[at].site.is_empty() { return go(href(.Browser(id.clone()))) }
+            if all[at].kind != "oauth2" { return go(new_credentials(id)?) }
+            let url = core.Host.oauth_again(id)?
+            leave(url, here)?
+        }
+        .Check => {
+            let _ = core.Host.check_account(id)?
+            go("$here?done=checked")
+        }
+        .Delete => {
+            core.Host.delete_account(id)?
+            go("/accounts?done=deleted")
+        }
+    }
+}
+/// The page for entering them. It takes the fields from an app that uses the account.
+priv fn new_credentials(id: str) -> str needs { core.Host } fails { core.Fault } {
+    for u in all_uses() {
+        if u.account != id { continue }
+        for l in core.Host.links(u.app.slug)? {
+            if l.account != id { continue }
+            let link = core.Host.connect_link(core.owner(), u.app.slug, l.slot, id)?
+            let parts = link.split("/")
+            return "/connect/${enc(parts[parts.len() - 1])}"
+        }
+    }
+    fail core.fault("conflict", "Link this account to an app first. The app says which credentials it takes.")
+}
+priv fn account_page(c: Ctx, id: str) -> core.Res needs { core.Host } fails { core.Fault } {
+    let all = core.Host.accounts()
+    let .Some(at) = all.find_index({ a => a.id == id }) else { fail core.fault("not_found", "This account no longer exists.") }
+    let a = all[at].clone()
+    let state = account_state(a)
+    let here = href(.Account(id.clone()))
+    let uses = all_uses()
+    let apps = chips(uses, id)
+    let names: Vec<str> = [u.app.title.clone() for u in uses if u.account == id]
+    let profile = if a.site.is_empty() { html"" } else {
+        let what = if a.site == core.ANYWHERE { "Sign in to the sites that apps should use as you." } else { "Sign in to ${a.site} so that apps can use it as you." }
+        html"<section class='box p'><h2>Browser</h2><p class='hint'>$what Close the window when you're done.</p><div class='row gapup'>${open_browser(a, "")}</div></section>"
+    }
+    let (renewal, press) = if a.kind == "oauth2" { ("Sign in again", "Sign in again") } else { ("Update credentials", "Enter new credentials") }
+    let renew = if !a.site.is_empty() { html"" } else {
+        html"<section class='box p'><h2>$renewal</h2><p class='hint'>Use this when the service no longer takes the old ones. The account and the apps that use it stay as they are.</p><div class='row gapup'>${form(c, "$here/renew", "", submit(press, if state == .Ready { "o" } else { "" }))}${form(c, "$here/check", "", submit("Check now", "o"))}</div></section>"
+    }
+    let again = if !a.problem.is_empty() { notice(if state == .Ready { .Plain } else { .Warn }, if state == .Ready { "The last check wasn't sure" } else { "This account needs attention" }, sentence(a.problem)) } else if a.site.is_empty() && state != .Ready { notice(.Warn, "This account needs attention", "The service stopped accepting it.") } else { html"" }
+    let facts = html"<dl class='kv'>${if a.site == core.ANYWHERE { html"" } else { html"<dt>Provider</dt><dd>${a.provider}</dd>" }}${if a.owner.is_empty() { html"" } else { html"<dt>Signed in as</dt><dd class='wrap'>${a.owner}</dd>" }}<dt>Method</dt><dd>${account_kind(a)}</dd>${if a.site == core.ANYWHERE { html"<dt>Works on</dt><dd>Any website</dd>" } else if a.hosts.is_empty() { html"" } else { html"<dt>Sent only to</dt><dd class='mono'>${std.text.join(a.hosts, ", ")}</dd>" }}<dt>Added</dt><dd>${when(c.now, a.created)}</dd>${if a.checked.is_empty() { html"" } else { html"<dt>Checked</dt><dd>${when(c.now, a.checked)}</dd>" }}<dt>Last used</dt><dd>${if a.used.is_empty() { html"Never" } else { when(c.now, a.used) }}</dd><dt>Apps</dt><dd class='row'>${if apps.is_empty() { html"No apps use this account." } else { apps }}</dd></dl>"
+    let rename = form(c, "$here/rename", "bar", html"<label class='sr' for='label'>Account name</label><input id='label' name='label' value='${html.raw(a.label)}' maxlength='100' required>${submit("Rename", "o")}")
+    let warning = if names.is_empty() { "No apps use this account." } else { "${std.text.join(names, ", ")} will need another account before ${if names.len() == 1 { "it" } else { "they" }} can run." }
+    let gone = confirm(c, "$here/delete", "$warning This removes the saved credentials here. To end access, revoke it at the service too.", "Delete account")
+    show(c, Page { title: label_or(a), nav: .Accounts, body: frame(html"<div class='narrow'>${back("/accounts", "Accounts")}${heading(html"${label_or(a)} ${account_pill(a)}", "", html"")}$again${if state == .Ready && a.site.is_empty() { html"" } else { html"$renew$profile" }}<section class='box p'><h2>Details</h2>$facts</section><section class='box p'><h2>Name</h2>$rename</section>${if state == .Ready && a.site.is_empty() { html"$renew$profile" } else { html"" }}<section class='box p danger'><h2>Delete account</h2>$gone</section></div>") })
+}

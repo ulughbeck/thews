@@ -1,0 +1,255 @@
+/// Programs of this computer that apps start. They run as the server's user with nothing around them, in a process group of
+/// their own, so that ending one also ends what it started.
+namespace runner
+
+const TICK_NS: u64 = 20_000_000
+/// The most that one read gives of each stream. More waits in the pipe, and then the program waits too.
+const MAX_READ: u64 = 1_048_576
+
+/// Like a guest, a program is out of the table while someone uses it, so no lock is held while waiting for it.
+struct Running {
+    id: u64, group: u64, child: std.sys.IoChild, out: std.bytes.Bytes, err: std.bytes.Bytes
+    out_done: bool = false, err_done: bool = false, exit: Option<std.sys.Exit> = .None
+}
+struct Seat { run: str, busy: bool = false, stopped: bool = false }
+pub struct Programs { next: u64, tickets: Map<u64, Seat>, idle: Vec<Running> }
+
+fn start_program(r: Runner, run: str, p: core.Program) -> u64 needs { std.sys.Process } fails { core.Fault } {
+    if p.command.is_empty() { fail core.fault("invalid", "command is empty") }
+    let cmd = std.sys.command(p.command)
+    cmd.args = p.args.clone()
+    cmd.cwd = if p.cwd.is_empty() { r.cfg.home.clone() } else { p.cwd.clone() }
+    let given = [key_of(e) for e in p.env]
+    let all: Vec<str> = []
+    if !p.clean { for e in r.cfg.env { if !given.contains(key_of(e)) { all.push(e.clone()) } } }
+    for e in p.env { all.push(e.clone()) }
+    cmd.env = .Some(all)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => match kind {
+        .NotFound => fail core.fault("not_found", "there's no program ${core.cut(p.command, 200)} here${if p.cwd.is_empty() { "" } else { ", or no folder ${core.cut(p.cwd, 200)}" }}")
+        .Denied => fail core.fault("denied", "this computer doesn't let ${core.cut(p.command, 200)} start")
+        _ => fail core.fault("internal", "${core.cut(p.command, 200)} didn't start: ${kind.message()}")
+    } }
+    let group = child.pid().to_u64()
+    std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let id = t.next
+        t.next += 1
+        t.tickets.insert(id, Seat { run: run.clone() })
+        t.idle.push_linear(Running { id, group, child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+        id
+    }
+}
+
+priv fn key_of(line: str) -> str { line[0..line.find("=") ?? line.len()].clone() }
+
+priv fn sit(r: Runner, run: str, id: u64) -> Running fails { core.Fault } {
+    std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let gone = core.fault("not_found", "this run has no program $id. Programs end with their run, and when Thews restarts")
+        let .Some(k) = t.tickets.lookup(id) else { fail gone }
+        if k.run != run || k.stopped { fail gone }
+        if k.busy { fail core.fault("busy", "something else is using this program") }
+        t.tickets.insert(id, Seat { busy: true, ..k })
+        pick(mut t.idle, id)?
+    }
+}
+priv fn pick(mut idle: Vec<Running>, id: u64) -> Running fails { core.Fault } {
+    for i in 0..idle.len() {
+        if idle.view_linear()[i].id != id { continue }
+        match try idle.swap_remove(i) {
+            .Ok(x) => return move x
+            .Err(_) => break
+        }
+    }
+    fail core.fault("not_found", "that program has ended")
+}
+/// Puts the program back, or ends it when it was stopped in the meantime.
+priv fn leave(r: Runner, move x: Running) needs { std.sys.Process } {
+    let id = x.id
+    let stopped = std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let k = t.tickets.lookup(id) ?? Seat { run: "", stopped: true }
+        t.tickets.insert(id, Seat { busy: false, ..k })
+        t.idle.push_linear(move x)
+        k.stopped
+    }
+    if stopped { remove(r, id) }
+}
+priv fn remove(r: Runner, id: u64) needs { std.sys.Process } {
+    let x = std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let _ = t.tickets.remove(id)
+        try pick(mut t.idle, id)
+    }
+    match move x {
+        .Ok(p) => finish(move p)
+        .Err(_) => {}
+    }
+}
+/// Kills the program and its group.
+priv fn finish(move x: Running) needs { std.sys.Process } {
+    let Running { child, .. } = move x
+    std.sys.IoChild.abort(move child)
+}
+priv fn is_stopped(r: Runner, id: u64) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    std.sync.Shared.with_mutex(r.programs) { mut t => (t.tickets.lookup(id) ?? Seat { run: "", stopped: true }).stopped }
+}
+/// An empty `run` means all of them.
+fn stop_programs(r: Runner, run: str, only: Option<u64>) needs { std.sys.Process } {
+    let idle = std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let out: Vec<u64> = []
+        for id in t.tickets.keys() {
+            let k = t.tickets.lookup(id) ?? continue
+            if (!run.is_empty() && k.run != run) || (only is .Some(x) && x != id) { continue }
+            t.tickets.insert(id, Seat { stopped: true, busy: k.busy, run: k.run.clone() })
+            // Whoever is using it looks at `stopped` every few milliseconds and ends it.
+            if !k.busy { out.push(id) }
+        }
+        out
+    }
+    for id in idle { remove(r, id) }
+}
+fn drop_programs(move t: Programs) needs { std.sys.Process } {
+    let Programs { idle, .. } = move t
+    Vec.drain_with(move idle) { move x => finish(move x) }
+}
+fn program_runs(r: Runner) -> Vec<str> {
+    std.sync.Shared.with_mutex(r.programs) { mut t =>
+        let out: Vec<str> = []
+        for k in t.tickets.values() { if !out.contains(k.run) { out.push(k.run.clone()) } }
+        out
+    }
+}
+
+/// Takes what the program wrote, without waiting longer than `wait_ns` for standard output.
+priv fn gather(mut x: Running, wait_ns: u64) {
+    if !x.out_done && x.out.len() < MAX_READ {
+        let n: Option<u64> = try { .Some(x.child.read_stdout_within(mut x.out, wait_ns)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(0)
+        }
+        if n == .Some(0) { x.out_done = true }
+    }
+    if !x.err_done && x.err.len() < MAX_READ {
+        let n: Option<u64> = try { .Some(x.child.read_stderr_within(mut x.err, if x.out_done { wait_ns } else { 0 })?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => .Some(0)
+        }
+        if n == .Some(0) { x.err_done = true }
+    }
+}
+fn read_program(r: Runner, run: str, id: u64, wait_ms: u64, text: bool) -> core.ProgramOutput needs { std.sys.Process, std.sys.Clock } fails { core.Fault } {
+    let x = sit(r, run, id)?
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let killed = false
+    loop {
+        if is_stopped(r, id) { break }
+        gather(mut x, TICK_NS)
+        if x.exit.is_none() { x.exit = x.child.try_wait() ?? .Some(.Unknown) }
+        let full = x.out.len() >= MAX_READ || x.err.len() >= MAX_READ
+        if x.exit.is_some() && !(x.out_done && x.err_done) && !full {
+            gather(mut x, 0)
+            // Something it started still holds the pipes. A program's own children end with it.
+            if !(x.out_done && x.err_done) && !killed {
+                signal_group(x.group, 9)
+                killed = true
+            }
+            continue
+        }
+        let quiet = x.out.len() == 0 && x.err.len() == 0
+        let over = x.exit.is_some() && x.out_done && x.err_done
+        if over || !quiet || std.sys.Clock.now() >= until { break }
+        // Both streams are closed, so nothing above waits.
+        if x.out_done && x.err_done { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    let over = x.exit.is_some() && x.out_done && x.err_done
+    let a = share(mut x.out, text && !over)
+    let b = share(mut x.err, text && !over)
+    let done = over && x.out.len() == 0 && x.err.len() == 0
+    let out = core.ProgramOutput { stdout: a, stderr: b, running: !done }
+    if done {
+        match x.exit {
+            .Some(.Code { code }) => { out.code = code.to_u64() }
+            .Some(.Signal { number }) => { out.signal = number.to_u64() }
+            _ => {}
+        }
+    }
+    leave(r, move x)
+    out
+}
+priv fn share(mut from: std.bytes.Bytes, whole: bool) -> Vec<u8> {
+    let n = std.num.min(from.len(), MAX_READ)
+    if whole { n -= partial(from, n) }
+    let out = from.view_of()[0..n].to_vec()
+    from.consume(n)
+    out
+}
+/// How many bytes at the end are the start of a character whose rest hasn't come.
+priv fn partial(b: std.bytes.Bytes, n: u64) -> u64 {
+    let v = b.view_of()
+    for back in 1u64..4 {
+        if back > n { return 0 }
+        let c = v[n - back]
+        if c < 0x80 { return 0 }
+        if c >= 0xC0 {
+            let size: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }
+            return if back < size { back } else { 0 }
+        }
+    }
+    0
+}
+/// Writes everything, and keeps reading on the side, so that a program which answers while it reads can't get stuck.
+fn write_program(r: Runner, run: str, id: u64, data: Vec<u8>, close: bool) needs { std.sys.Process, std.sys.Clock } fails { core.Fault } {
+    let x = sit(r, run, id)?
+    let at: u64 = 0
+    let broken = false
+    while at < data.len() && !broken && !is_stopped(r, id) {
+        let n = x.child.write_some(data[at..data.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => {
+                broken = true
+                0
+            }
+        }
+        at += n
+        if n == 0 && !broken {
+            // More than fits in a read may pile up here, because the program decides when it takes its input.
+            let _ = x.child.read_stdout_within(mut x.out, 0) ?? 0
+            let _ = x.child.read_stderr_within(mut x.err, 0) ?? 0
+            std.sys.Clock.sleep(std.time.millis(1))
+            if x.out.len() + x.err.len() > 64 * MAX_READ { broken = true }
+        }
+    }
+    if close && !broken { x.child.close_stdin() }
+    let all = at == data.len()
+    leave(r, move x)
+    if !all { fail core.fault("conflict", "the program stopped taking input after $at of ${data.len()} bytes") }
+}
+fn signal_program(r: Runner, run: str, id: u64, signal: u64) needs { std.sys.Process } fails { core.Fault } {
+    if signal == 0 || signal > 31 { fail core.fault("invalid", "a signal is a number from 1 to 31") }
+    let x = sit(r, run, id)?
+    let group = x.group
+    let over = x.exit.is_some()
+    leave(r, move x)
+    if !over { signal_group(group, signal) }
+}
+/// Blood's `kill` takes only single processes, and every shell has one that takes groups.
+priv fn signal_group(group: u64, signal: u64) needs { std.sys.Process } {
+    if group < 2 { return }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "kill -$signal -$group 2>/dev/null"]
+    cmd.timeout_ns = 2 * SEC
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// A server that was killed leaves its runs behind, and one that computes without end would go on. Only this server uses its
+/// modules, so whatever still runs one is left over.
+fn end_orphans(modules: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axww", "-o", "pid=,command="]
+    cmd.timeout_ns = 5 * SEC
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    for line in o.stdout.lines() {
+        if !line.contains(" --allow-precompiled $modules") { continue }
+        let pid = std.num.parse_u64(line.trim().split(" ")[0]) ?? continue
+        let _ = try std.sys.Process.kill(pid, 9)
+    }
+}

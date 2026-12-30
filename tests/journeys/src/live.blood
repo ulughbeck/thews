@@ -1,0 +1,115 @@
+/// A person's view of a page that runs on the server, as the dashboard's script has it: a WebSocket client of its own.
+namespace journeys
+
+pub linear struct Live { fd: std.os.Fd, rx: std.bytes.Bytes, pub about: std.json.Value, pub pictures: u64, pub ended: str }
+
+/// Asks for the view of an account. The answer to the request comes back as well, for refusals.
+pub fn World.ask_live(w: World, cookie: str, account: str, origin: str) -> str needs { Outside } fails { Bad } {
+    let r = send(Ask { port: w.port, path: "/accounts/$account/browser/live", headers: [
+        head("Upgrade", "websocket"), head("Sec-WebSocket-Version", "13"), head("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), head("Origin", origin), head("Cookie", cookie)
+    ], wait_ms: 10_000 })?
+    "${r.status}"
+}
+pub fn World.live(w: World, b: Browser, account: str) -> Live needs { Outside } fails { Bad } {
+    let what = "the live view"
+    let l = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port.to_u16()), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        Live { fd: move fd, rx: std.bytes.Bytes.new(), about: .Null, pictures: 0, ended: "" }
+    } catch { std.sys.IoError { kind, .. } => fail wrong("$what failed: ${kind.message()}") }
+    let up = try {
+        std.sys.Net.send(l.fd, "GET /accounts/$account/browser/live HTTP/1.1\r\nHost: 127.0.0.1:${w.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://127.0.0.1:${w.port}\r\nCookie: ${b.cookie}\r\n\r\n") catch { _ => fail wrong("$what took no request") }
+        let end = now_ms() + 10_000
+        while !std.text.from_utf8_lossy(l.rx).contains("\r\n\r\n") { l.more(end)? }
+        let all = std.text.from_utf8_lossy(l.rx)
+        // The example of RFC 6455 has this answer to the key above.
+        want(all.starts_with("HTTP/1.1 101 ") && all.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "$what answered: ${cut(all, 300)}")?
+        l.rx.consume((all.find("\r\n\r\n") ?? 0) + 4)
+        l.tell("size", "{\"width\":900,\"height\":700,\"scale\":1,\"touch\":false}")?
+    }
+    if up is .Err(e) {
+        let why = e.clone()
+        l.close()
+        fail why
+    }
+    l
+}
+pub fn Live.close(move l: Live) needs { std.sys.Net } {
+    let Live { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+priv fn Live.more(mut l: Live, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Bad } {
+    if !(readable(l.fd, end) ?? false) { return }
+    let got = try std.sys.Net.recv_upto(l.fd, mut l.rx, 262_144)
+    if !(got is .Ok(n) && n > 0) { fail wrong("the live view hung up${if l.ended == "" { "" } else { ": ${l.ended}" }}") }
+}
+/// Sends one message, masked as browsers do it.
+priv fn Live.send(mut l: Live, kind: u8, data: Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    let n = data.len()
+    out.push_bytes([128 | kind])
+    if n < 126 { out.push_bytes([(128 + n).to_u8()]) } else { out.push_bytes([254, (n >> 8).to_u8(), (n & 255).to_u8()]) }
+    let mask = [7u8, 11, 13, 17]
+    out.push_bytes(mask)
+    let hidden: Vec<u8> = []
+    for i in 0..n { hidden.push(data[i] ^ mask[i % 4]) }
+    out.push_bytes(hidden)
+    let at = 0u64
+    while at < out.len() { at += std.sys.Net.send_from(l.fd, out, at) catch { _ => fail wrong("the live view took no more input") } }
+}
+pub fn Live.tell(mut l: Live, what: str, args: str) needs { std.sys.Net, std.sys.Clock } fails { Bad } { l.send(1, std.bytes.of_str("[${quote(what)},$args]"))? }
+/// Presses a key and lets it go.
+pub fn Live.key(mut l: Live, key: str) needs { std.sys.Net, std.sys.Clock } fails { Bad } {
+    for k in ["down", "up"] { l.tell("key", "{\"k\":\"$k\",\"key\":${quote(key)}}")? }
+}
+/// One small file for the page that asks for it.
+pub fn Live.file(mut l: Live, name: str, data: str) needs { std.sys.Net, std.sys.Clock } fails { Bad } {
+    l.tell("file", "{\"name\":${quote(name)},\"last\":true}")?
+    l.send(2, std.bytes.of_str(data))?
+}
+/// Takes what comes, and thanks for each picture, until what's known about the page has this at `path`.
+pub fn Live.shows(mut l: Live, path: str, part: str, ms: u64 = 20_000) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Bad } {
+    let end = now_ms() + ms
+    while !text(l.about, path).contains(part) {
+        if now_ms() > end { fail wrong("the live view never had '$part' in $path: ${cut(l.about.encode(), 700)}") }
+        l.next(end)?
+    }
+}
+/// Handles one frame, if one comes in time.
+pub fn Live.next(mut l: Live, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Bad } {
+    let (kind, data) = l.frame() ?? {
+        l.more(end)?
+        return
+    }
+    if kind == 1 {
+        let v = parse("what the live view says", std.text.from_utf8_lossy(data))?
+        if text(v, "problem") != "" { fail wrong("the live view has a problem: ${text(v, "problem")}") }
+        if text(v, "url") != "" { l.about = v }
+    }
+    if kind == 2 {
+        want(data.len() > 100 && data[0] == 0xff && data[1] == 0xd8, "a picture isn't a JPEG")?
+        l.pictures += 1
+        l.tell("ack", "{}")?
+    }
+    if kind == 8 { l.ended = std.text.from_utf8_lossy(data.slice(2, data.len())) }
+    if kind == 9 { l.send(10, data)? }
+}
+priv fn Live.frame(mut l: Live) -> Option<(u8, Vec<u8>)> {
+    let v = l.rx.view_of()
+    if v.len < 2 { return .None }
+    let (size, from) = ((v[1] & 127).to_u64(), 2u64)
+    if size == 126 {
+        if v.len < 4 { return .None }
+        size = (v[2].to_u64() << 8) | v[3].to_u64()
+        from = 4
+    } else if size == 127 {
+        if v.len < 10 { return .None }
+        size = std.bytes.load_u64_be(v, 2)
+        from = 10
+    }
+    if v.len < from + size { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(v[from..from + size])
+    let kind = v[0] & 15
+    l.rx.consume(from + size)
+    .Some((kind, out))
+}

@@ -1,0 +1,392 @@
+/// Connecting accounts: the links that agents hand over, what a person enters, and whether the service takes it. A link names an
+/// app's slot and holds nothing secret. It's useless without a dashboard session, so an agent may see it.
+namespace host
+
+const LINK_MS: i64 = 1_800_000
+
+/// `state` is as in `core.ConnectState`, and also `saving` for a moment and `building` while a worker finishes an import. `source` is the import's
+/// description, or empty. `result` is the account that was connected.
+priv struct LinkRow { id: str, by: str, app: str, slug: str, slot: str, account: str, state: str, result: str, error: str, source: str, expires: i64 }
+const LINK_COLS: str = "id,by,app,slug,slot,account,state,result,error,source,expires"
+priv fn link_of_row(r: Row) -> LinkRow {
+    LinkRow { id: r.s(0), by: r.s(1), app: r.s(2), slug: r.s(3), slot: r.s(4), account: r.s(5), state: r.s(6), result: r.s(7), error: r.s(8), source: r.s(9), expires: r.i(10) }
+}
+priv fn link_row(c: Core, link: str) -> LinkRow needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let parts = link.trim().split("/")
+    let id = parts.get_cloned(parts.len() - 1) ?? ""
+    let .Some(r) = row(c, "SELECT $LINK_COLS FROM connects WHERE id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such connect link") }
+    let x = link_of_row(r)
+    if x.state == "pending" && x.expires <= now_ms() { x.state = "expired" }
+    x
+}
+priv fn link_url(c: Core, id: str) -> str { "${c.opt.address}/connect/$id" }
+priv fn show_link(c: Core, x: LinkRow) -> core.ConnectState needs { std.sys.Fs } {
+    let label = if (try account_row(c, x.result)) is .Ok(a) { a.label.clone() } else { "" }
+    core.ConnectState {
+        link: link_url(c, x.id), app: x.slug.clone(), slot: x.slot.clone(), state: if x.state == "building" || x.state == "saving" { "working" } else { x.state.clone() }
+        account: x.result.clone(), label, error: x.error.clone(), expires: iso(x.expires)
+    }
+}
+priv fn new_link(c: Core, x: LinkRow) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let at = now_ms()
+    // One that is still good for a while is handed out again, so asking twice doesn't leave two.
+    let old = row(c, "SELECT id FROM connects WHERE by=? AND app=? AND slug=? AND slot=? AND account=? AND source=? AND state='pending' AND expires>? ORDER BY n DESC LIMIT 1",
+        [txt(x.by), txt(x.app), txt(x.slug), txt(x.slot), txt(x.account), txt(x.source), int(at + LINK_MS / 3)])?
+    if old is .Some(r) { return link_url(c, r.s(0)) }
+    let id = core.uid("link")
+    let _ = exec(c, "INSERT INTO connects(id,by,app,slug,slot,account,state,result,error,source,created,expires) VALUES(?,?,?,?,?,?,'pending','','',?,?,?)",
+        [txt(id), txt(x.by), txt(x.app), txt(x.slug), txt(x.slot), txt(x.account), txt(x.source), int(at), int(at + LINK_MS)])?
+    link_url(c, id)
+}
+priv fn connect_link(c: Core, who: core.Caller, app: str, slot: str, account: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = seen_app(c, who, app)?
+    let m = active_manifest(c, a)?
+    if m.accounts.is_empty() { fail core.fault("invalid", "$app needs no account") }
+    if slot.is_empty() && m.accounts.len() > 1 { fail core.fault("invalid", "$app has several account slots. Name one of ${std.text.join([s.name.clone() for s in m.accounts], ", ")}") }
+    let s = if slot.is_empty() { m.accounts[0].clone() } else { slot_of(m, slot)? }
+    if !account.is_empty() {
+        let missing = core.fault("not_found", "that account isn't linked to ${s.name} of $app")
+        if row(c, "SELECT 1 FROM links WHERE app=? AND slot=? AND account=?", [txt(a.uid), txt(s.name), txt(account)])?.is_none() || !who.uses(a.slug, account) { fail missing }
+    }
+    new_link(c, LinkRow { id: "", by: author(who), app: a.uid, slug: a.slug, slot: s.name.clone(), account: account.clone(), state: "", result: "", error: "", source: "", expires: 0 })?
+}
+priv fn connect_state(c: Core, who: core.Caller, link: str) -> core.ConnectState needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let x = link_row(c, link)?
+    if who.kind == "agent" && x.by != who.id { fail core.fault("not_found", "there is no such connect link") }
+    show_link(c, x)
+}
+priv fn connect_cancel(c: Core, link: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let x = link_row(c, link)?
+    if exec(c, "UPDATE connects SET state='cancelled' WHERE id=? AND state='pending'", [txt(x.id)])? == 0 { fail core.fault("conflict", "this link was already used") }
+}
+priv fn connect_page(c: Core, link: str) -> core.ConnectPage needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let x = link_row(c, link)?
+    let by = ""
+    for con in connections(c)? { if con.id == x.by { by = con.name.clone() } }
+    let state = show_link(c, x)
+    if !among(x.state, ["pending", "failed"]) {
+        let title = if x.source.is_empty() { x.slug.clone() } else { read_source(x.source)?.title.clone() }
+        return core.ConnectPage { state, title: if title.is_empty() { x.slug.clone() } else { title }, by, slot: core.SlotDef { name: x.slot.clone(), provider: "" } }
+    }
+    let p = place_of_link(c, x)?
+    let account: Option<core.Account> = if p.account is .Some(a) { .Some(show_account(a)) } else { .None }
+    core.ConnectPage { state, title: p.title, by, slot: p.slot, account, importing: if x.source.is_empty() { "" } else { read_source(x.source)?.url.clone() } }
+}
+/// Ends a link with what went wrong or, while it's still open, only notes it, so the person can try again.
+priv fn note_link(c: Core, link: str, error: str) needs { std.sys.Fs } {
+    if !link.is_empty() { let _ = try exec(c, "UPDATE connects SET error=? WHERE id=?", [txt(core.cut(error, 1000)), txt(link)]) }
+}
+/// Of two people, or two tabs, that finish the same link, only the first one goes on.
+priv fn take_link(c: Core, link: str) needs { std.sys.Fs } fails { core.Fault } {
+    if link.is_empty() { return }
+    if exec(c, "UPDATE connects SET state='saving' WHERE id=? AND state='pending'", [txt(link)])? == 0 { fail core.fault("conflict", "this link was already used or cancelled") }
+}
+priv fn give_back_link(c: Core, link: str) needs { std.sys.Fs } { let _ = try exec(c, "UPDATE connects SET state='pending' WHERE id=? AND state='saving'", [txt(link)]) }
+/// Closes the link that led to an account. An import still has to be finished by a worker.
+priv fn close_link(c: Core, link: str, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    if link.is_empty() { return }
+    let _ = exec(c, "UPDATE connects SET state=CASE WHEN source='' THEN 'done' ELSE 'working' END, result=?, error='' WHERE id=?", [txt(account), txt(link)])?
+    nudge(c)
+}
+/// Closes the links that waited for the sign-in to a browser profile.
+priv fn close_profile_links(c: Core, account: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = exec(c, "UPDATE connects SET state='done', error='' WHERE result=? AND state='pending'", [txt(account)])?
+}
+
+priv fn slot_holding(c: Core, ctx: Ctx, account: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT slot FROM links WHERE app=? AND account=?", [txt(ctx.run.app), txt(account)])? else { fail core.fault("not_found", "the account isn't linked to this app") }
+    r.s(0)
+}
+/// Adds a link to the failure of an op that has no usable account, for whoever started the run. `page` is where its browser opens.
+priv fn with_link(c: Core, ctx: Ctx, args: std.json.Value, code: str, message: str, page: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if code != "account_required" && code != "reconnect_required" { return message.clone() }
+    let made = try {
+        // A step in a page names the account only.
+        let slot = if gets(args, "page").is_empty() { gets(args, "slot") } else { slot_holding(c, ctx, gets(args, "account"))? }
+        let account = if code == "account_required" { "" } else if linked(c, ctx, slot_of(ctx.manifest, slot)?, gets(args, "account"))? is .Some(a) { a.id.clone() } else { "" }
+        let url = connect_link(c, ctx.run.caller, ctx.run.slug, slot, account)?
+        let _ = exec(c, "UPDATE connects SET page=? WHERE id=?", [txt(page), txt(link_row(c, url)?.id)])?
+        url
+    }
+    match made {
+        .Ok(url) => "$message. Give them this link, and try again once they have: $url"
+        .Err(_) => "$message, in the dashboard under Accounts"
+    }
+}
+
+// ---- What a person enters ----
+
+/// Where an account goes. `uid` is empty for an import, whose app doesn't exist yet, and for new credentials that no app asked for.
+priv struct Place { uid: str, slug: str, title: str, slot: core.SlotDef, account: Option<AccountRow>, link: str, importing: bool = false }
+priv fn place_of_link(c: Core, x: LinkRow) -> Place needs { std.sys.Fs } fails { core.Fault } {
+    if !x.source.is_empty() {
+        let s = read_source(x.source)?
+        return Place { uid: "", slug: s.slug.clone(), title: if s.title.is_empty() { s.slug.clone() } else { s.title.clone() }, slot: s.slot.clone(), account: .None, link: x.id.clone(), importing: true }
+    }
+    let .Some(r) = row(c, "SELECT $APP_COLS FROM apps WHERE uid=?", [txt(x.app)])? else { fail core.fault("not_found", "the app was deleted. Ask for a new link") }
+    let a = app_of(r)
+    let m = active_manifest(c, a)?
+    let s = slot_of(m, x.slot) catch { core.Fault { .. } => fail core.fault("conflict", "the app no longer needs this account. Ask for a new link") }
+    let account: Option<AccountRow> = if x.account.is_empty() { .None } else { .Some(account_row(c, x.account)?) }
+    Place { uid: a.uid.clone(), slug: a.slug.clone(), title: show_app(c, a)?.title.clone(), slot: narrowed(s, account), account, link: x.id.clone() }
+}
+/// An account keeps its method, so new credentials are entered the same way as the old ones.
+priv fn narrowed(s: core.SlotDef, a: Option<AccountRow>) -> core.SlotDef {
+    let .Some(x) = a else { return s.clone() }
+    core.SlotDef { methods: [m.clone() for m in s.methods if same_method(m, x.method)], ..s.clone() }
+}
+priv fn place_of(c: Core, f: core.ConnectForm) -> Place needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if !f.link.is_empty() {
+        let x = link_row(c, f.link)?
+        if x.state != "pending" { fail core.fault("conflict", if x.state == "expired" { "this link has expired. Ask for a new one" } else { "this link was already used. Ask for a new one" }) }
+        return place_of_link(c, x)?
+    }
+    if f.app.is_empty() {
+        let a = account_row(c, f.account)?
+        let s = slot_for_account(c, a)?
+        return Place { uid: "", slug: "", title: "", slot: s, account: .Some(a), link: "" }
+    }
+    let (a, s) = slot_def(c, f.app, f.slot)?
+    let account: Option<AccountRow> = if f.account.is_empty() { .None } else { .Some(account_row(c, f.account)?) }
+    if account is .Some(x) && !mismatch(s, x).is_empty() { fail core.fault("conflict", "this account doesn't fit: ${mismatch(s, x)}") }
+    Place { uid: a.uid.clone(), slug: a.slug.clone(), title: a.title.clone(), slot: narrowed(s, account), account, link: "" }
+}
+/// The slot of an app that uses the account, for its check, or one made from the account itself.
+priv fn slot_for_account(c: Core, a: AccountRow) -> core.SlotDef needs { std.sys.Fs } fails { core.Fault } {
+    for u in uses_of(c, a)? { if has_check(u.slot) { return narrowed(u.slot, .Some(a.clone())) } }
+    core.SlotDef { name: "", provider: a.provider.clone(), hosts: a.hosts.clone(), methods: [a.method.clone()] }
+}
+
+priv fn connect(c: Core, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let p = place_of(c, f)?
+    try { connect_at(c, p, f)? } catch { core.Fault { code, message } => {
+        note_link(c, p.link, message)
+        fail core.Fault { code, message }
+    } }
+}
+priv fn connect_at(c: Core, p: Place, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let m = method_in(p.slot, f.method)?
+    let kind = auth_of(m)?
+    if kind == .Browser {
+        // A profile for any website works right away. Signing in somewhere is up to the person.
+        let site = site_of(p.slot)?
+        let state = if site == core.ANYWHERE { "ready" } else { "signin" }
+        let id = if p.account is .Some(a) { a.id.clone() } else { store_account(c, p.uid, p.slot, m, f.label, host.vault.Creds {}, state, site)?.id }
+        if !p.link.is_empty() { let _ = exec(c, "UPDATE connects SET result=? WHERE id=?", [txt(id), txt(p.link)])? }
+        if p.account is .None && state == "ready" { close_profile_links(c, id)? }
+        return core.Connected { account: .Some(show_account(account_row(c, id)?)), app: p.slug.clone(), link: p.link.clone() }
+    }
+    if kind != .OAuth { return keep(c, p, m, f.label, read_fields(m, kind, f.fields)?)? }
+    let (s, client) = ready_to_sign_in(c, p, m, f)?
+    if is_machine(m) {
+        let x = machine_grant(c, m, host.vault.Creds { client_id: client.id.clone(), client_secret: client.secret.secret.clone(), server: s.clone() })?
+        if client.row.is_empty() { let _ = keep_client(c, s, "entered", client)? }
+        return keep(c, p, m, f.label, x)?
+    }
+    let id = if p.account is .Some(a) { a.id.clone() } else { "" }
+    let pending = host.vault.Pending {
+        verifier: host.vault.plain(secret_token("")), client_id: client.id, client_secret: client.secret.secret, redirect: redirect_uri(c), slot: p.slot.clone(), method: m
+        account: id, server: s, link: p.link.clone(), client: client.row
+    }
+    core.Connected { go: begin_oauth(c, pending, p.uid, f.label)?, app: p.slug.clone(), link: p.link.clone() }
+}
+/// The provider and the client. An account that signs in again goes on with its own, unless the person entered another one, or it
+/// was forgotten and a new one can register.
+priv fn ready_to_sign_in(c: Core, p: Place, m: core.AuthMethod, f: core.ConnectForm) -> (host.vault.Server, Client) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    if p.account is .Some(a) && f.client_id.trim().is_empty() && f.client.is_empty() {
+        let x = creds_of(a)?
+        let s = server_of(a.method, x)
+        if !x.client_id.is_empty() && !s.authorize_url.is_empty() {
+            let known = ""
+            for r in clients_for(c, s)? { if r.s(2) == x.client_id { known = r.s(0) } }
+            if !known.is_empty() || a.method.oauth.discover.is_empty() || find_service(c, m)?.register.is_empty() {
+                let secret = host.vault.ClientSecret { secret: x.client_secret.clone(), auth: s.auth.clone() }
+                return (s.clone(), Client { row: known, id: x.client_id.clone(), secret })
+            }
+        }
+    }
+    let found = find_service(c, m)?
+    let client = choose_client(c, found, m, f)?
+    let s = found.server.clone()
+    s.auth = client.secret.auth.clone()
+    (s, client)
+}
+priv fn read_fields(m: core.AuthMethod, kind: Auth, fields: Vec<core.Field>) -> host.vault.Creds fails { core.Fault } {
+    let wanted = wanted_fields(m, kind)
+    for f in fields {
+        if wanted.find_index({ w => w.name == f.name }).is_none() { fail core.fault("invalid", "unknown field ${core.cut(f.name, 60)}") }
+        if f.value.len() > 16_384 { fail core.fault("limit", "${f.name} is too long") }
+        for i in 0..f.value.len() { if f.value.byte(i) < 32 || f.value.byte(i) == 127 { fail core.fault("invalid", "${f.name} has a line break or control character") } }
+    }
+    let x = host.vault.Creds { fields: [host.vault.Item { name: f.name.clone(), value: host.vault.plain(f.value) } for f in fields] }
+    for w in wanted { if !w.optional && x.field(w.name).is_empty() { fail core.fault("invalid", "${w.name} is required") } }
+    if kind == .Basic && x.field("username").reveal().contains(":") { fail core.fault("invalid", "a user name can't contain a colon") }
+    x
+}
+/// The site that a profile is for. `core.ANYWHERE` stands for any.
+priv fn site_of(s: core.SlotDef) -> str fails { core.Fault } {
+    if s.hosts.contains(core.ANYWHERE) { return core.ANYWHERE.clone() }
+    for h in s.hosts { if !h.contains("*") { return h.clone() } }
+    fail core.fault("invalid", "slot ${s.name} needs one exact host to sign in to")
+}
+
+/// Asks the service about new credentials, and saves them unless it refuses them.
+priv fn keep(c: Core, p: Place, m: core.AuthMethod, label: str, x: host.vault.Creds) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let trial = trial_account(p.slot, m)?
+    // Renewing works only for a stored account, so a trial goes without.
+    let seen = if has_check(p.slot) && !p.slot.check.entry { ask_service(c, p.slot, trial, host.vault.Creds { refresh: host.vault.plain(""), ..x.clone() }) } else { Checked {} }
+    if seen.verdict == .Refused { fail core.fault("denied", "the service refused these credentials, so nothing was saved. ${seen.note}") }
+    take_link(c, p.link)?
+    errdefer give_back_link(c, p.link)
+    let id = if p.account is .Some(a) {
+        replace_creds(c, a.id, x)?
+        a.id.clone()
+    } else { store_account(c, p.uid, p.slot, m, if label.trim().is_empty() { seen.owner.clone() } else { label.clone() }, x, "ready", "")?.id }
+    if seen.verdict != .Unasked { save_verdict(c, id, seen)? }
+    if p.slot.check.entry && !p.uid.is_empty() {
+        let own = ask_app(c, p.uid, p.slot.name, id)
+        save_verdict(c, id, own)?
+    }
+    close_link(c, p.link, id)?
+    core.Connected { account: .Some(show_account(account_row(c, id)?)), app: p.slug.clone(), link: p.link.clone() }
+}
+
+/// The browser comes back from the provider.
+priv fn oauth_return(c: Core, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let (uid, label, p) = take_answer(c, value_of(answer, "state"))?
+    try { finish_oauth(c, uid, label, p, answer)? } catch { core.Fault { code, message } => {
+        note_link(c, p.link, message)
+        fail core.Fault { code, message }
+    } }
+}
+priv fn finish_oauth(c: Core, uid: str, label: str, p: host.vault.Pending, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let code = value_of(answer, "code")
+    let error = value_of(answer, "error")
+    if error == "access_denied" { fail core.fault("denied", "you didn't allow access, so no account was connected") }
+    if code.is_empty() || !error.is_empty() {
+        let why = oauth_said(as_object(answer))
+        fail core.fault("upstream", "the service didn't finish the sign-in${if why.is_empty() { "" } else { ". It said: $why" }}")
+    }
+    let x = exchange(c, p, code, value_of(answer, "iss"))?
+    let account: Option<AccountRow> = if p.account.is_empty() { .None } else { .Some(account_row(c, p.account)?) }
+    let slug = if row(c, "SELECT slug FROM apps WHERE uid=?", [txt(uid)])? is .Some(r) { r.s(0) } else { "" }
+    keep(c, Place { uid: uid.clone(), slug, title: "", slot: p.slot.clone(), account, link: p.link.clone() }, p.method, label, x)?
+}
+priv fn value_of(fields: Vec<core.Field>, name: str) -> str {
+    for f in fields { if f.name == name { return f.value.clone() } }
+    ""
+}
+priv fn as_object(fields: Vec<core.Field>) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.name, jstr(f.value)) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+// ---- Whether an account works ----
+
+@derive(Copy, Eq, Show)
+priv enum Verdict { Unasked, Good, Refused, Unknown }
+/// `owner` is whose account it is, and `note` why it was refused or couldn't be checked.
+priv struct Checked { verdict: Verdict = .Unasked, owner: str = "", note: str = "" }
+priv fn has_check(s: core.SlotDef) -> bool { !s.check.url.is_empty() || s.check.entry }
+priv fn trial_account(s: core.SlotDef, m: core.AuthMethod) -> AccountRow fails { core.Fault } {
+    let none = host.vault.stored("")
+    AccountRow {
+        id: "trial", provider: s.provider.clone(), method: m.clone(), kind: auth_of(m)?, label: s.provider.clone(), state: "ready", site: "", hosts: s.hosts.clone()
+        sealed: none.clone(), jar: none.clone(), storage: none, created: 0, used: 0
+    }
+}
+/// The slot's own request, with the credentials. Nothing but a clear refusal counts against them.
+priv fn ask_service(c: Core, s: core.SlotDef, a: AccountRow, x: host.vault.Creds) -> Checked needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let sender = Sender { hosts: s.hosts.clone(), private: [o.clone() for o in c.opt.out.listed if net.allowed(o, s.hosts)], account: .Some(a.clone()), creds: x.clone(), jar: web.Jar.new(), use_jar: false, used: cred_secrets(a.method, x) }
+    if s.check.mcp { return ask_server(c, mut sender, s.check.url) }
+    let r = try send(c, mut sender, core.HttpReq { url: s.check.url.clone(), headers: [core.Field { name: "Accept", value: "application/json" }] })
+    let hide = sender_forms(sender)
+    match r {
+        .Err(e) => Checked { verdict: if e.code == "reconnect_required" { .Refused } else { .Unknown }, note: "It couldn't be checked: ${redact(e.message, hide)}." }
+        .Ok(res) => {
+            if res.status == 401 { return Checked { verdict: .Refused, note: "It answered 401 to the check." } }
+            if res.status >= 300 { return Checked { verdict: .Unknown, note: "The service answered ${res.status} to the check, which doesn't say whether the account works." } }
+            Checked { verdict: .Good, owner: redact(owner_in(res.body, s.check.owner), hide) }
+        }
+    }
+}
+/// The text at a path such as `data.0.email` in a JSON answer.
+priv fn owner_in(body: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    let at = std.json.Value.parse(body) catch { std.json.Bad { .. } => return "" }
+    for part in path.split(".") {
+        let next = if at.is_array() { at.at_view(std.num.parse_u64(part) ?? 0) } else { at.get_view(part) }
+        let one = if next is .Some(x) { x.to_owned() } else { return "" }
+        at = one
+    }
+    tidy(at.as_str() ?? if at.is_number() { at.encode() } else { "" }, 200)
+}
+/// An MCP server has no request that says who's asking. Listing its tools proves something only when it doesn't answer strangers.
+priv fn ask_server(c: Core, mut s: Sender, url: str) -> Checked needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let r = try mcp_tools(c, mut s, url)
+    let hide = sender_forms(s)
+    if r is .Err(e) {
+        let no = e.message.starts_with(MCP_LOCKED) || e.code == "reconnect_required"
+        return Checked { verdict: if no { .Refused } else { .Unknown }, note: "${redact(e.message, hide)}." }
+    }
+    let stranger = open_sender(s.private)
+    if (try mcp_tools(c, mut stranger, url)) is .Err(e) && e.message.starts_with(MCP_LOCKED) { return Checked { verdict: .Good } }
+    Checked { verdict: .Unknown, note: "This MCP server answers without credentials, so Thews can't check this account. A refused key will show up when a tool is called." }
+}
+/// Runs the app's own `check` entry. A 401 on the way has already marked the account.
+priv fn ask_app(c: Core, uid: str, slot: str, account: str) -> Checked needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = try {
+        let .Some(found) = row(c, "SELECT $APP_COLS FROM apps WHERE uid=?", [txt(uid)])? else { fail core.fault("not_found", "the app was deleted") }
+        let x = entry_draft(c, app_of(found), .Check, slot, "{\"account\":${core.quote(account)}}", "dashboard", core.owner())?
+        x.leash = .Unchecked
+        let id = core.uid("run")
+        start_run(c, id, x)?
+        wait_run(c, id, 60_000, .None)?
+    }
+    match r {
+        .Err(e) => Checked { verdict: .Unknown, note: "It couldn't be checked: ${e.message}." }
+        .Ok(x) => {
+            if x.status == "done" { return Checked { verdict: .Good, owner: tidy((std.json.Value.parse(x.result) ?? std.json.Value.Null).as_str() ?? "", 200) } }
+            let refused = if (try account_row(c, account)) is .Ok(a) { a.state != "ready" } else { false }
+            Checked { verdict: if refused { .Refused } else { .Unknown }, note: "The app's check failed: ${x.error}" }
+        }
+    }
+}
+priv fn save_verdict(c: Core, id: str, x: Checked) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let at = now_ms()
+    match x.verdict {
+        .Unasked => {}
+        .Good => { let _ = exec(c, "UPDATE accounts SET state='ready', problem='', checked=?, owner=CASE WHEN ?='' THEN owner ELSE ? END WHERE id=?", [int(at), txt(x.owner), txt(x.owner), txt(id)])? }
+        // `expired` says more than `refused`: nothing but a new sign-in helps.
+        .Refused => { let _ = exec(c, "UPDATE accounts SET state=CASE WHEN state='expired' THEN state ELSE 'refused' END, problem=?, checked=? WHERE id=?", [txt(x.note), int(at), txt(id)])? }
+        .Unknown => { let _ = exec(c, "UPDATE accounts SET problem=?, checked=? WHERE id=?", [txt(x.note), int(at), txt(id)])? }
+    }
+}
+
+priv struct Use { uid: str, slug: str, slot: core.SlotDef }
+/// The slots of deployed apps that an account is linked to and fits.
+priv fn uses_of(c: Core, a: AccountRow) -> Vec<Use> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<Use> = []
+    for r in rows(c, "SELECT p.uid,p.slug,p.active,l.slot FROM links l JOIN apps p ON p.uid=l.app WHERE l.account=? ORDER BY p.slug", [txt(a.id)])? {
+        let .Some(m) = manifest_of(c, r.s(2))? else { continue }
+        let s = slot_of(m, r.s(3)) catch { core.Fault { .. } => continue }
+        if mismatch(s, a).is_empty() { out.push(Use { uid: r.s(0), slug: r.s(1), slot: s }) }
+    }
+    out
+}
+/// Every app may have its own idea of a check. One that is refused outweighs the others.
+priv fn check_account(c: Core, id: str) -> core.Account needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = account_row(c, id)?
+    let best = Checked {}
+    let asked: Vec<str> = []
+    for u in uses_of(c, a)? {
+        if !has_check(u.slot) || asked.contains(enc(u.slot.check)) { continue }
+        if !u.slot.check.entry { asked.push(enc(u.slot.check)) }
+        let x = if u.slot.check.entry { ask_app(c, u.uid, u.slot.name, id) } else { ask_service(c, u.slot, a, creds_of(a)?) }
+        if best.verdict == .Unasked || x.verdict == .Refused || (x.verdict == .Good && best.verdict == .Unknown) { best = x }
+    }
+    if best.verdict == .Unasked { fail core.fault("unsupported", "no app that uses this account says how to check it") }
+    save_verdict(c, id, best)?
+    show_account(account_row(c, id)?)
+}

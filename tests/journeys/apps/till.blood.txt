@@ -1,0 +1,57 @@
+/// Decides by itself when to ask: small payments run, larger ones ask, and too large ones are refused.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct PayInput { amount: u64 }
+@derive(std.Json, sdk.Schema)
+pub struct NameInput { name: str }
+@derive(std.Json, sdk.Schema)
+pub struct Answer { name: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Till", description: "Takes payments.", events: ["paid"]
+            tools: [
+                sdk.tool<sdk.Empty, u64>("total", "Says how much was paid.", .Read)
+                sdk.tool<PayInput, u64>("pay", "Pays an amount.", .Write, approval: .Input)
+                sdk.tool<PayInput, u64>("refund", "Gives an amount back.", .Write, approval: .Always)
+                sdk.tool<sdk.Empty, str>("ask", "Asks for a name.", .Read)
+                sdk.tool<sdk.Empty, sdk.Json>("picture", "Shows a picture.", .Read)
+                sdk.tool<sdk.Empty, u64>("spin", "Never ends.", .Read)
+            ]
+        }
+    }
+    fn approval(name: str, input: sdk.Json) -> sdk.Decision fails { sdk.Error } {
+        if name != "pay" { fail sdk.no("approval rule", name) }
+        let i: PayInput = input.read()?
+        if i.amount <= 10 { .Approve } else if i.amount <= 100 { .Ask } else { .Deny }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "total" => sdk.json(total()?)
+            "pay" => {
+                let i: PayInput = input.read()?
+                let all = add(i.amount)?
+                sdk.publish("paid", i)?
+                sdk.json(all)
+            }
+            "refund" => sdk.json(add(input.read<PayInput>()?.amount)?)
+            "ask" => sdk.json("Hello ${sdk.ask<Answer>("Who are you?", "For the receipt.")?.name}")
+            "picture" => sdk.obj().set("mimeType", "image/png").set("base64", "iVBORw0KGgo=")
+            "spin" => sdk.json(spin())
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+fn total() -> u64 needs { sdk.Read } fails { sdk.Error } { sdk.kv.get<u64>("total")? ?? 0 }
+fn add(n: u64) -> u64 needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    let next = total()? + n
+    sdk.kv.set("total", next)?
+    next
+}
+fn spin() -> u64 {
+    let n = 1u64
+    while n != 0 { n = n % 1000003 + 1 }
+    n
+}

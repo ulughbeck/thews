@@ -1,0 +1,40 @@
+/// The database of `sdk.testing`: the SQLite that the server uses, in memory, with the app's migrations applied. The server's own
+/// package checks and runs the statements, so a mistake in one shows up here as it would there.
+namespace sdk.testing
+
+/// The changes that worked, as operation and arguments. Each operation gets a new database and does them again, so nothing has to
+/// be closed when a test ends.
+priv struct Tables { done: Vec<(str, str)> = [] }
+
+priv fn sql_answer(mut t: Tables, name: str, args: sdk.Json) -> sdk.Json fails { sdk.Error } {
+    let r = provide { std.sys.MemFs, std.sys.Clock.Fixed } { try sql_run(t.done, name, args.text) }
+    match r {
+        .Ok(text) => {
+            if name != "sql.query" { t.done.push((name.clone(), args.text.clone())) }
+            sdk.Json { text: text.clone() }
+        },
+        .Err(e) => fail sdk.error(e.code, e.message),
+    }
+}
+priv fn sql_run(done: Vec<(str, str)>, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let d = bsqlite.Database.open_memory_rw() catch { e => fail no_database(e) }
+    defer bsqlite.Database.close(move d)
+    // The same time as `sdk.now` in a test.
+    d.set_clock_wall_ns(1767323045000000000)
+    let files = [core.SourceFile { path: m.0.clone(), text: m.1.clone() } for m in migration_files()]
+    appdb.begin_migration(mut d)?
+    appdb.apply(mut d, appdb.migrations(files)?, 0)?
+    let _ = d.exec("COMMIT; PRAGMA foreign_keys=ON") catch { e => fail no_database(e) }
+    for x in done { let _ = one_op(mut d, x.0, x.1)? }
+    one_op(mut d, name, args)?
+}
+priv fn no_database(e: bsqlite.Error) -> core.Fault { core.fault("internal", "the test's database failed: ${bsqlite.error_text(e)}") }
+priv fn one_op(mut d: bsqlite.Database, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let args = std.json.Value.parse(text) ?? .Null
+    let sql: str = if args.get_view("sql") is .Some(s) { s.as_str() ?? "" } else { "" }
+    match name {
+        "sql.query" => appdb.query(mut d, sql, args.get_view("params"))?,
+        "sql.exec" => appdb.change(mut d, sql, args.get_view("params"))?,
+        _ => appdb.batch(mut d, args.get_view("statements"))?,
+    }
+}

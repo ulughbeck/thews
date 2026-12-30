@@ -1,0 +1,175 @@
+namespace journeys
+
+const APP: str = r##"namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct Line { text: str }
+@derive(std.Json, sdk.Schema)
+pub struct At { url: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Shell", programs: true
+            tools: [
+                sdk.tool<Line, sdk.Json>("sh", "Runs a shell line.", .Write), sdk.tool<Line, sdk.Json>("peek", "Tries to run one from a read tool.", .Read)
+                sdk.tool<Line, str>("bc", "Calculates, line by line.", .Write), sdk.tool<At, u64>("get", "The status of any address.", .Read)
+                sdk.tool<sdk.Empty, u64>("spin", "Never ends.", .Read), sdk.tool<Line, sdk.Empty>("hang", "Starts something and waits forever.", .Write)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "sh" => sdk.json(sdk.program.run("sh", ["-c", input.read<Line>()?.text], timeout_ms: 20000)?)
+            "peek" => sdk.Read.op("program.run", sdk.obj().set("command", "date"))?
+            "bc" => sdk.json(talk(input.read<Line>()?.text)?)
+            "get" => sdk.json(sdk.http.get(input.read<At>()?.url)?.status)
+            "spin" => sdk.json(spin(input.text.len()))
+            "hang" => {
+                let p = sdk.program.start("sh", ["-c", input.read<Line>()?.text])?
+                while p.read(60000)?.running {}
+                sdk.null()
+            }
+            _ => fail sdk.error("not_found", "no such tool")
+        }
+    }
+}
+fn spin(from: u64) -> u64 {
+    let i = from * 2 + 1
+    while i != 0 { i = i.wrapping_add(2) }
+    i
+}
+fn talk(sum: str) -> str needs { sdk.Host } fails { sdk.Error } {
+    let p = sdk.program.start("cat")?
+    p.write("$sum\n")?
+    let first = p.read()?.stdout
+    p.write("again\n", true)?
+    let all = first
+    let more = true
+    while more {
+        let o = p.read()?
+        all.push(o.stdout)
+        more = o.running
+    }
+    all
+}
+"##
+
+/// Apps use the computer as its owner could, may take as long as they want, and leave nothing behind.
+priv fn programs(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("shell", APP)?
+    let a = b.connect("laptop")?
+
+    let said = w.call("shell.sh", "{\"text\":\"echo out; echo err >&2; pwd; exit 4\"}")?
+    same("a program's output", text(said, "stdout"), "out\n${w.dir}/home\n")?
+    same("its errors", text(said, "stderr"), "err\n")?
+    same("its exit code", text(said, "code"), "4")?
+    same("talking to a program", w.call("shell.bc", "{\"text\":\"1+1\"}")?.encode(), "\"1+1\\nagain\\n\"")?
+    let peek = w.api("POST", "/api/call", "{\"path\":\"shell.peek\",\"input\":{\"text\":\"\"},\"wait_ms\":30000}")?
+    has("a read tool that wants a program", peek.encode(), "program.run may change something")?
+
+    // An agent's call still waits for the person, who sees the command.
+    let (run, link) = paused(a.call("shell.sh", "{\"text\":\"echo from the agent\"}")?)?
+    has("the approval", b.open(link)?.main(), "echo from the agent")?
+    b.answer(link, "approve")?
+    has("the agent's program", a.resume(run)?.text, "from the agent")?
+    // An agent's app may use programs as soon as it's deployed.
+    let made = a.manage("apps_create", "{\"slug\":\"mine\",\"files\":[{\"path\":\"app.blood\",\"text\":${quote(APP)}}]}")?
+    want(!made.failed, "an agent couldn't create an app: ${cut(made.text, 400)}")?
+    want(at(a.manage("apps_deploy", "{\"slug\":\"mine\"}")?.value, "active").as_bool() == .Some(true), "the agent's app isn't live")?
+
+    local_server(w, b, a)?
+
+    // Plain HTTP on this computer, without a slot.
+    same("the test site without a slot", w.call("shell.get", "{\"url\":\"${w.a}/\"}")?.encode(), "200")?
+
+    // Runs that never end: others go on, and the person can stop them.
+    let ends: Vec<str> = []
+    for i in 0..3 { ends.push(text(w.api("POST", "/api/call", "{\"path\":\"shell.spin\",\"input\":{},\"wait_ms\":${if i == 0 { 1500u64 } else { 0 }}}")?, "id")) }
+    let hang = text(w.api("POST", "/api/call", "{\"path\":\"shell.hang\",\"input\":{\"text\":\"sleep 9${w.port} & sleep 9${w.port}1\"},\"wait_ms\":1500}")?, "id")
+    same("a run beside endless ones", text(w.call("shell.sh", "{\"text\":\"echo still here\"}")?, "stdout"), "still here\n")?
+    let end = now_ms() + 20_000
+    while running("sleep 9${w.port}")? != 2 {
+        want(now_ms() < end, "the program and its child don't run")?
+        nap(200)
+    }
+    ends.push(hang)
+    for id in ends {
+        same("an endless run", text(w.api("GET", "/api/runs/$id")?, "status"), "running")?
+        b.submit(b.open("/activity/$id?ask=cancel")?, "/activity/$id/cancel")?
+        let s = text(w.api("GET", "/api/runs/$id")?, "status")
+        want(s == "failed" || s == "unknown", "a stopped run is $s")?
+    }
+    quiet("the stopped runs", ["sleep 9${w.port}", "${w.data}/runner/modules/"])?
+
+    // A server that's killed can't end them. The next one does.
+    let left = text(w.api("POST", "/api/call", "{\"path\":\"shell.spin\",\"input\":{},\"wait_ms\":500}")?, "id")
+    let theirs = w.data.clone()
+    let _ = w.kill_server()?
+    want(running("$theirs/runner/modules/")? == 1, "the endless run ended by itself")?
+    w.env = ["THEWS_PROGRAMS=off", "THEWS_PRIVATE_NETWORK=off"]
+    w.serve()?
+    // The new server takes the run up again, so it's stopped once more.
+    w.api("POST", "/api/runs/$left/cancel")?
+    quiet("the killed server's run", ["$theirs/runner/modules/"])?
+
+    // As on a server with a public address.
+    let off = w.api("POST", "/api/call", "{\"path\":\"shell.sh\",\"input\":{\"text\":\"date\"},\"wait_ms\":30000}")?
+    has("a program where they're off", text(off, "error"), "THEWS_PROGRAMS=on")?
+    let shut = w.api("POST", "/api/call", "{\"path\":\"shell.get\",\"input\":{\"url\":\"http://127.0.0.1:1/\"},\"wait_ms\":30000}")?
+    has("a private address where they're off", text(shut, "error"), "private")?
+}
+priv fn running(part: str) -> u64 needs { std.sys.Process } fails { Bad } {
+    let n: u64 = 0
+    for p in processes()? { if p.args.contains(part) && !p.args.contains("/bin/ps") && !p.args.starts_with("sh ") { n += 1 } }
+    n
+}
+priv fn quiet(what: str, parts: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { Bad } {
+    let end = now_ms() + 8000
+    loop {
+        let n: u64 = 0
+        for p in parts { n += running(p)? }
+        if n == 0 { return }
+        if now_ms() > end { fail wrong("$what left $n processes behind") }
+        nap(100)
+    }
+}
+
+/// A small MCP server. Its answers say which process it is, and how long its secret is.
+const SERVER: str = r##"while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo "ready"; echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"Little"},"instructions":"Ask politely."}}';;
+    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"who-am-i","description":"Tells its process.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}},{"name":"leave","inputSchema":{"type":"object"}}]}}';;
+    *'"leave"'*) echo "leaving with $LITTLE_TOKEN" >&2; exit 1;;
+    *'"tools/call"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"'$$' '${#LITTLE_TOKEN}' '$LITTLE_TOKEN'"}]}}';;
+  esac
+done
+"##
+/// Imports an MCP server that is a program, with its secret, and uses it over several calls.
+priv fn local_server(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
+    let file = "${w.dir}/little.sh"
+    std.sys.write_text(file, SERVER) catch { std.sys.IoError { .. } => fail wrong("can't write $file") }
+    let denied = a.manage("apps_import", "{\"slug\":\"sneaky\",\"kind\":\"program\",\"url\":${quote("sh $file")}}")?
+    want(denied.failed, "an agent could start a program by importing it: ${cut(denied.text, 300)}")?
+    let secret = "little-secret-4711"
+    let p = b.submit(b.open("/add/program")?, "/add/program", [head("title", "Little"), head("slug", "little"), head("command", "sh $file"), head("vars", "LITTLE_TOKEN=$secret")])?
+    want(p.status == 200 && p.url.starts_with("/apps/little?"), "importing a local server led to ${p.url} (${p.status}): ${cut(p.main(), 600)}")?
+    has("its real tools", p.main(), "who_am_i")?
+    let first = a.done("little.who_am_i")?.encode()
+    has("the length of its secret", first, " ${secret.len()} ")?
+    lacks("its answer", first, secret)?
+    same("the same process for the next call", a.done("little.who_am_i")?.encode(), first)?
+    has("its running programs", b.open("/apps/little/settings")?.main(), "sh $file")?
+    // It dies in the middle of a call. What it did is unknown, and the next call has a new one.
+    let gone = w.api("POST", "/api/call", "{\"path\":\"little.leave\",\"input\":{},\"wait_ms\":30000}")?
+    same("a call that it died in", text(gone, "status"), "unknown")?
+    lacks("what it says about that", gone.encode(), secret)?
+    let again = a.done("little.who_am_i")?.encode()
+    want(again != first, "the server that died still answers")?
+    b.submit(b.open("/apps/little/settings")?, "/apps/little/programs")?
+    quiet("the stopped server", ["little.sh"])?
+    w.not_on_disk(secret)?
+}

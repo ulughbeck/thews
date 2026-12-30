@@ -1,0 +1,111 @@
+/// The apps that can be added without writing one. They come from an open registry, integrations.sh, which lists the MCP servers and APIs
+/// of thousands of services. Adding one is an import like any other, so it passes the same checks.
+namespace host
+
+/// How long the saved list is good for, and how long to wait after the registry didn't answer.
+const CATALOG_MS: i64 = 86_400_000
+const CATALOG_RETRY_MS: i64 = 600_000
+const MAX_CATALOG: u64 = 41_943_040
+
+/// The list as it was last read, in the data folder.
+@derive(std.Json)
+priv struct Shelf { from: str, until: i64, entries: Vec<core.CatalogEntry> }
+
+/// The whole catalog, or why there's none. It's read again after a day, when somebody looks, and an old list is better than none.
+priv fn catalog(c: Core) -> core.Catalog needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+    let path = "${c.opt.data_dir}/catalog.json"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let saved: Option<Shelf> = if (try std.json.decode<Shelf>(text)) is .Ok(x) && x.from == c.opt.catalog { .Some(x) } else { .None }
+    if saved is .Some(x) && x.until > now_ms() { return core.Catalog { entries: x.entries.clone() } }
+    let next = try fetch_catalog(c)
+    let shelf = match next {
+        .Ok(entries) => Shelf { from: c.opt.catalog.clone(), until: now_ms() + CATALOG_MS, entries: entries.clone() }
+        .Err(e) => {
+            let .Some(x) = saved else { return core.Catalog { problem: e.message.clone() } }
+            Shelf { until: now_ms() + CATALOG_RETRY_MS, ..x.clone() }
+        }
+    }
+    // Without a saved list, the next look reads it again.
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(shelf)))
+    core.Catalog { entries: shelf.entries.clone() }
+}
+priv fn fetch_catalog(c: Core) -> Vec<core.CatalogEntry> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if c.opt.catalog.is_empty() { fail core.fault("unsupported", "this installation has no list of apps") }
+    let u = net.parse(c.opt.catalog)?
+    let s = open_sender(if c.opt.out.guards(u) { [u.origin()] } else { [] })
+    s.most = MAX_CATALOG
+    let res = send(c, mut s, core.HttpReq { url: u.text(), headers: [core.Field { name: "Accept", value: "application/json" }] }) catch { core.Fault { message, .. } => fail core.fault("upstream", "the list of apps at ${u.host} can't be read: $message") }
+    if res.status != 200 { fail core.fault("upstream", "the list of apps at ${u.host} can't be read: it answered ${res.status}") }
+    let v = std.json.Value.parse(res.body) catch { std.json.Bad { .. } => fail core.fault("upstream", "the list of apps at ${u.host} isn't JSON") }
+    let out = registry_entries(v, c.opt.catalog_out)
+    if out.is_empty() { fail core.fault("upstream", "the list of apps at ${u.host} is empty") }
+    out
+}
+/// The registry's entries that Thews can add: those with the address of an MCP server, an API's document or a GraphQL endpoint. The
+/// ones that somebody looked after come first, then the most used. The registry is untrusted, so what doesn't fit is left out.
+priv fn registry_entries(v: std.json.Value, o: Outbound) -> Vec<core.CatalogEntry> {
+    let found: Vec<(u64, u64, core.CatalogEntry)> = []
+    let seen: Set<str> = Set.new()
+    let n = if v.get_view("data") is .Some(list) { list.len() } else { 0 }
+    for i in 0..n {
+        let .Some(list) = v.get_view("data") else { break }
+        let .Some(x) = list.at_view(i) else { break }
+        let e = registry_entry(x.to_owned(), o) ?? continue
+        if !seen.insert(e.id.clone()) { continue }
+        let kept = texts(x.to_owned(), "feeds").contains("curated")
+        let used = getn(x.to_owned(), "popularity", 0)
+        found.push((if kept && e.kind == "mcp" { 4 } else if used > 0 { 3 } else if kept { 2 } else if e.kind == "mcp" { 1 } else { 0 }, used, e))
+    }
+    found.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
+    [x.2.clone() for x in found]
+}
+priv fn registry_entry(x: std.json.Value, o: Outbound) -> Option<core.CatalogEntry> {
+    let id = gets(x, "slug")
+    let title = tidy(gets(x, "name"), 60)
+    let kind = gets(x, "kind")
+    let url = gets(x, "connectUrl")
+    if id.is_empty() || id.len() > 200 || title.is_empty() || !among(kind, ["mcp", "openapi", "graphql"]) || address_problem(url, o).is_some() { return .None }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && !among(id[i..i + 1].clone(), ["-", "_", "."]) { return .None } }
+    let site = gets(x, "domain")
+    let auth = if x.get_view("auth") is .Some(a) { match gets(a.to_owned(), "kind") { "none" => "none", "oauth" => "oauth", "api_key" | "token" => "token", "mixed" => "mixed", _ => "" } } else { "" }
+    let name = core.slugify(title)
+    .Some(core.CatalogEntry {
+        id: id.clone(), slug: if name.is_empty() { core.slugify("app-$id") } else { name }, title, description: tidy(gets(x, "description"), 200), site: if core.site_name_ok(site) { site } else { "" }
+        kind, url, auth, scopes: std.text.join(texts(x, "scopes"), " ")
+    })
+}
+/// Only public HTTPS addresses, and the ones that the operator allowed for a catalog of their own.
+priv fn address_problem(url: str, o: Outbound) -> Option<str> {
+    let u = net.parse(url) catch { core.Fault { message, .. } => return .Some(message) }
+    if hush(url).contains("redacted") { return .Some("the address has a credential in it") }
+    if o.trusts(u) { return .None }
+    if u.scheme != "https" { return .Some("${core.cut(u.origin(), 100)} doesn't use HTTPS") }
+    if !u.host.contains(".") || (try std.sys.IpAddr.parse(u.host)).is_ok() || u.host.starts_with("[") { return .Some("${core.cut(u.host, 100)} isn't a public name") }
+    .None
+}
+
+/// Whether an entry says that nothing works without an account.
+priv fn needs_sign_in(e: Option<core.CatalogEntry>) -> bool { e is .Some(x) && among(x.auth, ["oauth", "token"]) }
+
+priv fn entry_of(c: Core, id: str) -> core.CatalogEntry needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let all = catalog(c)
+    if !all.problem.is_empty() { fail core.fault("unsupported", all.problem) }
+    let i = all.entries.find_index({ e => e.id == id }) ?? fail core.fault("not_found", "the catalog has no app ${core.cut(id, 60)}. Search it first, or import a service by its address")
+    all.entries[i].clone()
+}
+/// Adds an app through the importer. What happens next, and who has to look at it, is up to that.
+priv fn add_from_catalog(c: Core, who: core.Caller, e: core.CatalogEntry, slug: str, title: str) -> core.Imported needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let as_slug: str = if slug.trim().is_empty() { e.slug.clone() } else { slug.trim() }
+    let name: str = if title.trim().is_empty() { e.title.clone() } else { title.trim() }
+    begin_import(c, who, as_slug, name, e.kind, e.url, "", .Some(e.clone()))?
+}
+/// The ways to sign in, with the one that the entry names first, and its scopes. A key alone is simpler than a name and a password.
+priv fn as_entry(methods: Vec<core.AuthMethod>, e: core.CatalogEntry) -> Vec<core.AuthMethod> {
+    let out = methods.clone()
+    for m in mut out { if m.kind == "oauth2" && !e.scopes.is_empty() { m.scopes = e.scopes.clone() } }
+    if e.auth != "mixed" { out.sort_by { a, b => sign_in_rank(a.kind, e.auth == "token").cmp(sign_in_rank(b.kind, e.auth == "token")) } }
+    out
+}
+priv fn sign_in_rank(kind: str, token: bool) -> u64 {
+    match kind { "oauth2" => if token { 2 } else { 0 }, "basic" => 1, _ => if token { 0 } else { 1 } }
+}

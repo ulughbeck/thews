@@ -1,0 +1,216 @@
+/// What a request carries and where its answer goes. Text and bytes come from the app itself. Stored files go out, and an answer
+/// goes to a stored file, without passing through the app or this process's memory.
+namespace host
+
+const FILE_MS: u64 = 3_600_000
+
+/// Things that a request needs on disk while it's under way. `temp` is an assembled form, and `blob` will have the answer.
+priv linear struct Cargo { uid: str, temp: str, blob: str }
+
+/// Fills in the body and what goes with it: `form` for a multipart form, `file` for a stored file, `base64` for bytes, or `body`.
+/// The caller gives the cargo back with `unload`.
+priv fn load(c: Core, ctx: Ctx, mut s: Sender, mut req: core.HttpReq, args: std.json.Value) -> Cargo needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let uid = ctx.run.app.clone()
+    let k = Cargo { uid: uid.clone(), temp: "", blob: "" }
+    errdefer drop_cargo(c, move k)
+    let parts = parts_of(args)?
+    let boundary = "thews-${secret_token("")[0..40]}"
+    if !parts.is_empty() {
+        put_header(mut req, "Content-Type", "multipart/form-data; boundary=$boundary", true)
+        req.body = form_text(parts, boundary)?
+    } else if !gets(args, "file").is_empty() {
+        req.file = whole_file(c, uid, gets(args, "file"))?
+        let known = with_store(c, uid, .Keys, false) { d => need_file(mut d, gets(args, "file"))?.kind }?
+        put_header(mut req, "Content-Type", known, false)
+    } else if gets(args, "base64").is_empty() { req.body = gets(args, "body") } else { req.bytes = content_of(args, "body")? }
+    // Secrets go into the text, before anything else is put between it.
+    fill_secrets(c, ctx, mut s, mut req)?
+    if parts.any({ p => p.is_apart() }) { k.temp = join_form(c, uid, parts, boundary, mut req)? }
+    let to = gets(args, "save")
+    if !to.is_empty() {
+        check_name(to)?
+        s.most = std.num.min(MAX_FILE, with_store(c, uid, .Keys, false) { d => room(mut d, if find_file(mut d, to)? is .Some(f) { f.size } else { 0 })? }?)
+        k.blob = new_blob(c, uid)?
+        req.save = blob_path(c, uid, k.blob)
+    }
+    if !req.file.is_empty() || !req.save.is_empty() { s.wait_ms = FILE_MS }
+    k
+}
+priv fn put_header(mut req: core.HttpReq, name: str, value: str, replace: bool) {
+    if replace { req.headers = without(req.headers, [core.lower(name)]) } else if core.header(req.headers, name).is_some() { return }
+    req.headers.push(core.Field { name: name.clone(), value: value.clone() })
+}
+
+/// The answer for the app. A body that was saved loses the secrets in `hide` before it gets its name, and then the answer says which
+/// file it is.
+priv fn unload(c: Core, move k: Cargo, args: std.json.Value, r: Result<core.HttpRes, core.Fault>, keep_cookies: bool, hide: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let Cargo { uid, temp, blob } = move k
+    if !temp.is_empty() { drop_blob(c, uid, temp) }
+    let done = try {
+        let res = match r {
+            .Ok(x) => x.clone()
+            .Err(e) => fail core.fault(e.code, redact(e.message, hide))
+        }
+        let file = ""
+        if res.saved {
+            scrub_file(blob_path(c, uid, blob), hide) catch { std.sys.IoError { .. } => fail unwritable() }
+            let kind = (core.header(res.headers, "content-type") ?? "").split(";")[0].trim()
+            file = save_download(c, uid, FileRow { name: gets(args, "save"), blob: blob.clone(), size: res.size, kind: kind_or(kind, "application/octet-stream"), changed: now_ms() })?
+        }
+        show_response(res, keep_cookies, hide, file)
+    }
+    // Contents without a name are of no use.
+    if !blob.is_empty() && !(r is .Ok(x) && x.saved && done.is_ok()) { drop_blob(c, uid, blob) }
+    done?
+}
+priv fn drop_cargo(c: Core, move k: Cargo) needs { std.sys.Fs } {
+    let Cargo { uid, temp, blob } = move k
+    for b in [temp, blob] { if !b.is_empty() { drop_blob(c, uid, b) } }
+}
+
+/// `{"status","headers","body"|"base64","file"}`, without the secrets in `hide`.
+priv fn show_response(r: core.HttpRes, keep_cookies: bool, hide: Vec<str>, file: str) -> str {
+    let headers = [core.Field { name: h.name.clone(), value: redact(h.value, hide) } for h in (if keep_cookies { r.headers.clone() } else { without(r.headers, ["set-cookie"]) })]
+    let out = "{\"status\":${r.status},\"headers\":${enc(headers)},"
+    if r.bytes.is_empty() { push_content(mut out, redact_body(r.body, hide), []) } else {
+        let bytes = r.bytes.clone()
+        let _ = scrub(mut bytes, hide)
+        push_content(mut out, "", bytes)
+    }
+    if !file.is_empty() { out.push(",\"file\":$file") }
+    out.push("}")
+    out
+}
+
+// ---- Hiding secrets in bytes ----
+
+/// Overwrites every secret with stars, so that everything else stays where it is. Says whether there was one.
+priv fn scrub(mut data: Vec<u8>, hide: Vec<str>) -> bool {
+    let found = false
+    for f in hide {
+        let at = 0u64
+        loop {
+            at = std.bytes.find(data, at, data.len(), f)
+            if at >= data.len() { break }
+            for i in at..at + f.len() { data[i] = '*' }
+            at += f.len()
+            found = true
+        }
+    }
+    found
+}
+const SCRUB_BYTES: u64 = 4_194_304
+/// The same for a file, piece by piece. The pieces overlap by more than the longest secret.
+priv fn scrub_file(path: str, hide: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let longest = 0u64
+    for f in hide { longest = std.num.max(longest, f.len()) }
+    let size = if hide.is_empty() { 0 } else { std.sys.Fs.size(fd)? }
+    let at = 0u64
+    while at < size {
+        let b = std.bytes.Bytes.new()
+        let n = std.num.min(SCRUB_BYTES + longest, size - at)
+        while b.len() < n { if std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b)? == 0 { break } }
+        let data = std.bytes.Bytes.into_vec(move b)
+        if scrub(mut data, hide) {
+            let done = 0u64
+            while done < data.len() { done += std.sys.Fs.write_at(fd, at + done, data[done..])? }
+        }
+        at += SCRUB_BYTES
+    }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+// ---- Multipart forms ----
+
+/// One field of a form: text in `value`, bytes in `base64`, or the stored file called `file`. With a `filename` it counts as a
+/// file for the other side.
+priv struct Part { name: str, value: str, bytes: Vec<u8>, file: str, filename: str, kind: str }
+/// Whether the contents aren't text and so go in later.
+priv fn Part.is_apart(p: Part) -> bool { !p.bytes.is_empty() || !p.file.is_empty() }
+
+priv fn parts_of(args: std.json.Value) -> Vec<Part> fails { core.Fault } {
+    let out: Vec<Part> = []
+    let .Some(list) = args.get_view("form") else { return out }
+    if list.is_null() { return out }
+    if !list.is_array() { fail core.fault("invalid", "form must be a list of fields") }
+    if list.len() > 1000 { fail core.fault("limit", "a form can have up to 1000 fields") }
+    for i in 0..list.len() {
+        let .Some(p) = list.at_view(i) else { continue }
+        if gets(p, "name").is_empty() { fail core.fault("invalid", "a field of the form has no name") }
+        let kind = gets(p, "type")
+        for b in std.bytes.of_str(kind) { if b < 32 || b > 126 { fail core.fault("invalid", "a field of the form has a bad type") } }
+        out.push(Part { name: gets(p, "name"), value: gets(p, "value"), bytes: if gets(p, "base64").is_empty() { [] } else { content_of(p, "value")? }, file: gets(p, "file"), filename: gets(p, "filename"), kind })
+    }
+    out
+}
+/// Names in the form that browsers use, so that one can't end the header it's in.
+priv fn quoted_name(s: str) -> str { "\"${s.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")}\"" }
+/// Stands for the contents of a part that go in later. Nobody can know it, since the boundary is random.
+priv fn stand_in(boundary: str, i: u64) -> str { "$boundary/$i/" }
+priv fn form_text(parts: Vec<Part>, boundary: str) -> str fails { core.Fault } {
+    let out = ""
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        let filename: str = if p.filename.is_empty() && p.is_apart() { last_name(if p.file.is_empty() { p.name } else { p.file }) } else { p.filename.clone() }
+        out.push("--$boundary\r\nContent-Disposition: form-data; name=${quoted_name(p.name)}")
+        if !filename.is_empty() { out.push("; filename=${quoted_name(filename)}") }
+        if !p.kind.is_empty() || !filename.is_empty() { out.push("\r\nContent-Type: ${kind_or(p.kind, "application/octet-stream")}") }
+        out.push("\r\n\r\n")
+        out.push(if p.is_apart() { stand_in(boundary, i) } else { p.value.clone() })
+        out.push("\r\n")
+    }
+    out.push("--$boundary--\r\n")
+    out
+}
+/// What comes after the last slash.
+priv fn last_name(s: str) -> str { s[if (try s.rfind("/")) is .Ok(i) { i + 1 } else { 0 }..].clone() }
+/// Puts the bytes and files of a form in their places. With a stored file, all of it goes to a file, whose name is returned.
+priv fn join_form(c: Core, uid: str, parts: Vec<Part>, boundary: str, mut req: core.HttpReq) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let temp = if parts.any({ p => !p.file.is_empty() }) { new_blob(c, uid)? } else { "" }
+    let out: Vec<u8> = []
+    let size = 0u64
+    let rest = req.body.clone()
+    for i in 0..parts.len() {
+        if !parts[i].is_apart() { continue }
+        let mark = stand_in(boundary, i)
+        let at = rest.find(mark) ?? continue
+        Vec.append_copy(mut out, std.bytes.of_str(rest[0..at]))
+        rest = rest[at + mark.len()..].clone()
+        if parts[i].file.is_empty() {
+            Vec.append_copy(mut out, parts[i].bytes)
+            continue
+        }
+        let from = whole_file(c, uid, parts[i].file)?
+        size = pour(blob_path(c, uid, temp), size, mut out, from) catch { std.sys.IoError { .. } => {
+            drop_blob(c, uid, temp)
+            fail unwritable()
+        } }
+    }
+    Vec.append_copy(mut out, std.bytes.of_str(rest))
+    req.body = ""
+    if temp.is_empty() { req.bytes = move out } else {
+        write_behind(blob_path(c, uid, temp), size, out) catch { std.sys.IoError { .. } => {
+            drop_blob(c, uid, temp)
+            fail unwritable()
+        } }
+        req.file = blob_path(c, uid, temp)
+    }
+    temp
+}
+/// Appends what is waiting in `out` and then the file `from`. Returns the new size.
+priv fn pour(path: str, at: u64, mut out: Vec<u8>, from: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_behind(path, at, out)?
+    let end = at + out.len()
+    out.clear()
+    let size = std.sys.Fs.stat(from)?.len
+    let done = 0u64
+    while done < size {
+        let b = std.bytes.Bytes.new()
+        read_part(from, done, std.num.min(SCRUB_BYTES, size - done), mut b)?
+        done += b.len()
+        write_behind(path, end + done - b.len(), std.bytes.Bytes.into_vec(move b))?
+    }
+    end + size
+}

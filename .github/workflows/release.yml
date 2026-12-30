@@ -1,0 +1,96 @@
+# A tag such as v0.0.1 builds and tests Thews on every system, and publishes it as a release, which is where the installers look.
+# `scripts/deploy 0.0.1` makes the tag. Started by hand, it does everything but publish.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    # An older system, so that the result also runs on newer ones.
+    container:
+      image: debian:12-slim
+      options: --init
+    steps:
+      - name: What the build needs
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates clang-16 curl git libcurl4-openssl-dev libssl-dev perl procps rsync sqlite3 tzdata xz-utils
+          ln -s clang-16 /usr/bin/clang
+          useradd --create-home thews
+      - uses: actions/checkout@v7
+      # Thews refuses some things to root, and nobody should run it that way.
+      - run: chown -R thews . && su thews -c "scripts/setup && scripts/build"
+      - run: su thews -c "scripts/test core appdb git confine net socket wasmld dom sheets mail pdftext web guest ui gate dash server host runner"
+      - run: su thews -c "THEWS_BROWSER_ENGINE=none scripts/journeys"
+      - run: su thews -c "scripts/release release"
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.runner }}", path: release/, if-no-files-found: error }
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - run: test -e /opt/homebrew/opt/openssl || brew install openssl
+      - run: scripts/setup && scripts/build
+      - run: scripts/test core appdb git net socket wasmld dom sheets mail pdftext web guest ui gate dash server host runner
+      - run: THEWS_BROWSER_ENGINE=none scripts/journeys
+      - run: scripts/release release
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: release/, if-no-files-found: error }
+
+  # Installs what was built on a clean system, as a person would.
+  install:
+    needs: [linux, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, from: ubuntu-24.04 }
+          - { runner: ubuntu-24.04-arm, from: ubuntu-24.04-arm }
+          - { runner: macos-15, from: macos }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: "${{ matrix.from }}", path: release }
+      - run: |
+          sh scripts/install.sh release/thews-*.tar.gz
+          ~/.local/bin/thews start
+          ~/.local/bin/thews status
+          ~/.local/bin/thews uninstall --delete-data
+          test ! -e ~/.thews
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: release, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          for system in macos-arm64 linux-x86_64 linux-arm64; do test -f "release/thews-$version-$system.tar.gz" || { echo "The tag is $TAG, and thews-$version-$system.tar.gz isn't there. Is the version in src/ the same?" >&2; exit 1; }; done
+          echo "$version" > release/latest
+          cp scripts/install.sh scripts/install.ps1 release/
+          gh release create "$TAG" release/* --title "Thews $version" --generate-notes --verify-tag

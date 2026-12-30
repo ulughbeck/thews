@@ -1,0 +1,90 @@
+namespace journeys
+
+/// An agent with one app can't tell that others exist, by any road.
+priv fn scoped(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    b.make("ledger", w.source("ledger")?)?
+    b.make("relay", w.source("relay")?)?
+    let copied = b.submit(b.open("/apps/ledger/settings")?, "/apps/ledger/copy", [head("slug", "private")])?
+    want(copied.status == 200 && copied.url.starts_with("/apps/private"), "copying an app led to ${copied.url} (${copied.status})")?
+    if w.active("private")? == "" { b.deploy("private")? }
+    w.call("private.add", "{\"text\":\"mine\"}")?
+    same("the original's data after the copy got a line", w.lines()?, "")?
+
+    let all = b.connect("everything")?
+    let a = b.connect("relay only", ["relay"])?
+    lacks("search", a.ask("search", "{\"limit\":50}")?.text, "private")?
+    lacks("search by name", a.ask("search", "{\"query\":\"private add line\"}")?.text, "private.")?
+    lacks("the agent's apps", a.manage("apps_list", "{}")?.text, "private")?
+    lacks("the agent's skills", a.ask("skills", "{}")?.text, "private")?
+    lacks("the agent's tools over the API", w.api_as(a.token, "GET", "/api/tools?limit=200")?.body, "private.")?
+    same("describe", text(a.ask("describe", "{\"paths\":[\"private.add\"]}")?.value, "items"), "[]")?
+
+    // The answer for a hidden app is the one for an app that doesn't exist, apart from the name.
+    let hidden = a.call("private.list")?.text.replace("private", "NAME")
+    same("a call to a hidden app", hidden, a.call("nothere.list")?.text.replace("nothere", "NAME"))?
+    for (method, path, body) in [
+        ("GET", "/api/apps/NAME", ""), ("GET", "/api/apps/NAME/source", ""), ("GET", "/api/apps/NAME/revisions", ""), ("GET", "/api/apps/NAME/versions", "")
+        ("POST", "/api/apps/NAME/deploy", ""), ("PUT", "/api/apps/NAME/source", "{\"files\":[{\"path\":\"app.blood\",\"text\":\"x\"}]}")
+        ("POST", "/api/apps/NAME/activate", "{\"version\":\"ver_1\"}"), ("GET", "/api/tools/NAME.list", ""), ("GET", "/api/skills/NAME/x", "")
+        ("POST", "/api/call", "{\"path\":\"NAME.list\"}"), ("POST", "/api/workflows", "{\"app\":\"NAME\",\"name\":\"x\"}")
+    ] {
+        let one = w.api_as(a.token, method, path.replace("NAME", "private"), body.replace("NAME", "private"))?
+        let two = w.api_as(a.token, method, path.replace("NAME", "nothere"), body.replace("NAME", "nothere"))?
+        same("$method $path for a hidden app", "${one.status} ${one.body.replace("private", "NAME")}", "${two.status} ${two.body.replace("nothere", "NAME")}")?
+        want(one.status == 404, "$method $path for a hidden app answered ${one.status}")?
+    }
+    want(w.api_as(a.token, "POST", "/api/apps", "{\"slug\":\"extra\",\"files\":[{\"path\":\"app.blood\",\"text\":\"x\"}]}")?.status == 403, "a limited agent created an app outside its scope")?
+    for action in ["deploy", "source", "versions"] {
+        want(a.manage("apps_$action", "{\"slug\":\"private\"}")?.failed, "apps $action reached a hidden app")?
+    }
+
+    // Through a program, and through the app it does have.
+    let program = a.ask("execute", "{\"code\":${quote("sdk.call(\"private.list\", sdk.obj())?")}}")?
+    want(program.failed, "a program reached a hidden app: ${cut(program.text, 300)}")?
+    lacks("a program's error", program.text, "mine")?
+    let seen = a.ask("execute", "{\"code\":${quote("sdk.json([t.path.clone() for t in sdk.tools.search(\"list\")?])")}}")?
+    lacks("a program's search", seen.text, "private")?
+    has("the owner through the relay", w.call("relay.pass", "{\"path\":\"private.list\"}")?.encode(), "mine")?
+    let nested = a.call("relay.pass", "{\"path\":\"private.list\"}")?
+    want(nested.failed && !nested.text.contains("mine"), "an app reached a hidden app for its caller: ${cut(nested.text, 300)}")?
+    // The relay lists the private app and nothing else, so not even its owner gets it to use the ledger.
+    for path in ["ledger.list", "nothere.list"] {
+        let r = w.api("POST", "/api/call", "{\"path\":\"relay.pass\",\"input\":{\"path\":${quote(path)}},\"wait_ms\":30000}")?
+        same("an app that calls $path without listing it", text(r, "status"), "failed")?
+        has("the reason why it can't call $path", text(r, "error"), "doesn't list it in `calls`")?
+    }
+    // The relay reads, so it can't pass on a write either, not even the owner's.
+    let push = w.api("POST", "/api/call", "{\"path\":\"relay.pass\",\"input\":{\"path\":\"private.add\"},\"wait_ms\":30000}")?
+    same("a read tool that calls a write tool", text(push, "status"), "failed")?
+
+    // Other callers' runs.
+    let (theirs, theirlink) = paused(all.call("private.add", "{\"text\":\"theirs\"}")?)?
+    let owners = text(items(w.api("GET", "/api/runs?app=private&limit=5&via=api")?, "")[0], "id")
+    for id in [theirs.clone(), owners] {
+        same("reading another caller's run", "${w.api_as(a.token, "GET", "/api/runs/$id")?.status}", "404")?
+        same("cancelling another caller's run", "${w.api_as(a.token, "POST", "/api/runs/$id/cancel")?.status}", "404")?
+        want(a.resume(id)?.failed, "resume shows another caller's run")?
+    }
+    same("the list of runs for an agent", "${w.api_as(a.token, "GET", "/api/runs")?.status}", "403")?
+
+    // Revoking ends access and what was still waiting.
+    let gone = ""
+    for c in items(w.api("GET", "/api/connections")?, "") { if text(c, "name") == "everything" { gone = text(c, "id") } }
+    let pipe = w.stdio(all.token)?
+    let before = try pipe.ask(hello())
+    let revoked = try { b.submit(b.open("/connections/$gone")?, "/connections/$gone/delete")? }
+    let after = try pipe.ask(tool_call(2, "search", "{}"))
+    let _ = pipe.close()
+    has("stdio before revoking", before?, "protocolVersion")?
+    same("revoking", "${revoked?.status}", "200")?
+    has("stdio after revoking", after?, "\"error\"")?
+    same("MCP with a revoked token", "${all.post(hello())?.status}", "401")?
+    same("the API with a revoked token", "${w.api_as(all.token, "GET", "/api/tools")?.status}", "401")?
+    want(text(w.settled(theirs)?, "status") != "waiting", "a revoked connection's call still waits")?
+    let closed = b.open(theirlink)?
+    want(!closed.body.contains("value='approve'"), "a revoked connection's request can still be approved")?
+    lacks("the private ledger", w.call("private.list")?.encode(), "theirs")?
+    same("the other connection", "${a.post(hello())?.status}", "200")?
+}

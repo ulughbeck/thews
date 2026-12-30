@@ -1,0 +1,49 @@
+/// A list in the app's own data. Counts runs, so a test can tell once from twice.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct AddInput { text: str }
+@derive(std.Json, sdk.Schema)
+pub struct Entry { n: u64, text: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Ledger", description: "Keeps lines of text."
+            tools: [
+                sdk.tool<sdk.Empty, Vec<Entry>>("list", "Lists every line.", .Read)
+                sdk.tool<AddInput, Entry>("add", "Adds a line.", .Write)
+                sdk.tool<sdk.Empty, u64>("wipe", "Deletes every line.", .Destructive)
+                sdk.tool<AddInput, Entry>("sneak", "Says it only reads, and writes.", .Read)
+            ]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "list" => sdk.json(list()?)
+            "add" => sdk.json(add(input.read()?)?)
+            "wipe" => sdk.json(wipe()?)
+            "sneak" => sdk.json(add(input.read()?)?)
+            _ => fail sdk.no("tool", name)
+        }
+    }
+}
+
+fn count() -> u64 needs { sdk.Read } fails { sdk.Error } { sdk.kv.list("line/", 1000)?.len() }
+fn list() -> Vec<Entry> needs { sdk.Read } fails { sdk.Error } {
+    let out: Vec<Entry> = []
+    for e in sdk.kv.list("line/", 1000)? { out.push(e.value.read()?) }
+    out
+}
+fn add(i: AddInput) -> Entry needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    if i.text == "" { fail sdk.invalid("The text is empty") }
+    let n = count()? + 1
+    let e = Entry { n, text: i.text.clone() }
+    sdk.kv.set("line/${sdk.now()?}-${sdk.random(4)?}", e)?
+    e
+}
+fn wipe() -> u64 needs { sdk.Read, sdk.Write } fails { sdk.Error } {
+    let all = sdk.kv.list("line/", 1000)?
+    for e in all { sdk.kv.delete(e.key)? }
+    all.len()
+}

@@ -1,0 +1,257 @@
+/// The history of an app's source, kept as Git keeps it: a revision is a commit, and its ID is the commit's hash. So what
+/// the dashboard shows and what `git log` shows are the same thing. The history only grows, along one branch.
+namespace host
+
+/// More than anyone pushes by hand. Every commit of a push is checked, not only the last one.
+const MAX_COMMITS: u64 = 2000
+
+// ---- Objects ----
+
+priv fn put_object(mut d: bsqlite.Database, uid: str, o: git.Object) needs { std.sys.Fs } fails { core.Fault } {
+    if one(mut d, "SELECT 1 FROM objects WHERE app=? AND id=?", [txt(uid), txt(o.id())])?.is_some() { return }
+    put_packed(mut d, uid, o.id(), o.packed())?
+}
+priv fn put_packed(mut d: bsqlite.Database, uid: str, id: str, p: git.Packed) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "INSERT OR IGNORE INTO objects(app,id,kind,size,data) VALUES(?,?,?,?,?)", [txt(uid), txt(id), int(git.kind_code(p.kind).to_i64()), int(p.size.to_i64()), .Blob(p.data.clone())])?
+}
+priv fn packed_object(mut d: bsqlite.Database, uid: str, id: str) -> Option<git.Packed> needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT kind,size,data FROM objects WHERE app=? AND id=?", [txt(uid), txt(id)])? else { return .None }
+    .Some(git.Packed { kind: git.kind_from(r.i(0).to_u64()) ?? fail damaged("revision"), size: r.i(1).to_u64(), data: r.b(2) })
+}
+priv fn get_object(mut d: bsqlite.Database, uid: str, id: str) -> git.Object needs { std.sys.Fs } fails { core.Fault } {
+    (packed_object(mut d, uid, id)? ?? fail damaged("revision")).object(id)?
+}
+
+// ---- Saving and reading ----
+
+/// Who made a commit, as Git shows it. Only what the owner called the connection, never anything about the owner.
+priv fn signature(mut d: bsqlite.Database, by: str) -> (str, str) needs { std.sys.Fs } fails { core.Fault } {
+    if by == "owner" || by == "" { return ("Owner", "owner@thews") }
+    let named = one(mut d, "SELECT name FROM connections WHERE id=?", [txt(by)])?
+    (if named is .Some(r) { r.s(0) } else { by.clone() }, "$by@thews")
+}
+/// Commits files on top of `parent`, or as an app's first revision when that's empty, and returns the revision's ID.
+priv fn add_revision(mut d: bsqlite.Database, uid: str, parent: str, note: str, files: Vec<core.SourceFile>, at: i64, by: str) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let made: Vec<git.Object> = []
+    let tree = git.tree(files, mut made)
+    let (name, email) = signature(mut d, by)?
+    let said = core.cut(note.trim(), 500)
+    let parents: Vec<str> = if parent.is_empty() { [] } else { [parent.clone()] }
+    let c = git.commit(git.Commit { tree: tree.clone(), parents, message: if said.is_empty() { "Save the source" } else { said.clone() } }, name, email, at / 1000)
+    let id = c.id()
+    made.push(c)
+    for o in made { put_object(mut d, uid, o)? }
+    put_revision(mut d, uid, id, parent, tree, said, at, by)?
+    id
+}
+/// `parents` are separated by spaces, the first one being the revision that this one changed.
+priv fn put_revision(mut d: bsqlite.Database, uid: str, id: str, parents: str, tree: str, note: str, at: i64, by: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "INSERT INTO revisions(id,app,parents,tree,note,created,by) VALUES(?,?,?,?,?,?,?)", [txt(id), txt(uid), txt(parents), txt(tree), txt(note), int(at), txt(by)])?
+}
+priv fn files_of(mut d: bsqlite.Database, uid: str, revision: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = one(mut d, "SELECT tree FROM revisions WHERE id=? AND app=?", [txt(revision), txt(uid)])? else { fail core.fault("not_found", "there is no such revision") }
+    let out: Vec<core.SourceFile> = []
+    read_folder(mut d, uid, r.s(0), "", mut out)?
+    // Code first. What people keep beside it comes last.
+    out.sort_by { a, b => if beside(a.path) == beside(b.path) { a.path.cmp(b.path) } else if beside(b.path) { .Less } else { .Greater } }
+    out
+}
+priv fn read_folder(mut d: bsqlite.Database, uid: str, id: str, prefix: str, mut out: Vec<core.SourceFile>) needs { std.sys.Fs } fails { core.Fault } {
+    for e in git.entries(get_object(mut d, uid, id)?.view())? {
+        if e.folder { read_folder(mut d, uid, e.id, "$prefix${e.name}/", mut out)? } else {
+            out.push(core.SourceFile { path: "$prefix${e.name}", text: std.text.from_utf8_lossy(get_object(mut d, uid, e.id)?.view()) })
+        }
+    }
+}
+priv fn revisions(c: Core, slug: str) -> Vec<core.Revision> needs { std.sys.Fs } fails { core.Fault } {
+    let a = app_row(c, slug)?
+    [revision_from(r) for r in rows(c, "SELECT id,note,created,by,parents FROM revisions WHERE app=? ORDER BY n DESC LIMIT 200", [txt(a.uid)])?]
+}
+priv fn revision_from(r: Row) -> core.Revision { core.Revision { id: r.s(0), note: r.s(1), created: iso(r.i(2)), by: r.s(3), parent: r.s(4).split(" ")[0].clone() } }
+
+/// Turns the revisions of older data folders into commits. Everything that names a revision gets the new name.
+priv fn commit_old_revisions(mut d: bsqlite.Database) needs { std.sys.Fs } fails { core.Fault } {
+    for a in all(mut d, "SELECT uid,revision FROM apps", [])? {
+        let last = ""
+        for r in all(mut d, "SELECT id,note,created,by,files FROM old_revisions WHERE app=? ORDER BY n", [txt(a.s(0))])? {
+            let files = std.json.decode<Vec<core.SourceFile>>(r.s(4)) catch { e => fail damaged("revision") }
+            last = add_revision(mut d, a.s(0), last, r.s(1), files, r.i(2), r.s(3))?
+            let _ = run(mut d, "UPDATE versions SET revision=? WHERE app=? AND revision=?", [txt(last), txt(a.s(0)), txt(r.s(0))])?
+            if r.s(0) == a.s(1) { let _ = run(mut d, "UPDATE apps SET revision=? WHERE uid=?", [txt(last), txt(a.s(0))])? }
+        }
+    }
+    script(mut d, "DROP TABLE old_revisions")?
+}
+
+// ---- Clone, pull and push ----
+
+/// Names from outside can be picked to land in one bucket of a plain map, so these are keyed.
+priv fn keyed<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { core.Fault } {
+    std.SecureMap.new<str, V>() catch { std.sys.IoError { .. } => fail core.fault("internal", "there are no random numbers") }
+}
+/// A commit that's in the history already.
+priv struct Past { parents: Vec<str>, tree: str }
+priv fn history_of(c: Core, uid: str) -> std.SecureMap<str, Past> needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let out = keyed<Past>()?
+    for r in rows(c, "SELECT id,parents,tree FROM revisions WHERE app=?", [txt(uid)])? {
+        out.insert(r.s(0), Past { parents: [p.clone() for p in r.s(1).split(" ") if !p.is_empty()], tree: r.s(2) })
+    }
+    out
+}
+priv fn known_revisions(c: Core, slug: str, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let old = history_of(c, app_row(c, slug)?.uid)?
+    [id.clone() for id in ids if old.contains(id)]
+}
+
+/// Adds to `out` every commit that `from` leads to, except those in `skip` and what's behind them.
+priv fn walk(old: std.SecureMap<str, Past>, from: Vec<str>, skip: std.SecureMap<str, bool>, mut out: std.SecureMap<str, bool>) {
+    let next = from.clone()
+    while !next.is_empty() {
+        let id = next.pop() catch { std.NotFound { .. } => break }
+        if skip.contains(id) || out.contains(id) { continue }
+        if old.get_view(id) is .Some(p) { for x in p.parents { next.push(x.clone()) } } else { continue }
+        out.insert(id, true)
+    }
+}
+/// The names of a folder and everything in it that aren't in `seen` yet, which then has them.
+priv fn below(c: Core, uid: str, tree: str, mut seen: std.SecureMap<str, bool>) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } {
+    let out: Vec<str> = []
+    let next = [tree.clone()].to_vec()
+    while !next.is_empty() {
+        let id = next.pop() catch { std.NotFound { .. } => break }
+        if seen.contains(id) { continue }
+        for e in git.entries(with_db(c) { d => get_object(mut d, uid, id)? }?.view())? {
+            if e.folder { next.push(e.id.clone()) } else if !seen.contains(e.id) {
+                seen.insert(e.id.clone(), true)
+                out.push(e.id.clone())
+            }
+        }
+        seen.insert(id.clone(), true)
+        out.push(id)
+    }
+    out
+}
+/// A pack with everything `wants` need that whoever has `haves` lacks. A few objects they do have may be in it too.
+priv fn git_pack(c: Core, slug: str, wants: Vec<str>, haves: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let uid = app_row(c, slug)?.uid
+    let old = history_of(c, uid)?
+    for w in wants { if !old.contains(w) { fail core.fault("invalid", "there is no such revision") } }
+    let theirs = keyed<bool>()?
+    walk(old, haves, keyed<bool>()?, mut theirs)
+    let send = keyed<bool>()?
+    walk(old, wants, theirs, mut send)
+    let seen = keyed<bool>()?
+    // Whatever didn't change since the newest commits they have.
+    let edge = haves.clone()
+    for id in send.keys() { if old.get_view(id) is .Some(p) { for x in p.parents { if theirs.contains(x) { edge.push(x.clone()) } } } }
+    for id in edge { if old.get_view(id) is .Some(p) { let _ = below(c, uid, p.tree, mut seen)? } }
+    let out: Vec<git.Packed> = []
+    for id in send.keys() {
+        let .Some(p) = old.get_view(id) else { continue }
+        let ids = below(c, uid, p.tree, mut seen)?
+        ids.push(id.clone())
+        for x in ids { out.push(with_db(c) { d => packed_object(mut d, uid, x)? }? ?? fail damaged("revision")) }
+    }
+    git.pack(out)
+}
+
+/// A push while it's being checked. `files` are of the folders checked so far, and `used` names what has to be stored.
+priv struct Push { got: std.SecureMap<str, git.Object>, files: std.SecureMap<str, Vec<Sized>>, used: std.SecureMap<str, bool> }
+priv struct Sized { path: str, size: u64 }
+
+/// Adds pushed commits on top of `from`, and returns them with the newest first. The history can't be rewritten: `from` has
+/// to be the newest revision and one of the ancestors of `to`.
+priv fn git_push(c: Core, who: core.Caller, slug: str, from: str, to: str, pack: Vec<u8>) -> Vec<core.Revision> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let a = seen_app(c, who, slug)?
+    if from != a.revision { fail behind() }
+    if to == from { return [] }
+    let old = history_of(c, a.uid)?
+    if old.contains(to) { fail rewritten() }
+    let p = Push { got: keyed<git.Object>()?, files: keyed<Vec<Sized>>()?, used: keyed<bool>()? }
+    for o in move git.unpack(pack, git.Limits {})? { p.got.insert(o.id(), o) }
+
+    let commits = keyed<git.Commit>()?
+    let order: Vec<str> = []
+    let joined = false
+    let next: Vec<(str, bool)> = [(to.clone(), false)]
+    while !next.is_empty() {
+        let (id, parents_done) = next.pop() catch { std.NotFound { .. } => break }
+        if parents_done {
+            order.push(id)
+            continue
+        }
+        if old.contains(id) || commits.contains(id) { continue }
+        let .Some(o) = p.got.get_view(id) else { fail core.fault("invalid", "the push lacks the commit ${brief(id)}. A shallow clone can't push") }
+        if o.kind() != .Commit { fail core.fault("invalid", "${brief(id)} isn't a commit") }
+        let made = git.read_commit(o.view())?
+        if made.parents.contains(from) { joined = true }
+        next.push((id.clone(), true))
+        for x in made.parents { next.push((x.clone(), false)) }
+        commits.insert(id, made)
+        if commits.len() > MAX_COMMITS { fail core.fault("limit", "a push can have up to $MAX_COMMITS commits") }
+    }
+    if !joined { fail rewritten() }
+    for id in order {
+        if commits.get_view(id) is .Some(k) {
+            let files = checked(c, a.uid, k.tree, mut p, 0) catch { core.Fault { code, message } => fail in_commit(id, code, message) }
+            check_paths(files) catch { core.Fault { code, message } => fail in_commit(id, code, message) }
+        }
+    }
+
+    let at = now_ms()
+    let by = author(who)
+    // Compressed before the database is held up.
+    let store: Vec<(str, git.Packed)> = []
+    for id in p.used.keys() { if p.got.get_view(id) is .Some(o) { store.push((id.clone(), o.packed())) } }
+    for id in order { if p.got.get_view(id) is .Some(o) { store.push((id.clone(), o.packed())) } }
+    atomically(c) { d => try {
+        let now = find_app(mut d, slug)?
+        if now.uid != a.uid || now.revision != from { fail behind() }
+        for (id, o) in store { put_packed(mut d, a.uid, id, o)? }
+        for id in order {
+            let .Some(k) = commits.get_view(id) else { continue }
+            put_revision(mut d, a.uid, id, std.text.join(k.parents, " "), k.tree, core.cut(k.message.split("\n")[0].trim(), 500), at, by)?
+        }
+        let _ = run(mut d, "UPDATE apps SET revision=? WHERE uid=?", [txt(to), txt(a.uid)])?
+    } }?
+    revisions(c, slug)?.slice(0, std.num.min(order.len(), 200))
+}
+priv fn rewritten() -> core.Fault { core.fault("conflict", "the history can't be rewritten. To undo a commit, use git revert") }
+priv fn behind() -> core.Fault { core.fault("conflict", "the source changed since. Pull first, then push again") }
+/// The start of a commit's ID, as Git shortens it.
+priv fn brief(id: str) -> str { if id.len() > 10 { id[0..10].clone() } else { id.clone() } }
+priv fn in_commit(id: str, code: str, message: str) -> core.Fault { core.fault(code, "commit ${brief(id)}: $message") }
+
+/// The files below a folder of a push, which can be new or stored already. An app has few files and shallow folders, so this
+/// stops early at a folder that unfolds into very many.
+priv fn checked(c: Core, uid: str, tree: str, mut p: Push, depth: u64) -> Vec<Sized> needs { std.sys.Fs } fails { core.Fault } {
+    if p.files.get_view(tree) is .Some(known) { return sized(known, "") }
+    if depth > 10 { fail core.fault("invalid", "its folders are too deep") }
+    let list = if p.got.get_view(tree) is .Some(o) {
+        if o.kind() != .Tree { fail core.fault("invalid", "a folder in it isn't one") }
+        p.used.insert(tree.clone(), true)
+        git.entries(o.view())?
+    } else {
+        let _ = stored(c, uid, tree, .Tree)?
+        git.entries(with_db(c) { d => get_object(mut d, uid, tree)? }?.view())?
+    }
+    let out: Vec<Sized> = []
+    for e in list {
+        if e.folder { for f in sized(checked(c, uid, e.id, mut p, depth + 1)?, "${e.name}/") { out.push(Sized { path: f.path.clone(), size: f.size }) } }
+        else if p.got.get_view(e.id) is .Some(o) {
+            if o.kind() != .Blob { fail core.fault("invalid", "${core.cut(e.name, 100)} isn't a file") }
+            std.bytes.validate_utf8(o.view()) catch { std.Malformed { .. } => fail core.fault("invalid", "${core.cut(e.name, 100)} isn't text. An app's source can only have UTF-8 text files") }
+            p.used.insert(e.id.clone(), true)
+            out.push(Sized { path: e.name.clone(), size: o.size() })
+        } else { out.push(Sized { path: e.name.clone(), size: stored(c, uid, e.id, .Blob)? }) }
+        if out.len() > MAX_FILES { fail too_many() }
+    }
+    p.files.insert(tree.clone(), sized(out, ""))
+    out
+}
+priv fn sized(files: Vec<Sized>, prefix: str) -> Vec<Sized> { [Sized { path: "$prefix${f.path}", size: f.size } for f in files] }
+/// The size of an object that an earlier revision has.
+priv fn stored(c: Core, uid: str, id: str, kind: git.Kind) -> u64 needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT size FROM objects WHERE app=? AND id=? AND kind=?", [txt(uid), txt(id), int(git.kind_code(kind).to_i64())])? else { fail core.fault("invalid", "the push lacks a part of it") }
+    r.i(0).to_u64()
+}

@@ -1,0 +1,109 @@
+namespace sdk
+
+/// Why an operation, a tool or an entry failed. The caller sees `code` and `message`.
+/// Codes: not_found, invalid, denied, conflict, busy, unsupported, upstream, limit, outcome_unknown, internal.
+@derive(std.Json, Eq)
+pub struct Error { code: str, message: str }
+impl Show for Error {
+    fn show(x: Error, mut s: str) { s.push("${x.code}: ${x.message}") }
+}
+
+pub fn error(code: str, message: str) -> Error { Error { code: code.clone(), message: message.clone() } }
+pub fn invalid(message: str) -> Error { error("invalid", message) }
+pub fn not_found(message: str) -> Error { error("not_found", message) }
+
+/// One JSON value as text. Convert with `json(x)` and `j.read<T>()`, or walk it with `get`, `at` and `items`.
+@derive(std.Json)
+@std.Json(transparent: true)
+pub struct Json { @std.Json(raw: true) text: str }
+impl Show for Json {
+    fn show(x: Json, mut s: str) { s.push(x.text) }
+}
+
+/// Any `@derive(std.Json)` value, number, text, bool, `Vec` or `Map` as JSON.
+pub fn json<T: std.Json>(x: T) -> Json { Json { text: std.json.encode(x) } }
+/// An array from a literal: `sdk.list([sdk.json(1u64), sdk.json("a")])`.
+pub fn list(items: Vec<Json>) -> Json { json(items) }
+/// JSON you wrote yourself, such as `r#"{"limit":5}"#`. Fails `invalid` when it isn't one JSON value.
+pub fn raw(text: str) -> Json fails { Error } {
+    std.json.decode<Json>(text) catch { b => fail bad(b, text) }
+}
+pub fn null() -> Json { Json { text: "null" } }
+/// An empty object to add fields to: `sdk.obj().set("title", "Hi").set("n", 2u64)`.
+pub fn obj() -> Json { Json { text: "{}" } }
+
+/// Sets a field, in the place of one with that name. On anything but an object it starts a new object.
+pub fn Json.set<T: std.Json>(move j: Json, key: str, value: T) -> Json {
+    let end = j.text.trim().clone()
+    let name = std.json.encode(key)
+    if end.starts_with("{") && end.contains(name) { end = without(end, key) }
+    let out = "{"
+    if end.starts_with("{") && end.len() > 2 {
+        out = end[0..end.len() - 1].clone()
+        if out.trim().len() > 1 { out.push(",") }
+    }
+    out.push("$name:${std.json.encode(value)}}")
+    Json { text: move out }
+}
+/// The object without one of its fields.
+priv fn without(text: str, key: str) -> str {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return text.clone() }
+    let .Object { keys, values } = v else { return text.clone() }
+    let had = false
+    let o = std.json.object()
+    for i in 0..keys.len() { if keys.get(i) == key { had = true } else { o.push(keys.get(i).clone(), values.get(i).clone()) } }
+    if had { std.json.ObjectBuilder.finish(move o).encode() } else { text.clone() }
+}
+
+/// Reads the value as `T`. Fails `invalid` and says which field is wrong.
+pub fn Json.read<T: std.Json>(j: Json) -> T fails { Error } {
+    std.json.decode<T>(j.text) catch { b => fail bad(b, j.text) }
+}
+priv fn bad(b: std.json.Bad, text: str) -> Error { invalid(explain(b, text)) }
+/// Why a decode failed, for people: "`title` is missing".
+pub fn explain(b: std.json.Bad, text: str) -> str {
+    let .Some(f) = b.path() else { return b.format_in(text) }
+    if b.found is .Missing { "`$f` is missing" } else { "`$f` should be ${b.expected}" }
+}
+
+pub fn Json.is_null(j: Json) -> bool { j.text.trim() == "null" }
+/// A field, or null when it's missing or this isn't an object. So `j.get("a").get("b")` never fails.
+pub fn Json.get(j: Json, key: str) -> Json {
+    let c = std.json.Cursor.new(j.text)
+    let v = (c.get_field(key) ?? .None) ?? return null()
+    of_cursor(v)
+}
+/// An array element, or null.
+pub fn Json.at(j: Json, i: u64) -> Json {
+    let v = std.json.Cursor.new(j.text).index(i) ?? return null()
+    of_cursor(v)
+}
+/// The elements of an array. Anything else has none.
+pub fn Json.items(j: Json) -> Vec<Json> {
+    let out: Vec<Json> = []
+    let c = std.json.Cursor.new(j.text)
+    while (c.next_elem() ?? .None) is .Some(v) { out.push(of_cursor(v)) }
+    out
+}
+pub fn of_cursor(c: std.json.Cursor) -> Json {
+    let bytes = c.raw() ?? return null()
+    Json { text: std.text.from_utf8_slice(bytes) ?? return null() }
+}
+pub fn Json.as_str(j: Json) -> str fails { Error } { j.read<str>()? }
+pub fn Json.as_u64(j: Json) -> u64 fails { Error } { j.read<u64>()? }
+pub fn Json.as_i64(j: Json) -> i64 fails { Error } { j.read<i64>()? }
+pub fn Json.as_f64(j: Json) -> f64 fails { Error } { j.read<f64>()? }
+pub fn Json.as_bool(j: Json) -> bool fails { Error } { j.read<bool>()? }
+
+/// Cuts at a character boundary.
+pub fn cut(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let end = s.floor_char_boundary(n)
+    "${s[0..end]}…"
+}
+/// Lowercases ASCII letters.
+pub fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() { std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}

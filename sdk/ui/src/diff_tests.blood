@@ -1,0 +1,229 @@
+namespace ui.diff
+
+/// Children as the loader keeps them.
+struct Dom { tag: str, text: str = "", own: Vec<(str, str)> = [], kids: Vec<Dom> = [] }
+struct Reader { b: Vec<u8>, at: u64 = 0, known: Vec<str> = [] }
+priv fn num(mut r: Reader) -> u64 { ui.tree.get_num(r.b, mut r.at) }
+priv fn str_(mut r: Reader) -> str {
+    let n = num(mut r)
+    if n > 0 { return r.known[n - 1].clone() }
+    let s = ui.tree.get_span(r.b, mut r.at)
+    let t = ui.tree.text_at(r.b, s)
+    r.known.push(t.clone())
+    t
+}
+priv fn byte(mut r: Reader) -> u8 {
+    r.at += 1
+    r.b[r.at - 1]
+}
+priv fn fresh(mut r: Reader) -> Dom {
+    if byte(mut r) == 3 { return Dom { tag: "", text: str_(mut r) } }
+    let d = Dom { tag: str_(mut r) }
+    while true {
+        match r.b[r.at] {
+            0 => {
+                r.at += 1
+                return d
+            }
+            4 | 6 => set_own(mut r, mut d),
+            _ => d.kids.push(fresh(mut r)),
+        }
+    }
+    d
+}
+/// Listeners are kept as attributes called `on:event`.
+priv fn set_own(mut r: Reader, mut d: Dom) {
+    let attr = byte(mut r) == 4
+    let name = str_(mut r)
+    let value = if attr { str_(mut r) } else { "" }
+    if !attr { name = "on:$name" }
+    d.own.retain { x => x.0 != name }
+    d.own.push((name, value))
+}
+/// What `page.js` does. Returns at a step back up, or at the end.
+priv fn apply(mut r: Reader, mut d: Dom) fails { std.NotFound } {
+    let aside: Vec<Dom> = []
+    while r.at < r.b.len() {
+        match r.b[r.at] {
+            1 => {
+                r.at += 1
+                let i = num(mut r)
+                let kid = d.kids[i].clone()
+                apply(mut r, mut kid)?
+                d.kids[i] = move kid
+            }
+            2 => {
+                r.at += 1
+                return
+            }
+            3 => {
+                r.at += 1
+                let i = num(mut r)
+                assert d.kids[i].tag == ""
+                d.kids[i].text = str_(mut r)
+            }
+            4 | 6 => set_own(mut r, mut d)
+            5 | 7 => {
+                let name = if byte(mut r) == 5 { str_(mut r) } else { "on:${str_(mut r)}" }
+                let had = d.own.len()
+                d.own.retain { x => x.0 != name }
+                assert d.own.len() == had - 1
+            }
+            8 => {
+                r.at += 1
+                let i = num(mut r)
+                let kid = fresh(mut r)
+                d.kids.insert(i, move kid)?
+            }
+            9 | 10 => {
+                let keep = byte(mut r) == 10
+                let kid = d.kids.remove(num(mut r))?
+                if keep { aside.push(move kid) }
+            }
+            11 => {
+                r.at += 1
+                let i = num(mut r)
+                let n = num(mut r)
+                d.kids.insert(i, aside[n].clone())?
+            }
+            _ => assert false
+        }
+    }
+}
+priv fn show(d: Dom) -> str {
+    let own = [x.clone() for x in d.own]
+    own.sort_by { a, b => a.0.cmp(b.0) }
+    let out = "${d.tag}:${d.text}("
+    for x in own { out.push("${x.0}=${x.1};") }
+    for k in d.kids { out.push(show(k)) }
+    out.push(")")
+    out
+}
+priv fn parsed(b: Vec<u8>, p: ui.tree.Part) -> Dom {
+    if p.kind == ui.tree.TEXT { return Dom { tag: "", text: ui.tree.text_at(b, p.name) } }
+    let d = Dom { tag: ui.tree.text_at(b, p.name) }
+    let (own, kids) = ui.tree.parts(b, p)
+    for x in own { d.own.push(if x.kind == ui.tree.ATTR { (ui.tree.text_at(b, x.name), ui.tree.text_at(b, x.value)) } else { ("on:${ui.tree.text_at(b, x.name)}", "") }) }
+    for k in kids { d.kids.push(parsed(b, k)) }
+    d
+}
+
+struct Dice { n: u64 }
+@overflow(wrap)
+priv fn roll(mut d: Dice, below: u64) -> u64 {
+    d.n = d.n * 6364136223846793005 + 1442695040888963407
+    (d.n >> 33) % below
+}
+/// A small random tree. Few names, so that trees have much in common, and keys that sometimes repeat.
+priv fn grow(mut d: Dice, mut b: std.bytes.Bytes, depth: u64, key: str) {
+    let at = ui.tree.open(mut b, ["div", "p", "li"][roll(mut d, 3)], key)
+    for name in ["class", "title", "value"] { if roll(mut d, 3) == 0 { ui.tree.put_attr(mut b, name, "${roll(mut d, 3)}") } }
+    if roll(mut d, 3) == 0 { ui.tree.put_listener(mut b, "click") }
+    let keyed = roll(mut d, 2) == 0
+    for _ in 0..roll(mut d, if depth == 0 { 9 } else { 4 }) {
+        if roll(mut d, 4) == 0 || depth == 3 { ui.tree.put_text(mut b, "t${roll(mut d, 4)}") }
+        else { grow(mut d, mut b, depth + 1, if keyed { "k${roll(mut d, 8)}" } else { "" }) }
+    }
+    ui.tree.close(mut b, at)
+}
+priv fn tree(seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let d = Dice { n: seed }
+    grow(mut d, mut b, 0, "")
+    // The root is always the same element.
+    let root = std.bytes.Bytes.new()
+    let at = ui.tree.open(mut root, "div", "")
+    root.push_bytes(b.view_of())
+    ui.tree.close(mut root, at)
+    (move root).into_vec()
+}
+
+test "the steps turn any page into any other" (seed: u64) {
+    for i in 0..300u64 {
+        let a = tree(seed * 1000 + i)
+        let b = tree(seed * 1000 + i * 7 + 1)
+        let d = parsed(a, ui.tree.element(a, 0))
+        let r = Reader { b: diff(a, b) }
+        apply(mut r, mut d)?
+        assert show(d) == show(parsed(b, ui.tree.element(b, 0)))
+    }
+}
+test "nothing changed means no steps" { assert diff(tree(5), tree(5)).is_empty() }
+
+priv fn list(keys: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let at = ui.tree.open(mut b, "ul", "")
+    for k in keys { ui.tree.close(mut b, ui.tree.open(mut b, "li", k)) }
+    ui.tree.close(mut b, at)
+    (move b).into_vec()
+}
+test "rows that change places move, and the others stay" {
+    let all = ["k$i" for i in 0..1000u64]
+    let first_last = all[1..].to_vec()
+    first_last.push("k0")
+    // Put one aside and take it back: a few bytes for a thousand rows.
+    assert diff(list(all), list(first_last)).len() < 12
+    let gone = all.clone()
+    let _ = gone.remove(500)?
+    assert diff(list(all), list(gone)).len() < 5
+}
+priv fn sent_form(error: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let at = ui.tree.open(mut b, "form", "")
+    if error { ui.tree.close(mut b, ui.tree.open(mut b, "div", "")) }
+    for tag in ["p", "input", "div"] { ui.tree.close(mut b, ui.tree.open(mut b, tag, "")) }
+    ui.tree.close(mut b, at)
+    (move b).into_vec()
+}
+test "a new element before others leaves them alone" {
+    let steps = diff(sent_form(false), sent_form(true))
+    assert steps[0] == 8 && steps[1] == 0 && steps.len() < 12
+}
+test "the longest run stays" {
+    assert rising([0, 3, 1, 2, 4]) == [true, false, true, true, true]
+    assert rising([]).is_empty()
+}
+/// Follows a page through a visit as the loader does, with nothing but the steps.
+priv fn seen(mut d: Dom, mut session: Vec<u8>, input: str) fails { sdk.Error, std.NotFound } {
+    let s = ui.step<ui.sample.Page, ui.sample.Msg>(session, input)?
+    let r = Reader { b: s.patch.clone() }
+    apply(mut r, mut d)?
+    assert show(d) == show(parsed(s.tree, ui.tree.element(s.tree, 0)))
+    session = s.session.clone()
+}
+priv fn answer(id: str) -> str {
+    "{\"tool\":\"list\",\"input\":\"{\\\"word\\\":\\\"\\\"}\",\"value\":[{\"id\":\"$id\",\"title\":\"One\"},{\"id\":\"b\",\"title\":\"Two\"}]}"
+}
+test "a page seen through its steps is the page that was drawn" {
+    let d = Dom { tag: "div" }
+    let session: Vec<u8> = []
+    seen(mut d, mut session, r#"{"what":"Open","now":1,"path":"/","state":null}"#)?
+    seen(mut d, mut session, "{\"what\":\"Live\",\"now\":2,\"live\":[${answer("a")}]}")?
+    // The form is sent with something that isn't a number, and then rightly.
+    let form = position(d, "on:submit")
+    seen(mut d, mut session, "{\"what\":\"Event\",\"now\":3,\"event\":{\"kind\":\"submit\",\"path\":$form,\"form\":{\"title\":\"Milk\",\"hours\":-1}}}")?
+    assert show(d).contains("hours")
+    seen(mut d, mut session, "{\"what\":\"Event\",\"now\":4,\"event\":{\"kind\":\"submit\",\"path\":$form,\"form\":{\"title\":\"Milk\"}}}")?
+    assert show(d).contains("Milk") && !show(d).contains("should be")
+    seen(mut d, mut session, "{\"what\":\"Call\",\"now\":5,\"id\":1,\"error\":{\"code\":\"denied\",\"message\":\"No\"},\"live\":[${answer("c")}]}")?
+    assert !show(d).contains("Milk")
+    seen(mut d, mut session, r#"{"what":"Offline","now":6,"offline":true}"#)?
+    seen(mut d, mut session, r#"{"what":"Go","now":7,"path":"/about"}"#)?
+    seen(mut d, mut session, r#"{"what":"Go","now":8,"path":"/"}"#)?
+    seen(mut d, mut session, r#"{"what":"Live","now":9,"live":[]}"#)?
+}
+/// The path of the first element that has this, as JSON.
+priv fn position(d: Dom, own: str) -> str {
+    let at: Vec<u64> = []
+    let _ = reach(d, own, mut at)
+    std.json.encode(at)
+}
+priv fn reach(d: Dom, own: str, mut at: Vec<u64>) -> bool {
+    for x in d.own { if x.0 == own { return true } }
+    for i in 0..d.kids.len() {
+        at.push(i)
+        if reach(d.kids[i], own, mut at) { return true }
+        let _ = try at.pop()
+    }
+    false
+}

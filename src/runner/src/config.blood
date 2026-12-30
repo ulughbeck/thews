@@ -1,0 +1,41 @@
+/// Builds and runs apps (`core.Runner`). Compiling happens in an OS sandbox, running in Wasmtime.
+namespace runner
+
+/// A run may compute as long as it wants and use all the memory that WebAssembly can address. It ends when someone stops it.
+/// These bound one message (which has to fit a file of 24 MB as Base64), the stack, how many `processes` runs may have at once, and building.
+pub struct Limits {
+    stack: u64 = 1_048_576, line: u64 = 41_943_040, reply: u64 = 41_943_040, processes: u64 = 256
+    build_ms: u64 = 300_000, first_build_ms: u64 = 1_200_000, build_memory: u64 = 2_684_354_560, builds: u64 = 1
+    /// Runs the steps of a build side by side, which takes half the time and up to three times the memory.
+    wide: bool = false
+    files: u64 = 64, file_bytes: u64 = 262_144, source_bytes: u64 = 1_048_576, module_bytes: u64 = 16_777_216
+}
+/// `tools` holds `blood` with its `std-store`, `wasmtime` and `wasm-ld`, which is `src/wasmld`. `sdk` is the `guest` package's directory.
+/// `data` is a directory for this runner alone. `cc` is a Clang 16 or newer, found automatically when empty.
+/// `confine` is the path of `thews-confine`, which Linux needs. When empty, it's beside this program.
+/// Without an OS sandbox builds are refused, unless `allow_unsandboxed_builds` accepts that code which runs
+/// while an app compiles can then do whatever this process can.
+pub struct Config {
+    tools: str, sdk: str, data: str, cc: str = "", confine: str = "", toolchain: str = "0.0.25", allow_unsandboxed_builds: bool = false
+    /// What programs find in their environment, as `KEY=VALUE` lines, and where they start.
+    env: Vec<str> = [], home: str = "/", limits: Limits = Limits {}
+    /// Others use `data` at the same time, which only tests do. Then runs that a killed server left behind stay.
+    shared: bool = false
+}
+
+/// A live guest. Whoever uses it takes it out of the table, so no lock is held while waiting for the guest.
+struct Guest {
+    id: u64, child: std.sys.IoChild, buf: std.bytes.Bytes, scanned: u64 = 0
+    log: std.bytes.Bytes, noise: u64 = 0, done: bool = false
+}
+struct Ticket { pid: u64, busy: bool = false, stopped: bool = false }
+pub struct Table { next: u64 = 1, tickets: Map<u64, Ticket>, idle: Vec<Guest> }
+
+/// What the layer needs. Make it with `open` and end it with `close`. `wind_down` sets `ending`.
+pub struct Runner {
+    cfg: Config, sandbox: str, wasmtime: str, key: str
+    /// The names of the packages that apps can use.
+    libs: Vec<str>
+    programs: std.sync.Shared<std.sync.Mutex<Programs>>, table: std.sync.Shared<std.sync.Mutex<Table>>, gate: std.sync.Shared<std.sync.Semaphore>
+    ending: std.sync.Shared<std.sync.Atomic<bool>>
+}

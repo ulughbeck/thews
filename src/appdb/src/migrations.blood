@@ -1,0 +1,131 @@
+/// Migrations: the numbered SQL files in an app's `migrations/`, each applied once, in order. What was applied is kept in the
+/// app's own database, in the same transaction, so the two can't disagree.
+namespace appdb
+
+pub const FOLDER: str = "migrations/"
+/// The table that remembers them. An app could change it, but only its own next deploy would suffer.
+const HISTORY: str = "thews_migrations"
+
+/// `path` is like `migrations/0001_notes.sql`.
+pub struct Migration { path: str, number: u64, sql: str }
+
+/// Whether it could change or remove what's there. One that only adds tables, columns, indexes and rows can't.
+pub fn Migration.can_lose(m: Migration) -> bool {
+    for s in statements(m.sql) ?? return true {
+        let words = [w.clone() for w in core.lower(s).replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()]
+        let adds = match first_word(s) {
+            "create" => !words.contains("trigger")
+            "insert" => !words.any({ w => w.contains("replace") || w.contains("conflict") })
+            "alter" => !words.contains("drop") && !words.contains("rename")
+            "select" | "values" => true
+            _ => false
+        }
+        if !adds { return true }
+    }
+    false
+}
+
+/// The migrations among an app's files, in order. Fails for a file in the folder that can't be one.
+pub fn migrations(files: Vec<core.SourceFile>) -> Vec<Migration> fails { core.Fault } {
+    let out: Vec<Migration> = []
+    for f in files {
+        if !f.path.starts_with(FOLDER) { continue }
+        let .Some(number) = number_of(f.path[FOLDER.len()..].clone()) else {
+            fail core.fault("invalid", "${core.cut(f.path, 100)} isn't a migration. Name them like migrations/0001_notes.sql")
+        }
+        for m in out { if m.number == number { fail core.fault("invalid", "${m.path} and ${f.path} have the same number") } }
+        let all = statements(f.text) catch { core.Fault { code, message } => fail core.fault(code, "${f.path}: $message") }
+        if all.is_empty() { fail core.fault("invalid", "${f.path} has no statements") }
+        for s in all { allow(s, false) catch { core.Fault { message, .. } => fail core.fault("invalid", "${f.path}: $message") } }
+        out.push(Migration { path: f.path.clone(), number, sql: f.text.clone() })
+    }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    out
+}
+/// The number that a name such as `0001_notes.sql` starts with.
+priv fn number_of(name: str) -> Option<u64> {
+    let line = name.find("_") ?? return .None
+    if !name.ends_with(".sql") || line == 0 || line > 15 || name.len() < line + 6 { return .None }
+    for i in 0..line { if name.byte(i) < '0' || name.byte(i) > '9' { return .None } }
+    for i in line + 1..name.len() - 4 {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return .None }
+    }
+    .Some(std.num.parse_u64(name[0..line].clone()) ?? return .None)
+}
+
+/// The ones that weren't applied yet. Fails when one that was applied has changed, or when a new one would have to go before
+/// it. Newer ones that `all` lacks are fine: that's an older version of the app, and going back undoes no data.
+pub fn pending(mut d: bsqlite.Database, all: Vec<Migration>) -> Vec<Migration> needs { std.sys.Fs } fails { core.Fault } {
+    let done = applied(mut d)?
+    let out: Vec<Migration> = []
+    for m in all {
+        let same = done.find_index({ a => a.number == m.number }) ?? done.len()
+        if same < done.len() {
+            if done[same].path != m.path { fail core.fault("conflict", "${done[same].path} was applied already, so it can't be called ${m.path} now. Give it its old name back") }
+            if done[same].hash != hash(m) { fail core.fault("conflict", "${m.path} was applied already, so it can't change. Put it back as it was, and add another migration for the change") }
+            continue
+        }
+        for a in done { if a.number > m.number { fail core.fault("conflict", "${a.path} was applied already, so ${m.path} would come too late. Give it a higher number") } }
+        out.push(m.clone())
+    }
+    out
+}
+/// The applied ones that `all` doesn't have any more.
+pub fn missing(mut d: bsqlite.Database, all: Vec<Migration>) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } {
+    [a.path.clone() for a in applied(mut d)? if !all.any({ m => m.path == a.path })]
+}
+priv struct Applied { path: str, number: u64, hash: str }
+priv fn applied(mut d: bsqlite.Database) -> Vec<Applied> needs { std.sys.Fs } fails { core.Fault } {
+    if !has_table(mut d, HISTORY)? { return [] }
+    let out: Vec<Applied> = []
+    for r in rows(mut d, "SELECT path, hash FROM $HISTORY")? {
+        out.push(Applied { path: r[0].clone(), hash: r[1].clone(), number: number_of(r[0][std.num.min(FOLDER.len(), r[0].len())..].clone()) ?? 0 })
+    }
+    out
+}
+priv fn hash(m: Migration) -> str { std.enc.hex_str(std.hash.blake3(m.sql)) }
+
+/// Opens the transaction that `apply` works in. Foreign keys are off in it, as SQLite asks for when a table is replaced by a
+/// new one, and `apply` checks them at the end. The connection isn't of use for anything else afterwards.
+pub fn begin_migration(mut d: bsqlite.Database) needs { std.sys.Fs } fails { core.Fault } {
+    plain(mut d, "PRAGMA foreign_keys=OFF")?
+    begin(mut d)?
+}
+/// Applies migrations without committing. `at` is in milliseconds.
+pub fn apply(mut d: bsqlite.Database, todo: Vec<Migration>, at: i64) needs { std.sys.Fs } fails { core.Fault } {
+    plain(mut d, "CREATE TABLE IF NOT EXISTS $HISTORY(path TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL)")?
+    for m in todo {
+        for s in statements(m.sql)? {
+            plain(mut d, s) catch { core.Fault { code, message } => fail core.fault(code, "${m.path}: $message. The statement starts with: ${core.cut(s, 120)}") }
+        }
+        // The path has no quotes in it.
+        plain(mut d, "INSERT INTO $HISTORY VALUES('${m.path}','${hash(m)}',$at)")?
+    }
+    let broken = rows(mut d, "PRAGMA foreign_key_check")?
+    if !broken.is_empty() { fail core.fault("conflict", "after the migrations, ${broken.len()} rows break a foreign key, the first one in the table ${broken[0][0]}") }
+}
+
+/// Whether any table of the app has a row.
+pub fn has_data(mut d: bsqlite.Database) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    for t in rows(mut d, "SELECT name FROM sqlite_master WHERE type='table'")? {
+        if t[0].starts_with("sqlite_") || t[0].starts_with("thews_") { continue }
+        if !rows(mut d, "SELECT 1 FROM \"${t[0].replace("\"", "\"\"")}\" LIMIT 1")?.is_empty() { return true }
+    }
+    false
+}
+pub fn has_table(mut d: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    let set = d.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [bsqlite.OwnedVal.text(name)]) catch { e => fail fault_of(e, "") }
+    !set.is_empty()
+}
+priv fn rows(mut d: bsqlite.Database, sql: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { core.Fault } {
+    let set = d.query(sql) catch { e => fail fault_of(e, sql) }
+    [[text_of(v) for v in r.vals] for r in set.rows]
+}
+priv fn text_of(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b)
+        .Int(n) => "$n"
+        _ => ""
+    }
+}

@@ -1,0 +1,243 @@
+/// Signing in from MCP clients with OAuth. A client is any program that asks. What it gets is a connection like any other,
+/// which the owner allowed in the dashboard. Only hashes of codes and tokens are stored.
+namespace host
+
+const CODE_MS: i64 = 60_000
+const ACCESS_MS: i64 = 3_600_000
+const REFRESH_MS: i64 = 30 * 86_400_000
+/// A client that asks twice within this time gets another pair, because two of its processes may renew at once.
+const RETRY_MS: i64 = 60_000
+/// How long a fetched description of a client counts, and how long one that the owner never allowed is kept.
+const FRESH_MS: i64 = 300_000
+const UNUSED_MS: i64 = 86_400_000
+const MAX_UNUSED: i64 = 200
+/// Apps that receive a sign-in at an address of their own, beside names like `com.example.app`.
+const APP_SCHEMES: [str; 8] = ["cursor", "vscode", "vscode-insiders", "windsurf", "zed", "claude", "warp", "raycast"]
+
+// ---- Clients ----
+
+/// HTTPS, plain HTTP to this computer, or an app's own scheme. Other schemes could start something else.
+priv fn redirect_ok(uri: str) -> bool {
+    if uri.is_empty() || uri.len() > 1000 || uri.contains("#") { return false }
+    for i in 0..uri.len() { if uri.byte(i) <= ' ' || uri.byte(i) >= 127 || "\"'<>\\;,".contains(uri[i..i + 1]) { return false } }
+    let scheme = core.lower(uri[0..uri.find(":") ?? 0])
+    if scheme == "https" || scheme == "http" {
+        let u = net.parse(uri) catch { core.Fault { .. } => return false }
+        return scheme == "https" || loopback(u.host)
+    }
+    if APP_SCHEMES.to_vec().contains(scheme) { return true }
+    // The form that RFC 8252 asks of apps: a domain name backwards.
+    scheme.contains(".") && std.text.is_ascii_lower(scheme.byte(0))
+}
+priv fn loopback(host: str) -> bool { host == "127.0.0.1" || host == "[::1]" || host == "localhost" }
+/// Exact, except that a program on this computer may listen on any port.
+priv fn same_redirect(known: str, given: str) -> bool {
+    if known == given { return true }
+    if !given.starts_with("http:") { return false }
+    let a = net.parse(known) catch { core.Fault { .. } => return false }
+    let b = net.parse(given) catch { core.Fault { .. } => return false }
+    a.scheme == "http" && loopback(a.host) && a.host == b.host && a.path == b.path && a.query == b.query
+}
+priv fn check_client(name: str, redirects: Vec<str>) fails { core.Fault } {
+    if redirects.is_empty() || redirects.len() > 10 { fail core.fault("invalid", "redirect_uris must have 1 to 10 addresses") }
+    for u in redirects { if !redirect_ok(u) { fail core.fault("invalid", "redirect_uris can have https:// addresses, http:// on this computer, or an app's own scheme, and not ${core.cut(u, 100)}") } }
+}
+/// A name goes on one line and has no characters that could make it look like something else.
+priv fn tidy_name(name: str) -> str {
+    let out = ""
+    for ch in name.chars() { if ch >= ' ' && ch != '\u{7f}' && !(ch >= '\u{80}' && ch <= '\u{9f}') && !(ch >= '\u{200b}' && ch <= '\u{200f}') && !(ch >= '\u{2028}' && ch <= '\u{202e}') && !(ch >= '\u{2060}' && ch <= '\u{206f}') { out.push_char(ch) } }
+    let s = core.cut(out.trim(), 80)
+    if s.is_empty() { "An MCP client" } else { s }
+}
+priv fn register_client(c: Core, name: str, redirects: Vec<str>) -> core.Client needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    check_client(name, redirects)?
+    let now = now_ms()
+    let room = with_live(c) { l => count_registration(mut l, now) }
+    if !room { fail core.fault("busy", "too many programs registered in the last minute") }
+    let x = core.Client { id: core.uid("client"), name: tidy_name(name), redirects: redirects.clone() }
+    save_client(c, x, now)?
+    x
+}
+/// Whether there's room for another one this minute.
+priv fn count_registration(mut l: Memory, now: i64) -> bool {
+    l.registrations.retain({ t => t > now - 60_000 && t <= now })
+    if l.registrations.len() >= 20 { return false }
+    l.registrations.push(now)
+    true
+}
+priv fn save_client(c: Core, x: core.Client, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    atomically(c) { d => try {
+        let _ = run(mut d, "INSERT INTO clients(id,name,redirects,seen,allowed) VALUES(?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name, redirects=excluded.redirects, seen=excluded.seen", [txt(x.id), txt(x.name), txt(enc(x.redirects)), int(now)])?
+        let _ = run(mut d, "DELETE FROM clients WHERE n IN (SELECT n FROM clients WHERE allowed=0 ORDER BY n DESC LIMIT 100 OFFSET ?)", [int(MAX_UNUSED)])?
+    } }?
+}
+
+@derive(std.Json)
+priv struct ClientDocument {
+    client_id: str = "", client_name: str = "", redirect_uris: Vec<str> = []
+}
+priv fn client(c: Core, id: str, redirect: str) -> core.Client needs { core.Net, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let unknown = core.fault("not_found", "this program isn't registered here any more. Remove its saved sign-in and sign in again")
+    if id.is_empty() || id.len() > 1000 { fail unknown }
+    let now = now_ms()
+    let by_address = id.starts_with("https://")
+    let found = row(c, "SELECT id,name,redirects,seen FROM clients WHERE id=?", [txt(id)])?
+    let x = if found is .Some(r) && (!by_address || (r.i(3) > now - FRESH_MS && r.i(3) <= now)) {
+        core.Client { id: r.s(0), name: r.s(1), redirects: std.json.decode<Vec<str>>(r.s(2)) ?? [] }
+    } else {
+        if !by_address { fail unknown }
+        let got = fetch_client(id)?
+        save_client(c, got, now)?
+        got
+    }
+    if by_address { x.home = net.parse(id)?.host.clone() }
+    for u in x.redirects { if same_redirect(u, redirect) && redirect_ok(redirect) { return x } }
+    fail core.fault("denied", "${x.name} asked to be answered at an address that it didn't register")
+}
+/// A Client ID Metadata Document. `Net` refuses private addresses and follows no redirect.
+priv fn fetch_client(id: str) -> core.Client needs { core.Net } fails { core.Fault } {
+    let u = net.parse(id)?
+    if u.scheme != "https" || u.path == "/" || u.text() != id { fail core.fault("invalid", "the program's address isn't in its plain form") }
+    let policy = core.NetPolicy { hosts: [u.origin()], max_bytes: 65536, timeout_ms: 5000 }
+    let res = core.Net.fetch(core.HttpReq { url: id.clone(), headers: [core.Field { name: "Accept", value: "application/json" }] }, policy) catch {
+        core.Fault { message, .. } => fail core.fault("upstream", "the program's description at ${u.host} can't be read: $message")
+    }
+    if res.status != 200 { fail core.fault("upstream", "the program's description at ${u.host} can't be read (${res.status})") }
+    let d = std.json.decode<ClientDocument>(res.body) catch { std.json.Bad { .. } => fail core.fault("upstream", "the program's description at ${u.host} isn't valid") }
+    if d.client_id != id { fail core.fault("denied", "the description at ${u.host} is for another program") }
+    check_client(d.client_name, d.redirect_uris)?
+    core.Client { id: id.clone(), name: tidy_name(d.client_name), redirects: d.redirect_uris.clone() }
+}
+
+// ---- Codes and tokens ----
+
+/// Empty stands for this server, because older clients leave it out.
+priv fn check_resource(c: Core, resource: str) fails { core.Fault } {
+    if resource.is_empty() { return }
+    let u = net.parse(resource) catch { core.Fault { .. } => fail core.fault("unsupported", "resource isn't a web address") }
+    let ours: Vec<str> = if c.opt.origins.is_empty() { [c.opt.address.clone()] } else { c.opt.origins.clone() }
+    if u.path != "/mcp" || !u.query.is_empty() || resource.contains("#") || !ours.contains(u.origin()) { fail core.fault("unsupported", "resource has to be this server's /mcp") }
+}
+/// Base64url of a SHA-256 hash.
+priv fn challenge_ok(s: str) -> bool { s.len() == 43 && (try std.enc.base64_decode_vec(s, .UrlNoPad)).is_ok() }
+priv fn s256(verifier: str) -> str needs { core.Vault } { std.enc.base64_str(std.enc.hex_decode_vec(core.Vault.sha256(verifier)) ?? [], .UrlNoPad) }
+
+priv fn allow_client(c: Core, x: core.Consent) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let who = client(c, x.client, x.redirect)?
+    if !challenge_ok(x.challenge) { fail core.fault("invalid", "code_challenge isn't an S256 challenge") }
+    check_resource(c, x.resource)?
+    let access = x.access.clone()
+    if x.connection.is_empty() {
+        access = check_access(access)?
+    } else if row(c, "SELECT 1 FROM connections WHERE id=? AND client=?", [txt(x.connection), txt(who.id)])?.is_none() {
+        fail core.fault("not_found", "that connection was deleted. Choose another")
+    }
+    let code = secret_token("")
+    let hash = core.Vault.sha256(code)
+    let until = now_ms() + CODE_MS
+    atomically(c) { d => try {
+        let _ = run(mut d, "INSERT INTO codes VALUES(?,?,?,?,?,?,0,'',?)", [txt(hash), txt(who.id), txt(x.redirect), txt(x.challenge), txt(enc(access)), txt(x.connection), int(until)])?
+        let _ = run(mut d, "UPDATE clients SET allowed=1 WHERE id=?", [txt(who.id)])?
+    } }?
+    code
+}
+/// A code is spent by the first attempt, right or wrong. Someone who uses it a second time ends what the first one got.
+priv fn redeem_code(c: Core, client: str, code: str, redirect: str, verifier: str, resource: str) -> core.Tokens needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let bad = core.fault("denied", "the code is wrong, was used or has expired")
+    check_resource(c, resource)?
+    let hash = core.Vault.sha256(code)
+    let now = now_ms()
+    let taken = false
+    atomically(c) { d => try { taken = run(mut d, "UPDATE codes SET taken=1 WHERE code=? AND taken=0", [txt(hash)])? == 1 } }?
+    let .Some(r) = row(c, "SELECT client,redirect,challenge,access,connection,signin,expires FROM codes WHERE code=?", [txt(hash)])? else { fail bad }
+    if !taken {
+        if !r.s(5).is_empty() { drop_signin(c, r.s(5))? }
+        fail bad
+    }
+    let good = r.i(6) > now && r.s(0) == client && r.s(1) == redirect && verifier.len() >= 43 && verifier.len() <= 128 && core.Vault.same(s256(verifier), r.s(2))
+    if !good { fail bad }
+    let id = core.uid("signin")
+    let fresh = r.s(4).is_empty()
+    let at = if fresh { core.uid("con") } else { r.s(4) }
+    let access = std.json.decode<core.Connection>(r.s(3)) catch { std.json.Bad { .. } => fail damaged("sign-in") }
+    access.id = at.clone()
+    access.client = client.clone()
+    let t = new_pair()
+    let kept = false
+    atomically(c) { d => try {
+        if fresh { insert_connection(mut d, access, "", now)? }
+        kept = one(mut d, "SELECT 1 FROM connections WHERE id=?", [txt(at)])?.is_some()
+        if kept {
+            let _ = run(mut d, "INSERT INTO signins VALUES(?,?,?)", [txt(id), txt(at), txt(client)])?
+            let _ = run(mut d, "UPDATE codes SET signin=?, connection=? WHERE code=?", [txt(id), txt(at), txt(hash)])?
+            save_pair(mut d, id, 0, t, core.Vault.sha256(t.access), core.Vault.sha256(t.refresh), now)?
+        }
+    } }?
+    if !kept { fail bad }
+    t
+}
+priv fn new_pair() -> core.Tokens needs { std.sys.Random } { core.Tokens { access: secret_token("thews_at_"), refresh: secret_token("thews_rt_"), seconds: (ACCESS_MS / 1000).to_u64() } }
+priv fn save_pair(mut d: bsqlite.Database, signin: str, parent: i64, t: core.Tokens, access: str, refresh: str, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "INSERT INTO token_pairs(signin,parent,access,access_until,refresh,used,renewed,expires) VALUES(?,?,?,?,?,0,0,?)", [txt(signin), int(parent), txt(access), int(now + ACCESS_MS), txt(refresh), int(now + REFRESH_MS)])?
+}
+
+/// What to do with a refresh token.
+@derive(Eq, Copy)
+priv enum Renewal { First, Again, Replace, Stolen }
+/// Each one works once. When it comes back, the answer may have been lost on the way, or someone else has a copy. If what it
+/// was renewed for was used since, both have it, and nobody can tell who is who.
+priv fn renewal(renewed: i64, next_used: bool, now: i64) -> Renewal {
+    if renewed == 0 { return .First }
+    if now - renewed <= RETRY_MS && now >= renewed { return .Again }
+    if next_used { .Stolen } else { .Replace }
+}
+priv fn renew_tokens(c: Core, client: str, refresh: str, resource: str) -> core.Tokens needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let bad = core.fault("denied", "the refresh token isn't valid. Sign in again")
+    check_resource(c, resource)?
+    let given = core.Vault.sha256(refresh)
+    let now = now_ms()
+    let t = new_pair()
+    let (access, next) = (core.Vault.sha256(t.access), core.Vault.sha256(t.refresh))
+    let done = false
+    atomically(c) { d => try {
+        if one(mut d, "SELECT p.n,p.signin,p.renewed FROM token_pairs p JOIN signins s ON s.id=p.signin WHERE p.refresh=? AND p.expires>? AND s.client=?", [txt(given), int(now), txt(client)])? is .Some(r) {
+            let after = one(mut d, "SELECT 1 FROM token_pairs WHERE parent=? AND (used>0 OR renewed>0)", [int(r.i(0))])?.is_some()
+            let how = renewal(r.i(2), after, now)
+            if how == .Stolen {
+                drop_signin_in(mut d, r.s(1))?
+            } else {
+                if how == .Replace { let _ = run(mut d, "DELETE FROM token_pairs WHERE parent=?", [int(r.i(0))])? }
+                if how == .First { let _ = run(mut d, "UPDATE token_pairs SET renewed=? WHERE n=?", [int(now), int(r.i(0))])? }
+                save_pair(mut d, r.s(1), r.i(0), t, access, next, now)?
+                done = true
+            }
+        }
+    } }?
+    if !done { fail bad }
+    t
+}
+priv fn drop_signin_in(mut d: bsqlite.Database, id: str) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "DELETE FROM token_pairs WHERE signin=?", [txt(id)])?
+    let _ = run(mut d, "DELETE FROM signins WHERE id=?", [txt(id)])?
+}
+priv fn drop_signin(c: Core, id: str) needs { std.sys.Fs } fails { core.Fault } { atomically(c) { d => try drop_signin_in(mut d, id) }? }
+priv fn forget_token(c: Core, token: str) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let hash = core.Vault.sha256(token)
+    if row(c, "SELECT signin FROM token_pairs WHERE access=? OR refresh=?", [txt(hash), txt(hash)])? is .Some(r) { drop_signin(c, r.s(0))? }
+}
+priv fn signed_in(c: Core, token: str) -> core.Caller needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let bad = core.fault("denied", "the access token isn't valid")
+    if !token.starts_with("thews_at_") { fail bad }
+    let now = now_ms()
+    let .Some(p) = row(c, "SELECT p.n,p.used,s.connection FROM token_pairs p JOIN signins s ON s.id=p.signin WHERE p.access=? AND p.access_until>?", [txt(core.Vault.sha256(token)), int(now)])? else { fail bad }
+    let .Some(r) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE id=?", [txt(p.s(2))])? else { fail bad }
+    if p.i(1) == 0 { let _ = exec(c, "UPDATE token_pairs SET used=? WHERE n=?", [int(now), int(p.i(0))])? }
+    caller_of(c, r)?
+}
+/// Codes stay a day after they end, so that using one twice is noticed.
+priv fn sweep_signins(mut d: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "DELETE FROM codes WHERE expires<=?", [int(now - 86_400_000)])?
+    let _ = run(mut d, "DELETE FROM token_pairs WHERE expires<=?", [int(now)])?
+    let _ = run(mut d, "DELETE FROM signins WHERE id NOT IN (SELECT signin FROM token_pairs)", [])?
+    let _ = run(mut d, "DELETE FROM clients WHERE allowed=0 AND seen<=?", [int(now - UNUSED_MS)])?
+}

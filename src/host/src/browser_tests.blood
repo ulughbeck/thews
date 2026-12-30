@@ -1,0 +1,323 @@
+/// What the host does around pages: whose they are, what they may show, and one session with and without a browser.
+namespace host
+
+priv fn page_step_of(id: str, page: str, op: str, more: str) -> str { say("browser.act", "{\"account\":\"$id\",\"page\":\"$page\",\"op\":\"$op\"$more}") }
+priv fn last(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> str { let all = pages(f); if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+priv fn line_of(f: std.sync.Shared<std.sync.Mutex<Fake>>) -> str { std.text.join(pages(f), ",") }
+
+test "steps hide cookies, and what a page left is there without it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let page = "page-${a.id}"
+        let r = ask_for(c, core.owner(), "site.write", ops_input([
+            site("browser.open", "", "/start", ""), page_step_of(a.id, page, "text", ""), page_step_of(a.id, page, "format_disk", ""), say("browser.close", "{\"page\":\"$page\"}")
+            site("site.storage", "", "", ",\"key\":\"token\""), site("site.storage", "", "", ",\"key\":\"nothing\""), site("site.storage", "", "", ",\"key\":\"token\",\"origin\":\"https://big.test\"")
+            site("site.get", "", "https://site.test/home", "")
+        ]))?
+        assert r.result.contains("[redacted]") && !r.result.contains("engine-cookie-of")
+        assert r.result.contains("there is no browser step called format_disk") && r.result.contains(",\"local-value\",null,") && r.result.contains("denied: https://big.test isn't")
+        assert sent(f)[0].contains("cookie=sid=engine-cookie-of-${a.id}")
+        assert line_of(f) == "open ${a.id} https://site.test/start https://site.test,close page-${a.id}"
+        std.sync.Shared.with_mutex(f) { x => x.fail_step = "click" }
+        let bad = ask_for(c, core.owner(), "site.write", ops_input([site("browser.open", "", "/", ""), page_step_of(a.id, page, "click", "")]))?
+        assert bad.result.contains("upstream: no such element") && pages(f)[3].starts_with("leave")
+    }
+}
+test "a page belongs to the run that opened it, and a read tool only looks" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let page = "page-${a.id}"
+        let r = ask_for(c, core.owner(), "site.write", ops_input([site("browser.open", "", "/", ""), page_step_of(a.id, page, "click", ",\"selector\":\"b\""), page_step_of(a.id, page, "text", ""), page_step_of("acc_other", page, "text", "")]))?
+        assert r.result.contains("\"page\":\"$page\"") && r.result.contains("{\"did\":\"click\"}") && r.result.contains("[redacted]") && r.result.contains("not_found: there is no such account")
+        // The run has ended, so its page is nobody's.
+        assert line_of(f).ends_with(",leave ${a.id}")
+        let later = ask_for(c, core.owner(), "site.write", ops_input([page_step_of(a.id, page, "text", "")]))?
+        assert later.result.contains("conflict: the page is closed")
+        let looks = ask_for(c, agent(), "site.read", ops_input([site("browser.open", "", "/", ""), page_step_of(a.id, page, "snapshot", ""), page_step_of(a.id, page, "click", ""), page_step_of(a.id, page, "download", ""), page_step_of(a.id, page, "dialog", "")]))?
+        let out = parse_json(looks.result, "result")?
+        assert out.at_view(1).is_some() && looks.result.contains("{\"did\":\"snapshot\"}")
+        for i in 2u64..5 { assert ((out.at_view(i) ?? std.json.Value.Null).as_str() ?? "").starts_with("denied: a read tool") }
+        unlink(c, "site", "site", a.id)?
+        assert ask_for(c, core.owner(), "site.write", ops_input([page_step_of(a.id, page, "text", "")]))?.result.contains("isn't linked to this app any more")
+    }
+}
+test "files go between a page and the app's own" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let page = "page-${a.id}"
+        let r = ask_for(c, core.owner(), "site.write", ops_input([
+            site("browser.open", "", "/", ""), say("file.put", "{\"name\":\"docs/a.txt\",\"text\":\"hello\"}")
+            page_step_of(a.id, page, "upload", ",\"selector\":\"i\",\"path\":\"/etc/passwd\",\"files\":[{\"file\":\"docs/a.txt\"},{\"name\":\"../b.txt\",\"text\":\"more\",\"path\":\"/etc/passwd\"}]")
+            page_step_of(a.id, page, "upload", ",\"selector\":\"i\",\"files\":[{\"file\":\"none\"}]")
+        ]))?
+        assert r.result.contains("{\"did\":\"upload\"}") && r.result.contains("there is no file called none")
+        let acts = std.sync.Shared.with_mutex(f) { x => x.acts.clone() }
+        // Only the host says where files are.
+        assert acts.len() == 1 && !acts[0].contains("/etc/passwd") && acts[0].contains("\"name\":\"a.txt\"") && acts[0].contains("\"name\":\"b.txt\"")
+    }
+}
+test "without a browser its ops say so" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        std.sync.Shared.with_mutex(f) { x => x.engine = "none" }
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let r = ask_for(c, agent(), "site.read", ops_input([site("browser.open", "", "/", ""), site("browser.open", "", "", "")]))?
+        let why = "\"unsupported: There is no browser here. The site.* ops work without a browser\""
+        assert r.result == "[$why,$why]"
+        assert (try signin_start(c, a.id)).is_err() && pages(f).is_empty()
+        for x in capabilities(c) { assert x.path == "browser-free" || x.state == "unavailable" }
+    }
+}
+test "a person's sign-in stays open until it's finished, cancelled or left" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        assert (try signin_finish(c, a.id)).is_err() && (try signin_look(c, a.id, 0, 0)).is_err()
+        signin_start(c, a.id)?
+        assert pages(f).is_empty()
+        signin_hand(c, a.id, "size", "{\"width\":400,\"height\":700}")?
+        assert signin_look(c, a.id, 0, 0)?.about.contains("https://site.test")
+        signin_hand(c, a.id, "text", "{\"text\":\"hunter-2-secret\"}")?
+        assert signin_look(c, a.id, 1, 0)?.mark == 2
+        assert signin_finish(c, a.id)?.state == "ready"
+        assert line_of(f) == "person ${a.id} https://site.test/ 400,hand ${a.id} text {\"text\":\"hunter-2-secret\"},stays ${a.id}"
+        for x in rows(c, "SELECT detail||reply FROM steps", [])? { assert !x.s(0).contains("hunter-2") }
+        let r = ask_for(c, agent(), "site.read", ops_input([site("site.get", "", "https://site.test/home", "")]))?
+        assert r.result.contains("sid=[redacted]")
+        // Closing the window saves and frees the profile, unless the window comes back at once.
+        signin_start(c, a.id)?
+        let _ = signin_look(c, a.id, 0, 0)?
+        mark_account(c, a.id, "expired", "")?
+        signin_leave(c, a.id)
+        signin_start(c, a.id)?
+        advance(t, LEAVE_MS + 100)
+        tend(c)
+        assert pages(f).len() == 4
+        signin_leave(c, a.id)
+        advance(t, LEAVE_MS + 100)
+        tend(c)
+        assert account_row(c, a.id)?.state == "ready"
+        assert pages(f)[4] == "stays ${a.id}" && (try signin_look(c, a.id, 0, 0)).is_err()
+        signin_start(c, a.id)?
+        let _ = signin_look(c, a.id, 0, 0)?
+        end_signin(c, a.id, false)
+        assert pages(f)[6] == "quit ${a.id} false"
+        delete_account(c, a.id)?
+        assert last(f) == "forget ${a.id}"
+    }
+}
+test "one session with and without the browser, for each profile on its own" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        let b = add_account(c, "site", "site", "me", "Bob", [])?
+        let r = ask_for(c, core.owner(), "site.write", ops_input([
+            site("site.submit", a.id, "https://site.test/login", LOGIN), site("browser.open", a.id, "", ""), site("browser.open", b.id, "", ""), site("site.get", a.id, "https://site.test/home", ""), site("site.get", b.id, "https://site.test/home", "")
+            // Signs in while the page is open, so the page has to hear of it.
+            site("site.submit", b.id, "https://site.test/login", LOGIN), page_step_of(b.id, "page-${b.id}", "text", "")
+        ]))?
+        assert !r.result.contains("cookie-value-0123456789")
+        let given = std.sync.Shared.with_mutex(f) { x => x.sessions.clone() }
+        assert (given.lookup(a.id) ?? "").contains("cookie-value-0123456789")
+        assert (given.lookup(b.id) ?? "").contains("cookie-value-0123456789")
+        let lines = sent(f)
+        // The third one is where the form led. The site sees one and the same browser everywhere.
+        for l in lines { assert l.contains("user-agent=Browser/1") }
+        assert lines[3].contains("sid=cookie-value-0123456789")
+        assert lines[4].contains("sid=engine-cookie-of-${b.id}")
+        assert line_of(f).contains("cookies ${b.id}")
+    }
+}
+test "a profile's cookies stay with its own site, and its other hosts can change" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        // The person signed in through a provider, and the profile has that session as well.
+        let jar = web.Jar.new()
+        let _ = jar.import("[{\"name\":\"mine\",\"value\":\"cookie-of-the-site-1\",\"domain\":\".site.test\"},{\"name\":\"idp\",\"value\":\"cookie-of-the-provider\",\"domain\":\"evil.test\"}]", 100)?
+        save_jar(c, a.id, jar)?
+        let _ = save_source(c, "site", app_files("ops", SITE_APP.replace("\"https://site.test\"", "\"https://site.test\",\"https://api.site.test\",\"https://evil.test\"")), "", "", "owner")?
+        assert deploy(c, core.owner(), "site", "")?.ok
+        let _ = ask_for(c, core.owner(), "site.write", ops_input([site("site.get", "", "https://api.site.test/home", ""), site("site.get", "", "https://evil.test/home", "")]))?
+        let lines = sent(f)
+        assert lines.len() == 2 && lines[0].contains("mine=cookie-of-the-site-1") && !lines[1].contains("cookie-of")
+        // Another site needs another profile.
+        let _ = save_source(c, "site", app_files("ops", SITE_APP.replace("https://site.test", "https://evil.test")), "", "", "owner")?
+        assert deploy(c, core.owner(), "site", "")?.ok
+        let r = ask_for(c, core.owner(), "site.write", ops_input([site("site.get", "", "https://evil.test/home", "")]))?
+        assert r.result.contains("it's a browser profile for https://site.test, and this slot's site is https://evil.test")
+    }
+}
+test "browsers that nobody uses are put away with what they have" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "site", "ops", SITE_APP)?
+        let a = add_account(c, "site", "site", "me", "Ann", [])?
+        // A run that was stopped elsewhere, and still has its page.
+        set_owner(f, a.id, .Some("run_gone"))
+        tend(c)
+        assert line_of(f) == "leave ${a.id}"
+        std.sync.Shared.with_mutex(f) { x => x.idle = [a.id.clone()] }
+        tend(c)
+        assert pages(f)[1] == "quit ${a.id} true" && !account_row(c, a.id)?.jar.is_empty()
+        assert (try saved_item(Sender { account: .Some(account_row(c, a.id)?), hosts: ["https://site.test"], ..open_sender([]) }, "", "token")) is .Ok(x) && x == "\"local-value\""
+        assert (try saved_item(Sender { account: .Some(account_row(c, a.id)?), hosts: ["https://big.test"], ..open_sender([]) }, "https://big.test", "x")) is .Err(e) && e.code == "limit"
+    }
+}
+
+const WATCH_APP: str = "{\"title\":\"Mail\",\"tools\":[{\"name\":\"read\"},{\"name\":\"write\",\"effect\":\"write\"}],\"accounts\":[{\"name\":\"mail\",\"provider\":\"site.test\",\"hosts\":[\"https://site.test\"],\"many\":true,\"methods\":[{\"name\":\"me\",\"kind\":\"browser\"}]}],\"watchers\":[{\"name\":\"inbox\",\"account\":\"mail\",\"url\":\"/inbox\",\"selector\":\"#list\"}]}"
+priv fn noticed(f: std.sync.Shared<std.sync.Mutex<Fake>>, id: str) { std.sync.Shared.with_mutex(f) { x => x.signals = "{\"events\":[{\"id\":\"$id\",\"source\":\"selector\",\"at\":1700000000000}],\"gap\":false}" } }
+priv fn watch_inputs(c: Core) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } { [r.s(0) for r in rows(c, "SELECT status||' '||input FROM runs WHERE kind='watcher' ORDER BY n", [])?] }
+
+test "a watched page starts the app, which gets each change until it took it well" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new(std.sync.Atomic.new(0i64))
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "mail", "ops", WATCH_APP)?
+        watch(c)
+        assert pages(f).is_empty() && watches(c, "mail")?.is_empty()
+        let a = add_account(c, "mail", "mail", "me", "Ann", [])?
+        watch(c)
+        assert pages(f).is_empty() && watches(c, "mail")?[0].state == "signin"
+        signin_start(c, a.id)?
+        let _ = signin_look(c, a.id, 0, 0)?
+        let _ = signin_finish(c, a.id)?
+        std.sync.Shared.with_mutex(f) { x => x.pages = [] }
+        assert watches(c, "mail")?[0].state == "starting"
+        watch(c)
+        let page = "page-${a.id}"
+        assert line_of(f) == "open ${a.id} https://site.test/inbox https://site.test" && watches(c, "mail")?[0].state == "watching"
+        // The first run only says that something may have happened before.
+        assert watch_inputs(c)? == ["queued {\"account\":\"${a.id}\",\"page\":\"$page\",\"events\":[],\"gap\":true}"]
+        noticed(f, "one")
+        watch(c)
+        assert watch_inputs(c)?.len() == 1
+        pump(c)?
+        watch(c)
+        assert watch_inputs(c)?.len() == 1
+        advance(t, 1100)
+        std.sync.Shared.with_mutex(f) { x => x.fail_entry = "watcher" }
+        watch(c)
+        pump(c)?
+        noticed(f, "two")
+        watch(c)
+        assert watches(c, "mail")?[0].state == "failed"
+        advance(t, 1100)
+        std.sync.Shared.with_mutex(f) { x => x.fail_entry = "" }
+        watch(c)
+        pump(c)?
+        let runs = watch_inputs(c)?
+        assert runs.len() == 3 && runs[1].starts_with("failed ") && runs[1].contains("\"one\"") && runs[2].starts_with("done ") && runs[2].contains("\"one\"") && runs[2].contains("\"two\"")
+        // It goes on while a person has the profile open, and after they closed it.
+        signin_start(c, a.id)?
+        let _ = signin_look(c, a.id, 0, 0)?
+        watch(c)
+        assert last(f).starts_with("person") && watches(c, "mail")?[0].state == "watching"
+        let _ = signin_finish(c, a.id)?
+        watch(c)
+        assert last(f).starts_with("stays") && watches(c, "mail")?[0].state == "watching"
+        set_watch(c, "mail", "inbox", a.id, false)?
+        watch(c)
+        assert last(f) == "close $page" && watches(c, "mail")?[0].state == "off" && (try set_watch(c, "mail", "nope", a.id, true)).is_err()
+        set_watch(c, "mail", "inbox", a.id, true)?
+        watch(c)
+        unlink(c, "mail", "mail", a.id)?
+        watch(c)
+        assert last(f) == "close $page"
+    }
+}
+test "a run for a watched page may only look at that page" {
+    let m = std.json.decode<core.Manifest>(WATCH_APP)?
+    let run = RunRow {
+        id: "run_1", kind: .Watcher, app: "uid", slug: "mail", version: "", module: "", name: "inbox", sealed: host.vault.stored(""), status: .Running, result: "", error: "", code: "", via: "", parent: "", caller: system()
+        created: 0, finished: 0, approval: "", wake: 0, parked: "", depth: 0, hops: 0, leash: .Free, accounts: "", input: "{\"account\":\"acc_1\",\"page\":\"pg_1\"}"
+    }
+    let ctx = Ctx { run, manifest: m }
+    assert page_owner(ctx, "pg_1", .Snapshot)? == "watch:uid/inbox/acc_1" && page_owner(ctx, "pg_2", .Click)? == "run_1"
+    for s in [PageStep.Click, PageStep.Goto, PageStep.Eval, PageStep.Move] { assert (try page_owner(ctx, "pg_1", s)).is_err() }
+    assert hook_account(ctx, "mail") == "acc_1" && hook_account(ctx, "other") == ""
+}
+test "watchers are checked" {
+    let m = std.json.decode<core.Manifest>(WATCH_APP)?
+    let out: Vec<str> = []
+    watcher_problems(mut out, m)
+    assert out.is_empty()
+    let w = m.watchers[0].clone()
+    for bad in [core.WatcherDef { account: "none", ..w.clone() }, core.WatcherDef { selector: "", ..w.clone() }, core.WatcherDef { url: "javascript:1", ..w.clone() }, core.WatcherDef { response_path: "/a?b", ..w.clone() }, core.WatcherDef { socket_path: "//a", ..w.clone() }] {
+        let found: Vec<str> = []
+        watcher_problems(mut found, core.Manifest { watchers: [bad.clone()], ..m.clone() })
+        assert found.len() == 1
+    }
+}
+test "a profile for exploring a site is the one that its app uses later" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let own = "{\"title\":\"Thews\",\"tools\":[{\"name\":\"explore_look\"}],\"accounts\":[{\"name\":\"site\",\"provider\":\"web\",\"hosts\":[\"https://*\"],\"many\":true,\"optional\":true,\"methods\":[{\"name\":\"browser\",\"kind\":\"browser\"}]}]}"
+        let _ = add_app(c, core.BUILT_IN, "Thews", .App, app_files("ops", own), "", "owner", "", OWN_UID)?
+        assert deploy(c, core.owner(), core.BUILT_IN, "")?.ok
+        // The first look makes an empty profile, and later ones find it again.
+        let id = site_profile(c, "https://site.test/top?day=1")?
+        assert site_profile(c, "https://site.test/")? == id && site_profile(c, "https://other.test/")? != id
+        assert account_row(c, id)?.site == "https://site.test" && account_row(c, id)?.state == "ready"
+        // Another account there needs a profile of its own, which one can tell apart.
+        let more = site_profile(c, "https://site.test/", true)?
+        assert more != id && account_row(c, more)?.label == "site.test 2" && account_row(c, more)?.site == "https://site.test"
+        let _ = exec(c, "DELETE FROM accounts WHERE id=?", [txt(more)])?
+        for bad in ["/top", "ftp://site.test/", "file:///etc/passwd", ""] { assert (try site_profile(c, bad)).is_err() }
+        // Its pages show that site only, although they may load things from elsewhere.
+        let r = ask_for(c, core.owner(), "thews.explore_look", ops_input([say("browser.open", "{\"slot\":\"site\",\"account\":\"$id\",\"url\":\"https://site.test/top\"}")]))?
+        assert r.status == "done" && pages(f)[0] == "open $id https://site.test/top https://site.test"
+        // The person signs in to it behind a link, and an app for the site can have it, however it calls the service.
+        assert connect_link(c, core.owner(), core.BUILT_IN, "site", id)?.contains("/connect/link_")
+        install(c, "site", "ops", SITE_APP)?
+        link(c, "site", "site", id)?
+        assert (try link(c, "site", "site", site_profile(c, "https://other.test/")?)) is .Err(e) && e.message.contains("https://other.test")
+    }
+}
+test "the address of a site isn't a secret" {
+    for open in ["https://www.site.test/", "https%3A%2F%2Fwww.site.test%2F", "https://www.site.test"] { assert is_site(open) }
+    for kept in ["https://www.site.test/t/9f8e7d6c5b4a", "https://www.site.test/?token=abc", "https://me:secret@www.site.test/", "9f8e7d6c5b4a39281706", "https://www.site.test/#key", ""] { assert !is_site(kept) }
+}

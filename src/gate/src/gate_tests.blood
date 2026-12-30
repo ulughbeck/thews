@@ -1,0 +1,795 @@
+namespace gate
+
+layer Skills.Fixed: gate.Skills {
+    fn list() -> Vec<core.SkillInfo> { [core.SkillInfo { app: "thews", name: "thews", description: "Start here." }] }
+    fn read(name: str, file: str) -> str fails { core.Fault } {
+        if name != "thews" { fail core.fault("not_found", "none") }
+        "---\nname: thews\ndescription: Start here.\n---\n\n# Thews\n"
+    }
+    fn files(name: str) -> Vec<core.SourceFile> fails { core.Fault } {
+        if name != "thews" { fail core.fault("not_found", "none") }
+        [core.SourceFile { path: core.SKILL_FILE, text: "---\nname: thews\ndescription: Start here.\n---\n\n# Thews\n" }]
+    }
+}
+
+fn world() -> std.sync.Shared<std.sync.Mutex<FakeState>> { std.sync.Shared.new_mutex(fake_state("http://127.0.0.1:7433")) }
+
+/// A client that notes the events it gets. `reply` is sent back for each prompt, as `RESULT`, and `gone` hangs up.
+struct Line { events: Vec<str> = [], reply: str = "", open: bool = false, gone: bool = false }
+layer Heard(l: std.sync.Shared<std.sync.Mutex<Line>>, s: std.sync.Shared<std.sync.Mutex<FakeState>>): gate.Wire needs { gate.Marks, std.sys.Clock } {
+    fn event(data: str) -> bool {
+        let (reply, gone) = std.sync.Shared.with_mutex(l) { mut x =>
+            x.events.push(data.clone())
+            x.open = true
+            (x.reply.clone(), x.gone)
+        }
+        let id = str_at(data, "id", "")
+        if id != "" && reply != "" && !gone {
+            provide { FakeHost(s) } { take_answer(core.Caller { kind: "agent", id: "con_1", approvals: "native" }, id, reply) }
+        }
+        !gone
+    }
+    fn beat() -> bool { true }
+    fn open() -> bool { std.sync.Shared.with_mutex(l) { mut x => x.open } }
+    fn gone() -> bool { std.sync.Shared.with_mutex(l) { mut x => x.gone } }
+    fn stay() -> bool { true }
+}
+fn send(s: std.sync.Shared<std.sync.Mutex<FakeState>>, req: core.Req) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    provide { FakeHost(s), Skills.Fixed, Wire.Plain, Marks.Live } { handle(req) }
+}
+fn hit(s: std.sync.Shared<std.sync.Mutex<FakeState>>, token: str, method: str, target: str, body: str) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    let at = target.find("?") ?? target.len()
+    let req = core.Req { method: method.clone(), path: target[0..at].clone(), body: body.clone() }
+    if at < target.len() { req.query = target[at + 1..].clone() }
+    if token != "" { req.headers.push(core.Field { name: "authorization", value: "Bearer $token" }) }
+    send(s, req)
+}
+test "the docs need no sign-in and name this server" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let r = hit(s, "", "GET", "/docs", "")
+        assert r.status == 200 && r.content_type.starts_with("text/plain") && r.body.contains("http://127.0.0.1:7433/mcp") && r.body.contains("# Thews\n") && !r.body.contains("description:")
+        assert hit(s, "", "GET", "/docs/thews", "").body == "# Thews\n"
+        for bad in ["/docs/nope", "/docs/../key", "/docs/thews/x"] { assert hit(s, "", "GET", bad, "").status == 404 }
+        assert hit(s, "", "POST", "/docs", "").status == 400
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+fn rpc_headers(token: str, version: str) -> Vec<core.Field> {
+    let h = [
+        core.Field { name: "Authorization", value: "Bearer $token" }, core.Field { name: "Content-Type", value: "application/json" },
+        core.Field { name: "Accept", value: "application/json, text/event-stream" },
+    ].to_vec()
+    if version != "" { h.push(core.Field { name: "MCP-Protocol-Version", value: version.clone() }) }
+    h
+}
+fn rpc(s: std.sync.Shared<std.sync.Mutex<FakeState>>, token: str, version: str, body: str) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    send(s, core.Req { method: "POST", path: "/mcp", headers: rpc_headers(token, version), body: body.clone() })
+}
+/// The text of a tool call's first content block.
+fn use_tool(s: std.sync.Shared<std.sync.Mutex<FakeState>>, token: str, name: str, args: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let r = rpc(s, token, "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
+    try {
+        std.json.Cursor.new(r.body).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+    } catch { std.json.Bad { .. } => "NO TEXT: ${r.body}" }
+}
+fn str_at(json: str, a: str, b: str) -> str {
+    try {
+        let c = std.json.Cursor.new(json).field(a)?
+        if b == "" { c.as_str()? } else { c.field(b)?.as_str()? }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+test "every API route needs a token, and owner routes refuse agents" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let any = AGENT_ROUTES.len()
+        for i in 0..any + OWNER_ROUTES.len() {
+            let owners = i >= any
+            let method = if owners { OWNER_ROUTES[i - any].1.clone() } else { AGENT_ROUTES[i].1.clone() }
+            let route = if owners { OWNER_ROUTES[i - any].2.clone() } else { AGENT_ROUTES[i].2.clone() }
+            let path = route.replace(":slug", "notes").replace(":app", "notes").replace(":name", "use").replace(":path", "notes.list").replace(":id", "x")
+            assert hit(s, "", method, path, "").status == 401
+            assert hit(s, "wrong", method, path, "").status == 401
+            let agent = hit(s, "demo-agent", method, path, "")
+            let refused = agent.status == 403 && agent.body.contains("Only the owner")
+            if refused != owners { std.test.fail_msg("$method $route as an agent: ${agent.status}") }
+            let owner = hit(s, "demo-owner", method, path, "")
+            if owner.status == 401 || owner.body.contains("Only the owner") || owner.body.contains("No such API route") {
+                std.test.fail_msg("$method $route as the owner: ${owner.status} ${owner.body}")
+            }
+        }
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "a restricted connection can't reach another app through any route" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        for (_, method, path) in AGENT_ROUTES {
+            if !path.contains(":slug") { continue }
+            let res = hit(s, "demo-notes", method, path.replace(":slug", "vault"), "{\"files\":[],\"version\":\"v1\"}")
+            if res.status != 404 { std.test.fail_msg("$method $path: ${res.status}") }
+        }
+        // An encoded slug is the same app.
+        assert hit(s, "demo-notes", "GET", "/api/apps/v%61ult", "").status == 404
+        assert !hit(s, "demo-notes", "GET", "/api/apps", "").body.contains("vault")
+        assert hit(s, "demo-agent", "GET", "/api/apps", "").body.contains("vault")
+        assert !hit(s, "demo-notes", "GET", "/api/tools", "").body.contains("vault")
+        assert hit(s, "demo-notes", "GET", "/api/tools/vault.open", "").status == 404
+        assert hit(s, "demo-notes", "POST", "/api/call", "{\"path\":\"vault.open\"}").status == 404
+        assert hit(s, "demo-notes", "GET", "/api/skills/vault/use", "").status == 404
+        assert hit(s, "demo-notes", "POST", "/api/workflows", "{\"app\":\"vault\",\"name\":\"x\"}").status == 404
+        assert hit(s, "demo-notes", "POST", "/api/apps", "{\"slug\":\"other\"}").status == 403
+        assert hit(s, "demo-notes", "POST", "/api/apps", "{\"slug\":\"draft\",\"files\":[{\"path\":\"app.blood\",\"text\":\"x\"}]}").status == 200
+        assert hit(s, "demo-agent", "POST", "/api/apps", "{\"slug\":\"other\",\"files\":[{\"path\":\"app.blood\",\"text\":\"x\"}]}").status == 200
+        assert hit(s, "demo-agent", "POST", "/api/apps", "{\"slug\":\"bare\"}").body.contains("app.blood among them")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "tokens come only from one Authorization header" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        assert hit(s, "", "GET", "/api/whoami?token=demo-owner&access_token=demo-owner", "").status == 401
+        let twice = core.Req { method: "GET", path: "/api/whoami", headers: [
+            core.Field { name: "Authorization", value: "Bearer demo-owner" }, core.Field { name: "authorization", value: "Bearer demo-owner" },
+        ] }
+        assert send(s, twice).status == 401
+        let basic = core.Req { method: "GET", path: "/api/whoami", headers: [core.Field { name: "Authorization", value: "Basic demo-owner" }] }
+        assert send(s, basic).status == 401
+        let cookie = core.Req { method: "GET", path: "/api/whoami", headers: [core.Field { name: "Cookie", value: "session=demo-owner" }] }
+        assert send(s, cookie).status == 401
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "bad API input" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        assert hit(s, "demo-owner", "POST", "/api/call", "{").status == 400
+        assert hit(s, "demo-owner", "POST", "/api/call", "{\"path\":\"notes.list\",\"extra\":1}").status == 400
+        assert hit(s, "demo-owner", "POST", "/api/apps", "{\"slug\":\"../x\"}").status == 400
+        for bad in ["../x", "/etc/x", "a//b", "a/./b", "a\\\\b", "", "a\\u0000b"] {
+            assert hit(s, "demo-owner", "PUT", "/api/apps/notes/source", "{\"files\":[{\"path\":\"$bad\",\"text\":\"\"}]}").status == 400
+        }
+        assert hit(s, "demo-owner", "PUT", "/api/apps/notes/source", "{\"files\":[],\"base\":\"old\"}").status == 409
+        assert hit(s, "demo-owner", "POST", "/api/whoami", "").status == 405
+        assert hit(s, "demo-owner", "GET", "/api/nothing", "").status == 404
+        assert hit(s, "demo-owner", "GET", "/api/tools?limit=x", "").status == 400
+        assert !hit(s, "demo-owner", "POST", "/api/apps/notes/deploy", "").body.contains("/demo/modules")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "MCP transport rules" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"
+        let get = send(s, core.Req { method: "GET", path: "/mcp", headers: rpc_headers("demo-agent", "") })
+        assert get.status == 405 && core.header(get.headers, "allow") == .Some("POST")
+        assert send(s, core.Req { method: "POST", path: "/mcp", body: ping.clone() }).status == 401
+        let plain = rpc_headers("demo-agent", "")
+        plain[1].value = "text/plain"
+        assert send(s, core.Req { method: "POST", path: "/mcp", headers: plain, body: ping.clone() }).status == 415
+        let events = rpc_headers("demo-agent", "")
+        events[2].value = "text/event-stream"
+        assert send(s, core.Req { method: "POST", path: "/mcp", headers: events, body: ping.clone() }).status == 406
+        assert rpc(s, "demo-agent", "", ping).body == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
+        assert rpc(s, "demo-agent", "", "{oops").body.contains("-32700")
+        assert rpc(s, "demo-agent", "", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").body.contains("-32600")
+        assert rpc(s, "demo-agent", "", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}").body.contains("-32600")
+        assert rpc(s, "demo-agent", "", "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"nope\"}").body.contains("-32601")
+        let note = rpc(s, "demo-agent", "", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert note.status == 202 && note.body == ""
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "MCP versions and batches" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let asked = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2026-07-28", "1999-01-01"]
+        let given = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25", "2025-11-25"]
+        for i in 0..asked.len() {
+            let r = rpc(s, "demo-agent", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${asked[i]}\"}}")
+            assert str_at(r.body, "result", "protocolVersion") == given[i]
+            assert str_at(r.body, "result", "instructions") == "Live apps, use these first for what they cover: notes, vault\n\n# Thews"
+        }
+        let two = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"x\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]"
+        assert rpc(s, "demo-agent", "2025-03-26", two).body.starts_with("[{\"jsonrpc\":\"2.0\",\"id\":1")
+        assert rpc(s, "demo-agent", "2025-06-18", two).status == 400
+        assert rpc(s, "demo-agent", "2025-11-25", two).status == 400
+        assert rpc(s, "demo-agent", "2026-07-28", two).status == 400
+        assert rpc(s, "demo-agent", "2025-03-26", "[]").status == 400
+        assert rpc(s, "demo-agent", "2025-03-26", "[{\"jsonrpc\":\"2.0\",\"method\":\"x\"}]").status == 202
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+fn modern(s: std.sync.Shared<std.sync.Mutex<FakeState>>, version: str, method: str, name: str, params: str) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    let h = rpc_headers("demo-agent", version)
+    if method != "" { h.push(core.Field { name: "Mcp-Method", value: method.clone() }) }
+    if name != "" { h.push(core.Field { name: "Mcp-Name", value: name.clone() }) }
+    send(s, core.Req { method: "POST", path: "/mcp", headers: h, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":$params}" })
+}
+test "the stateless revision checks its metadata and headers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let m = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let call = "\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{},$m}"
+        let ok = modern(s, "2026-07-28", "tools/call", "search", call)
+        assert ok.status == 200 && ok.body.contains("\"resultType\":\"complete\"") && ok.body.contains("io.modelcontextprotocol/serverInfo")
+        assert modern(s, "2026-07-28", "tools/call", "=?base64?c2VhcmNo?=", call).status == 200
+        assert modern(s, "2026-07-28", "tools/call", "call", call).body.contains("-32020")
+        assert modern(s, "2026-07-28", "tools/call", "", call).body.contains("-32020")
+        assert modern(s, "2026-07-28", "", "search", call).body.contains("-32020")
+        assert modern(s, "", "tools/call", "search", call).body.contains("-32020")
+        let bare = modern(s, "2026-07-28", "tools/list", "", "\"tools/list\"")
+        assert bare.status == 400 && bare.body.contains("-32602")
+        let old = modern(s, "1900-01-01", "tools/list", "", "\"tools/list\"")
+        assert old.status == 400 && old.body.contains("-32022") && old.body.contains("\"supported\":[\"2026-07-28\",\"2025-11-25\"")
+        let found = modern(s, "2026-07-28", "server/discover", "", "\"server/discover\",\"params\":{$m}")
+        assert found.body.contains("supportedVersions") && found.body.contains("\"ttlMs\"") && found.body.contains("\"cacheScope\":\"private\"")
+        let gone = modern(s, "2026-07-28", "ping", "", "\"ping\",\"params\":{$m}")
+        assert gone.status == 404 && gone.body.contains("-32601")
+        assert modern(s, "2026-07-28", "resources/read", "skill://x/y", "\"resources/read\",\"params\":{\"uri\":\"skill://x/y\",$m}").body.contains("-32602")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+/// What `path` leads to, such as `result.skills.0`.
+fn dig(v: std.json.Value, path: str) -> std.json.Value {
+    let now = v.clone()
+    for part in path.split(".") {
+        let next = if now.is_array() { now.at_view(std.num.parse_u64(part) ?? return .Null) } else { now.get_view(part) }
+        let .Some(found) = next else { return .Null }
+        now = found.to_owned()
+    }
+    now
+}
+test "MCP clients get apps' skills with checksums" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let m = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        assert modern(s, "2026-07-28", "server/discover", "", "\"server/discover\",\"params\":{$m}").body.contains("\"extensions\":{\"io.modelcontextprotocol/skills\":{}}")
+        let list = std.json.Value.parse(modern(s, "2026-07-28", "skills/list", "", "\"skills/list\",\"params\":{$m}").body)?
+        let all = dig(list, "result.skills")
+        assert all.len() == 2 && dig(all, "0.uri").encode() == "\"skill://thews/thews/SKILL.md\"" && dig(list, "result.cacheScope").encode() == "\"private\""
+        assert dig(all, "1.frontmatter").encode() == "{\"name\":\"use\",\"description\":\"How to use notes: \\\"both\\\" kinds.\",\"metadata\":{\"by\":\"me\"}}"
+        // Each file that's read has the size and the checksum that the list gave.
+        for i in 0..2 {
+            for k in 0..dig(all, "$i.resources").len() {
+                let part = dig(all, "$i.resources.$k")
+                let uri = dig(part, "uri").encode()
+                let plain = std.json.decode<str>(uri)?
+                let read = std.json.Value.parse(modern(s, "2026-07-28", "resources/read", plain, "\"resources/read\",\"params\":{\"uri\":$uri,$m}").body)?
+                let text = std.json.decode<str>(dig(read, "result.contents.0.text").encode())?
+                assert dig(part, "size").encode() == "${text.len()}" && dig(part, "digest").encode() == "\"sha256:${std.enc.hex_str(std.crypto.sha256(text))}\""
+            }
+        }
+        let one = modern(s, "2026-07-28", "skills/get", "", "\"skills/get\",\"params\":{\"uri\":\"skill://notes/use/SKILL.md\",$m}").body
+        assert one.contains("\"skill\":{\"uri\":\"skill://notes/use/SKILL.md\"") && one.contains("skill://notes/use/more.md")
+        for uri in ["skill://notes/use/more.md", "skill://notes/none/SKILL.md", "skill://vault/use/SKILL.md", "skill://use", "x"] {
+            assert modern(s, "2026-07-28", "skills/get", "", "\"skills/get\",\"params\":{\"uri\":\"$uri\",$m}").body.contains("-32602")
+        }
+    }
+}
+
+test "prompts and resources of apps' servers go by the app's name" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let m = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let list = modern(s, "2026-07-28", "prompts/list", "", "\"prompts/list\",\"params\":{$m}").body
+        assert list.contains("\"name\":\"notes.sum.up\"") && list.contains("\"title\":\"Sum up\"")
+        let all = modern(s, "2026-07-28", "resources/list", "", "\"resources/list\",\"params\":{$m}").body
+        assert all.contains("\"uri\":\"app://notes/notes://all\"") && all.contains("skill://")
+        assert modern(s, "2026-07-28", "resources/templates/list", "", "\"resources/templates/list\",\"params\":{$m}").body.contains("app://notes/notes://{id}")
+        let got = modern(s, "2026-07-28", "prompts/get", "notes.sum.up", "\"prompts/get\",\"params\":{\"name\":\"notes.sum.up\",\"arguments\":{\"a\":\"b\"},$m}").body
+        assert got.contains("\\\"name\\\":\\\"sum.up\\\"") && got.contains("\"resultType\":\"complete\"") && !got.contains("theirs")
+        let read = modern(s, "2026-07-28", "resources/read", "app://notes/notes://all", "\"resources/read\",\"params\":{\"uri\":\"app://notes/notes://all\",$m}").body
+        assert read.contains("\"uri\":\"app://notes/notes://all\"") && read.contains("\"text\":\"hi\"") && !read.contains("asked")
+        let next = modern(s, "2026-07-28", "completion/complete", "", "\"completion/complete\",\"params\":{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"notes.sum.up\"},\"argument\":{\"name\":\"tone\",\"value\":\"l\"},$m}").body
+        assert next.contains("completion/complete") && next.contains("ref/prompt") && next.contains("tone")
+        assert !got.contains("ttlMs")
+        assert modern(s, "2026-07-28", "prompts/get", "gone.x", "\"prompts/get\",\"params\":{\"name\":\"gone.x\",$m}").body.contains("-32602")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+test "an approval pauses the call, and who may answer depends on the mode" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let clear = "{\"calls\":{\"path\":\"notes.clear\",\"input\":{}}}"
+        let r = use_tool(s, "demo-agent", "call", clear)
+        assert str_at(r, "status", "") == "approval-required"
+        let id = str_at(r, "request", "id")
+        assert str_at(r, "request", "link") == "http://127.0.0.1:7433/approvals/$id" && str_at(r, "request", "message") == "Approve Run notes.clear?"
+        assert !r.contains("\"diff\"") && str_at(r, "instructions", "").contains("Never answer on the user's behalf")
+        let run = str_at(r, "run", "")
+        // The answer has to name the request, and an approval takes nothing else.
+        for bad in ["", ",\"request\":\"apr_0\"", ",\"request\":\"$id\",\"response\":{\"action\":\"accept\",\"content\":{\"path\":\"x\"}}", ",\"request\":\"$id\",\"response\":{\"action\":\"yes\"}"] {
+            let more = if bad.contains("response") { bad.clone() } else { "$bad,\"response\":{\"action\":\"accept\"}" }
+            let got = str_at(use_tool(s, "demo-agent", "resume", "{\"run\":\"$run\"$more}"), "error", "code")
+            assert got == "invalid" || got == "conflict"
+        }
+        assert use_tool(s, "demo-notes", "resume", "{\"run\":\"$run\"}").contains("not_found")
+        let yes = "{\"run\":\"$run\",\"request\":\"$id\",\"response\":{\"action\":\"accept\",\"content\":{}}}"
+        assert str_at(use_tool(s, "demo-agent", "resume", yes), "value", "") == "cleared"
+        assert str_at(use_tool(s, "demo-agent", "resume", yes), "error", "code") == "conflict"
+
+        // In the browser mode only the answer at the link counts.
+        let shown = use_tool(s, "demo-browser", "call", clear)
+        assert str_at(shown, "instructions", "").contains("Only the answer given at link counts")
+        let (run, id) = (str_at(shown, "run", ""), str_at(shown, "request", "id"))
+        assert str_at(use_tool(s, "demo-browser", "resume", "{\"run\":\"$run\",\"request\":\"$id\",\"response\":{\"action\":\"accept\"}}"), "error", "code") == "denied"
+        assert hit(s, "demo-browser", "POST", "/api/approvals/$id", "{\"answer\":\"approve\"}").status == 403
+        assert hit(s, "demo-owner", "GET", "/api/runs/$run", "").body.contains("\"status\":\"waiting\"")
+        assert hit(s, "demo-owner", "POST", "/api/approvals/$id", "{\"answer\":\"approve\"}").status == 200
+        assert str_at(use_tool(s, "demo-browser", "resume", "{\"run\":\"$run\"}"), "value", "") == "cleared"
+        // A question's answer has fields.
+        let q = use_tool(s, "demo-agent", "call", "{\"calls\":{\"path\":\"notes.ask\"}}")
+        assert str_at(q, "status", "") == "input-required" && q.contains("\"schema\":{\"type\":\"object\",\"properties\":{\"n\"")
+        let with = "{\"run\":\"${str_at(q, "run", "")}\",\"request\":\"${str_at(q, "request", "id")}\",\"response\":"
+        assert str_at(use_tool(s, "demo-agent", "resume", "$with{\"action\":\"accept\",\"content\":{}}}"), "error", "code") == "invalid"
+        assert use_tool(s, "demo-agent", "resume", "$with{\"action\":\"accept\",\"content\":{\"n\":4}}}").contains("\"value\":{\"n\":4}")
+        let no = use_tool(s, "demo-agent", "call", "{\"calls\":{\"path\":\"notes.ask\"}}")
+        assert str_at(use_tool(s, "demo-agent", "resume", "{\"run\":\"${str_at(no, "run", "")}\",\"request\":\"${str_at(no, "request", "id")}\",\"response\":{\"action\":\"cancel\"}}"), "error", "code") == "denied"
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+/// One message from a client that can show prompts, with the events that it got.
+fn prompted(s: std.sync.Shared<std.sync.Mutex<FakeState>>, reply: str, gone: bool, headers: Vec<core.Field>, body: str) -> (Vec<str>, core.Res) needs { std.sys.Clock, std.sys.Random } {
+    let l = std.sync.Shared.new_mutex(Line { reply: reply.clone(), gone })
+    let r = provide { FakeHost(s), Skills.Fixed, Marks.Live, Heard(l, s) } { handle(core.Req { method: "POST", path: "/mcp", headers: headers.clone(), body: body.clone() }) }
+    let events = std.sync.Shared.with_mutex(l) { mut x => x.events.clone() }
+    std.sync.Shared.release_mutex(move l)
+    (events, r)
+}
+fn calling(path: str, input: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"calls\":{\"path\":\"$path\",\"input\":$input}}}}" }
+test "a client's own prompt" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let open = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":CAPS}}"
+        for (caps, letters) in [("{}", ""), ("{\"elicitation\":{}}", "f"), ("{\"elicitation\":{\"form\":{},\"url\":{}}}", "fu"), ("{\"elicitation\":{\"url\":{}}}", "u")] {
+            let id = core.header(rpc(s, "demo-native", "", open.replace("CAPS", caps)).headers, "mcp-session-id") ?? ""
+            assert session_prompts(id) == letters && id.starts_with("s-")
+        }
+        // Pages to open came later than forms.
+        assert session_prompts(core.header(rpc(s, "demo-native", "", open.replace("CAPS", "{\"elicitation\":{\"form\":{},\"url\":{}}}").replace("2025-11-25", "2025-06-18")).headers, "mcp-session-id") ?? "") == "f"
+        let h = rpc_headers("demo-native", "2025-11-25")
+        h.push(core.Field { name: "Mcp-Session-Id", value: "s-fu-1" })
+        let (yes, _) = prompted(s, "{\"action\":\"accept\",\"content\":{}}", false, h, calling("notes.clear", "{\"a\":1}"))
+        assert yes.len() == 2 && yes[0].contains("\"method\":\"elicitation/create\"") && yes[0].contains("\"mode\":\"form\"") && yes[0].contains("Arguments:\\n{\\n  \\\"a\\\": 1\\n}")
+        assert yes[1].contains("\"value\":\"cleared\"")
+        let (no, _) = prompted(s, "{\"action\":\"cancel\"}", false, h, calling("notes.clear", "{}"))
+        assert no[1].contains("\"code\":\"denied\"")
+        let (form, _) = prompted(s, "{\"action\":\"accept\",\"content\":{\"n\":3}}", false, h, calling("notes.ask", "{}"))
+        assert form[0].contains("\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"n\"") && form[1].contains("\"value\":{\"n\":3}")
+        // An answer that doesn't fit, or a client that fails, leaves the request open with its link.
+        for bad in ["{\"action\":\"accept\",\"content\":{}}", "{}"] {
+            let (left, _) = prompted(s, bad, false, h, calling("notes.ask", "{}"))
+            assert left[left.len() - 1].contains("\"status\":\"input-required\"") && left[left.len() - 1].contains("Only the answer given at link counts")
+        }
+        // Without prompts, it's the link at once and no stream.
+        h[h.len() - 1].value = "s--1"
+        let (none, plain) = prompted(s, "", false, h, calling("notes.clear", "{}"))
+        assert none.is_empty() && plain.body.contains("approval-required")
+    }
+}
+test "the current revision asks again with the answers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let h = rpc_headers("demo-native", "2026-07-28")
+        h.push(core.Field { name: "Mcp-Method", value: "tools/call" })
+        h.push(core.Field { name: "Mcp-Name", value: "call" })
+        let m = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{\"form\":{}}}}"
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"calls\":[{\"path\":\"notes.ask\"},{\"path\":\"notes.list\"},{\"path\":\"no.tool\"}]},${m}MORE}}"
+        let (_, first) = prompted(s, "", false, h, ask.replace("MORE", ""))
+        assert str_at(first.body, "result", "resultType") == "input_required" && first.body.contains("\"method\":\"elicitation/create\"")
+        let state = str_at(first.body, "result", "requestState")
+        let id = "apr_2"
+        assert first.body.contains("\"inputRequests\":{\"$id\"")
+        let runs = std.sync.Shared.with_mutex(s) { mut x => x.runs.len() }
+        let (_, then) = prompted(s, "", false, h, ask.replace("MORE", ",\"requestState\":\"$state\",\"inputResponses\":{\"$id\":{\"action\":\"accept\",\"content\":{\"n\":7}}}"))
+        assert str_at(then.body, "result", "resultType") == "complete" && then.body.contains("{\\\"n\\\":7}") && then.body.contains("milk") && then.body.contains("No tool at no.tool")
+        // Nothing was started a second time.
+        assert std.sync.Shared.with_mutex(s) { mut x => x.runs.len() } == runs
+        let (_, bad) = prompted(s, "", false, h, ask.replace("MORE", ",\"requestState\":\"AAAA\""))
+        assert bad.body.contains("requestState isn't one")
+        // Hanging up stops the run.
+        let (_, slow) = prompted(s, "", true, h, calling("notes.slow", "{}").replace("\"name\":\"call\"", "\"name\":\"call\",$m"))
+        assert std.sync.Shared.with_mutex(s) { mut x => x.runs[x.runs.len() - 1].status.clone() } == "failed"
+    }
+}
+test "a cancelled request stops its runs" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        provide { FakeHost(s), Marks.Live, Wire.Plain } {
+            let who = core.Caller { kind: "agent", id: "con_1" }
+            let j = Job { slots: [slot_of("notes.slow", try core.Host.call(who, "notes.slow", "{}", 0))] }
+            let req = core.Req { method: "POST", path: "/mcp", headers: [core.Field { name: "Mcp-Session-Id", value: "s-f-1" }] }
+            let t = Turn { who: who.clone(), key: flight_key(who, req, "7") }
+            // Another client with the same token counts its requests too.
+            let other = core.Req { headers: [core.Field { name: "Mcp-Session-Id", value: "s-f-2" }], ..req.clone() }
+            for from in [other, req] {
+                assert !gate.Marks.up(t.key)
+                provide { Skills.Fixed } { let _ = message(who, from, "2025-11-25", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}", false) }
+            }
+            let r = conclude(t, move j)
+            assert r.failed && r.structured.contains("\"status\":\"failed\"")
+        }
+    }
+}
+
+test "an owner token over MCP is still an agent" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let r = use_tool(s, "demo-owner", "call", "{\"calls\":{\"path\":\"notes.add\",\"input\":{\"text\":\"x\"}}}")
+        assert str_at(r, "status", "") == "done"
+        let run = hit(s, "demo-owner", "GET", "/api/runs/${str_at(r, "run", "")}", "")
+        assert str_at(run.body, "via", "") == "mcp"
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "several calls, errors, media and paged results" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let r = use_tool(s, "demo-agent", "call", "{\"calls\":[{\"path\":\"notes.list\"},{\"path\":\"notes.broken\"},{\"path\":\"no.tool\"}]}")
+        assert r.contains("\"value\":[\"milk\"]") && r.contains("The service said no.") && r.contains("No tool at no.tool")
+        assert use_tool(s, "demo-agent", "call", "{\"calls\":[]}").contains("invalid")
+        let shot = rpc(s, "demo-agent", "2025-11-25",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"calls\":{\"path\":\"notes.shot\"}}}}").body
+        assert shot.contains(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]")
+        assert shot.contains("contentIndex") && shot.contains("\"structuredContent\":{\"path\":\"notes.shot\"")
+        let more = rpc(s, "demo-agent", "2025-11-25", calling("notes.screen", "{}")).body
+        assert more.contains(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"/+8=\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a%20b.pdf\",\"mimeType\":\"application/pdf\",\"blob\":\"AAAA\"}},{\"type\":\"resource_link\"")
+        assert more.contains("\"value\":[{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"width\":9,\"contentIndex\":1},{\"type\":\"resource\"") && more.contains("\"contentIndex\":3},{\"base64\":\"AAAA\"}]")
+        // The same picture twice goes out once.
+        let media: Vec<str> = []
+        let img = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AAAA\"}"
+        assert lift("[$img,$img]", mut media) == "[{\"type\":\"image\",\"mimeType\":\"image/png\",\"contentIndex\":1},{\"type\":\"image\",\"mimeType\":\"image/png\",\"contentIndex\":1}]" && media.len() == 1
+        assert lift("{\"type\":\"image\"}", mut media) == "{\"type\":\"image\"}"
+        let p = use_tool(s, "demo-agent", "execute", "{\"code\":\"x\"}")
+        assert p.contains("\"toolCalls\":[{\"name\":\"notes.list\",\"outcome\":\"success\"},{\"name\":\"notes.broken\",\"outcome\":\"failure\"}],\"logs\":[\"one note\"]")
+
+        let whole = ""
+        let next = use_tool(s, "demo-agent", "call", "{\"calls\":{\"path\":\"notes.big\"}}")
+        let run = str_at(next, "run", "")
+        let pages: u64 = 0
+        loop {
+            pages += 1
+            whole.push(str_at(next, "text", ""))
+            let at = (try { std.json.Cursor.new(next).field("next")?.field("offset")?.as_u64()? } catch { std.json.Bad { .. } => 0 })
+            if at == 0 || pages > 20 { break }
+            next = use_tool(s, "demo-agent", "resume", "{\"run\":\"$run\",\"offset\":$at}")
+        }
+        assert pages > 2 && (std.json.decode<Vec<str>>(whole) ?? []).len() == 90000
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "search pages and describe suggests" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let r = use_tool(s, "demo-agent", "search", "{\"limit\":5}")
+        assert r.contains("\"remaining\":5") && r.contains("\"offset\":5")
+        assert use_tool(s, "demo-agent", "search", "{\"limit\":5,\"offset\":5}").contains("\"next\":null")
+        assert use_tool(s, "demo-agent", "search", "{\"app\":\"vault\"}").contains("\"remaining\":0")
+        assert use_tool(s, "demo-agent", "describe", "{\"paths\":[\"notes.add\",\"old.add\"]}").contains("\"matches\":[\"notes.add\"")
+        assert use_tool(s, "demo-agent", "search", "{\"query\":\"big\"}").contains("\"unchecked\":true")
+        assert !use_tool(s, "demo-agent", "search", "{\"query\":\"list\"}").contains("unchecked")
+        assert use_tool(s, "demo-agent", "search", "{\"what\":1}").contains("invalid")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+fn importing(s: std.sync.Shared<std.sync.Mutex<FakeState>>, who: str, slug: str, kind: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    hit(s, who, "POST", "/api/import", "{\"slug\":\"$slug\",\"kind\":\"$kind\",\"url\":\"https://a.test/mcp\"}").body
+}
+test "an agent finds an app in the catalog and adds it, within its scope" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        // What agents use for this is the built-in app, which the host has. This is the same over HTTP.
+        assert hit(s, "demo-notes", "POST", "/api/install", "{\"entry\":\"forecast\"}").status == 403
+        assert hit(s, "demo-agent", "GET", "/api/catalog?q=issues", "").body.contains("\"id\":\"issues\"")
+        assert hit(s, "demo-agent", "POST", "/api/install", "{\"entry\":\"issues\"}").body.contains("connect/abc")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+test "an agent imports an app within its scope" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        assert importing(s, "demo-agent", "remote", "mcp").contains("\"slug\":\"remote\"")
+        assert importing(s, "demo-agent", "remote", "mcp").contains("conflict")
+        assert importing(s, "demo-agent", "other", "soap").contains("invalid")
+        assert importing(s, "demo-agent", "thews", "mcp").contains("denied")
+        assert importing(s, "demo-notes", "beyond", "mcp").contains("denied")
+        assert importing(s, "demo-agent", "../x", "mcp").contains("invalid")
+        assert hit(s, "demo-notes", "POST", "/api/import", "{\"slug\":\"beyond\",\"kind\":\"mcp\",\"url\":\"https://a.test/mcp\"}").status == 403
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "pages cut at character boundaries" {
+    let p = page("aéb", 0, 2)
+    assert p.text == "a" && p.next == 1
+    assert page("aéb", 1, 2).text == "é"
+    assert page("abc", 9, 2).next == 0
+}
+
+fn git_ask(s: std.sync.Shared<std.sync.Mutex<FakeState>>, token: str, method: str, target: str, body: str, zip: bool) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    let at = target.find("?") ?? target.len()
+    let kind = if target.ends_with("receive-pack") { "receive" } else { "upload" }
+    let req = core.Req { method: method.clone(), path: target[0..at].clone(), bytes: std.bytes.of_str(body), headers: [core.Field { name: "Content-Type", value: "application/x-git-$kind-pack-request" }] }
+    if zip {
+        req.bytes = std.compress.gzip.compress(std.bytes.of_str(body))
+        req.headers.push(core.Field { name: "Content-Encoding", value: "gzip" })
+    }
+    if at < target.len() { req.query = target[at + 1..].clone() }
+    if token != "" { req.headers.push(core.Field { name: "Authorization", value: "Basic ${std.enc.base64_str(std.bytes.of_str("me:$token"), .Standard)}" }) }
+    send(s, req)
+}
+fn said(r: core.Res) -> str { if r.bytes.is_empty() { r.body.clone() } else { std.text.from_utf8_lossy(r.bytes) } }
+fn pkt(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    git.line(mut b, text)
+    std.text.from_utf8_lossy(b)
+}
+
+test "Git signs in, sees only its apps and gets one branch" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let look = "/git/notes/info/refs?service=git-upload-pack"
+        for token in ["", "wrong"] {
+            let r = git_ask(s, token, "GET", look, "", false)
+            assert r.status == 401 && (core.header(r.headers, "www-authenticate") ?? "").starts_with("Basic ")
+        }
+        // A bearer token is for the API. Here a page of another site could make a browser send nothing it doesn't have.
+        assert hit(s, "demo-owner", "GET", look, "").status == 401
+        assert git_ask(s, "demo-notes", "GET", "/git/vault/info/refs?service=git-upload-pack", "", false).status == 404
+        assert git_ask(s, "demo-agent", "GET", "/git/nope/info/refs?service=git-upload-pack", "", false).status == 404
+        assert git_ask(s, "demo-notes", "GET", "/git/notes.git/info/refs?service=git-upload-pack", "", false).status == 200
+        assert git_ask(s, "demo-notes", "GET", "/git/notes/info/refs", "", false).status == 404
+        assert git_ask(s, "demo-notes", "GET", "/git/notes/objects/info/packs", "", false).status == 404
+        assert git_ask(s, "demo-notes", "GET", "/git/notes/git-upload-pack", "", false).status == 404
+        let r = git_ask(s, "demo-notes", "GET", look, "", false)
+        assert r.content_type == "application/x-git-upload-pack-advertisement"
+        assert said(r).starts_with("001e# service=git-upload-pack\n0000") && said(r).contains("symref=HEAD:refs/heads/main")
+
+        let post = core.Req { method: "POST", path: "/git/notes/git-receive-pack", headers: [core.Field { name: "Authorization", value: "Basic ${std.enc.base64_str(std.bytes.of_str("me:demo-notes"), .Standard)}" }] }
+        assert send(s, post).status == 415
+    }
+}
+
+test "Git finds common commits before it gets a pack" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let at = "/git/notes/git-upload-pack"
+        let want = "${pkt("want $FAKE_HEAD side-band-64k agent=git/2\n")}0000"
+        assert said(git_ask(s, "demo-notes", "POST", at, "$want${pkt("done\n")}", false)) == "0008NAK\n000f\u{1}PACK for 00000"
+        assert said(git_ask(s, "demo-notes", "POST", at, "$want${pkt("have ${git.NO_ID}\n")}0000", true)) == "0008NAK\n"
+        let known = "$want${pkt("have ${git.NO_ID}\n")}${pkt("have $FAKE_HEAD\n")}"
+        assert said(git_ask(s, "demo-notes", "POST", at, "${known}0000", false)) == "0031ACK $FAKE_HEAD\n"
+        assert said(git_ask(s, "demo-notes", "POST", at, "$known${pkt("done\n")}", true)) == "0031ACK $FAKE_HEAD\n000f\u{1}PACK for 10000"
+        assert said(git_ask(s, "demo-notes", "POST", at, "${pkt("want $FAKE_HEAD\n")}${pkt("deepen 1\n")}0000", false)).contains("ERR Thews only does full clones")
+        assert said(git_ask(s, "demo-notes", "POST", at, "00zz", false)).contains("ERR ")
+        assert git_ask(s, "demo-notes", "POST", at, "", false).status == 200
+    }
+}
+
+test "a push saves, and deploys only when it's told to" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let at = "/git/notes/git-receive-pack"
+        let new = std.text.repeat("a", 40)
+        let ability = "\u{0} report-status side-band-64k push-options"
+        let head = "${pkt("$FAKE_HEAD $new refs/heads/main$ability")}0000"
+        let plain = said(git_ask(s, "demo-notes", "POST", at, "${head}0000PACK", false))
+        assert plain.contains("Saved 1 commit. Nothing is deployed yet.") && plain.contains("unpack ok\n") && plain.contains("ok refs/heads/main\n")
+        let asked = said(git_ask(s, "demo-notes", "POST", at, "$head${pkt("deploy")}0000PACK", false))
+        assert asked.contains("Saved 1 commit. Deployed.")
+        let old = said(git_ask(s, "demo-notes", "POST", at, "${pkt("$new $new refs/heads/main$ability")}00000000PACK", false))
+        assert old.contains("ng refs/heads/main Pull first.\n") && !old.contains("Saved")
+        let gone = said(git_ask(s, "demo-notes", "POST", at, "${pkt("$FAKE_HEAD ${git.NO_ID} refs/heads/main$ability")}00000000", false))
+        assert gone.contains("ng refs/heads/main main can't be deleted")
+        let tag = said(git_ask(s, "demo-notes", "POST", at, "${pkt("${git.NO_ID} $new refs/tags/v1$ability")}00000000PACK", false))
+        assert tag.contains("ng refs/tags/v1 Thews keeps one branch, main")
+        assert said(git_ask(s, "demo-notes", "POST", at, "0000", false)) == ""
+        assert git_ask(s, "demo-notes", "POST", at, "nonsense", false).status == 400
+        assert printable("a\u{1b}[31m\tb\u{9b}c\r\n") == "a[31m\tbc\n"
+    }
+}
+
+test "each app has a tool of its own, with the same limits as call" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+        let all = rpc(s, "demo-agent", "2025-11-25", list).body
+        assert all.contains("\"name\":\"notes\"") && all.contains("\"name\":\"vault\"")
+        assert all.contains("list(), add(text), clear()") && all.contains("\"enum\":[\"open\"]")
+        let some = rpc(s, "demo-notes", "2025-11-25", list).body
+        assert some.contains("\"name\":\"notes\"") && !some.contains("vault")
+        let hidden = rpc(s, "demo-notes", "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"vault\",\"arguments\":{\"operation\":\"open\"}}}")
+        assert hidden.body.contains("Unknown tool: vault")
+
+        assert use_tool(s, "demo-agent", "notes", "{\"operation\":\"list\"}").contains("\"value\":[\"milk\"]")
+        assert use_tool(s, "demo-agent", "notes", "{\"operation\":\"notes.add\",\"input\":{\"text\":\"tea\"}}").contains("\"value\":2")
+        assert str_at(use_tool(s, "demo-agent", "notes", "{\"operation\":\"clear\"}"), "status", "") == "approval-required"
+        assert use_tool(s, "demo-agent", "notes", "{\"operation\":\"nope\"}").contains("not_found")
+        assert use_tool(s, "demo-notes", "notes", "{\"operation\":\"vault.open\"}").contains("not_found")
+        assert use_tool(s, "demo-agent", "notes", "{\"operation\":\"add\",\"text\":\"tea\"}").contains("inside input")
+        let shown = use_tool(s, "demo-agent", "notes", "{}")
+        assert shown.contains("notes.add") && !shown.contains("vault")
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "names and descriptions of app tools" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = fake_state("http://127.0.0.1:7433")
+        let many: Vec<core.ToolDef> = []
+        for i in 0..30 { many.push(core.ToolDef { name: "t$i", effect: if i == 7 { "destructive" } else { "read" } }) }
+        let slot = core.SlotDef { name: "me", provider: "p" }
+        for slug in ["call", "call_app"] {
+            let m = core.Manifest { title: slug.clone(), tools: many.clone(), accounts: [slot.clone()] }
+            state.apps.push(core.App { slug: slug.clone(), title: slug.clone(), active: "v1", manifest: .Some(m) })
+        }
+        state.apps.push(core.App { slug: "unborn", title: "Not deployed", manifest: .Some(core.Manifest { title: "x", tools: many.clone() }) })
+        let s = std.sync.Shared.new_mutex(state)
+        provide { FakeHost(s) } {
+            let who = core.Caller { kind: "agent", id: "a" }
+            assert [n.clone() for (n, _) in app_tools(who)] == ["call_app_app", "call_app", "notes", "vault"]
+            let d = app_defs(who)
+            assert d[0].description.contains("needs an account first") && d[0].description.contains("and 22 more") && !d[0].input.contains("enum")
+            assert !d[0].annotations.read && d[0].annotations.destructive
+            assert d[3].annotations.read && !d[3].description.contains("needs an account")
+        }
+        assert hint(core.ToolDef { name: "x", input: "{\"properties\":{\"a\":{},\"b\":{},\"c\":{},\"d\":{},\"e\":{}},\"required\":[\"b\"]}" }) == "x(a?, b, c?, d?, …)"
+        assert hint(core.ToolDef { name: "x", input: "[" }) == "x()"
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "how a client learns to sign in" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let at = core.Req { method: "POST", path: "/mcp", origin: "http://localhost:7433", headers: [core.Field { name: "Content-Type", value: "application/json" }], body: "{}" }
+        let none = send(s, at)
+        assert none.status == 401
+        assert core.header(none.headers, "www-authenticate") == .Some("Bearer resource_metadata=\"http://localhost:7433/.well-known/oauth-protected-resource/mcp\"")
+        let old = at.clone()
+        old.headers.push(core.Field { name: "Authorization", value: "Bearer thews_at_0" })
+        assert (core.header(send(s, old).headers, "www-authenticate") ?? "").ends_with(", error=\"invalid_token\"")
+        for path in ["$RESOURCE_PATH/mcp", RESOURCE_PATH.clone()] {
+            let r = send(s, core.Req { method: "GET", path: path.clone(), origin: "http://localhost:7433" })
+            assert r.status == 200 && r.body.contains("\"resource\":\"http://localhost:7433/mcp\"") && r.body.contains("\"authorization_servers\":[\"http://127.0.0.1:7433\"]")
+        }
+        let about = send(s, core.Req { method: "GET", path: SERVER_PATH }).body
+        assert str_at(about, "issuer", "") == "http://127.0.0.1:7433" && str_at(about, "token_endpoint", "") == "http://127.0.0.1:7433/oauth/token"
+        assert about.contains("\"code_challenge_methods_supported\":[\"S256\"]") && about.contains("\"authorization_response_iss_parameter_supported\":true")
+        assert send(s, core.Req { method: "POST", path: SERVER_PATH }).status == 405 && send(s, core.Req { method: "GET", path: "/oauth/token" }).status == 405
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "registering a client and getting tokens" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        let json: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }]
+        let made = send(s, core.Req { method: "POST", path: "/oauth/register", headers: json.clone(), body: "{\"client_name\":\"pi\",\"redirect_uris\":[\"http://127.0.0.1:1/cb\"],\"token_endpoint_auth_method\":\"client_secret_basic\",\"scope\":\"x\"}" })
+        assert made.status == 201 && str_at(made.body, "client_id", "") == "client_1" && str_at(made.body, "token_endpoint_auth_method", "") == "none" && !made.body.contains("secret\"")
+        assert str_at(send(s, core.Req { method: "POST", path: "/oauth/register", headers: json.clone(), body: "{}" }).body, "error", "") == "invalid_redirect_uri"
+        assert str_at(send(s, core.Req { method: "POST", path: "/oauth/register", headers: json.clone(), body: "[" }).body, "error", "") == "invalid_client_metadata"
+
+        let good = "grant_type=authorization_code&client_id=client_1&code=good&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&code_verifier=long&resource=http%3A%2F%2F127.0.0.1%3A7433%2Fmcp"
+        let got = ask_token(s, good)
+        assert got.status == 200 && str_at(got.body, "access_token", "") == "thews_at_1" && str_at(got.body, "token_type", "") == "Bearer" && got.body.contains("\"expires_in\":3600")
+        assert core.header(got.headers, "cache-control") == .Some("no-store")
+        for (body, error) in [
+            (good.replace("code=good", "code=bad"), "invalid_grant"), (good.replace("%2Fmcp", "%2Fx"), "invalid_target"), (good.replace("authorization_code", "password"), "unsupported_grant_type"),
+            ("$good&code=good", "invalid_request"), ("grant_type=refresh_token&refresh_token=thews_rt_1", "invalid_client"), ("grant_type=refresh_token&client_id=a&refresh_token=x", "invalid_grant"),
+        ] {
+            let r = ask_token(s, body)
+            if r.status < 400 || str_at(r.body, "error", "") != error { std.test.fail_msg("$body: ${r.status} ${r.body}") }
+        }
+        assert str_at(ask_token(s, "grant_type=refresh_token&client_id=client_1&refresh_token=thews_rt_1").body, "refresh_token", "") == "thews_rt_2"
+        assert send(s, core.Req { method: "POST", path: "/oauth/token", headers: json.clone(), body: good }).status == 400
+
+        // The token is an agent's, and only for /mcp.
+        assert use_tool(s, "thews_at_1", "search", "{}").contains("notes.list") && !use_tool(s, "thews_at_1", "search", "{}").contains("vault")
+        assert hit(s, "thews_at_1", "GET", "/api/apps", "").status == 401
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+fn ask_token(s: std.sync.Shared<std.sync.Mutex<FakeState>>, body: str) -> core.Res needs { std.sys.Clock, std.sys.Random } {
+    send(s, core.Req { method: "POST", path: "/oauth/token", headers: [core.Field { name: "Content-Type", value: "application/x-www-form-urlencoded" }], body: body.clone() })
+}
+
+test "what a connection without the right to manage can do" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+        let mine = rpc(s, "demo-user", "2025-11-25", list).body
+        assert mine.contains("\"name\":\"runs\"") 
+        for (route, method, path) in AGENT_ROUTES {
+            let r = hit(s, "demo-user", method, path.replace(":slug", "notes").replace(":id", "v1").replace(":app", "notes").replace(":name", "use").replace(":path", "notes.list"), "{}")
+            assert (r.status == 403) == is_managing(route)
+        }
+        assert git_ask(s, "demo-user", "GET", "/git/notes/info/refs?service=git-upload-pack", "", false).status == 403
+    }
+}
+test "looking after runs" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let run = str_at(use_tool(s, "demo-user", "call", "{\"calls\":{\"path\":\"notes.clear\"}}"), "run", "")
+        assert use_tool(s, "demo-user", "runs", "{\"action\":\"list\"}").contains("\"path\":\"notes.clear\",\"status\":\"waiting\"")
+        assert use_tool(s, "demo-user", "runs", "{\"action\":\"show\",\"run\":\"$run\"}").contains("\"op\":\"tools.call\"")
+        assert str_at(use_tool(s, "demo-user", "runs", "{\"action\":\"stop\",\"run\":\"$run\"}"), "status", "") == "failed"
+        assert use_tool(s, "demo-notes", "runs", "{\"action\":\"show\",\"run\":\"$run\"}").contains("not_found")
+        assert use_tool(s, "demo-notes", "runs", "{\"action\":\"start\",\"app\":\"vault\",\"name\":\"x\"}").contains("not_found")
+    }
+}
+test "a tool for each operation, or only the general ones" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let list = rpc(s, "demo-direct", "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").body
+        assert list.contains("\"name\":\"notes_list\"") && list.contains("\"name\":\"vault_open\"") && !list.contains("\"name\":\"notes\"") && !list.contains("notes_add")
+        assert use_tool(s, "demo-direct", "notes_list", "{}").contains("milk")
+        assert rpc(s, "demo-direct", "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"notes_add\",\"arguments\":{\"text\":\"x\"}}}").body.contains("Unknown tool")
+        assert rpc(s, "demo-agent", "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"x\"}}").body.contains("Unknown cursor")
+        // Clashing names get a hash, both of them, and stay the same when the other app goes.
+        let state = fake_state("http://127.0.0.1:7433")
+        for (slug, tool) in [("a", "b_c"), ("a_b", "c")] { state.apps.push(core.App { slug: slug.clone(), title: slug.clone(), active: "v1", manifest: .Some(core.Manifest { title: "x", tools: [core.ToolDef { name: tool.clone() }] }) }) }
+        let two = std.sync.Shared.new_mutex(state)
+        defer std.sync.Shared.release_mutex(move two)
+        provide { FakeHost(two) } {
+            let who = core.Caller { kind: "agent", id: "a", tools: "all-tools" }
+            let names = [d.name.clone() for d in directs(who) if d.path == "a.b_c" || d.path == "a_b.c"]
+            assert names.len() == 2 && names[0] != names[1] && names[0].starts_with("a_b_c_") && names[1].starts_with("a_b_c_")
+            assert direct_of(who, names[0]) == .Some("a.b_c")
+            assert tool_page(core.Caller { tools: "general", ..who }, 0).0.contains("\"name\":\"runs\"")
+        }
+    }
+}
+test "schemas that a form can show" {
+    for ok in ["{\"type\":\"object\"}", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\"]},\"b\":{\"type\":\"array\",\"items\":{\"enum\":[\"x\"]}}}}"] { assert flat_form(ok) }
+    for bad in ["{}", "", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\"}}}", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}"] { assert !flat_form(bad) }
+}
+test "why an app can't be used" {
+    let slot = core.SlotDef { name: "me", provider: "p" }
+    let app = core.App { slug: "x", title: "X", active: "v1", manifest: .Some(core.Manifest { title: "X", accounts: [slot] }) }
+    let acc = core.Account { id: "a", provider: "p", method: "m", label: "Ann" }
+    let link = core.Link { app: "x", slot: "me", account: "a" }
+    assert why_not(app, [], []).contains("needs an account for me (p)")
+    assert why_not(app, [link.clone()], [acc.clone()]) == ""
+    assert why_not(app, [link], [core.Account { state: "expired", ..acc }]).contains("signed in again")
+    assert why_not(core.App { active: "", ..app }, [], []).contains("isn't deployed")
+}
+
+test "a skill's other files are listed and read one by one, and apps have pictures" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        assert use_tool(s, "demo-agent", "skills", "{\"app\":\"notes\"}").contains("\"files\":[\"more.md\"]")
+        assert use_tool(s, "demo-agent", "skills", "{\"app\":\"notes\",\"name\":\"use\"}").contains("Read one with `file`: more.md")
+        assert use_tool(s, "demo-agent", "skills", "{\"app\":\"notes\",\"name\":\"use\",\"file\":\"more.md\"}") == "More about notes"
+        assert use_tool(s, "demo-agent", "skills", "{\"app\":\"notes\",\"name\":\"use\",\"file\":\"other.md\"}").contains("not_found")
+        std.sync.Shared.release_mutex(move s)
+    }
+    let a = core.App { slug: "x", title: "X", manifest: .Some(core.Manifest { title: "X", icon: "data:image/png;base64,AA", icon_dark: "data:image/svg+xml;base64,AA" }) }
+    let two = icons_of(a)
+    assert two.len() == 2 && two[0].mime == "image/png" && two[0].theme == "light" && two[1].theme == "dark"
+    let web = icons_of(core.App { slug: "x", title: "X", manifest: .Some(core.Manifest { title: "X", icon: "notion.so" }) })
+    assert std.json.encode(web).contains("url=https://notion.so\",\"sizes\"") && icons_of(core.App { slug: "x", title: "X" })[0].src.starts_with("data:image/svg+xml;base64,")
+}

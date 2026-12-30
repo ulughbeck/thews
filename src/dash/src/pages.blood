@@ -1,0 +1,106 @@
+/// Apps' own pages. `/apps/SLUG/window` is the address that people open, keep and install. It holds the page itself in a frame, below
+/// `/ui/TOKEN/`. No session is needed or used there: the token in the address is all that a page has. It's in
+/// no link or request that leaves the page.
+///
+/// | GET | the document, `HASH.wasm`, `assets/NAME` and `files/NAME` |
+/// | POST | `call`, `wait` and `live`, with JSON |
+namespace dash
+
+/// The page has an origin of its own that nobody shares, so it can't read the dashboard or its cookie. `at` is its own address, and
+/// the only one that it can load anything from or send anything to. The one script that runs is the loader.
+priv fn page_policy(at: str, script: str) -> str {
+    "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads; default-src 'none'; script-src ${core.script_source(script)} 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: $at; media-src $at; connect-src $at; form-action 'none'; base-uri 'none'; frame-ancestors ${at[0..at.find("/ui/") ?? at.len()]}"
+}
+/// For everything else that has a token in its address. Whatever it is, it does nothing when it's opened by itself.
+priv const INERT_CSP: str = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+priv fn page_headers(csp: str) -> Vec<core.Field> {
+    [
+        core.Field { name: "Content-Security-Policy", value: csp.clone() }, core.Field { name: "Referrer-Policy", value: "no-referrer" }
+        // The page's own origin is called `null`, so its requests to its own address count as cross-origin. They carry no cookies.
+        core.Field { name: "Access-Control-Allow-Origin", value: "null" }
+    ]
+}
+
+priv fn app_page(req: core.Req, method: str) -> core.Res needs { core.Host } {
+    let tail = if req.path.len() > 4 { req.path[4..].clone() } else { "" }
+    let end = tail.find("/") ?? tail.len()
+    let token = tail[0..end].clone()
+    if !token_ok(token) { return page_problem("not_found", "There's no app page at this address.") }
+    if end == tail.len() {
+        let r = go("/ui/$token/")
+        r.headers = page_headers(INERT_CSP)
+        r.headers.push(core.Field { name: "Location", value: "/ui/$token/" })
+        return r
+    }
+    let rest = unescape(tail[end + 1..].clone(), false) catch { core.Fault { .. } => return page_problem("invalid", "This address can't be read.") }
+    if method == "POST" { return page_answer(token, rest, req.body) }
+    try {
+        if rest.starts_with("files/") {
+            let f = core.Host.page_file(token, rest[6..].clone())?
+            return page_bytes(shown_kind(f.0), f.1, "no-store")
+        }
+        let (version, p) = core.Host.page(token)?
+        if rest == "" { return page_shell(version, p, "${req.origin}/ui/$token/") }
+        // Its name changes with its content.
+        if rest == p.module {
+            let r = page_bytes("application/wasm", std.enc.base64_decode_vec(p.wasm, .Standard) ?? [], "private, max-age=31536000, immutable")
+            r.headers.push(core.Field { name: "Content-Encoding", value: "deflate" })
+            return r
+        }
+        for a in p.assets { if rest == "assets/${a.name}" { return page_bytes(a.kind, std.enc.base64_decode_vec(a.base64, .Standard) ?? [], "private, max-age=300") } }
+        page_problem("not_found", "The page has nothing at this address.")
+    } catch { core.Fault { code, message } => page_problem(code, message) }
+}
+/// The frame starts at the part of the page that the address names, and the address follows it. Nothing else passes between them.
+priv const WINDOW: str = "(()=>{const f=document.querySelector('iframe');f.src=f.dataset.at+location.hash;addEventListener('message',e=>{if(e.source===f.contentWindow&&typeof e.data==='string'&&e.data[0]==='#')history.replaceState(null,'',e.data)})})()"
+priv fn app_window(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    let token = core.Host.page_token(v.app.slug, c.session)?
+    if !token_ok(token) { fail core.fault("internal", "The app page couldn't be opened.") }
+    let r = core.Res { headers: guarded("${PAGE_CSP.replace("img-src", "img-src data:")}; script-src ${core.script_source(WINDOW)}; frame-src 'self'") }
+    let page = html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${v.app.title}</title>${manifest_link("${v.base}/manifest")}<link rel='icon' href='${html.raw(window_icon(v))}'><link rel='stylesheet' href='/assets/dash.css'></head><body><iframe class='window' title='${v.app.title}' data-at='/ui/$token/' allow='clipboard-write; fullscreen; autoplay'></iframe>"
+    r.body = "${page.text()}${core.script_tag(WINDOW)}</body></html>"
+    r
+}
+/// The browser asks for it without the cookie unless it's told otherwise.
+priv fn manifest_link(at: str) -> html.Html { html"<link rel='manifest' href='$at' crossorigin='use-credentials'>" }
+priv fn window_icon(v: AppView) -> str {
+    if v.m.drawn() { return if v.m.icon.is_empty() { v.m.icon_dark.clone() } else { v.m.icon.clone() } }
+    let logo = v.app.logo()
+    if logo.is_empty() { "data:image/svg+xml;base64,${std.enc.base64_str(std.bytes.of_str(core.letter_svg(v.app.slug, v.app.title)), .Standard)}" } else { logo }
+}
+priv fn window_about(v: AppView) -> core.Res fails { core.Fault } {
+    if !v.m.ui { fail core.fault("not_found", "This app has no page of its own.") }
+    let icon = window_icon(v)
+    let kind = if icon.starts_with("data:image/svg") { "\"sizes\":\"any\",\"type\":\"image/svg+xml\"" } else if icon.starts_with("data:") { "\"sizes\":\"512x512\",\"type\":\"image/png\"" } else { "\"sizes\":\"128x128\",\"type\":\"image/png\"" }
+    let at = core.quote("${v.base}/window")
+    core.Res {
+        content_type: "application/manifest+json", headers: guarded(INERT_CSP)
+        body: "{\"id\":$at,\"start_url\":$at,\"scope\":$at,\"name\":${core.quote(v.app.title)},\"display\":\"standalone\",\"icons\":[{\"src\":${core.quote(icon)},$kind}]}"
+    }
+}
+priv fn page_shell(version: str, p: core.PageFiles, at: str) -> core.Res {
+    let boot = "{\"module\":${core.quote(p.module)},\"version\":${core.quote(version)}}"
+    core.Res { headers: page_headers(page_policy(at, p.script)), body: core.page_document(p, boot) }
+}
+priv fn page_bytes(kind: str, bytes: Vec<u8>, keep: str) -> core.Res {
+    let r = core.Res { content_type: kind.clone(), headers: page_headers(INERT_CSP), bytes: bytes.clone() }
+    r.headers.push(core.Field { name: "Cache-Control", value: keep.clone() })
+    r
+}
+/// What an app says about its files is only believed where it can't hurt.
+priv fn shown_kind(kind: str) -> str {
+    for k in ["image/", "audio/", "video/"] { if core.lower(kind).starts_with(k) { return kind.clone() } }
+    "application/octet-stream"
+}
+/// A failure is an answer too: the loader shows it where it belongs.
+priv fn page_answer(token: str, what: str, body: str) -> core.Res needs { core.Host } {
+    let text = core.Host.page_ask(token, what, body) catch { e => "{\"error\":${std.json.encode(e)}}" }
+    core.Res { content_type: "application/json", headers: page_headers(INERT_CSP), body: text }
+}
+priv fn page_problem(code: str, message: str) -> core.Res {
+    let p = problem(code)
+    core.Res {
+        status: p.status, headers: page_headers(INERT_CSP)
+        body: html"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${p.title}</title><style>:root{color-scheme:light dark}body{font:15px/1.6 system-ui,sans-serif;max-width:480px;margin:20vh auto;padding:0 20px}h1{font-size:20px}</style></head><body><h1>${p.title}</h1><p>${message}</p><p>Go back to the dashboard and choose Open app again.</p></body></html>".text()
+    }
+}

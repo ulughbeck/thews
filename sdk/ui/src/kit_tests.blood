@@ -1,0 +1,35 @@
+namespace ui.doc
+
+@derive(std.Json) pub struct Page { text: str = "", rows: u64 = 0 }
+@derive(std.Json) pub enum Msg { Text(str) }
+impl ui.Page<Msg> for Page {
+    fn view(s: Page, mut v: ui.View<Msg>) {
+        v.input("Text", s.text) { t => .Text(t.clone()) }
+        v.markdown(s.text)
+        v.bars("Apples", [("Mon", 1.0), ("Tue", 2.5)])
+        v.line("Pears", [("Mon", 0.0), ("Tue", -1.0)])
+    }
+    fn update(mut s: Page, move msg: Msg, mut _cx: ui.Cx<Msg>) { match move msg { .Text(t) => s.text = move t } }
+}
+/// The parts of the rendered text as `tag:text`.
+priv fn shown(text: str) -> str fails { sdk.Error } {
+    let s = ui.testing.open<Page, Msg>()?
+    s.fill("Text", text)?
+    let from = 0u64
+    let all = s.nodes()
+    let out: Vec<str> = []
+    for i in 0..all.len() { if (all[i].attrs.lookup("class") ?? "") == "prose" { from = i } }
+    for n in all { if n.inside.contains(from) { out.push("${n.tag}:${n.text}") } }
+    std.text.join(out, "|")
+}
+
+test "Markdown becomes elements" {
+    let s = shown("# Hi\n\nSome **bold** and `a*b*`\nstill\n\n- one\n- [two](https://x.org)\n1. three\n\n```\n<b>\n```\n> said")?
+    assert s.contains("h2:Hi") && s.contains("strong:bold") && s.contains("code:a*b*") && s.contains("a:two") && s.contains("ol:three") && s.contains("code:<b>") && s.contains("blockquote:said")
+}
+test "Markdown that isn't one stays text" {
+    for t in ["2 * 3 * 4", "a [b](javascript:x)", "**", "`", "[", "é*", "#hash", "1.", "<script>x</script>"] { assert !shown(t)?.contains("a:") && shown(t)?.contains(t) }
+}
+test "chart numbers are short" {
+    assert ui.short(2.0) == "2" && ui.short(2.5) == "2.5" && ui.short(0.126) == "0.13" && ui.short(0.05) == "0.05"
+}

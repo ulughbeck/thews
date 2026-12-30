@@ -1,0 +1,175 @@
+/// Several requests or tool calls at once. The worker that asks for them does what it can itself, and workers that are free help. So
+/// it never waits for one to become free, and a busy server only makes it slower.
+namespace host
+
+priv fn requests_of(args: std.json.Value) -> Vec<std.json.Value> { list_of(args, "calls") }
+priv fn list_of(args: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if args.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+// ---- Requests ----
+
+/// How many requests of one list are under way together. Browsers allow about as many for one site.
+const AT_ONCE: u64 = 6
+const MAX_REQUESTS: u64 = 50
+/// A list that's being worked on. `next` is the first request nobody has taken, `hands` counts the workers, and `size` is
+/// that of all answers.
+pub struct Batch { run: str, until: i64, calls: Vec<std.json.Value>, answers: Vec<str>, next: u64 = 0, done: u64 = 0, hands: u64 = 1, size: u64 = 0, parts: Vec<Timed> = [] }
+/// When one request of a list began, in microseconds, how long it took and how it ended. `code` is the error's, and `detail` the line
+/// that a single request would have on the run's page.
+@derive(std.Json)
+pub struct Timed { began: i64 = 0, took: i64 = 0, code: str = "", detail: str = "" }
+/// The answers of a list as the app gets them, and the times of its requests for the journal.
+/// `unsure` when one of them may have gone through, whatever became of its answer.
+priv struct Listed { reply: str, parts: str, unsure: bool }
+
+/// Each request has its own answer or error, in the order of the requests.
+priv fn http_all(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } { http_list(c, ctx, args)?.reply }
+priv fn http_list(c: Core, ctx: Ctx, args: std.json.Value) -> Listed needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let calls = requests_of(args)
+    if calls.is_empty() || calls.len() > MAX_REQUESTS { fail core.fault("invalid", "http.all takes 1 to $MAX_REQUESTS requests") }
+    let id = core.uid("all")
+    let n = calls.len()
+    with_live(c) { l => l.batches.insert(id.clone(), Batch { run: ctx.run.id.clone(), until: ctx.until, calls: calls.clone(), answers: ["" for x in calls], parts: [Timed {} for x in calls] }) }
+    for i in 1..std.num.min(n, AT_ONCE) { nudge(c) }
+    take_part(c, ctx, id)
+    let nap: i64 = 1
+    loop {
+        let done: Option<Batch> = with_live(c) { l =>
+            let ready = if l.batches.get_view(id) is .Some(b) { b.done == n } else { true }
+            if ready { .Some(l.batches.remove(id) ?? Batch { run: "", until: 0, calls: [], answers: [""] }) } else { .None }
+        }
+        if done is .Some(b) { return Listed { reply: "[${std.text.join(b.answers, ",")}]", parts: enc(b.parts), unsure: b.parts.any { x => x.code == UNSURE } } }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 20)
+    }
+}
+/// Does requests of a list until all are taken.
+priv fn take_part(c: Core, ctx: Ctx, id: str) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    loop {
+        let mine: Option<(u64, std.json.Value)> = with_live(c) { l =>
+            let .Some(b) = l.batches.remove(id) else { return .None }
+            let i = b.next
+            let x = b.calls.get_cloned(i)
+            if x.is_some() { b.next += 1 }
+            l.batches.insert(id.clone(), move b)
+            if x is .Some(call) { .Some((i, call.clone())) } else { .None }
+        }
+        let .Some((i, x)) = mine else { return }
+        let part = Timed { began: now_us(), detail: core.cut(redact(step_detail(.HttpFetch, x), slot_forms(c, ctx, "http.fetch", x)), 300) }
+        let clock = std.sys.Clock.now()
+        let answer = try { ok_reply(http_fetch(c, ctx, x)?) } catch { core.Fault { code, message } => {
+            part.code = code.clone()
+            error_reply(code, message)
+        } }
+        part.took = ((std.sys.Clock.now() - clock) / 1000).to_i64()
+        with_live(c) { l =>
+            let .Some(b) = l.batches.remove(id) else { return }
+            b.parts[i] = part.clone()
+            // Fifty large answers would take more memory than anyone needs, and couldn't be given to the app anyway.
+            let fits = b.size + answer.len() <= MAX_REPLY - MAX_REQUESTS * 1024
+            b.answers[i] = if fits { answer.clone() } else { error_reply("limit", "the request was made, but its answer and the others are over ${MAX_REPLY / 1_048_576} MB together. Save large ones as files") }
+            if fits { b.size += answer.len() }
+            b.done += 1
+            l.batches.insert(id.clone(), move b)
+        }
+    }
+}
+/// Helps with a list that has requests left. False when there is none.
+priv fn help(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let found: Option<(str, str, i64)> = with_live(c) { l =>
+        for id in l.batches.keys() {
+            let .Some(b) = l.batches.remove(id) else { continue }
+            let wanted = b.next < b.calls.len() && b.hands < AT_ONCE
+            if wanted { b.hands += 1 }
+            let at = (id.clone(), b.run.clone(), b.until)
+            l.batches.insert(id.clone(), move b)
+            if wanted { return .Some(at) }
+        }
+        .None
+    }
+    let .Some((id, run_id, until)) = found else { return false }
+    // Without a context this worker can't help, and the one that asked does it.
+    let ctx = try {
+        let r = run_row(c, run_id)?
+        Ctx { manifest: manifest_of(c, r.version)? ?? core.Manifest { title: "" }, run: r, until }
+    } catch { core.Fault { .. } => return true }
+    take_part(c, ctx, id)
+    true
+}
+
+// ---- Tool calls ----
+
+/// A run takes a process, so an app gets no more than this many at a time. The SDK sends longer lists in several goes.
+const MAX_TOGETHER: u64 = 16
+
+/// One call as the journal has it: the run that makes it, or why it couldn't start.
+@derive(std.Json)
+priv struct Started { run: str = "", refused: Option<core.Fault> = .None }
+
+priv fn start_children(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let calls = requests_of(args)
+    if calls.is_empty() || calls.len() > MAX_TOGETHER { fail core.fault("invalid", "tools.all takes 1 to $MAX_TOGETHER calls") }
+    if ctx.run.depth >= MAX_DEPTH { fail core.fault("limit", "tool calls are nested too deeply") }
+    let list: Vec<Started> = []
+    let drafts: Vec<Draft> = []
+    for x in calls {
+        let made = try child_draft(c, ctx, x)
+        if made is .Err(e) { list.push(Started { refused: .Some(e.clone()) }) }
+        if made is .Ok(d) {
+            list.push(Started { run: core.uid("run") })
+            drafts.push(d.clone())
+        }
+    }
+    let t = moment(s)
+    let ids = [x.run.clone() for x in list if !x.run.is_empty()]
+    atomically(c) { d => try {
+        still_running(mut d, ctx.run.id)?
+        for i in 0..drafts.len() { insert_run(mut d, ids[i], drafts[i], t.at)? }
+        put_step(mut d, ctx.run.id, s, Note { status: .Child, child: enc(list) }, t)?
+    } }?
+    for x in drafts { if !x.ask { nudge(c) } }
+    follow_children(c, ctx.run.id, s, enc(list))?
+}
+
+/// Waits for all of them. When only paused ones are left, the run pauses with the first of those, and comes back here when that one
+/// has ended.
+priv fn follow_children(c: Core, parent: str, s: Step, kept: str) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let list = std.json.decode<Vec<Started>>(kept) catch { e => fail damaged("step") }
+    for x in list { if !x.run.is_empty() && claim_one(c, x.run)? { drive(c, x.run) } }
+    let nap: i64 = 2
+    loop {
+        let paused = ""
+        let busy = false
+        for x in list {
+            if x.run.is_empty() { continue }
+            let r = run_row(c, x.run)?
+            if is_final(r.status) { continue }
+            if r.status is .Waiting | .Sleeping { if paused.is_empty() { paused = x.run.clone() } } else { busy = true }
+            // One that was approved in the meantime is queued again.
+            if claim_one(c, x.run)? { drive(c, x.run) }
+        }
+        if !busy && !paused.is_empty() { return .Child(paused) }
+        if !busy { break }
+        if is_closing(c) || run_row(c, parent)?.status != .Running { return .Left }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 50)
+    }
+    let out: Vec<str> = []
+    let unsure = false
+    for x in list {
+        if x.refused is .Some(e) {
+            out.push(error_reply(e.code, e.message))
+            continue
+        }
+        let r = run_row(c, x.run)?
+        if r.status == .Unknown { unsure = true }
+        out.push(reply_of(r))
+    }
+    let reply = ok_reply("[${std.text.join(out, ",")}]")
+    if reply.len() > MAX_REPLY { reply = error_reply("limit", "the answers are over ${MAX_REPLY / 1_048_576} MB together") }
+    journal_end(c, parent, s, Note { status: if reply.starts_with("{\"ok\"") { .Done } else { .Failed }, reply: reply.clone(), unsure })?
+    .Reply(reply)
+}

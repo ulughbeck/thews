@@ -1,0 +1,231 @@
+namespace net
+
+/// An absolute http or https URL in canonical form. `host` is lowercase, and an IPv6 host keeps its brackets.
+/// `port` is always the real port. `path` starts with `/` and has no dot segments. The fragment is dropped.
+@derive(Eq)
+pub struct Url { scheme: str, host: str, port: u16, path: str = "/", query: str = "" }
+
+const MAX_URL: u64 = 8192
+
+pub fn Url.origin(u: Url) -> str {
+    let usual: u16 = if u.scheme == "https" { 443 } else { 80 }
+    if u.port == usual { "${u.scheme}://${u.host}" } else { "${u.scheme}://${u.host}:${u.port}" }
+}
+pub fn Url.text(u: Url) -> str {
+    let q = if u.query == "" { "" } else { "?${u.query}" }
+    "${u.origin()}${u.path}$q"
+}
+
+/// Parses an absolute URL. Refuses userinfo, spaces, control characters, backslashes and any spelling of an IP
+/// address other than plain dotted decimal or bracketed IPv6.
+pub fn parse(url: str) -> Url fails { core.Fault } {
+    if url.len() > MAX_URL { fail bad("the URL is too long") }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 127 { fail bad("the URL has a space or control character") }
+        if b == '\\' { fail bad("the URL has a backslash") }
+    }
+    let colon = url.find("://") ?? 0
+    let scheme = core.lower(url[0..colon])
+    if scheme != "http" && scheme != "https" { fail bad("the URL must start with http:// or https://") }
+    let start = colon + 3
+    let end = until(url, start, "/?#")
+    let (host, port) = authority(url[start..end], scheme)?
+    let (path, query) = split_target(url[end..url.len()])
+    Url { scheme, host, port, path: clean_path(path), query }
+}
+
+/// Resolves a link or `Location` value against an absolute URL. Surrounding whitespace is ignored and inner spaces
+/// are escaped, as browsers do.
+pub fn resolve(base: str, link: str) -> str fails { core.Fault } {
+    let b = parse(base)?
+    let r = link.trim().replace(" ", "%20")
+    if r == "" { return b.text() }
+    for i in 0..r.len() { if r.byte(i) < ' ' || r.byte(i) == '\\' { fail bad("the link has a control character or backslash") } }
+    if has_scheme(r) { return parse(r)?.text() }
+    if r.starts_with("//") { return parse("${b.scheme}:$r")?.text() }
+    let (path, query) = split_target(r)
+    let same_page = r.byte(0) == '#'
+    let u = Url {
+        scheme: b.scheme.clone(), host: b.host.clone(), port: b.port,
+        path: if path == "" {
+            b.path.clone()
+        } else if path.byte(0) == '/' {
+            clean_path(path)
+        } else {
+            clean_path("${b.path[0..last_slash(b.path) + 1]}$path")
+        },
+        query: if same_page { b.query.clone() } else { query }
+    }
+    let out = u.text()
+    if out.len() > MAX_URL { fail bad("the URL is too long") }
+    out
+}
+
+/// `scheme://host`, with the port only when it isn't the scheme's default.
+pub fn origin_of(url: str) -> str fails { core.Fault } { parse(url)?.origin() }
+
+/// Whether `url` belongs to one of `hosts`: exact origins, or `https://*.example.com` for subdomains at any depth but
+/// not `example.com` itself. A malformed URL or entry never matches.
+pub fn allowed(url: str, hosts: Vec<str>) -> bool {
+    let u = parse(url) catch { core.Fault { .. } => return false }
+    let origin = u.origin()
+    for h in hosts {
+        if h.contains("*") {
+            let suffix = wildcard(h) ?? continue
+            if u.scheme == "https" && u.port == suffix.port && u.host.len() > suffix.host.len() + 1 &&
+                u.host.ends_with(".${suffix.host}") { return true }
+        } else if exact(h) is .Some(o) && o == origin { return true }
+    }
+    false
+}
+
+/// Whether `entry` is a form `allowed` can match. Use it to check a manifest or an operator's setting.
+pub fn host_rule_ok(entry: str) -> bool {
+    if entry.contains("*") { wildcard(entry).is_some() } else { exact(entry).is_some() }
+}
+
+/// Whether the URL's exact origin is listed. Wildcards never match.
+priv fn listed(u: Url, origins: Vec<str>) -> bool {
+    let origin = u.origin()
+    for o in origins { if exact(o) is .Some(x) && x == origin { return true } }
+    false
+}
+
+priv fn bad(why: str) -> core.Fault { core.fault("invalid", why) }
+
+/// An entry must be only an origin, so that a path in it isn't silently ignored.
+priv fn exact(entry: str) -> Option<str> {
+    let u = parse(entry) catch { core.Fault { .. } => return .None }
+    if u.path != "/" || u.query != "" || entry.contains("#") { return .None }
+    .Some(u.origin())
+}
+
+/// The part after `*.`. A single label such as `*.com` is refused.
+priv fn wildcard(entry: str) -> Option<Url> {
+    if !entry.starts_with("https://*.") { return .None }
+    let rest = "https://${entry[10..entry.len()]}"
+    if exact(rest).is_none() { return .None }
+    let u = parse(rest) catch { core.Fault { .. } => return .None }
+    if !u.host.contains(".") || literal(u.host).is_some() { return .None }
+    .Some(u)
+}
+
+priv fn has_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' { return i > 0 }
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let other = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !(letter || (i > 0 && other)) { return false }
+    }
+    false
+}
+
+priv fn until(s: str, from: u64, stops: str) -> u64 {
+    for i in from..s.len() { for j in 0..stops.len() { if s.byte(i) == stops.byte(j) { return i } } }
+    s.len()
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
+    at
+}
+
+priv fn split_target(s: str) -> (str, str) {
+    let end = until(s, 0, "#")
+    let mark = until(s, 0, "?#")
+    let query = if mark < end { escape(s[mark + 1..end]) } else { "" }
+    (escape(s[0..mark]), query)
+}
+
+/// Escapes bytes a request line can't carry. Existing escapes stay as they are.
+priv fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b > 126 || b == '"' || b == '<' || b == '>' || b == '`' {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Removes `.` and `..` segments, including their escaped spellings.
+priv fn clean_path(path: str) -> str {
+    let kept: Vec<str> = []
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let last = i + 1 == parts.len()
+        let plain = core.lower(parts[i]).replace("%2e", ".")
+        if plain == "." || plain == ".." {
+            if plain == ".." && kept.len() > 0 { kept.truncate(kept.len() - 1) }
+            if last { kept.push("") }
+        } else { kept.push(parts[i].clone()) }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+priv fn authority(s: str, scheme: str) -> (str, u16) fails { core.Fault } {
+    if s == "" { fail bad("the URL has no host") }
+    if s.contains("@") { fail bad("the URL has a username or password") }
+    let six = s.byte(0) == '['
+    let end = if six { (s.find("]") ?? fail bad("the URL has a bad host")) + 1 } else { until(s, 0, ":") }
+    let name = s[0..end].clone()
+    let host = if six { ipv6_host(name)? } else { host_name(name)? }
+    if end == s.len() { return (host, if scheme == "https" { 443 } else { 80 }) }
+    if s.byte(end) != ':' { fail bad("the URL has a bad host") }
+    (host, port_of(s[end + 1..s.len()])?)
+}
+
+priv fn port_of(s: str) -> u16 fails { core.Fault } {
+    if s.len() == 0 || s.len() > 5 || s.byte(0) == '0' { fail bad("the URL has a bad port") }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { fail bad("the URL has a bad port") }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n > 65535 { fail bad("the URL has a bad port") }
+    n.to_u16()
+}
+
+priv fn ipv6_host(s: str) -> str fails { core.Fault } {
+    let ip = std.sys.Ipv6Addr.parse(s[1..s.len() - 1]) catch { std.Malformed { .. } => fail bad("the URL has a bad IPv6 address") }
+    "[${ip.text()}]"
+}
+
+priv fn host_name(raw: str) -> str fails { core.Fault } {
+    let ascii = true
+    for i in 0..raw.len() { if raw.byte(i) > 127 { ascii = false } }
+    let host = if ascii {
+        core.lower(raw)
+    } else {
+        std.url.domain_to_ascii(raw) catch { std.Malformed { .. } => fail bad("the URL has a bad host") }
+    }
+    if host.len() == 0 || host.len() > 253 { fail bad("the URL has a bad host") }
+    let labels = host.split(".")
+    for l in labels { if l.len() == 0 || l.len() > 63 { fail bad("the URL has a bad host") } }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_') {
+            fail bad("the URL has a bad host")
+        }
+    }
+    // Resolvers read a numeric last label as IPv4 shorthand (127.1, 0x7f000001, 2130706433).
+    if numeric(labels[labels.len() - 1]) {
+        let _ = std.sys.Ipv4Addr.parse(host) catch {
+            std.Malformed { .. } => fail bad("the URL has an unusual IP address spelling")
+        }
+    }
+    host
+}
+
+priv fn numeric(label: str) -> bool {
+    if label.starts_with("0x") { return true }
+    for i in 0..label.len() { if label.byte(i) < '0' || label.byte(i) > '9' { return false } }
+    true
+}

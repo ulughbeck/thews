@@ -1,0 +1,75 @@
+namespace journeys
+
+const MB: u64 = 1_048_576
+const LABELS: str = "create table labels (id integer primary key, file text not null, text text not null)"
+
+priv fn file_json(path: str, text: str) -> str { "{\"path\":${quote(path)},\"text\":${quote(text)}}" }
+/// Saves the app with these migrations and deploys it. Returns the build's answer.
+priv fn World.ship(w: World, app: str, sql: Vec<(str, str)>) -> std.json.Value needs { Outside } fails { Bad } {
+    let files = [file_json("app.blood", app)].to_vec()
+    for s in sql { files.push(file_json("migrations/${s.0}.sql", s.1)) }
+    let _ = w.api("PUT", "/api/apps/shelf/source", "{\"files\":[${std.text.join(files, ",")}]}")?
+    w.api("POST", "/api/apps/shelf/deploy", "{}")?
+}
+
+/// Large files, forms, rows, migrations, the cache and requests at the same time.
+priv fn data(mut w: World) needs { Outside } fails { Bad } {
+    w.serve()?
+    let b = w.sign_in()?
+    let app = w.source("shelf")?
+    let _ = w.api("POST", "/api/apps", "{\"slug\":\"shelf\",\"files\":[${file_json("app.blood", app)}]}")?
+    let one: (str, str) = ("0001_labels", LABELS)
+    let two: (str, str) = ("0002_color", "alter table labels add column color text not null default 'red'")
+    let first = w.ship(app, [one.clone()])?
+    want(text(first, "ok") == "true", "the first deploy: ${text(first, "log")}")?
+
+    // Through the app: over what fits a message of 2 MB, and exactly as many bytes come back.
+    for size in [1000u64, 20 * MB] {
+        let hash = w.fixture_get("/blob?size=$size")?.header("x-sha256")
+        let r = w.call("shelf.round", "{\"size\":$size}")?
+        same("$size bytes through the app", r.encode(), "[\"true\",\"$hash\",\"$hash\",\"${size + 1}\"]")?
+    }
+    // Past the app: larger than a message may be.
+    let big = 60 * MB
+    let hash = w.fixture_get("/blob?size=$big")?.header("x-sha256")
+    let info = w.call("shelf.fetch", "{\"size\":$big}")?
+    same("the stored size", text(info, "size"), "$big")?
+    same("the stored type", text(info, "type"), "image/png")?
+    let sent = w.call("shelf.send", "{\"name\":\"big\"}")?
+    same("what the site got", text(sent, "sha256"), hash)?
+    let form = w.call("shelf.send_form", "{\"name\":\"small\"}")?
+    same("the form's fields", text(form, "parts"), "3")?
+    has("the form's type", text(form, "type"), "multipart/form-data; boundary=")?
+
+    same("the first label's ID", w.call("shelf.label", "{\"file\":\"big\",\"text\":\"holiday\"}")?.encode(), "1")?
+    // A crash loses nothing.
+    let _ = w.halt(9)?
+    w.serve()?
+    same("the file after a crash", w.call("shelf.info", "{\"name\":\"big\"}")?.encode(), "true")?
+
+    let second = w.ship(app, [one.clone(), two.clone()])?
+    want(text(second, "ok") == "true", "the second deploy: ${text(second, "log")}")?
+    same("old rows after a migration", w.call("shelf.labels")?.encode(), "[{\"id\":1,\"file\":\"big\",\"text\":\"holiday\",\"color\":\"red\"}]")?
+    let bad = w.ship(app, [one.clone(), two.clone(), ("0003_bad", "create table more (x); insert into nowhere values (1)")])?
+    same("a deploy with a bad migration", text(bad, "ok"), "false")?
+    has("why it failed", text(bad, "log"), "migrations/0003_bad.sql")?
+    has("why an applied migration can't change", text(w.ship(app, [one.clone(), ("0002_color", "select 1")])?, "log"), "can't change")?
+    same("the app after both", w.call("shelf.label", "{\"file\":\"small\",\"text\":\"x\"}")?.encode(), "2")?
+    let _ = w.api("POST", "/api/apps/shelf/activate", "{\"version\":${quote(text(first, "version"))}}")?
+    same("rows after going back", "${items(w.call("shelf.labels")?, "").len()}", "2")?
+
+    let began = now_ms()
+    same("several requests", w.call("shelf.many", "{\"ms\":1500}")?.encode(), "[\"200\",\"404\",\"200\",\"upstream\",\"200\",\"200\"]")?
+    want(now_ms() - began < 4500, "four requests of 1.5 s took ${now_ms() - began} ms")?
+    began = now_ms()
+    same("several tools", w.call("shelf.tools", "{\"ms\":1500}")?.encode(), "[\"6\",\"not_found\",\"6\"]")?
+    want(now_ms() - began < 4500, "two tools of 1.5 s took ${now_ms() - began} ms")?
+
+    w.forget_seen()?
+    let who = w.call("shelf.cached")?.encode()
+    same("the cached answer", w.call("shelf.cached")?.encode(), who)?
+    same("requests for a cached answer", "${w.count("GET", "/api/whoami")?}", "1")?
+
+    b.submit(b.open("/apps/shelf/settings")?, "/apps/shelf/delete")?
+    for e in std.sys.Fs.list("${w.data}/apps") ?? [] { fail wrong("a deleted app left ${e.name}") }
+}

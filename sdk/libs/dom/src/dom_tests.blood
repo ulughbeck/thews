@@ -1,0 +1,87 @@
+namespace dom
+
+/// The tree as nested parentheses, with text in quotes.
+priv fn outline(source: str) -> str {
+    let d = parse(source)
+    let out = ""
+    let ends: Vec<u64> = []
+    for i in 0..d.nodes.len() {
+        while (ends.get_view(ends.len().wrapping_sub(1)) ?? NONE) <= i {
+            ends.truncate(ends.len() - 1)
+            out.push(")")
+        }
+        if d.nodes[i].tag.is_empty() { out.push("'${d.nodes[i].text}'") } else {
+            out.push(if i == 0 { "" } else { "(" })
+            out.push(d.nodes[i].tag)
+            if i > 0 { ends.push(d.nodes[i].end) }
+            for a in d.nodes[i].attrs { out.push("[${a.name}=${a.value}]") }
+        }
+    }
+    for _ in ends { out.push(")") }
+    out.replace("html(body", "").replace("(head)", "")
+}
+
+test "ordinary markup" {
+    assert outline("<!doctype html><html lang=en><head><title>A &amp; B</title></head><body class='x'><p>Hi <b>there</b></p></body></html>") == "html[lang=en](head(title'A & B'))(body[class=x](p'Hi '(b'there')))"
+}
+test "attribute quoting" {
+    assert outline("<a href=x/y TITLE = \"q>'\" data-a='\"' b b=2 c=&quot;&copy=1&copy;>t</a>") == "(a[href=x/y][title=q>'][data-a=\"][b=][c=\"&copy=1©]'t'))"
+    assert outline("<a/b/c=d/>x") == "(a[b=][c=d/]'x'))"
+}
+test "optional end tags" {
+    assert outline("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>") == "(ul(li'a')(li'b'(ul(li'c')))(li'd')))"
+    assert outline("<p>a<p>b<div>c</div>") == "(p'a')(p'b')(div'c'))"
+    assert outline("<dl><dt>a<dd>b<dt>c</dl>") == "(dl(dt'a')(dd'b')(dt'c')))"
+    assert outline("<select><option>a<option>b<optgroup><option>c</select>d") == "(select(option'a')(option'b')(optgroup(option'c')))'d')"
+}
+test "tables gain the rows a browser adds" {
+    assert outline("<table><tr><td>a<td>b<tr><td>c</table>d") == "(table(tbody(tr(td'a')(td'b'))(tr(td'c'))))'d')"
+    assert outline("<table><td>a<table><td>b</table>c</table>") == "(table(tbody(tr(td'a'(table(tbody(tr(td'b'))))'c')))))"
+    assert outline("<tr><td>a</td></tr>") == "'a')"
+}
+test "misnested and unclosed tags" {
+    assert outline("<b><p>x</b>y</p>z") == "(b(p'xy'))'z')"
+    assert outline("<div><a href=1>x<a href=2>y</div>z") == "(div(a[href=1]'x')(a[href=2]'y'))'z')"
+    assert outline("</div></p></x>a</span>b") == "'ab')"
+    assert outline("a<div") == "'a')"
+    assert outline("a<div title=\"never closed>text") == "'a')"
+    assert outline("a<!-- never closed <p>text") == "'a')"
+}
+test "text that looks like markup" {
+    assert outline("1 < 2 <3 a<>b</>c<!x>d<?y?>e") == "'1 < 2 <3 a<>bcde')"
+    assert outline("<!-->a<!--->b<!-- x -- y --!>c<!----->d") == "'abcd')"
+    assert outline("<div><script>if (a<b) '</div>' <!-- x</scripty></script >c</div>") == "(div(script'if (a<b) '</div>' <!-- x</scripty>')'c'))"
+    assert outline("<textarea>\n<b>&lt;</TEXTAREA>z") == "(textarea'<b><')'z')"
+    assert outline("<p><textarea>open") == "(p(textarea'open')))"
+}
+test "character references" {
+    assert decode("&lt;&#65;&#x42;&#X43&amp &notit; &nope; &", .Data) == "<ABC& ¬it; &nope; &"
+    assert decode("&#0;&#xD800;&#x110000;&#99999999999999999999;&#128;&#;&#x;", .Data) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}€&#;&#x;"
+    assert decode("é&eacute;日", .Data) == "éé日"
+    assert decode("a?b&amp=1&lt2&gt;", .Attribute) == "a?b&amp=1&lt2>"
+}
+test "a form owns fields that markup puts outside it" {
+    let d = parse("<table><form id=f><tr><td><input name=a></td></tr></form></table><input name=b><form><form><input name=c>")
+    let owners: Vec<bool> = []
+    for n in d.nodes { if n.tag == "input" { owners.push(n.owner != NONE) } }
+    assert owners == [true, false, true]
+}
+test "hostile sizes stay linear and bounded" {
+    let started = std.perf.heap_allocs()
+    let d = parse(std.text.repeat("<div>", 60000))
+    assert d.nodes.len() == 60002
+    assert d.nodes[1].end == 60002
+    let again = parse("${std.text.repeat("<b><a x=<p><li><td><table>", 30000)}")
+    assert again.truncated
+    assert again.nodes.len() <= MAX_NODES + 4
+    assert parse(std.text.repeat("<", 1000000)).nodes.len() == 3
+    assert parse(std.text.repeat("&", 1000000)).nodes.len() == 3
+    assert parse(std.text.repeat("</", 500000)).nodes.len() <= 3
+    assert parse(std.text.repeat("<!--", 250000)).nodes.len() == 1
+    assert parse(std.text.repeat("<script></scrip", 60000)).nodes.len() <= 4
+    assert parse(std.text.repeat("<a b='", 100000)).nodes.len() <= 100000
+    assert parse("<a ${std.text.repeat("x y=1 ", 100000)}>").nodes[2].attrs.len() == 2
+    assert parse(std.text.repeat("</div><div>", 60000)).nodes.len() == 60002
+    assert parse(std.text.repeat("x", 5000000)).truncated
+    assert std.perf.heap_allocs() > started
+}

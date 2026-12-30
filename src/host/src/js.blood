@@ -1,0 +1,219 @@
+namespace host
+
+priv fn parse_json(text: str, what: str) -> std.json.Value fails { core.Fault } {
+    std.json.Value.parse(text) catch { e => fail core.fault("invalid", "$what is not valid JSON") }
+}
+priv fn among(s: str, list: Vec<str>) -> bool { list.contains(s) }
+priv fn is_json(text: str) -> bool {
+    let _ = std.json.Value.parse(text) catch { e => return false }
+    true
+}
+/// Text of a member, or empty when it's missing or not a string.
+priv fn gets(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+priv fn getn(v: std.json.Value, key: str, or: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? or } else { or }
+}
+/// A member as JSON text, `null` when missing.
+priv fn getj(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.encode() } else { "null" }
+}
+priv fn enc<T: std.Json>(x: T) -> str { std.json.encode(x) }
+/// Text as a JSON value.
+priv fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
+
+/// How far a check goes. Schemas come from apps and remote servers, and can refer to themselves.
+const MAX_CHECK_DEPTH: u64 = 64
+const MAX_CHECK_STEPS: u64 = 200_000
+const MAX_PATTERN: u64 = 2000
+/// The whole schema, which references point into, and the steps taken so far.
+priv struct Checking { root: std.json.Value, steps: u64 = 0 }
+
+/// Checks `v` against JSON Schema: types, values, numbers, lengths, `pattern`, objects, arrays, `anyOf`, `oneOf`, `allOf`, `not` and
+/// references inside the document. `unenforced` lists what else a schema asks for.
+priv fn check_schema(schema: std.json.Value, v: std.json.Value, at: str) fails { core.Fault } {
+    let c = Checking { root: schema.clone() }
+    check_at(mut c, schema, v, at, 0)?
+}
+priv fn check_at(mut c: Checking, schema: std.json.Value, v: std.json.Value, at: str, depth: u64) fails { core.Fault } {
+    c.steps += 1
+    if depth > MAX_CHECK_DEPTH || c.steps > MAX_CHECK_STEPS { fail core.fault("limit", "$at can't be checked: its schema is nested too deeply") }
+    if schema.as_bool() is .Some(ok) {
+        if !ok { fail core.fault("invalid", "$at is not allowed") }
+        return
+    }
+    if !schema.is_object() { return }
+    let ref = gets(schema, "$$ref")
+    if !ref.is_empty() && find_schema(c.root, ref) is .Some(target) { check_at(mut c, target, v, at, depth + 1)? }
+    check_kind(schema, v, at)?
+    if v.as_str() is .Some(s) { check_text(schema, s, at)? }
+    if v.is_number() { check_number(schema, v, at)? }
+    if v.is_array() {
+        bound(schema, "minItems", "maxItems", v.len(), "$at item count")?
+        if schema.get_view("items") is .Some(item) {
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { check_at(mut c, item, x, "$at[$i]", depth + 1)? } }
+        }
+    }
+    check_members(mut c, schema, v, at, depth)?
+    check_choices(mut c, schema, v, at, depth)?
+}
+priv fn check_kind(schema: std.json.Value, v: std.json.Value, at: str) fails { core.Fault } {
+    if schema.get_view("type") is .Some(t) {
+        let names: Vec<str> = []
+        if t.as_str() is .Some(s) { names.push(s) }
+        for i in 0..(if t.is_array() { t.len() } else { 0 }) {
+            if t.at_view(i) is .Some(x) { names.push(x.as_str() ?? "") }
+        }
+        let hit = names.is_empty()
+        for n in names { if is_type(v, n) { hit = true } }
+        if !hit { fail core.fault("invalid", "$at must be ${std.text.join(names, " or ")}") }
+    }
+    if schema.get_view("enum") is .Some(list) {
+        let hit = false
+        let have = v.encode()
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.encode() == have { hit = true } }
+        if !hit { fail core.fault("invalid", "$at must be one of ${core.cut(list.encode(), 200)}") }
+    }
+    if schema.get_view("const") is .Some(x) && x.encode() != v.encode() { fail core.fault("invalid", "$at must be ${core.cut(x.encode(), 200)}") }
+}
+priv fn check_text(schema: std.json.Value, s: str, at: str) fails { core.Fault } {
+    let n = 0u64
+    for c in s.chars() { n += 1 }
+    bound(schema, "minLength", "maxLength", n, "$at length")?
+    let pattern = gets(schema, "pattern")
+    if pattern.is_empty() { return }
+    // The engine takes time in proportion to the text, whatever the pattern.
+    if matcher(pattern) is .Some(m) && !regex.is_match(m, s) { fail core.fault("invalid", "$at must match the pattern ${core.cut(pattern, 200)}") }
+}
+/// `.None` for a pattern that needs looking around or back, which can take forever. `unenforced` names those.
+priv fn matcher(pattern: str) -> Option<regex.Matcher> {
+    if pattern.len() > MAX_PATTERN { return .None }
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime }) catch { regex.Refused { .. } => return .None }
+    .Some(m)
+}
+priv fn check_number(schema: std.json.Value, v: std.json.Value, at: str) fails { core.Fault } {
+    let x = v.as_f64() ?? 0.0
+    let limit = [("minimum", "at least"), ("maximum", "at most"), ("exclusiveMinimum", "more than"), ("exclusiveMaximum", "less than")]
+    for (key, words) in limit {
+        let .Some(m) = schema.get_view(key) else { continue }
+        // Drafts before 2019 wrote exclusiveMinimum as true or false.
+        if !m.is_number() { continue }
+        let y = m.as_f64() ?? x
+        let ok = match key { "minimum" => x >= y, "maximum" => x <= y, "exclusiveMinimum" => x > y, _ => x < y }
+        if !ok { fail core.fault("invalid", "$at must be $words ${m.encode()}") }
+    }
+}
+priv fn check_members(mut c: Checking, schema: std.json.Value, v: std.json.Value, at: str, depth: u64) fails { core.Fault } {
+    let .Object { keys, values } = v else { return }
+    if schema.get_view("required") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(k) && k.as_str() is .Some(name) && v.get_view(name).is_none() { fail core.fault("invalid", "$at.$name is required") }
+        }
+    }
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        let known = false
+        if schema.get_view("properties") is .Some(p) && p.get_view(name) is .Some(sub) {
+            known = true
+            check_at(mut c, sub, values.get(i), "$at.$name", depth + 1)?
+        }
+        if !known && schema.get_view("additionalProperties") is .Some(rest) {
+            if rest.as_bool() is .Some(ok) && !ok { fail core.fault("invalid", "$at.${core.cut(name, 60)} is not a known field") }
+            check_at(mut c, rest, values.get(i), "$at.$name", depth + 1)?
+        }
+    }
+}
+/// `anyOf`, `oneOf`, `allOf` and `not`.
+priv fn check_choices(mut c: Checking, schema: std.json.Value, v: std.json.Value, at: str, depth: u64) fails { core.Fault } {
+    if schema.get_view("allOf") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { check_at(mut c, x, v, at, depth + 1)? } } }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(list) = schema.get_view(key) else { continue }
+        let fits = 0u64
+        let why = ""
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            match try check_at(mut c, x, v, at, depth + 1) {
+                .Ok(_) => { fits += 1 }
+                .Err(f) => {
+                    if f.code == "limit" { fail f }
+                    if why.is_empty() { why = f.message.clone() }
+                }
+            }
+        }
+        if fits == 0 && list.len() > 0 { fail core.fault("invalid", "$at has none of the allowed forms. For the first one: ${core.cut(why, 300)}") }
+        if key == "oneOf" && fits > 1 { fail core.fault("invalid", "$at fits $fits of the allowed forms, and has to fit exactly one") }
+    }
+    if schema.get_view("not") is .Some(x) {
+        match try check_at(mut c, x, v, at, depth + 1) {
+            .Ok(_) => fail core.fault("invalid", "$at has a form that isn't allowed")
+            .Err(f) => { if f.code == "limit" { fail f } }
+        }
+    }
+}
+/// What a reference such as `#/$$defs/Item` points to.
+priv fn find_schema(root: std.json.Value, ref: str) -> Option<std.json.Value> {
+    if ref == "#" { return .Some(root.clone()) }
+    if !ref.starts_with("#/") { return .None }
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, ref[2..ref.len()])
+    let at = root.clone()
+    for part in plain.split("/") {
+        let key = part.replace("~1", "/").replace("~0", "~")
+        let next = if at.is_array() { at.at_view(std.num.parse_u64(key) ?? at.len()) } else { at.get_view(key) }
+        let .Some(x) = next else { return .None }
+        at = x.to_owned()
+    }
+    .Some(at)
+}
+priv fn bound(schema: std.json.Value, low: str, high: str, n: u64, what: str) fails { core.Fault } {
+    if n < getn(schema, low, 0) { fail core.fault("invalid", "$what must be at least ${getn(schema, low, 0)}") }
+    if n > getn(schema, high, n) { fail core.fault("invalid", "$what must be at most ${getn(schema, high, n)}") }
+}
+priv fn is_type(v: std.json.Value, name: str) -> bool {
+    match name {
+        "object" => v.is_object()
+        "array" => v.is_array()
+        "string" => v.is_str()
+        "number" => v.is_number()
+        "boolean" => v.is_bool()
+        "null" => v.is_null()
+        "integer" => if v.as_i64().is_some() || v.as_u64().is_some() { true } else if v.as_f64() is .Some(x) { x > -9.0e15 && x < 9.0e15 && x.to_i64().to_f64() == x } else { false }
+        _ => false
+    }
+}
+
+/// Keywords this host reads past without checking, such as `format` and `if`, and references and patterns that it can't follow.
+priv fn unenforced(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    collect(schema, schema, mut out, 0)
+    out
+}
+priv fn collect(root: std.json.Value, schema: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > 32 { return }
+    let .Object { keys, values } = schema else { return }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let odd = match k {
+            "type" | "enum" | "const" | "required" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "minLength" | "maxLength" | "minItems" | "maxItems" => false
+            "title" | "description" | "default" | "examples" | "$$schema" | "$$id" | "$$comment" | "contentEncoding" | "deprecated" | "readOnly" | "writeOnly" => false
+            "$$ref" => find_schema(root, values.get(i).as_str() ?? "").is_none()
+            "pattern" => matcher(values.get(i).as_str() ?? "").is_none()
+            "items" | "additionalProperties" | "not" => {
+                collect(root, values.get(i), mut out, depth + 1)
+                false
+            }
+            "anyOf" | "oneOf" | "allOf" => {
+                for j in 0..values.get(i).len() { if values.get(i).at_view(j) is .Some(x) { collect(root, x, mut out, depth + 1) } }
+                false
+            }
+            "properties" | "$$defs" | "definitions" => {
+                if values.get(i) is .Object { keys: names, values: subs } { for j in 0..names.len() { collect(root, subs.get(j), mut out, depth + 1) } }
+                false
+            }
+            _ => true
+        }
+        if odd && !out.contains(k) { out.push(k.clone()) }
+    }
+}
+priv fn empty_object() -> std.json.Value { std.json.ObjectBuilder.finish(std.json.object()) }

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Releases a version: scripts/deploy X.Y.Z. It writes the version into the source, commits that, and pushes the tag
+# vX.Y.Z. GitHub then builds Thews for every system and publishes it: .github/workflows/release.yml.
+set -eu
+cd "$(dirname "$0")/.."
+stop() { echo "deploy: $*" >&2; exit 1; }
+version="${1:-}"
+echo "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || stop "say which version, such as: scripts/deploy 0.0.2"
+[ "$(git branch --show-current)" = main ] || stop "releases are made from main"
+[ -z "$(git status --porcelain)" ] || stop "commit your changes first"
+git remote get-url origin >/dev/null 2>&1 || stop "there's no GitHub repo yet: git remote add origin git@github.com:ulughbeck/thews.git"
+git fetch --quiet --tags origin
+[ -z "$(git tag --list "v$version")" ] || stop "v$version is there already"
+if git rev-parse --verify --quiet origin/main >/dev/null; then
+  git merge-base --is-ancestor origin/main HEAD || stop "GitHub has commits that you don't. Pull first"
+fi
+
+for f in src/core/src/util.blood:'^pub const VERSION: str = "' src/server/src/args.blood:'name: "thews", version: "'; do
+  file=${f%%:*} before=${f#*:}
+  grep -q "$before" "$file" || stop "$file has no version"
+  sed "s/\($before\)[^\"]*\"/\1$version\"/" "$file" > "$file.new" && cat "$file.new" > "$file" && rm "$file.new"
+done
+[ -z "$(git status --porcelain)" ] || git commit --quiet --all --message "Thews $version"
+git tag --annotate "v$version" --message "Thews $version"
+# Both or neither.
+git push --quiet --atomic origin main "v$version" || { git tag --delete "v$version" >/dev/null; stop "nothing was pushed"; }
+echo "v$version is on its way. GitHub builds and publishes it now. Watch it here:"
+git remote get-url origin | sed -E 's#^(git@|ssh://git@|https://)github.com[:/]#https://github.com/#; s#(\.git)?/?$#/actions#'

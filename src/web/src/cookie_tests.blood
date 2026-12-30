@@ -1,0 +1,145 @@
+namespace web
+
+const T: i64 = 1_700_000_000
+/// The header sent to `to` after `from` set each line.
+priv fn after(from: str, lines: Vec<str>, to: str) -> str {
+    let j = Jar.new()
+    for l in lines { let _ = j.set(from, l, T) }
+    j.header(to, T)
+}
+priv fn takes(url: str, line: str) -> bool {
+    let j = Jar.new()
+    j.set(url, line, T) && j.cookies.len() == 1
+}
+
+test "host-only and domain cookies" {
+    let a = "https://www.a.test/"
+    assert after(a, ["x=1"], "https://www.a.test/p") == "x=1"
+    assert after(a, ["x=1"], "https://a.test/") == ""
+    assert after(a, ["x=1"], "https://b.www.a.test/") == ""
+    assert after(a, ["x=1; Domain=.A.test"], "https://b.a.test/") == "x=1"
+    assert after(a, ["x=1; Domain=a.test"], "https://a.test/") == "x=1"
+    assert after(a, ["x=1; Domain=a.test"], "https://nota.test/") == ""
+}
+test "a domain that isn't a parent, or that anyone can register under, is rejected" {
+    assert !takes("https://a.example.com/", "x=1; Domain=b.example.com")
+    assert !takes("https://a.example.com/", "x=1; Domain=evil.com")
+    assert !takes("https://a.example.com/", "x=1; Domain=c.a.example.com")
+    assert !takes("https://a.example.com/", "x=1; Domain=ample.com")
+    assert !takes("https://a.example.com/", "x=1; Domain=com")
+    assert !takes("https://a.co.uk/", "x=1; Domain=co.uk")
+    assert !takes("https://me.github.io/", "x=1; Domain=github.io")
+    assert !takes("https://me.github.io/", "x=1; Domain=.github.io.")
+    assert !takes("http://10.0.0.1/", "x=1; Domain=0.0.1")
+    assert takes("http://10.0.0.1/", "x=1; Domain=10.0.0.1")
+    assert takes("https://shop.a.co.uk/", "x=1; Domain=a.co.uk")
+    assert after("http://localhost/", ["x=1; Domain=localhost"], "http://b.localhost/") == ""
+}
+test "paths" {
+    let f = "https://a.test/dir/page"
+    assert after(f, ["x=1"], "https://a.test/dir/other") == "x=1"
+    assert after(f, ["x=1"], "https://a.test/dir") == "x=1"
+    assert after(f, ["x=1"], "https://a.test/directory") == ""
+    assert after(f, ["x=1; Path=/"], "https://a.test/") == "x=1"
+    assert after(f, ["x=1; Path=bad"], "https://a.test/dir/") == "x=1"
+    assert after(f, ["a=1; Path=/", "b=2; Path=/dir", "c=3; Path=/"], "https://a.test/dir/x") == "b=2; a=1; c=3"
+}
+test "secure cookies need HTTPS or loopback" {
+    assert after("https://a.test/", ["x=1; Secure"], "http://a.test/") == ""
+    assert !takes("http://a.test/", "x=1; Secure")
+    assert after("http://127.0.0.1:8080/", ["x=1; Secure"], "http://127.0.0.1:9/") == "x=1"
+    assert !takes("http://127.0.0.1.evil.test/", "x=1; Secure")
+    let j = Jar.new()
+    assert j.set("https://a.test/", "x=good; Secure", T)
+    assert !j.set("http://a.test/", "x=evil", T)
+    assert !j.set("http://www.a.test/", "x=evil; Domain=a.test", T)
+    assert j.header("https://a.test/", T) == "x=good"
+}
+test "name prefixes" {
+    let u = "https://a.test/"
+    assert !takes(u, "__Secure-x=1")
+    assert takes(u, "__Secure-x=1; Secure")
+    assert takes(u, "__Host-x=1; Secure; Path=/")
+    assert !takes(u, "__host-x=1; Secure")
+    assert !takes(u, "__Host-x=1; Secure; Path=/; Domain=a.test")
+    assert !takes(u, "__Host-x=1; Path=/")
+}
+test "lifetimes" {
+    let j = Jar.new()
+    let u = "https://a.test/"
+    assert j.set(u, "x=1; Max-Age=10; Expires=Thu, 01 Jan 1970 00:00:00 GMT", T)
+    assert j.header(u, T + 9) == "x=1"
+    assert j.header(u, T + 10) == ""
+    assert j.set(u, "x=2; Max-Age=0", T)
+    assert j.cookies.is_empty()
+    assert j.set(u, "y=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT", T)
+    assert j.cookies.is_empty()
+    assert j.set(u, "z=1; Max-Age=99999999999999999999999", T)
+    assert j.cookies[0].expires == T + MAX_AGE
+    assert j.set(u, "z=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", T)
+    assert j.cookies[0].expires == T + MAX_AGE
+    assert j.set(u, "s=1; Max-Age=abc", T)
+    assert j.cookies[1].expires == -1
+}
+test "cookie dates" {
+    assert parse_cookie_date("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784111777)
+    assert parse_cookie_date("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784111777)
+    assert parse_cookie_date("Sun Nov  6 08:49:37 1994") == .Some(784111777)
+    assert parse_cookie_date("Thu, 29 Feb 2024 00:00:00 GMT") == .Some(1709164800)
+    assert parse_cookie_date("Thu, 01-Jan-70 00:00:00 GMT") == .Some(0)
+    for bad in ["", "tomorrow", "32 Jan 2024 00:00:00", "1 Jan 2024 25:00:00", "1 Jan 1500 00:00:00", "1 Jan 2024", ":::::", "é日 1 2 3"] { assert parse_cookie_date(bad) == .None }
+}
+test "malformed and oversized cookies" {
+    let u = "https://a.test/"
+    for bad in ["", "x", "=1", ";;;", " =; Path=/", "x=a\r\nSet-Cookie: y=1", "x=a\u{0}b", "x=1; Path=/\u{7f}"] { assert !takes(u, bad) }
+    assert takes(u, "x=")
+    assert takes(u, "x=${std.text.repeat("v", 4095)}")
+    assert !takes(u, "x=${std.text.repeat("v", 4096)}")
+    assert !takes(u, "x=1; a=${std.text.repeat("v", 20000)}")
+    assert after(u, ["x=\"a=b\"; HttpOnly"], u) == "x=\"a=b\""
+    assert !takes("ftp://a.test/", "x=1")
+    assert !takes("nonsense", "x=1")
+    // An attribute over its limit is ignored, so this stays a cookie for the default path.
+    assert after(u, ["x=1; Path=/${std.text.repeat("p", 2000)}"], u) == "x=1"
+}
+test "the jar stays bounded and drops the oldest" {
+    let j = Jar.new()
+    for i in 0..MAX_PER_DOMAIN + 40 { let _ = j.set("https://a.test/", "c$i=1", T) }
+    assert j.cookies.len() == MAX_PER_DOMAIN
+    assert j.cookies[0].name == "c40"
+    for i in 0..MAX_COOKIES + 100 { let _ = j.set("https://h$i.test/", "c=1", T) }
+    assert j.cookies.len() == MAX_COOKIES
+    assert j.header("https://h${MAX_COOKIES + 99}.test/", T) == "c=1"
+}
+test "updating keeps the order, and flags are recorded" {
+    let j = Jar.new()
+    j.receive("https://a.test/", [core.Field { name: "Set-Cookie", value: "a=1; HttpOnly; SameSite=Strict" }, core.Field { name: "x", value: "n=1" }, core.Field { name: "set-cookie", value: "b=2; SameSite=odd" }], T)
+    assert j.set("https://a.test/", "a=3; HttpOnly; samesite=NONE", T + 5)
+    assert j.header("https://a.test/", T) == "a=3; b=2"
+    assert j.cookies[0].http_only && j.cookies[0].same_site == "none" && j.cookies[0].created == T
+    assert j.cookies[1].same_site.is_empty()
+}
+test "JSON round trip" {
+    let j = Jar.new()
+    for l in ["a=1; Domain=a.test; Path=/p; Secure; HttpOnly; Max-Age=60; SameSite=Lax", "b=\"q\\u; Path=/", "é=日"] { assert j.set("https://www.a.test/p/x", l, T) }
+    let k = Jar.parse(j.json())?
+    assert k.cookies == j.cookies
+    assert k.header("https://www.a.test/p/x", T) == j.header("https://www.a.test/p/x", T)
+    assert Jar.parse("")?.cookies.is_empty()
+    assert (try { Jar.parse("{bad")?.json() } catch { core.Fault { code, .. } => code }) == "internal"
+}
+test "importing an engine's cookies" {
+    let j = Jar.new()
+    let kept = j.import("[{\"name\":\"s\",\"value\":\"1\",\"domain\":\".a.test\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"expires\":1700000100.5},{\"name\":\"h\",\"value\":\"2\",\"domain\":\"A.test\",\"path\":\"/x\",\"secure\":false,\"httpOnly\":false,\"expires\":0},{\"name\":\"n\",\"value\":\"3\",\"domain\":\"a.test\",\"expires\":null},{\"name\":\"bad\",\"value\":\"a\\r\\nb\",\"domain\":\"a.test\"},{\"name\":\"bad\",\"value\":\"a; b=1\",\"domain\":\"a.test\"},{\"name\":\"\",\"value\":\"1\",\"domain\":\"a.test\"},7,{\"name\":\"w\",\"value\":\"4\",\"domain\":\".com\",\"path\":\"/\",\"expires\":-1}]", T)?
+    assert kept == 4
+    assert j.header("https://a.test/x", T) == "h=2; s=1; n=3"
+    assert j.header("https://b.a.test/", T) == "s=1"
+    assert j.header("https://a.test/", T + 100) == "n=3"
+    assert j.header("https://b.com/", T) == ""
+    assert (try { "${j.import("{}", T)?}" } catch { core.Fault { code, .. } => code }) == "invalid"
+}
+test "cookies that count only inside another site stay there" {
+    let j = Jar.new()
+    let list = "[{\"name\":\"own\",\"value\":\"1\",\"domain\":\"a.test\",\"path\":\"/\",\"partitionKey\":{\"topLevelSite\":\"https://a.test\",\"hasCrossSiteAncestor\":false}},{\"name\":\"embedded\",\"value\":\"1\",\"domain\":\"a.test\",\"path\":\"/\",\"partitionKey\":{\"topLevelSite\":\"https://shop.test\",\"hasCrossSiteAncestor\":true}},{\"name\":\"own\",\"value\":\"2\",\"domain\":\"a.test\",\"path\":\"/\",\"partitionKey\":{\"topLevelSite\":\"https://shop.test\",\"hasCrossSiteAncestor\":true}}]"
+    assert j.import(list, T)? == 3 && j.header("https://a.test/", T) == "own=1"
+}

@@ -1,0 +1,27 @@
+namespace app
+
+const OPEN: (str, str) = ("socket.open", "{\"id\":1}")
+const SENT: (str, str) = ("socket.send", "null")
+priv fn heard(text: str) -> (str, str) { ("socket.receive", sdk.obj().set("kind", "text").set("body", text).text) }
+priv fn quiet() -> (str, str) { ("socket.receive", "null") }
+
+test "it collects answers until the service is quiet or ends the conversation" {
+    provide { sdk.testing.Fake([OPEN.clone(), SENT.clone(), heard("a"), heard("b"), quiet(), SENT.clone(), ("socket.receive", r#"{"kind":"closed","code":4001,"reason":"enough"}"#)]) } {
+        let r = say(SayInput { texts: ["one", "two", "three"] })?
+        assert r.heard == ["a", "b"] && r.ended == "4001 enough"
+        assert sdk.testing.Sent.args(0).get("url").as_str()? == SOCKET && sdk.testing.Sent.args(0).get("slot").as_str()? == SLOT
+    }
+}
+test "a socket that is gone is opened again, but an uncertain note isn't said twice" {
+    let gone = ("socket.send", r#"{"error":{"code":"not_found","message":"gone"}}"#)
+    let unsure = ("socket.send", r#"{"error":{"code":"outcome_unknown","message":"lost"}}"#)
+    let more = ("ask", r#"{"text":"tea"}"#)
+    provide { sdk.testing.Fake([OPEN.clone(), SENT.clone(), heard("ok"), more.clone(), gone, OPEN.clone(), SENT.clone(), heard("ok"), ("ask", r#"{"text":""}"#), ("socket.close", "null")]) } {
+        assert dictate("milk")? == 2
+        assert sdk.testing.Sent.args(6).get("body").as_str()? == "note tea"
+    }
+    provide { sdk.testing.Fake([OPEN.clone(), unsure]) } {
+        assert (try dictate("milk")).err() is .Some(e) && e.code == "outcome_unknown"
+        assert sdk.testing.Sent.ops().len() == 2
+    }
+}

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs the tests. usage: scripts/test            every package and sample app, then every journey
+#                       scripts/test NAME...    only these packages or sample apps, such as: scripts/test host notes
+#                       scripts/journeys [NAME...]    only the end-to-end tests
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+all="$*" some="$*"
+[ -n "$all" ] || all="core appdb git confine net socket wasmld dom sheets mail pdftext web guest ui gate dash engine fixture server host runner $(cd "$root/tests/apps" && ls -d */ | tr -d /)"
+bad=""
+for n in $all; do
+  log="$root/.tmp/test-${BUILD_AS:+$BUILD_AS-}$n.log"; mkdir -p "$root/.tmp"
+  if [ -d "$root/tests/apps/$n" ]; then set -- "$root/scripts/test-app" "$n"; else set -- "$root/scripts/b" "$n" test "$n" --timeout 1800; fi
+  if "$@" > "$log" 2>&1; then echo "ok    $n  $(tail -1 "$log" | sed -n 's/.*\(passed=[0-9]*\).*/\1/p')"; rm -f "$log"; else echo "FAIL  $n  see $log"; bad="$bad $n"; fi
+done
+[ -z "$bad" ] || { echo "Failed:$bad" >&2; exit 1; }
+[ -n "$some" ] || exec "$root/scripts/journeys"

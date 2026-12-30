@@ -1,0 +1,39 @@
+namespace gate
+
+/// The docs that an agent reads before it's connected. They come with Thews and say nothing about its owner, so they need no
+/// sign-in.
+pub fn is_docs(path: str) -> bool { path == "/docs" || path.starts_with("/docs/") }
+
+priv fn docs(req: core.Req) -> core.Res needs { core.Host, gate.Skills } {
+    if req.method != "GET" && req.method != "HEAD" { return fail_res(core.fault("invalid", "The docs can only be read.")) }
+    let at = origin_of(req)
+    let page = if req.path.len() > 6 { req.path[6..].clone() } else { "" }
+    let text = try {
+        if page == "" { "${start(at)}\n\n${core.read_skill(gate.Skills.read("thews", "")?).text}" }
+        else if page == "sdk" { gate.Skills.read("app-authoring", "sdk.md")? }
+        else { core.read_skill(gate.Skills.read(page, "")?).text }
+    } catch { core.Fault { .. } => return fail_res(core.fault("not_found", "No such page. Start at $at/docs.")) }
+    core.Res { content_type: "text/plain; charset=utf-8", body: "$text\n" }
+}
+priv fn start(at: str) -> str {
+    let lines: Vec<str> = [
+        "# Connect to Thews"
+        ""
+        "Thews' MCP server is at $at/mcp. It uses Streamable HTTP and signs in with OAuth in the person's browser, so there's no token to ask for."
+        ""
+        "1. Add it with your own command or settings file for MCP servers. Call it `thews`, add it for all projects, and leave the other servers as they are."
+        "2. Start the sign-in. The person chooses in the browser what you can use. If they have to do a step themselves, such as reloading you, say exactly what to type."
+        "3. Once you're connected, ask which service or task their first app is for. Then follow \"Build an app\" below."
+        ""
+        "If you can't sign in through a browser, the person can make a token at $at/connections/new. They put it in your settings themselves, as the header"
+        "`Authorization: Bearer TOKEN`, never in the chat."
+        ""
+        "More pages, which are also Thews' skills once you're connected:"
+        ""
+        "- $at/docs/app-authoring: build, change and deploy apps"
+        "- $at/docs/sdk: the reference for an app's source"
+        "- $at/docs/sites: apps for websites, through a browser"
+        "- $at/docs/code-mode: programs that call several tools"
+    ]
+    std.text.join(lines, "\n")
+}

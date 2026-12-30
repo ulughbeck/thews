@@ -1,0 +1,298 @@
+namespace web
+
+/// `domain` has no leading dot. With `host_only` the cookie goes to that exact host. `expires` and `created` are Unix
+/// seconds, and `expires` is -1 for a session cookie. `same_site` (strict, lax, none or empty) is recorded but not
+/// enforced, because only the caller knows which site started a request. `partition` is Chromium's key, as JSON, of a cookie that
+/// counts only inside pages of one site.
+@derive(std.Json, Eq)
+pub struct Cookie {
+    name: str, value: str, domain: str, host_only: bool = true, path: str = "/", secure: bool = false,
+    http_only: bool = false, same_site: str = "", expires: i64 = -1, created: i64 = 0, partition: str = ""
+}
+/// A cookie jar. Its JSON holds live sessions, so store it only in the vault.
+@derive(std.Json)
+pub struct Jar { cookies: Vec<Cookie> = [] }
+
+/// Name and value together.
+const MAX_COOKIE: u64 = 4096
+const MAX_COOKIE_ATTR: u64 = 1024
+const MAX_PER_DOMAIN: u64 = 180
+const MAX_COOKIES: u64 = 3000
+const MAX_LINE: u64 = 16384
+/// 400 days, the longest browsers keep a cookie.
+const MAX_AGE: i64 = 34560000
+
+pub fn Jar.new() -> Jar { Jar {} }
+pub fn Jar.json(j: Jar) -> str { std.json.encode(j) }
+/// Reads what `json` wrote. Empty text is an empty jar.
+pub fn Jar.parse(text: str) -> Jar fails { core.Fault } {
+    if text.is_empty() { return Jar {} }
+    try { std.json.decode<Jar>(text)? } catch { std.json.Bad { .. } => fail core.fault("internal", "The stored cookies can't be read.") }
+}
+
+/// Where a request goes, as cookies see it.
+priv struct Place { host: str, path: str, secure: bool }
+priv fn place(url: str) -> Option<Place> {
+    let u = try { std.url.parse(url)? } catch { std.Malformed { .. } => return .None }
+    if u.host.is_empty() || (u.scheme != "http" && u.scheme != "https") { return .None }
+    let host = std.text.ascii_lower_str(u.host)
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    // Browsers treat loopback as secure, so local sites can use Secure cookies over HTTP.
+    let local = host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || (is_ip(host) && host.starts_with("127."))
+    .Some(Place { host, path: if u.path.starts_with("/") { u.path } else { "/" }, secure: u.scheme == "https" || local })
+}
+/// The URL parser has already turned every IPv4 spelling into four decimal parts.
+priv fn is_ip(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let last = std.text.rfind(host, ".") ?? return false
+    last + 1 < host.len() && std.text.is_ascii_digit(host.byte(last + 1))
+}
+
+/// Stores every `Set-Cookie` among a response's headers. `url` is the request's.
+pub fn Jar.receive(mut j: Jar, url: str, headers: Vec<core.Field>, now: i64) {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, "set-cookie") { let _ = j.set(url, h.value, now) } }
+}
+
+/// Applies one `Set-Cookie` value. False when the cookie was rejected. An expired cookie deletes the stored one.
+pub fn Jar.set(mut j: Jar, url: str, line: str, now: i64) -> bool {
+    let .Some(from) = place(url) else { return false }
+    let .Some(c) = read_cookie(from, line, now) else { return false }
+    j.put(c, from.secure, now)
+}
+
+priv fn read_cookie(from: Place, line: str, now: i64) -> Option<Cookie> {
+    if line.len() > MAX_LINE || has_control(line) { return .None }
+    let parts = line.split(";")
+    let eq = std.text.find_byte_in(parts[0], 0, parts[0].len(), '=')
+    if eq == parts[0].len() { return .None }
+    let pair: view str = parts[0]
+    let name = pair[0..eq].trim()
+    let value = pair[eq + 1..pair.len()].trim()
+    if name.is_empty() || name.len() + value.len() > MAX_COOKIE { return .None }
+    let c = Cookie { name, value, domain: from.host.clone(), path: default_path(from.path), created: now }
+    let domain = ""
+    let path = ""
+    let age: Option<i64> = .None
+    for i in 1..parts.len() {
+        let p: view str = parts[i]
+        let at = std.text.find_byte_in(p, 0, p.len(), '=')
+        let key = std.text.ascii_lower_str(p[0..at].trim())
+        let v = if at < p.len() { p[at + 1..p.len()].trim() } else { "" }
+        if v.len() > MAX_COOKIE_ATTR { continue }
+        match key {
+            "secure" => { c.secure = true },
+            "httponly" => { c.http_only = true },
+            "path" => { path = v },
+            "domain" => { domain = std.text.ascii_lower_str(std.text.strip_prefix(v, ".") ?? v) },
+            "max-age" => { if seconds(v) is .Some(n) { age = .Some(n) } },
+            "expires" => { if parse_cookie_date(v) is .Some(t) { c.expires = std.num.max(t, 0) } },
+            "samesite" => {
+                let s = std.text.ascii_lower_str(v)
+                c.same_site = if s == "strict" || s == "lax" || s == "none" { s } else { "" }
+            },
+            _ => {}
+        }
+    }
+    if age is .Some(n) { c.expires = if n <= 0 { 0 } else { now + std.num.min(n, MAX_AGE) } }
+    if c.expires > now + MAX_AGE { c.expires = now + MAX_AGE }
+    if path.starts_with("/") { c.path = path.clone() }
+    if !domain.is_empty() {
+        if domain == from.host && (is_ip(domain) || core.public_suffix(domain)) {
+            // The attribute adds nothing here, so the cookie stays on this host.
+        } else if is_ip(from.host) || !under(from.host, domain) || core.public_suffix(domain) {
+            return .None
+        } else {
+            c.domain = domain.clone()
+            c.host_only = false
+        }
+    }
+    let prefix = std.text.ascii_lower_str(c.name)
+    if prefix.starts_with("__secure-") && !c.secure { return .None }
+    if prefix.starts_with("__host-") && !(c.secure && domain.is_empty() && path == "/") { return .None }
+    .Some(c)
+}
+
+/// Adds a checked cookie, replacing the one with the same name, domain and path.
+priv fn Jar.put(mut j: Jar, move c: Cookie, secure: bool, now: i64) -> bool {
+    if !secure {
+        if c.secure { return false }
+        // A site without HTTPS can't replace or shadow a secure cookie.
+        for x in j.cookies {
+            if x.secure && x.name == c.name && (under(x.domain, c.domain) || under(c.domain, x.domain)) && path_matches(x.path, c.path) { return false }
+        }
+    }
+    let at = j.cookies.find_index({ x => x.name == c.name && x.domain == c.domain && x.path == c.path && x.host_only == c.host_only && x.partition == c.partition }) ?? dom.NONE
+    if c.expires != -1 && c.expires <= now {
+        if at != dom.NONE { let _ = j.cookies.remove(at) ?? c }
+        return true
+    }
+    if at != dom.NONE {
+        c.created = j.cookies[at].created
+        j.cookies[at] = c
+        return true
+    }
+    j.cookies.push(c)
+    j.trim(now)
+    true
+}
+/// Drops expired cookies, then the oldest ones over the limits. The newest cookie is last.
+priv fn Jar.trim(mut j: Jar, now: i64) {
+    j.cookies.retain({ x => x.expires == -1 || x.expires > now })
+    if j.cookies.is_empty() { return }
+    let domain = j.cookies[j.cookies.len() - 1].domain.clone()
+    let same: u64 = 0
+    for x in j.cookies { if x.domain == domain { same += 1 } }
+    if same > MAX_PER_DOMAIN {
+        let i = j.cookies.find_index({ x => x.domain == domain }) ?? 0
+        let _ = j.cookies.remove(i) ?? Cookie { name: "", value: "", domain: "" }
+    }
+    if j.cookies.len() > MAX_COOKIES { let _ = j.cookies.remove(0) ?? Cookie { name: "", value: "", domain: "" } }
+}
+
+/// The `Cookie` header for a request, or empty. Longer paths come first, then older cookies.
+pub fn Jar.header(j: Jar, url: str, now: i64) -> str {
+    let .Some(to) = place(url) else { return "" }
+    let hits: Vec<u64> = []
+    for i in 0..j.cookies.len() {
+        let c: view Cookie = j.cookies[i]
+        let host = if c.host_only { c.domain == to.host } else { under(to.host, c.domain) }
+        if host && at_home(c, to.host) && path_matches(c.path, to.path) && (to.secure || !c.secure) && (c.expires == -1 || c.expires > now) { hits.push(i) }
+    }
+    hits.sort_by { a, b =>
+        let o = j.cookies[b].path.len().cmp(j.cookies[a].path.len())
+        if o is .Equal { a.cmp(b) } else { o }
+    }
+    let out = ""
+    for i in hits {
+        if !out.is_empty() { out.push("; ") }
+        out.push("${j.cookies[i].name}=${j.cookies[i].value}")
+    }
+    out
+}
+
+/// Whether a cookie counts for a request that belongs to no other site's page.
+priv fn at_home(c: Cookie, host: str) -> bool {
+    if c.partition.is_empty() { return true }
+    let v = std.json.Value.parse(c.partition) ?? std.json.Value.Null
+    let .Some(top) = place(text_of(v, "topLevelSite")) else { return false }
+    !flag(v, "hasCrossSiteAncestor") && core.same_site(top.host, host)
+}
+
+/// Adds cookies from an engine: a JSON array of `name`, `value`, `domain`, `path`, `secure`, `httpOnly`, `expires`
+/// and `sameSite`. A domain with a leading dot covers subdomains. `expires` is Unix seconds, and null, zero or a
+/// negative number means a session cookie. Returns how many were kept. Bad entries are skipped.
+pub fn Jar.import(mut j: Jar, text: str, now: i64) -> u64 fails { core.Fault } {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail core.fault("invalid", "The engine's cookies aren't valid JSON.") }
+    if !v.is_array() { fail core.fault("invalid", "The engine's cookies aren't a JSON array.") }
+    let kept: u64 = 0
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        let c = Cookie {
+            name: text_of(e, "name"), value: text_of(e, "value"), domain: std.text.ascii_lower_str(text_of(e, "domain")), path: text_of(e, "path")
+            secure: flag(e, "secure"), http_only: flag(e, "httpOnly"), same_site: std.text.ascii_lower_str(text_of(e, "sameSite")), created: now
+        }
+        if c.domain.starts_with(".") {
+            c.domain = std.text.strip_prefix(c.domain, ".") ?? ""
+            c.host_only = is_ip(c.domain) || core.public_suffix(c.domain)
+        }
+        if !c.path.starts_with("/") { c.path = "/" }
+        if e.get_view("partitionKey") is .Some(x) && x.is_object() { c.partition = x.encode() }
+        if e.get_view("expires") is .Some(x) {
+            let at = x.as_f64() ?? -1.0
+            if at > 0.0 { c.expires = std.num.min(at.to_i64(), now + MAX_AGE) }
+        }
+        let bad = c.name.is_empty() || c.domain.is_empty() || c.name.len() + c.value.len() > MAX_COOKIE || c.path.len() > MAX_COOKIE_ATTR
+        if bad || has_control("${c.name}${c.value}${c.domain}${c.path}") || c.name.contains("=") || c.name.contains(";") || c.value.contains(";") { continue }
+        if j.put(c, true, now) { kept += 1 }
+    }
+    kept
+}
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+
+// ---- Rules ----
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() { if (s.byte(i) < 32 && s.byte(i) != '\t') || s.byte(i) == 127 { return true } }
+    false
+}
+priv fn under(host: str, domain: str) -> bool { host == domain || (!is_ip(host) && host.ends_with(".$domain")) }
+priv fn default_path(path: str) -> str {
+    let i = std.text.rfind(path, "/") ?? 0
+    if i == 0 { "/" } else { path[0..i].clone() }
+}
+priv fn path_matches(cookie: str, path: str) -> bool {
+    if !path.starts_with(cookie) { return false }
+    cookie.ends_with("/") || path.len() == cookie.len() || path.byte(cookie.len()) == '/'
+}
+/// A Max-Age: digits, maybe negative. Huge values count as the maximum.
+priv fn seconds(s: str) -> Option<i64> {
+    let digits = std.text.strip_prefix(s, "-") ?? s
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    if digits != s { return .Some(-1) }
+    .Some(std.num.parse_i64(digits) ?? MAX_AGE)
+}
+
+/// The lenient date rules of RFC 6265 section 5.1.1, as Unix seconds.
+priv fn parse_cookie_date(s: str) -> Option<i64> {
+    let clock: Option<i64> = .None
+    let day: i64 = -1
+    let month: i64 = -1
+    let year: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == ':' || s.byte(i) >= 127) { i += 1 }
+        if i == start {
+            i += 1
+            continue
+        }
+        let t: view str = s[start..i]
+        let (n, size) = number(t, 0)
+        if clock.is_none() && size > 0 && size <= 2 && time_of(t) is .Some(x) { clock = .Some(x) }
+        else if day < 0 && (size == 1 || size == 2) { day = n }
+        else if month < 0 && size == 0 && month_of(t) > 0 { month = month_of(t) }
+        else if year < 0 && (size == 2 || size == 4) { year = n }
+    }
+    let .Some(time) = clock else { return .None }
+    if year >= 70 && year <= 99 { year += 1900 } else if year >= 0 && year <= 69 { year += 2000 }
+    if day < 1 || day > 31 || month < 0 || year < 1601 { return .None }
+    // Days since 1970 in the Gregorian calendar, counting years from March.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + day - 1 - 719468
+    .Some(days * 86400 + time)
+}
+/// The decimal number at `at` and how many digits it has.
+priv fn number(t: str, at: u64) -> (i64, u64) {
+    let n: i64 = 0
+    let i = at
+    while i < t.len() && i - at < 9 && std.text.is_ascii_digit(t.byte(i)) {
+        n = n * 10 + (t.byte(i) - '0').to_i64()
+        i += 1
+    }
+    (n, i - at)
+}
+priv fn time_of(t: str) -> Option<i64> {
+    let (h, a) = number(t, 0)
+    if a == 0 || a > 2 || a >= t.len() || t.byte(a) != ':' { return .None }
+    let (m, b) = number(t, a + 1)
+    let next = a + 1 + b
+    if b == 0 || b > 2 || next >= t.len() || t.byte(next) != ':' { return .None }
+    let (s, c) = number(t, next + 1)
+    if c == 0 || c > 2 || h > 23 || m > 59 || s > 59 { return .None }
+    .Some(h * 3600 + m * 60 + s)
+}
+priv fn month_of(t: str) -> i64 {
+    let low = std.text.ascii_lower_str(t)
+    let names = "janfebmaraprmayjunjulaugsepoctnovdec"
+    for i in 0u64..12 { if low.starts_with(names[i * 3..i * 3 + 3]) { return i.to_i64() + 1 } }
+    0
+}

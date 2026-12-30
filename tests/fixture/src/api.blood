@@ -1,0 +1,116 @@
+namespace fixture
+
+@derive(std.Json)
+struct NoteList { credential: str, user: str, notes: Vec<Note> }
+@derive(std.Json)
+struct NoteReply { credential: str, user: str, note: Note }
+@derive(std.Json)
+priv struct NewNote { text: str }
+@derive(std.Json)
+priv struct Seen { port: u64, method: str, credentials: Vec<str> }
+@derive(std.Json)
+priv struct Reflected { authorization: str, x_api_key: str }
+
+/// `/api/notes` takes a bearer token and `/api/keyed/notes` an API key, each with `/ID` for one note.
+pub fn api_notes(mut st: State, req: Req, now: u64, keyed: bool, id: str) -> Res {
+    let found = if keyed { st.by_key(req) } else { st.by_bearer(req, now) }
+    let .Some(who) = found else {
+        let r = json_error(401, "unauthorized", if keyed { "Send a valid X-Api-Key header or api_key parameter." } else { "Send a valid bearer token." })
+        if !keyed { r.add("WWW-Authenticate", "Bearer realm=\"fixture\"") }
+        return r
+    }
+    let reading = req.method == "GET" || req.method == "HEAD"
+    let allow = if id == "" { "GET, POST" } else { "GET, DELETE" }
+    let writing = if id == "" { req.method == "POST" } else { req.method == "DELETE" }
+    if !reading && !writing { return not_allowed(allow) }
+    if writing && !who.write { return json_error(403, "forbidden", "This credential can only read.") }
+    if id == "" {
+        if reading { return json(200, std.json.encode(NoteList { credential: who.credential, user: who.user.clone(), notes: st.notes_of(who.user) })) }
+        let body = std.json.decode<NewNote>(req.body) catch { std.json.Bad { .. } => return json_error(400, "invalid", "Send {\"text\": string}.") }
+        if body.text.trim() == "" { return json_error(422, "invalid", "text is empty") }
+        let n = st.add_note(who.user, body.text)
+        return json(201, std.json.encode(NoteReply { credential: who.credential, user: who.user, note: n }))
+    }
+    let n = std.num.parse_u64(id) ?? 0
+    for i in 0..st.notes.len() {
+        if st.notes[i].id == n && st.notes[i].user == who.user {
+            let note = st.notes[i].clone()
+            if writing { st.notes = [x.clone() for x in st.notes if x.id != n] }
+            return json(200, std.json.encode(NoteReply { credential: who.credential, user: who.user, note: note }))
+        }
+    }
+    json_error(404, "not_found", "No such note.")
+}
+
+pub fn whoami(req: Req) -> Res {
+    json(200, std.json.encode(Seen { port: req.port.to_u64(), method: req.method.clone(), credentials: credentials(req) }))
+}
+
+/// Echoes credentials back on purpose, to test redaction.
+pub fn reflect(req: Req) -> Res {
+    let auth = req.header("authorization")
+    let r = json(200, std.json.encode(Reflected { authorization: auth.clone(), x_api_key: req.header("x-api-key") }))
+    r.add("X-Reflected-Authorization", auth)
+    r
+}
+
+pub fn openapi(req: Req) -> Res { json(200, OPENAPI.replace("ORIGIN", req.origin())) }
+priv const OPENAPI: str = r##"{
+  "openapi": "3.0.3",
+  "info": {"title": "Fixture API", "version": "1.0.0", "description": "Notes behind a bearer token or an API key."},
+  "servers": [{"url": "ORIGIN"}],
+  "paths": {
+    "/api/notes": {
+      "get": {"operationId": "listNotes", "summary": "List notes", "security": [{"bearer": []}, {"oauth": ["read"]}],
+        "responses": {"200": {"$ref": "#/components/responses/Notes"}, "401": {"$ref": "#/components/responses/Error"}}},
+      "post": {"operationId": "addNote", "summary": "Add a note", "security": [{"bearer": []}, {"oauth": ["write"]}],
+        "requestBody": {"$ref": "#/components/requestBodies/NewNote"},
+        "responses": {"201": {"$ref": "#/components/responses/Note"}, "401": {"$ref": "#/components/responses/Error"}, "403": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/api/notes/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+      "get": {"operationId": "getNote", "summary": "Read a note", "security": [{"bearer": []}, {"oauth": ["read"]}],
+        "responses": {"200": {"$ref": "#/components/responses/Note"}, "404": {"$ref": "#/components/responses/Error"}}},
+      "delete": {"operationId": "deleteNote", "summary": "Delete a note", "security": [{"bearer": []}, {"oauth": ["write"]}],
+        "responses": {"200": {"$ref": "#/components/responses/Note"}, "404": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/api/keyed/notes": {
+      "get": {"operationId": "listNotesWithKey", "summary": "List notes with an API key", "security": [{"keyHeader": []}, {"keyQuery": []}],
+        "responses": {"200": {"$ref": "#/components/responses/Notes"}, "401": {"$ref": "#/components/responses/Error"}}},
+      "post": {"operationId": "addNoteWithKey", "summary": "Add a note with an API key", "security": [{"keyHeader": []}, {"keyQuery": []}],
+        "requestBody": {"$ref": "#/components/requestBodies/NewNote"},
+        "responses": {"201": {"$ref": "#/components/responses/Note"}, "401": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/api/whoami": {"get": {"operationId": "whoami", "summary": "Show the credentials that arrived, as fingerprints",
+      "responses": {"200": {"description": "Fingerprints", "content": {"application/json": {"schema": {"type": "object",
+        "properties": {"port": {"type": "integer"}, "method": {"type": "string"}, "credentials": {"type": "array", "items": {"type": "string"}}}}}}}}}},
+    "/api/reflect": {"get": {"operationId": "reflect", "summary": "Echo the Authorization header", "security": [{"bearer": []}],
+      "responses": {"200": {"description": "The credentials as received", "content": {"application/json": {"schema": {"type": "object",
+        "properties": {"authorization": {"type": "string"}, "x_api_key": {"type": "string"}}}}}}}}},
+    "/api/fail": {"get": {"operationId": "fail", "summary": "Always fails",
+      "responses": {"500": {"$ref": "#/components/responses/Error"}}}}
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer"},
+      "keyHeader": {"type": "apiKey", "in": "header", "name": "X-Api-Key"},
+      "keyQuery": {"type": "apiKey", "in": "query", "name": "api_key"},
+      "oauth": {"type": "oauth2", "flows": {"authorizationCode": {"authorizationUrl": "ORIGIN/oauth/authorize", "tokenUrl": "ORIGIN/oauth/token",
+        "refreshUrl": "ORIGIN/oauth/token", "scopes": {"read": "Read notes", "write": "Change notes"}}}}
+    },
+    "requestBodies": {"NewNote": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewNote"}}}}},
+    "responses": {
+      "Note": {"description": "One note", "content": {"application/json": {"schema": {"type": "object",
+        "properties": {"credential": {"type": "string"}, "user": {"type": "string"}, "note": {"$ref": "#/components/schemas/Note"}}}}}},
+      "Notes": {"description": "The caller's notes", "content": {"application/json": {"schema": {"type": "object",
+        "properties": {"credential": {"type": "string"}, "user": {"type": "string"}, "notes": {"type": "array", "items": {"$ref": "#/components/schemas/Note"}}}}}}},
+      "Error": {"description": "An error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+    },
+    "schemas": {
+      "NewNote": {"type": "object", "properties": {"text": {"type": "string", "minLength": 1}}, "required": ["text"]},
+      "Note": {"type": "object", "properties": {"id": {"type": "integer"}, "user": {"type": "string"}, "text": {"type": "string"}}, "required": ["id", "user", "text"]},
+      "Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}}}}}
+    }
+  }
+}
+"##

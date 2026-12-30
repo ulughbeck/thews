@@ -1,0 +1,248 @@
+namespace gate
+
+@derive(Copy, Eq)
+priv enum Tool { Skills, Search, Describe, Call, Execute, Resume, Runs }
+/// In the order that `tools/list` shows them.
+priv const TOOLS: [(Tool, str); 7] = [
+    (.Skills, "skills"), (.Search, "search"), (.Describe, "describe"), (.Call, "call"), (.Execute, "execute"), (.Resume, "resume"),
+    (.Runs, "runs"),
+]
+priv fn tool_of(name: str) -> Option<Tool> {
+    for (t, wire) in TOOLS { if wire == name { return .Some(t) } }
+    .None
+}
+
+priv fn tool(t: Turn, name: Tool, args: str) -> Reply needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock } {
+    try {
+        if resumed(t)? is .Some(j) { return conclude(t, move j) }
+        match name {
+            .Skills => skills_tool(t.who, decode<SkillsArgs>(args)?)?
+            .Search => reply_json(search_tool(t.who, decode<SearchArgs>(args)?)?)
+            .Describe => reply_json(describe_tool(t.who, decode<DescribeArgs>(args)?)?)
+            .Call => call_tool(t, decode<CallArgs>(args)?)?
+            .Execute => execute_tool(t, decode<ExecuteArgs>(args)?)?
+            .Resume => resume_tool(t, decode<ResumeArgs>(args)?)?
+            .Runs => runs_tool(t, decode<RunsArgs>(args)?)?
+        }
+    } catch { core.Fault { code, message } => refusal(code, message) }
+}
+
+// ---- skills ----
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SkillsArgs { app: str = "", name: str = "", file: str = "", offset: u64 = 0 }
+@derive(std.Json)
+priv struct SkillList { skills: Vec<core.SkillInfo> }
+
+priv fn skills_tool(who: core.Caller, a: SkillsArgs) -> Reply needs { core.Host, gate.Skills } fails { core.Fault } {
+    if a.name == "" {
+        if a.file != "" { fail core.fault("invalid", "file needs app and name.") }
+        let out: Vec<core.SkillInfo> = []
+        for s in all_skills(who) {
+            if (a.app == "" || s.app == a.app) && out.len() < 200 {
+                out.push(core.SkillInfo { description: core.cut(s.description, 300), ..s.clone() })
+            }
+        }
+        return reply_json(std.json.encode(SkillList { skills: out }))
+    }
+    if a.app == "" { fail core.fault("invalid", "name needs app, as in {\"app\":\"thews\",\"name\":\"code-mode\"}.") }
+    let text = read_skill(who, a.app, a.name, a.file)?
+    let p = page(text, a.offset, TEXT_PAGE)
+    let body = p.text
+    if p.next > 0 { body.push("\n\n[${p.next} of ${text.len()} bytes. Call skills again with the same input and offset: ${p.next}.]") }
+    reply(body)
+}
+
+// ---- search and describe ----
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SearchArgs { query: str = "", app: str = "", limit: u64 = 10, offset: u64 = 0 }
+@derive(std.Json)
+priv struct SearchItem {
+    path: str, description: str, effect: str, @std.Json(omit_empty) unchecked: Option<bool> = .None,
+    @std.Json(raw, omit_empty) input: str = "",
+    @std.Json(rename: "inputTruncated", omit_empty) cut: Option<bool> = .None
+}
+/// Each app on the page once, with the labels of its linked accounts.
+@derive(std.Json)
+priv struct SearchApp { app: str, title: str, @std.Json(omit_empty) accounts: Vec<str>, @std.Json(omit_empty) description: str }
+@derive(std.Json)
+priv struct Unavailable { app: str, title: str, reason: str }
+@derive(std.Json)
+priv struct SearchPage { items: Vec<SearchItem>, apps: Vec<SearchApp>, remaining: u64, next: Option<SearchArgs>, unavailable: Vec<Unavailable> }
+
+/// What one page of search results takes at most, about.
+priv const SEARCH_PAGE: u64 = 25000
+/// This one waits for a person on any connection, because nothing brings the app back.
+priv const ALWAYS_ASKS: str = "thews.apps_delete"
+priv fn search_tool(who: core.Caller, a: SearchArgs) -> str needs { core.Host } fails { core.Fault } {
+    if a.limit == 0 || a.limit > 50 { fail core.fault("invalid", "limit must be 1 to 50.") }
+    let found: Vec<core.ToolInfo> = []
+    for t in core.Host.search(who, a.query, 5000) { if a.app == "" || t.app == a.app { found.push(t.clone()) } }
+    let items: Vec<SearchItem> = []
+    let slugs: Vec<str> = []
+    let size: u64 = 0
+    let i = a.offset
+    while i < found.len() && items.len() < a.limit && size < SEARCH_PAGE {
+        let t = found[i].tool
+        let line = t.description.split("\n").get_cloned(0) ?? ""
+        let item = SearchItem { path: found[i].path.clone(), description: core.cut(if line == "" { t.title } else { line }, 200), effect: t.effect.clone(), unchecked: flag(t.unchecked) }
+        if t.input.len() <= 1500 { item.input = t.input.clone() } else { item.cut = .Some(true) }
+        size += item.path.len() + item.description.len() + item.input.len() + 60
+        items.push(item)
+        slugs.push(found[i].app.clone())
+        i += 1
+    }
+    let left = if found.len() > i { found.len() - i } else { 0 }
+    let next: Option<SearchArgs> = if left > 0 { .Some(SearchArgs { query: a.query.clone(), app: a.app.clone(), limit: a.limit, offset: i }) } else { .None }
+    let (apps, unavailable) = apps_on(who, slugs, a)
+    std.json.encode(SearchPage { items, apps, remaining: left, next, unavailable })
+}
+/// The apps of the tools that were found. The ones that can't be used now are told apart, also when the query names one that has
+/// nothing to find.
+priv fn apps_on(who: core.Caller, slugs: Vec<str>, a: SearchArgs) -> (Vec<SearchApp>, Vec<Unavailable>) needs { core.Host } {
+    let accounts = core.Host.accounts()
+    let named = core.lower(a.query).split(" ")
+    let apps: Vec<SearchApp> = []
+    let gaps: Vec<Unavailable> = []
+    for x in visible_apps(who) {
+        let on = slugs.contains(x.slug)
+        if !on && !(a.app == x.slug || named.contains(core.lower(x.slug)) || named.contains(core.lower(x.title))) { continue }
+        let links = links_for(who, x.slug)
+        if on { apps.push(SearchApp { app: x.slug.clone(), title: flat(x.title), description: core.cut(flat(x.description), 200), accounts: [flat(y.label) for y in accounts if links.find_index({ l => l.account == y.id }).is_some()] }) }
+        let why = why_not(x, links, accounts)
+        if why != "" { gaps.push(Unavailable { app: x.slug.clone(), title: flat(x.title), reason: why }) }
+    }
+    (apps, gaps)
+}
+/// Why an app can't be used right now, or empty.
+priv fn why_not(x: core.App, links: Vec<core.Link>, accounts: Vec<core.Account>) -> str {
+    if x.active == "" { return "It isn't deployed yet." }
+    let .Some(m) = x.manifest.clone() else { return "" }
+    for s in m.accounts {
+        let states = [y.state.clone() for y in accounts if links.find_index({ l => l.slot == s.name && l.account == y.id }).is_some()]
+        if states.is_empty() && !s.optional { return "It needs an account for ${s.name} (${s.provider}). The user connects one in the dashboard, or through a link from the setup tool." }
+        if !states.is_empty() && !states.contains("ready") { return "Its account for ${s.name} (${s.provider}) has to be signed in again. The user does that in the dashboard, or through a link from the setup tool." }
+    }
+    ""
+}
+
+/// Shown only when it's set.
+priv fn flag(on: bool) -> Option<bool> { if on { .Some(true) } else { .None } }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DescribeArgs { paths: Vec<str> }
+@derive(std.Json)
+priv struct Described {
+    path: str, title: str, description: str, effect: str, @std.Json(omit_empty) unchecked: Option<bool>, approval: str,
+    @std.Json(raw) input: str, @std.Json(raw, omit_empty) output: str
+}
+@derive(std.Json)
+priv struct Missing { path: str, matches: Vec<str> }
+@derive(std.Json)
+priv struct DescribeReply { items: Vec<Described>, missing: Vec<Missing>, @std.Json(omit_empty) note: str = "" }
+
+priv fn describe_tool(who: core.Caller, a: DescribeArgs) -> str needs { core.Host } fails { core.Fault } {
+    if a.paths.is_empty() || a.paths.len() > 20 { fail core.fault("invalid", "Pass 1 to 20 paths.") }
+    let out = DescribeReply { items: [], missing: [] }
+    let size: u64 = 0
+    for p in a.paths {
+        if size > SEARCH_PAGE * 2 {
+            out.note = "The rest were left out because this result is large. Describe fewer paths at a time."
+            break
+        }
+        let t = core.Host.describe(who, p) catch { core.Fault { .. } => {
+            let near: Vec<str> = []
+            let last = p.split(".")
+            for m in core.Host.search(who, last[last.len() - 1], 3) { near.push(m.path.clone()) }
+            out.missing.push(Missing { path: core.cut(p, 120), matches: near })
+            continue
+        } }
+        size += t.tool.description.len() + t.tool.input.len() + t.tool.output.len()
+        out.items.push(Described {
+            path: t.path.clone(), title: t.tool.title.clone(), description: t.tool.description.clone(), effect: t.tool.effect.clone(),
+            unchecked: flag(t.tool.unchecked), approval: if t.tool.approval == "always" && who.approvals == "automatic" && p != ALWAYS_ASKS { "skipped" } else { t.tool.approval.clone() }, input: t.tool.input.clone(), output: t.tool.output.clone()
+        })
+    }
+    std.json.encode(out)
+}
+
+// ---- call, execute and resume ----
+
+/// `path` and `input` without `calls` are taken as well, since agents that didn't look at the schema send one call like that.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CallArgs { @std.Json(raw, omit_empty) calls: str = "", @std.Json(omit_empty) path: str = "", @std.Json(raw) input: str = "{}" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OneCall { path: str, @std.Json(raw) input: str = "{}" }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExecuteArgs { code: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ResumeArgs { run: str, offset: u64 = 0, request: str = "", @std.Json(raw) response: str = "" }
+
+priv fn call_tool(t: Turn, a: CallArgs) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } fails { core.Fault } {
+    if a.calls == "" && a.path == "" { fail core.fault("invalid", "calls is missing, as in {\"calls\":{\"path\":\"notes.add\",\"input\":{\"text\":\"milk\"}}}.") }
+    let many = a.calls.starts_with("[")
+    let calls: Vec<OneCall> = if a.calls == "" { [OneCall { path: a.path.clone(), input: a.input.clone() }] } else if many { decode<Vec<OneCall>>(a.calls)? } else { [decode<OneCall>(a.calls)?] }
+    if calls.is_empty() || calls.len() > 20 { fail core.fault("invalid", "Pass 1 to 20 calls.") }
+    let j = Job { slots: [], many }
+    // None of them waits here, so several run at the same time.
+    for c in calls { j.slots.push(slot_of(c.path, try core.Host.call(t.who, c.path, c.input, 0))) }
+    conclude(t, move j)
+}
+priv fn slot_of(path: str, r: Result<core.Run, core.Fault>) -> Slot {
+    match r {
+        .Ok(run) => Slot { path: path.clone(), run: .Some(run.clone()) }
+        .Err(f) => Slot { path: path.clone(), fault: .Some(f.clone()) }
+    }
+}
+priv fn one_run(t: Turn, r: core.Run, offset: u64) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } { conclude(t, Job { slots: [Slot { path: "", run: .Some(r.clone()) }], offset }) }
+
+priv fn execute_tool(t: Turn, a: ExecuteArgs) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } fails { core.Fault } {
+    if a.code.trim() == "" { fail core.fault("invalid", "code is empty.") }
+    if a.code.len() > 65536 { fail core.fault("limit", "A program can have at most 65536 bytes.") }
+    // Compiling counts as waiting too, or a client that gives up after a minute would never hear of the run.
+    let until = now_ms() + MAX_WAIT_MS
+    conclude(t, Job { slots: [Slot { path: "", run: .Some(core.Host.execute(t.who, a.code, 0)?) }], until })
+}
+
+/// Waits for a run, reads more of its result, or passes on what the person answered.
+priv fn resume_tool(t: Turn, a: ResumeArgs) -> Reply needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } fails { core.Fault } {
+    let first = core.Host.wait(t.who, a.run, 0)?
+    if a.response != "" && a.response != "null" { pass_on(t.who, first, a)? }
+    let s = Slot { path: "", run: .Some(first.clone()) }
+    // A request that was there before is waited out, for when the person answers it elsewhere.
+    let until = now_ms() + MAX_WAIT_MS
+    if !wants_prompts(t) {
+        loop {
+            refresh(t, mut s, 300)
+            let .Some(r) = s.run.clone() else { break }
+            if r.status != "waiting" || r.approval != first.approval || a.response != "" || now_ms() >= until || cancelled(t) || std.tasks.scope_cancelled() { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    conclude(t, Job { slots: [s], offset: a.offset, until })
+}
+/// The answer is for exactly the request that the agent showed. By now the run may be waiting for another one.
+priv fn pass_on(who: core.Caller, r: core.Run, a: ResumeArgs) needs { core.Host } fails { core.Fault } {
+    if a.request == "" { fail core.fault("invalid", "response needs request, the id of the request that the user answered. Nothing was answered or run.") }
+    if r.status != "waiting" || r.approval != a.request { fail core.fault("conflict", "That request isn't open any more: it was answered or has ended, and the run is ${r.status}. Call resume with just run to see how it goes on.") }
+    let asked = core.Host.approval(a.request)?
+    if !through_agent(who, asked) { fail core.fault("denied", how_to_answer(who, asked)) }
+    let given = decode<PromptAnswer>(a.response)?
+    let empty = given.content == "" || given.content == "null" || given.content.replace(" ", "") == "{}"
+    let text = match given.action {
+        "accept" => if asked.kind == "input" { if empty { "{}" } else { given.content.clone() } } else if empty { "approve" } else {
+            fail core.fault("invalid", "An approval takes no content: it covers the call exactly as it was shown. Nothing was approved.")
+        }
+        "decline" | "cancel" => "deny"
+        _ => fail core.fault("invalid", "response needs the user's answer: {action: \"accept\", content: {...}}, {action: \"decline\"} or {action: \"cancel\"}. Nothing was answered or run.")
+    }
+    let _ = core.Host.answer(who, a.request, text)?
+}

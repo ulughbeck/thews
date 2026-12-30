@@ -1,0 +1,169 @@
+namespace host
+
+/// A week. Browsers send the cookie to every port of the host, so it shouldn't live long.
+const SESSION_MS: i64 = 604_800_000
+const PAIR_MS: i64 = 300_000
+
+const CONNECTION_COLS: str = "id,name,apps,approvals,created,used,client,limits,manage,tools,expires"
+/// A damaged scope reaches nothing.
+priv fn connection_of(r: Row) -> core.Connection {
+    let damaged = false
+    let limits = std.json.decode<Vec<core.Limit>>(r.s(7)) catch { _ => {
+        damaged = true
+        []
+    } }
+    core.Connection {
+        id: r.s(0), name: r.s(1), apps: if damaged { ["-"] } else { std.json.decode<Vec<str>>(r.s(2)) ?? ["-"] }, approvals: r.s(3), created: iso(r.i(4)), used: iso(r.i(5)), client: r.s(6)
+        limits, manage: r.i(8) == 1, tools: r.s(9), expires: iso(r.i(10))
+    }
+}
+priv fn connections(c: Core) -> Vec<core.Connection> needs { std.sys.Fs } fails { core.Fault } {
+    [connection_of(r) for r in rows(c, "SELECT $CONNECTION_COLS FROM connections ORDER BY n", [])?]
+}
+priv fn connection(c: Core, id: str) -> core.Connection needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE id=?", [txt(id)])? else { fail core.fault("not_found", "there is no such connection") }
+    connection_of(r)
+}
+priv fn insert_connection(mut d: bsqlite.Database, x: core.Connection, token: str, at: i64) needs { std.sys.Fs } fails { core.Fault } {
+    let _ = run(mut d, "INSERT INTO connections($CONNECTION_COLS,token) VALUES(?,?,?,?,?,0,?,?,?,?,?,?)",
+        [txt(x.id), txt(x.name), txt(enc(x.apps)), txt(x.approvals), int(at), txt(x.client), txt(enc(x.limits)), flag(x.manage), txt(x.tools), int(expiry_of(x)?), txt(token)])?
+}
+priv fn add_connection(c: Core, x: core.Connection) -> core.NewConnection needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let y = check_access(x)?
+    y.id = core.uid("con")
+    y.client = ""
+    let token = secret_token("thews_")
+    let at = now_ms()
+    atomically(c) { d => try insert_connection(mut d, y, core.Vault.sha256(token), at) }?
+    core.NewConnection { connection: connection(c, y.id)?, token }
+}
+/// Its runs look the connection up each time they do something, so what changes here counts at once.
+priv fn update_connection(c: Core, x: core.Connection) -> core.Connection needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let y = check_access(x)?
+    if exec(c, "UPDATE connections SET name=?, apps=?, approvals=?, limits=?, manage=?, tools=?, expires=? WHERE id=?",
+        [txt(y.name), txt(enc(y.apps)), txt(y.approvals), txt(enc(y.limits)), flag(y.manage), txt(y.tools), int(expiry_of(y)?), txt(x.id)])? == 0 { fail core.fault("not_found", "there is no such connection") }
+    connection(c, x.id)?
+}
+priv fn renew_connection(c: Core, id: str) -> core.NewConnection needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let x = connection(c, id)?
+    if !x.client.is_empty() { fail core.fault("unsupported", "${x.name} signs in by itself and has no token") }
+    let token = secret_token("thews_")
+    let _ = exec(c, "UPDATE connections SET token=? WHERE id=?", [txt(core.Vault.sha256(token)), txt(id)])?
+    core.NewConnection { connection: x, token }
+}
+/// The same access with its texts trimmed and its defaults filled in.
+priv fn check_access(x: core.Connection) -> core.Connection needs { std.sys.Clock } fails { core.Fault } {
+    let y = x.clone()
+    y.name = core.cut(x.name.trim(), 100)
+    if y.name.is_empty() { fail core.fault("invalid", "the connection needs a name") }
+    if y.approvals.is_empty() { y.approvals = "model" }
+    if mode_from(y.approvals).is_none() { fail core.fault("invalid", "approvals must be automatic, model, browser, native or deny") }
+    if y.tools.is_empty() { y.tools = "per-app" }
+    if !among(y.tools, ["per-app", "all-tools", "general"]) { fail core.fault("invalid", "tools must be per-app, all-tools or general") }
+    // An app doesn't have to exist yet: a connection may create one inside its own scope.
+    for a in y.apps { if !core.slug_ok(a) { fail core.fault("invalid", "bad app ID in the scope: ${core.cut(a, 60)}") } }
+    let seen: Vec<str> = []
+    for l in y.limits {
+        if !core.slug_ok(l.app) || seen.contains(l.app) { fail core.fault("invalid", "bad app ID in the limits: ${core.cut(l.app, 60)}") }
+        if !y.apps.contains(l.app) { fail core.fault("invalid", "${l.app} has a limit but isn't one of the connection's apps") }
+        for (names, what) in [(l.tools.clone() ?? [], "tool"), (l.accounts.clone() ?? [], "account")] {
+            if names.len() > 200 { fail core.fault("limit", "an app can have at most 200 ${what}s here") }
+            for n in names { if !item_name_ok(n) { fail core.fault("invalid", "bad $what: ${core.cut(n, 60)}") } }
+        }
+        seen.push(l.app.clone())
+    }
+    if !y.expires.is_empty() && expiry_of(y)? <= now_ms() { fail core.fault("invalid", "the expiry date is over") }
+    y
+}
+/// Milliseconds, or zero for never.
+priv fn expiry_of(x: core.Connection) -> i64 fails { core.Fault } {
+    if x.expires.is_empty() { return 0 }
+    let t = std.time.parse_rfc3339(x.expires) catch { std.Malformed { .. } => fail core.fault("invalid", "expires must be a date and time in RFC 3339") }
+    t.ns / 1_000_000
+}
+/// Also ends its sign-ins and what it still has running.
+priv fn delete_connection(c: Core, id: str) needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let gone: i64 = 0
+    atomically(c) { d => try {
+        gone = run(mut d, "DELETE FROM connections WHERE id=?", [txt(id)])?
+        for sql in ["DELETE FROM token_pairs WHERE signin IN (SELECT id FROM signins WHERE connection=?)", "DELETE FROM signins WHERE connection=?", "DELETE FROM codes WHERE connection=?", "DELETE FROM feeds WHERE connection=?"] { let _ = run(mut d, sql, [txt(id)])? }
+    } }?
+    if gone == 0 { fail core.fault("not_found", "there is no such connection") }
+    for r in rows(c, "SELECT id FROM runs WHERE caller_id=? AND status IN ($LIVE_STATES)", [txt(id)])? { stop_run(c, r.s(0), "denied", "the connection was removed")? }
+}
+priv fn authenticate(c: Core, token: str) -> core.Caller needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let .Some(r) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE token=?", [txt(core.Vault.sha256(token))])? else { fail core.fault("denied", "the access token isn't valid") }
+    caller_of(c, r)?
+}
+priv fn caller_of(c: Core, r: Row) -> core.Caller needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let x = connection_of(r)
+    let at = now_ms()
+    if r.i(10) > 0 && r.i(10) <= at { fail core.fault("denied", "this connection has expired. Its owner can extend it in the dashboard") }
+    if at - r.i(5) > 60_000 { let _ = exec(c, "UPDATE connections SET used=? WHERE id=?", [int(at), txt(x.id)])? }
+    caller_from(x)
+}
+priv fn caller_from(x: core.Connection) -> core.Caller {
+    core.Caller { kind: "agent", id: x.id.clone(), apps: x.apps.clone(), approvals: x.approvals.clone(), limits: x.limits.clone(), manage: x.manage, tools: x.tools.clone() }
+}
+/// The caller of a run with what its connection may do now. The owner may have changed that since the run began.
+priv fn as_now(c: Core, who: core.Caller) -> core.Caller needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if who.kind != "agent" { return who.clone() }
+    let .Some(r) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE id=?", [txt(who.id)])? else { return who.clone() }
+    if r.i(10) > 0 && r.i(10) <= now_ms() { fail core.fault("denied", "this run's connection has expired") }
+    caller_from(connection_of(r))
+}
+/// Building and changing apps is a right of its own.
+priv fn need_manager(who: core.Caller) fails { core.Fault } {
+    if !who.manages() { fail core.fault("denied", "this connection can use apps, but not build or manage them. The owner can allow that in the dashboard, under Connections") }
+}
+priv fn may_change(who: core.Caller, slug: str) fails { core.Fault } {
+    need_manager(who)?
+    if !who.sees(slug) { fail core.fault("not_found", "there is no app called ${core.cut(slug, 60)}") }
+    if !who.has_all(slug) { fail core.fault("denied", "this connection has only some accounts or tools of $slug, so it can't change the app or read its source. The owner can give it all of them in the dashboard, under Connections") }
+}
+/// Whether the caller was kept from an account in one of its apps. It then may not reach it through another app that it sets up itself.
+priv fn kept_from(c: Core, who: core.Caller, account: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    if who.kind != "agent" { return false }
+    for l in who.limits {
+        if who.uses(l.app, account) { continue }
+        if row(c, "SELECT 1 FROM links l JOIN apps a ON a.uid=l.app WHERE a.slug=? AND l.account=?", [txt(l.app), txt(account)])?.is_some() { return true }
+    }
+    false
+}
+
+/// Ten letters and digits without look-alikes, about 50 bits. Works once, for five minutes.
+priv fn new_pair_code(c: Core) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789X"
+    let raw = std.sys.Random.bytes(10) catch { e => fail core.fault("internal", "no randomness") }
+    let code = ""
+    for b in raw {
+        let i = (b % 32).to_u64()
+        code.push(letters[i..i + 1])
+    }
+    let _ = exec(c, "INSERT OR REPLACE INTO pairs VALUES(?,?)", [txt(core.Vault.sha256(code)), int(now_ms() + PAIR_MS)])?
+    "${code[0..5]}-${code[5..10]}"
+}
+priv fn pair(c: Core, code: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    let now = now_ms()
+    let blocked = with_live(c) { l => recent_failures(mut l, now) >= 10 }
+    if blocked { fail core.fault("busy", "too many wrong codes. Wait a minute") }
+    let clean = std.text.ascii_upper_str(code.replace("-", "").replace(" ", "").trim())
+    if exec(c, "DELETE FROM pairs WHERE code=? AND expires>?", [txt(core.Vault.sha256(clean)), int(now)])? != 1 {
+        with_live(c) { l => l.pair_failures.push(now) }
+        fail core.fault("denied", "the code is wrong or has expired")
+    }
+    let token = secret_token("")
+    let _ = exec(c, "INSERT INTO sessions VALUES(?,?)", [txt(core.Vault.sha256(token)), int(now + SESSION_MS)])?
+    token
+}
+priv fn recent_failures(mut l: Memory, now: i64) -> u64 {
+    l.pair_failures.retain({ t => t > now - 60_000 && t <= now })
+    l.pair_failures.len()
+}
+priv fn session(c: Core, token: str) -> bool needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if token.is_empty() { return false }
+    row(c, "SELECT 1 FROM sessions WHERE token=? AND expires>?", [txt(core.Vault.sha256(token)), int(now_ms())])?.is_some()
+}
+priv fn end_session(c: Core, token: str) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let _ = exec(c, "DELETE FROM sessions WHERE token=?", [txt(core.Vault.sha256(token))])?
+}

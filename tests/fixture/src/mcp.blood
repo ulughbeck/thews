@@ -1,0 +1,89 @@
+namespace fixture
+
+/// Protocol revisions with sessions, newest first.
+priv const VERSIONS: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+
+@derive(std.Json)
+priv struct Msg { jsonrpc: str = "", @std.Json(raw) id: str = "", method: str = "", @std.Json(raw) params: str = "" }
+@derive(std.Json)
+priv struct AddArgs { text: str }
+
+priv const TOOLS: str = r#"{"tools":[{"name":"list_notes","title":"List notes","description":"Lists the signed-in user's notes.","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"user":{"type":"string"},"credential":{"type":"string"},"notes":{"type":"array"}},"required":["user","notes"]},"annotations":{"readOnlyHint":true}},{"name":"add_note","title":"Add a note","description":"Adds a note for the signed-in user.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"outputSchema":{"type":"object","properties":{"user":{"type":"string"},"credential":{"type":"string"},"note":{"type":"object"}},"required":["user","note"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}}]}"#
+
+priv fn rpc_error(status: u16, id: str, code: str, message: str) -> Res {
+    json(status, "{\"jsonrpc\":\"2.0\",\"id\":${if id == "" { "null" } else { id }},\"error\":{\"code\":$code,\"message\":${quote(message)}}}")
+}
+/// A plain JSON reply, or with `?stream=1` an event stream with a progress message before it.
+priv fn rpc_ok(req: Req, id: str, result: str) -> Res {
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+    if req.q("stream") != "1" { return json(200, reply) }
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"working"}}"#
+    Res { content_type: "text/event-stream", body: ": hello\n\nevent: message\nid: 1\ndata: $note\n\nevent: message\nid: 2\ndata: $reply\n\n" }
+}
+priv fn tool_result(structured: str) -> str { "{\"content\":[{\"type\":\"text\",\"text\":${quote(structured)}}],\"structuredContent\":$structured,\"isError\":false}" }
+priv fn tool_error(message: str) -> str { "{\"content\":[{\"type\":\"text\",\"text\":${quote(message)}}],\"isError\":true}" }
+
+pub fn mcp(mut st: State, req: Req, now: u64) -> Res {
+    let .Some(who) = st.by_bearer(req, now) else {
+        let r = json_error(401, "unauthorized", "Send a valid bearer token.")
+        r.add("WWW-Authenticate", "Bearer resource_metadata=\"${req.origin()}/.well-known/oauth-protected-resource\"")
+        return r
+    }
+    let session = req.header("mcp-session-id")
+    if req.method == "DELETE" {
+        if session == "" { return rpc_error(400, "", "-32600", "Mcp-Session-Id is missing.") }
+        if (st.mcp.lookup(session) ?? "") != who.user { return rpc_error(404, "", "-32600", "Unknown session.") }
+        let _ = st.mcp.remove(session)
+        return Res { status: 204 }
+    }
+    if req.method != "POST" { return not_allowed("POST, DELETE") }
+    if !std.text.lower(req.header("content-type")).starts_with("application/json") { return rpc_error(415, "", "-32600", "Content-Type must be application/json.") }
+    let accept = std.text.lower(req.header("accept"))
+    if !accept.contains("application/json") || !accept.contains("text/event-stream") {
+        return rpc_error(406, "", "-32600", "Accept must list application/json and text/event-stream.")
+    }
+    let _ = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "", "-32700", "The body isn't valid JSON.") }
+    let m = std.json.decode<Msg>(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "", "-32600", "That isn't a JSON-RPC message.") }
+    if m.jsonrpc != "2.0" || m.id.starts_with("{") || m.id.starts_with("[") || m.id == "null" {
+        return rpc_error(400, "", "-32600", "That isn't a JSON-RPC message.")
+    }
+    if m.method == "initialize" && m.id != "" {
+        let asked = param(m.params, "protocolVersion")
+        let version = VERSIONS[0].clone()
+        for v in VERSIONS { if v == asked { version = v.clone() } }
+        let id = st.make("fixture-mcp-")
+        st.mcp.insert(id.clone(), who.user)
+        let r = rpc_ok(req, m.id, "{\"protocolVersion\":${quote(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1.0.0\"},\"instructions\":\"Notes for tests.\"}")
+        r.add("Mcp-Session-Id", id)
+        return r
+    }
+    if session == "" { return rpc_error(400, m.id, "-32600", "Mcp-Session-Id is missing. Send initialize first.") }
+    if (st.mcp.lookup(session) ?? "") != who.user { return rpc_error(404, m.id, "-32600", "Unknown session.") }
+    let version = req.header("mcp-protocol-version")
+    if version != "" {
+        let known = false
+        for v in VERSIONS { if v == version { known = true } }
+        if !known { return rpc_error(400, m.id, "-32600", "Unsupported MCP-Protocol-Version.") }
+    }
+    // Notifications and replies get no answer.
+    if m.id == "" || m.method == "" { return Res { status: 202 } }
+    if m.method == "ping" { return rpc_ok(req, m.id, "{}") }
+    if m.method == "tools/list" { return rpc_ok(req, m.id, TOOLS) }
+    if m.method != "tools/call" { return rpc_error(200, m.id, "-32601", "Unknown method.") }
+
+    let name = param(m.params, "name")
+    if name == "list_notes" { return rpc_ok(req, m.id, tool_result(std.json.encode(NoteList { credential: who.credential, user: who.user.clone(), notes: st.notes_of(who.user) }))) }
+    if name != "add_note" { return rpc_error(200, m.id, "-32602", "Unknown tool.") }
+    if !who.write { return rpc_ok(req, m.id, tool_error("This credential can only read.")) }
+    let args = arguments(m.params) catch { std.json.Bad { .. } => return rpc_ok(req, m.id, tool_error("text must be a string.")) }
+    if args.text.trim() == "" { return rpc_ok(req, m.id, tool_error("text is empty.")) }
+    let n = st.add_note(who.user, args.text)
+    rpc_ok(req, m.id, tool_result(std.json.encode(NoteReply { credential: who.credential, user: who.user, note: n })))
+}
+
+priv fn param(params: str, key: str) -> str {
+    if params == "" { "" } else { std.json.Cursor.new(params).str_or(key, "") ?? "" }
+}
+priv fn arguments(params: str) -> AddArgs fails { std.json.Bad } {
+    std.json.Cursor.new(params).field("arguments")?.decode<AddArgs>()?
+}

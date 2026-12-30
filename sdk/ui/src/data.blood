@@ -1,0 +1,75 @@
+/// What the page knows from its app: the answers to live queries, and what became of its calls.
+namespace ui
+
+/// A live query that the page shows.
+@derive(Eq)
+priv struct Watch { tool: str, input: str, every: u64 = 0 }
+
+/// What a live query answered last. `error` says why asking again failed, and the old value stays.
+priv struct Answer { tool: str, input: str, has: bool = false, value: sdk.Json = sdk.null(), error: Option<sdk.Error> }
+
+/// `Sent` may already have changed something. `Waiting` needs the owner's yes, at `link`.
+@derive(Eq, Copy)
+priv enum CallState { New, Sent, Waiting, Done, Failed }
+priv struct Call {
+    id: u64, tool: str, input: str, state: CallState = .New, then: sdk.Json = sdk.null()
+    link: str = "", value: sdk.Json = sdk.null(), error: Option<sdk.Error>
+}
+priv fn is_open(c: Call) -> bool { c.state is .New | .Sent | .Waiting }
+
+/// A call that hasn't finished, for `Page.expect`.
+pub struct Sent { priv id: u64, priv tool: str, priv input: str }
+/// The input, when it's a call of this tool.
+pub fn Sent.of<I: std.Json, O>(c: Sent, tool: sdk.Tool<I, O>) -> Option<I> {
+    if c.tool != tool.name { return .None }
+    .Some(std.json.decode<I>(c.input) ?? return .None)
+}
+/// A name for something that has no ID yet. The app never gave it out, so don't call a tool with it.
+pub fn Sent.temporary(c: Sent) -> str { "pending-${c.id}" }
+
+pub struct Data { priv answers: Vec<Answer> = [], priv calls: Vec<Call> = [] }
+
+priv fn find_answer(d: Data, tool: str, input: str) -> Option<Answer> {
+    for x in d.answers { if x.tool == tool && x.input == input { return .Some(x.clone()) } }
+    .None
+}
+priv fn latest_answer(d: Data, tool: str) -> Option<Answer> {
+    let found: Option<Answer> = .None
+    for x in d.answers { if x.tool == tool && x.has { found = .Some(x.clone()) } }
+    found
+}
+/// A live query's input and what it shows.
+pub struct Shown<I, O> { input: I, value: O }
+/// Every live query of this tool that has an answer:
+/// `for q in d.shown(LIST) { d.set(LIST, q.input, [t.clone() for t in q.value if t.id != id]) }`.
+pub fn Data.shown<I: std.Json, O: std.Json>(d: Data, tool: sdk.Tool<I, O>) -> Vec<Shown<I, O>> {
+    let out: Vec<Shown<I, O>> = []
+    for x in d.answers {
+        if x.tool != tool.name || !x.has { continue }
+        out.push(Shown { input: std.json.decode<I>(x.input) ?? continue, value: x.value.read<O>() ?? continue })
+    }
+    out
+}
+/// Changes what a live query shows. Does nothing when there's no such query.
+pub fn Data.set<I: std.Json, O: std.Json>(mut d: Data, tool: sdk.Tool<I, O>, input: I, value: O) {
+    let text = std.json.encode(input)
+    for x in mut d.answers { if x.tool == tool.name && x.input == text && x.has { x.value = sdk.json(value) } }
+}
+priv fn last_call(d: Data, tool: str) -> Option<Call> {
+    let found: Option<Call> = .None
+    for c in d.calls { if c.tool == tool { found = .Some(c.clone()) } }
+    found
+}
+priv fn is_busy(d: Data, tool: str) -> bool {
+    for c in d.calls { if c.tool == tool && is_open(c) { return true } }
+    false
+}
+priv fn failure_of(d: Data, tool: str) -> Option<sdk.Error> {
+    let .Some(c) = last_call(d, tool) else { return .None }
+    if c.state == .Failed { c.error.clone() } else { .None }
+}
+priv fn answer_of<I, O: std.Json>(d: Data, tool: sdk.Tool<I, O>) -> Option<O> {
+    let found: Option<O> = .None
+    for c in d.calls { if c.tool == tool.name && c.state == .Done { found = .Some(c.value.read<O>() ?? continue) } }
+    found
+}

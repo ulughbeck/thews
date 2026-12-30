@@ -1,0 +1,79 @@
+/// Reading the public registry of services, and adding an app from it.
+namespace host
+
+priv fn catalog_options(from: str) -> Options { Options { data_dir: "/data", catalog: from.clone(), address: "http://127.0.0.1:1" } }
+priv fn names(all: Vec<core.CatalogEntry>) -> str { std.text.join([e.id.clone() for e in all], " ") }
+priv fn text_at(files: Vec<core.SourceFile>, path: str) -> str {
+    for f in files { if f.path == path { return f.text.clone() } }
+    ""
+}
+
+test "the registry's entries that fit, the best first" {
+    let all = registry_entries(std.json.Value.parse(REGISTRY)?, Outbound {})
+    assert names(all) == "guard-dev used mail open-dev pets-com"
+    assert all[0] == core.CatalogEntry { id: "guard-dev", slug: "guard", title: "Guard", site: "guard.dev", kind: "mcp", url: "https://a.test/guard/mcp", auth: "oauth", scopes: "tools.use" }
+    // A private name isn't a site, and nobody knows how that one signs in.
+    assert all[1].site == "" && all[1].auth == "" && all[2].auth == "token" && all[2].scopes == "a b" && all[4].description == "Two lines."
+    // Only what the operator lists is more than that.
+    assert names(registry_entries(std.json.Value.parse("{\"data\":[{\"slug\":\"x\",\"kind\":\"mcp\",\"name\":\"X\",\"connectUrl\":\"http://127.0.0.1:4433/mcp\"}]}")?, Outbound { listed: ["http://127.0.0.1:4433"] })) == "x"
+    for odd in ["7", "{}", "{\"data\":7}", "{\"data\":[[]]}"] { assert registry_entries(std.json.Value.parse(odd)?, Outbound {}).is_empty() }
+}
+test "an app from the catalog is an import with a logo" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(catalog_options("https://a.test/registry.json"))?
+        defer close(move c)
+        assert catalog(c).problem == "" && catalog(c).entries.len() == 5
+
+        // A server that anyone can use needs no account.
+        let free = entry_of(c, "open-dev")?
+        assert add_from_catalog(c, core.owner(), free, "", "")?.app is .Some(a) && a.entry == "open-dev" && a.slug == "open"
+        // The app remembers its entry, also as a copy, and the name is the entry's or one's own.
+        assert copy_app(c, "open", "open-2")?.entry == "open-dev"
+        assert (try add_from_catalog(c, core.owner(), free, "", "")) is .Err(e) && e.code == "conflict"
+        assert add_from_catalog(c, core.owner(), free, "third", "Third")?.app is .Some(a) && a.title == "Third"
+        assert (try entry_of(c, "nothing")) is .Err(e) && e.code == "not_found"
+        let source = text_at(source_of(c, app_row(c, "open")?, "")?, "app.blood")
+        assert !source.contains("SlotDef") && source.contains(", icon: \"a.dev\", description:")
+
+        // The entry can know better than a document whether calls need an account.
+        let _ = add_from_catalog(c, core.owner(), entry_of(c, "mail")?, "", "")?
+        assert text_at(source_of(c, app_row(c, "mail")?, "")?, "app.blood").contains("optional: false")
+
+        // One that wants a sign-in first waits for the person, and asks for the entry's scopes.
+        let held = add_from_catalog(c, agent(), entry_of(c, "guard-dev")?, "", "")?
+        assert held.app.is_none()
+        let p = connect_page(c, held.link)?
+        assert p.slot.title == "Guard" && p.slot.methods.len() == 2 && p.slot.methods[0].kind == "oauth2" && p.slot.methods[0].scopes == "tools.use"
+    }
+}
+test "a list that can't be read says why, and an old one is better than none" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        for (from, why) in [("", "no list of apps"), ("https://a.test/nothing", "answered 404"), ("https://a.test/home", "isn't JSON"), ("https://a.test/echo", "is empty")] {
+            let c = open(catalog_options(from))?
+            defer close(move c)
+            assert catalog(c).entries.is_empty() && catalog(c).problem.contains(why)
+            assert (try entry_of(c, "open-dev")) is .Err(e) && e.code == "unsupported"
+        }
+        let from = "https://a.test/nothing"
+        let c = open(catalog_options(from))?
+        defer close(move c)
+        let old: Vec<core.CatalogEntry> = [core.CatalogEntry { id: "old", slug: "old", title: "Old", kind: "mcp", url: "https://a.test/mcp" }]
+        let save = "/data/catalog.json"
+        std.sys.Fs.write(save, std.bytes.of_str(std.json.encode(Shelf { from: "https://b.test/", until: now_ms() + 60_000, entries: old.clone() })))?
+        assert !catalog(c).problem.is_empty()
+        std.sys.Fs.write(save, std.bytes.of_str(std.json.encode(Shelf { from: from.clone(), until: 1, entries: old.clone() })))?
+        assert names(catalog(c).entries) == "old"
+        // It isn't asked again right away.
+        assert std.json.decode<Shelf>(std.sys.Fs.read_text(save)?)?.until > now_ms()
+    }
+}
+priv fn kinds(auth: str) -> Vec<str> {
+    [m.kind.clone() for m in as_entry([core.AuthMethod { name: "oauth", kind: "oauth2" }, bearer_method()], core.CatalogEntry { id: "a", slug: "a", title: "A", kind: "mcp", url: "https://a.test/mcp", auth: auth.clone() })]
+}
+test "an entry decides which sign-in comes first" {
+    assert kinds("oauth") == ["oauth2", "bearer"] && kinds("token") == ["bearer", "oauth2"] && kinds("") == ["oauth2", "bearer"] && kinds("mixed") == ["oauth2", "bearer"]
+}

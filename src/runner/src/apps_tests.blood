@@ -1,0 +1,55 @@
+/// The example apps, built and run the way the host does it, against `fake`.
+namespace runner
+
+const NOTE: str = r#"{"status":200,"url":"http://127.0.0.1:4001/notes","title":"Notes","text":"one","links":[{"text":"Home","url":"http://127.0.0.1:4001/"}],"forms":[{"index":1,"fields":[{"name":"text","type":"textarea"}]}],"nodes":[],"needs_js":false}"#
+
+/// App, first line, scripted replies, and text that the value or the error must contain.
+struct Case { app: str, first: str, script: Vec<(str, str)> = [], wants: str, code: str = "" }
+
+test "the example apps build, describe themselves and run" {
+    let cases: Vec<Case> = [
+        Case { app: "notes", first: r#"{"entry":"tool","name":"add","input":{"title":"Milk"}}"#, wants: "\"title\":\"Milk\"" },
+        Case { app: "notes", first: r#"{"entry":"tool","name":"add","input":{"title":""}}"#, code: "invalid", wants: "title" },
+        Case { app: "notes", first: r#"{"entry":"tool","name":"add","input":{}}"#, code: "invalid", wants: "`title` is missing" },
+        Case { app: "notes", first: r#"{"entry":"tool","name":"nope","input":{}}"#, code: "not_found", wants: "nope" },
+        Case { app: "tasks", first: r#"{"entry":"tool","name":"list","input":{}}"#, script: [("sql.query", "[]")], wants: "[]" },
+        Case { app: "tasks", first: r#"{"entry":"event","name":"added","input":{"source":"notes","payload":{"id":"1","title":"Groceries"}}}"#, wants: "null" },
+        Case {
+            app: "tasks", first: r#"{"entry":"schedule","name":"overdue","input":{}}"#, wants: "\"done\":false"
+            script: [("now", "\"2026-01-02T00:00:00Z\""), ("sql.query", r#"[{"id":1,"title":"a","due":"2026-01-01","done":0,"note":""}]"#)]
+        },
+        Case { app: "weather", first: r#"{"entry":"tool","name":"now","input":{"place":"Paris"}}"#, wants: "\"weather\":\"rain\""
+            script: [("http.fetch", r#"{"status":200,"body":"{\"results\":[{\"name\":\"Paris\",\"latitude\":48.8,\"longitude\":2.3}]}"}"#), ("setting.get", "\"celsius\""), ("http.fetch", r#"{"status":200,"body":"{\"current\":{\"time\":\"t\",\"temperature_2m\":9,\"apparent_temperature\":7,\"weather_code\":61,\"wind_speed_10m\":3}}"}"#)]
+        },
+        Case { app: "page-watch", first: r#"{"entry":"tool","name":"read","input":{"url":"https://a.test/"}}"#, script: [("site.get", NOTE)], wants: "\"text\":\"one\"" },
+        Case { app: "live-notes", first: r#"{"entry":"tool","name":"say","input":{"texts":["hi"]}}"#, wants: "\"ended\":\"1000 \""
+            script: [("socket.open", r#"{"id":1,"protocol":""}"#), ("socket.send", "null"), ("socket.receive", r#"{"kind":"text","body":"ho"}"#), ("socket.receive", r#"{"kind":"closed","code":1000,"reason":""}"#)]
+        },
+        Case { app: "browser-lab", first: r#"{"entry":"tool","name":"explore_look","input":{"url":"https://a.test/","see":"Snapshot","steps":[{"do":"Hover","selector":".a"}]}}"#, wants: "\"nodes\":[]"
+            script: [("browser.open", r#"{"page":"pg_1","account":"acc_1"}"#), ("browser.act", "null"), ("browser.act", "null"), ("browser.act", "null"), ("browser.act", r#"{"url":"https://a.test/x","title":"A"}"#), ("browser.act", r#"{"title":"A","nodes":[]}"#)]
+        },
+        Case { app: "browser-lab", first: r#"{"entry":"tool","name":"explore_look","input":{"url":"https://a.test/","steps":[{"do":"Click","selector":".a"}]}}"#, code: "invalid", wants: "Only explore_act" },
+        Case { app: "repo-guide", first: r#"{"entry":"tool","name":"ask","input":{"repo":"a/b","question":"q"}}"#, script: [("mcp.call", r#"{"content":[{"type":"text","text":"bad thing"}],"isError":true}"#)], code: "upstream", wants: "bad thing" },
+        Case { app: "hooks", first: r#"{"entry":"webhook","name":"incoming","input":{"headers":{"x-github-event":"ping"},"body":"{}"}}"#, wants: "\"status\":200" }
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = open(fake.config())?
+        defer close(move r)
+        provide { Local(r) } {
+            for c in cases {
+                let b = core.Runner.build("app", fake.example(c.app)?)
+                if !b.ok { dbg("${c.app}: ${b.log}") }
+                assert b.ok
+                let .Some(m) = b.manifest else { continue }
+                assert m.tools.len() > 0 && m.skills.len() == 1 && m.skills[0].description != ""
+                let s = fake.play(b.module, c.first, c.script)
+                let got = if c.code == "" { s.value.clone() } else { s.message.clone() }
+                if s.code != c.code || !got.contains(c.wants) { dbg("${c.app} ${c.first}: ${s.code} ${s.message} ${s.value}") }
+                assert s.code == c.code && got.contains(c.wants)
+                // The same replies give the same lines, which is what replay needs.
+                let again = fake.play(b.module, c.first, c.script)
+                assert again.ops == s.ops && again.value == s.value && again.message == s.message
+            }
+        }
+    }
+}

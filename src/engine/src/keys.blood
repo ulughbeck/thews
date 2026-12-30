@@ -1,0 +1,125 @@
+/// Keys as Chromium's protocol wants them, on a US keyboard.
+namespace engine
+
+/// `text` is what the key types, or empty. `commands` are for macOS, where the system and not Chromium turns shortcuts into edits.
+struct Key { key: str, code: str, number: u64, text: str = "", modifiers: u64 = 0, commands: Vec<str> = [] }
+const ALT: u64 = 1
+const CONTROL: u64 = 2
+const META: u64 = 4
+const SHIFT: u64 = 8
+
+/// Reads `a`, `Enter`, `Shift+Tab` or `ControlOrMeta+a`. The last one is Command on macOS and Control elsewhere, which is what a
+/// page's shortcuts expect on the computer that the browser runs on.
+priv fn key_of(name: str) -> Option<Key> {
+    let modifiers = 0u64
+    let rest = name.clone()
+    loop {
+        let at = rest.find("+") ?? break
+        if at == 0 { break }
+        let more = match rest[0..at] {
+            "Shift" => SHIFT
+            "Control" => CONTROL
+            "Alt" => ALT
+            "Meta" => META
+            "ControlOrMeta" => if std.os.target() is .MacOs { META } else { CONTROL }
+            _ => return .None
+        }
+        modifiers = modifiers | more
+        rest = rest[at + 1..].clone()
+    }
+    let k = named_key(rest) ?? char_key(rest, modifiers & SHIFT != 0) ?? return .None
+    k.modifiers = modifiers
+    if modifiers & (CONTROL | META | ALT) != 0 { k.text = "" }
+    if std.os.target() is .MacOs { k.commands = mac_commands(k) }
+    .Some(k)
+}
+priv fn named_key(name: str) -> Option<Key> {
+    let (number, text): (u64, str) = match name {
+        "Enter" => (13, "\r")
+        "Tab" => (9, "")
+        "Escape" => (27, "")
+        "Backspace" => (8, "")
+        "Delete" => (46, "")
+        "Space" => return .Some(Key { key: " ", code: "Space", number: 32, text: " " })
+        "ArrowUp" => (38, "")
+        "ArrowDown" => (40, "")
+        "ArrowLeft" => (37, "")
+        "ArrowRight" => (39, "")
+        "Home" => (36, "")
+        "End" => (35, "")
+        "PageUp" => (33, "")
+        "PageDown" => (34, "")
+        "Insert" => (45, "")
+        "Shift" => return .Some(Key { key: "Shift", code: "ShiftLeft", number: 16 })
+        "Control" => return .Some(Key { key: "Control", code: "ControlLeft", number: 17 })
+        "Alt" => return .Some(Key { key: "Alt", code: "AltLeft", number: 18 })
+        "Meta" => return .Some(Key { key: "Meta", code: "MetaLeft", number: 91 })
+        _ => {
+            // F1 to F12.
+            let n = if name.starts_with("F") { std.num.parse_u64(name[1..]) ?? 0 } else { 0 }
+            if n == 0 || n > 12 { return .None }
+            (111 + n, "")
+        }
+    }
+    .Some(Key { key: name.clone(), code: name.clone(), number, text })
+}
+/// Symbols by the key they are on: without shift, with it, the code and the number.
+const SYMBOLS: [(u8, u8, str, u64); 21] = [
+    ('1', '!', "Digit1", 49), ('2', '@', "Digit2", 50), ('3', '#', "Digit3", 51), ('4', '$', "Digit4", 52), ('5', '%', "Digit5", 53), ('6', '^', "Digit6", 54)
+    ('7', '&', "Digit7", 55), ('8', '*', "Digit8", 56), ('9', '(', "Digit9", 57), ('0', ')', "Digit0", 48), ('-', '_', "Minus", 189), ('=', '+', "Equal", 187)
+    ('[', '{', "BracketLeft", 219), (']', '}', "BracketRight", 221), ('\\', '|', "Backslash", 220), (';', ':', "Semicolon", 186), ('\'', '"', "Quote", 222)
+    (',', '<', "Comma", 188), ('.', '>', "Period", 190), ('/', '?', "Slash", 191), ('`', '~', "Backquote", 192)
+]
+/// One character. Those that no key has have no code.
+priv fn char_key(name: str, shift: bool) -> Option<Key> {
+    if name.is_empty() || std.text.decode_char(name, 0).len != name.len() || name.byte(0) < ' ' || name.byte(0) == 127 { return .None }
+    let c = name.byte(0)
+    if name == " " { return named_key("Space") }
+    if name.len() == 1 {
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low >= 'a' && low <= 'z' {
+            let up = std.text.ascii_upper_str(name)
+            let text = if shift { up.clone() } else { name.clone() }
+            return .Some(Key { key: text.clone(), code: "Key$up", number: (low - 32).to_u64(), text })
+        }
+        for (plain, shifted, code, number) in SYMBOLS {
+            if c == plain || c == shifted {
+                let text: str = ""
+                std.text.push_scalar(mut text, (if shift { shifted } else { c }).to_u32())
+                return .Some(Key { key: text.clone(), code: code.clone(), number, text })
+            }
+        }
+    }
+    .Some(Key { key: name.clone(), code: "", number: 0, text: name.clone() })
+}
+priv fn mac_commands(k: Key) -> Vec<str> {
+    let shift = k.modifiers & SHIFT != 0
+    let main = k.modifiers & (ALT | CONTROL | META)
+    let name = match (main, core.lower(k.key)) {
+        (4, "a") => "selectAll"
+        (4, "c") => "copy"
+        (4, "x") => "cut"
+        (4, "v") => "paste"
+        (4, "z") => if shift { "redo" } else { "undo" }
+        (4, "backspace") => "deleteToBeginningOfLine"
+        (4, "arrowleft") => if shift { "moveToLeftEndOfLineAndModifySelection" } else { "moveToLeftEndOfLine" }
+        (4, "arrowright") => if shift { "moveToRightEndOfLineAndModifySelection" } else { "moveToRightEndOfLine" }
+        (4, "arrowup") => if shift { "moveToBeginningOfDocumentAndModifySelection" } else { "moveToBeginningOfDocument" }
+        (4, "arrowdown") => if shift { "moveToEndOfDocumentAndModifySelection" } else { "moveToEndOfDocument" }
+        (1, "backspace") => "deleteWordBackward"
+        (1, "delete") => "deleteWordForward"
+        (1, "arrowleft") => if shift { "moveWordLeftAndModifySelection" } else { "moveWordLeft" }
+        (1, "arrowright") => if shift { "moveWordRightAndModifySelection" } else { "moveWordRight" }
+        _ => return []
+    }
+    [name.clone()]
+}
+/// Parameters of `Input.dispatchKeyEvent`.
+fn Key.down(k: Key, repeat: bool) -> str {
+    let commands = [core.quote(c) for c in k.commands]
+    "{\"type\":\"${if k.text == "" { "rawKeyDown" } else { "keyDown" }}\",${k.common()},\"text\":${core.quote(k.text)},\"unmodifiedText\":${core.quote(k.text)},\"autoRepeat\":$repeat,\"commands\":[${std.text.join(commands, ",")}]}"
+}
+fn Key.up(k: Key) -> str { "{\"type\":\"keyUp\",${k.common()}}" }
+fn Key.common(k: Key) -> str {
+    "\"key\":${core.quote(k.key)},\"code\":${core.quote(k.code)},\"windowsVirtualKeyCode\":${k.number},\"nativeVirtualKeyCode\":${k.number},\"modifiers\":${k.modifiers}"
+}

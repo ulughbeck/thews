@@ -1,0 +1,68 @@
+/// A schedule, a workflow, two events and a webhook.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct TextInput { text: str }
+@derive(std.Json)
+struct Order { ms: u64, what: str }
+@derive(std.Json, sdk.Schema)
+pub struct Cups { cups: u64 }
+@derive(std.Json)
+struct Delivery { delivery: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest {
+            title: "Flow"
+            tools: [
+                sdk.tool<sdk.Empty, u64>("ticks", "Counts schedule runs.", .Read)
+                sdk.tool<sdk.Empty, u64>("begun", "Counts workflows that asked for tea.", .Read)
+                sdk.tool<sdk.Empty, Vec<str>>("deliveries", "Lists webhook deliveries.", .Read)
+                sdk.tool<TextInput, bool>("shout", "Publishes an event others hear.", .Write)
+                sdk.tool<TextInput, bool>("whisper", "Publishes an event nobody asked for.", .Write)
+            ]
+            schedules: [sdk.every("tick", 60)]
+            workflows: [sdk.WorkflowDef { name: "brew", effect: .Write }]
+            webhooks: [sdk.WebhookDef { name: "incoming", verify: "hmac-sha256", header: "X-Fixture-Signature" }]
+            events: ["shouted", "whispered"]
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        match name {
+            "ticks" => sdk.json(sdk.kv.list("tick/", 1000)?.len())
+            "begun" => sdk.json(sdk.kv.list("begun/tea", 1000)?.len())
+            "deliveries" => {
+                let out: Vec<str> = []
+                for e in sdk.kv.list("at/", 1000)? { out.push(e.value.read<str>()?) }
+                sdk.json(out)
+            }
+            "shout" => {
+                sdk.publish("shouted", input.read<TextInput>()?.text)?
+                sdk.json(true)
+            }
+            "whisper" => {
+                sdk.publish("whispered", input.read<TextInput>()?.text)?
+                sdk.json(true)
+            }
+            _ => fail sdk.no("tool", name)
+        }
+    }
+    fn schedule(name: str, _input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        sdk.kv.set("tick/${sdk.now()?}", name)?
+        sdk.null()
+    }
+    fn workflow(_name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        let o: Order = input.read()?
+        sdk.kv.set("begun/${o.what}/${sdk.random(4)?}", true)?
+        sdk.sleep(o.ms)?
+        let n = sdk.ask<Cups>("How much ${o.what}?")?.cups
+        sdk.json("$n cups of ${o.what}")
+    }
+    fn webhook(_name: str, req: sdk.WebhookRequest) -> sdk.Answer fails { sdk.Error } {
+        let id = req.json<Delivery>()?.delivery
+        if sdk.kv.get<bool>("seen/$id")? ?? false { return sdk.hooks.text("repeated") }
+        sdk.kv.set("seen/$id", true)?
+        sdk.kv.set("at/${sdk.now()?}", id)?
+        sdk.hooks.text("stored")
+    }
+}

@@ -1,0 +1,341 @@
+/// Opening pages for runs, keeping them for the next run, and letting go of profiles that nobody uses.
+namespace engine
+
+const MAX_CHROMES: u64 = 8
+/// Watched pages stay for good, so they never take all of them.
+const MAX_WATCHED: u64 = 5
+/// How many profiles may stay open with nobody using them. Each takes some hundred megabytes.
+const MAX_IDLE: u64 = 3
+const MAX_TABS: u64 = 12
+const IDLE_MS: i64 = 900_000
+/// How long a run waits for a profile that another one, or its own closing, keeps busy.
+const TURN_MS: i64 = 45_000
+
+/// The browser for profiles. `work` has to run beside it.
+pub layer Live(b: Browsers): core.Engine needs { core.Vault, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    fn status() -> core.BrowserStatus { status(b) }
+    fn fetch() fails { core.Fault } { fetch(b)? }
+    fn capabilities() -> Vec<core.Capability> { capabilities(b) }
+    fn open(p: core.ProfilePage) -> str fails { core.Fault } { open_page(b, p)? }
+    fn act(owner: str, page: str, op: str, args: str) -> str fails { core.Fault } {
+        act_in_turn(b, owner, page, op, args)?
+    }
+    fn signals(page: str) -> str fails { core.Fault } { signals(b, page)? }
+    fn leave(owner: str) -> Vec<str> { leave(b, owner) }
+    fn close(owner: str, page: str) { if owns(b, owner, page) { close_page(b, page) } }
+    fn owners() -> Vec<str> { owners(b) }
+    fn profiles(owner: str) -> Vec<str> { profiles(b, owner) }
+    fn person_open(p: core.ProfilePage, size: core.ViewSize) fails { core.Fault } { person_open(b, p, size)? }
+    fn person_leave(profile: str) fails { core.Fault } { person_leave(b, profile)? }
+    fn person_look(profile: str, mark: u64, wait_ms: u64) -> core.Sight fails { core.Fault } { person_look(b, profile, mark, wait_ms)? }
+    fn person_hand(profile: str, op: str, args: str) fails { core.Fault } { person_hand(b, profile, op, args)? }
+    fn person_file(profile: str, name: str, data: Vec<u8>, done: bool) fails { core.Fault } { person_file(b, profile, name, data, done)? }
+    fn person_download(profile: str, id: str) -> (str, str) fails { core.Fault } { person_download(b, profile, id)? }
+    fn cookies(profile: str) -> Option<str> fails { core.Fault } { cookies(b, profile)? }
+    fn set_cookies(profile: str, cookies: str) fails { core.Fault } { add_cookies(b, profile, cookies)? }
+    fn storage(profile: str) -> str fails { core.Fault } { storage(b, profile) }
+    fn idle() -> Vec<str> { idle(b, now_ms()) }
+    fn running() -> Vec<str> { with(b) { s => [c.profile.clone() for c in s.chromes if c.phase != .Gone] } }
+    fn quit(profile: str, keep: bool) fails { core.Fault } { quit(b, profile, keep)? }
+    fn forget(profile: str) fails { core.Fault } {
+        quit(b, profile, false) catch { core.Fault { .. } => {} }
+        for blood in [true, false] { std.sys.Fs.remove_tree(state_path(Setup { blood, ..b.setup.clone() }, profile)) catch { _ => fail core.fault("internal", "The browser profile could not be removed.") } }
+    }
+}
+
+priv fn capabilities(b: Browsers) -> Vec<core.Capability> needs { std.sys.Fs } {
+    let now = status(b)
+    let on = now.state != "none" && now.state != "broken"
+    let which = match now.state {
+        "ready" => "${now.name} ${now.version}".trim()
+        "none" | "broken" => now.problem
+        "fetching" => "Downloading ${now.name} ${now.version}: ${now.got / 1_000_000} of ${now.size / 1_000_000} MB"
+        _ => if now.problem != "" { now.problem } else { "Thews downloads ${now.name} ${now.version} (${now.size / 1_000_000} MB) once something needs it" }
+    }
+    let out: Vec<core.Capability> = []
+    for (name, note) in [
+        ("browser", ""), ("navigation", "Everything that a page loads stays on the profile's hosts"), ("dom actions", "Real mouse and keyboard input"), ("eval", "")
+        ("screenshot", "PNG, JPEG or WebP"), ("network observation", "Requests with their answers, and WebSocket messages"), ("webmcp", "Tools that a page registers through document.modelContext")
+        ("watchers", "Pages that stay open and tell the app what changes"), ("sign-in", "A live view in the dashboard. Passkeys and security keys don't work through it"), ("downloads", ""), ("uploads", "")
+    ] {
+        out.push(core.Capability { name: name.clone(), path: "browser", state: if on { "available" } else { "unavailable" }, note: if name == "browser" || !on { which.clone() } else { note.clone() } })
+    }
+    out
+}
+
+/// A page answers only to the run that has it now, even if an app remembers it from another.
+priv fn owns(b: Browsers, owner: str, page: str) -> bool { with(b) { s => if s.place(page) is .Some((i, k)) { s.chromes[i].tabs[k].owner == owner } else { false } } }
+priv fn owners(b: Browsers) -> Vec<str> {
+    with(b) { s =>
+        let out: Vec<str> = []
+        for c in s.chromes { for t in c.tabs { if t.owner != "" && !out.contains(t.owner) { out.push(t.owner.clone()) } } }
+        out
+    }
+}
+priv fn profiles(b: Browsers, owner: str) -> Vec<str> {
+    with(b) { s =>
+        let out: Vec<str> = []
+        for c in s.chromes { for t in c.tabs { if t.owner == owner && !out.contains(c.profile) { out.push(c.profile.clone()) } } }
+        out
+    }
+}
+fn Chrome.is_used(c: Chrome) -> bool { c.person || c.phase == .Starting || c.tabs.any({ t => t.owner != "" }) }
+priv fn is_up(b: Browsers, profile: str) -> bool { with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].phase == .Up } else { false } } }
+
+/// What a profile that's asked for turns out to be.
+priv enum Turn { Ready, Started, Wait, Full, Failed(str) }
+/// Makes the profile's browser run with these hosts, starting it if need be. `person` asks for it for a person.
+priv fn ensure(b: Browsers, p: core.ProfilePage, person: bool, size: core.ViewSize) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    if p.profile == "" || p.profile.len() > 200 || p.profile.contains("/") || p.profile.contains("..") { fail core.fault("invalid", "The profile ID is not valid.") }
+    let _ = ready_program(b, 240_000)?
+    let until = now_ms() + TURN_MS
+    let watches = p.watch != ""
+    loop {
+        let asked = now_ms()
+        let turn = with(b) { s =>
+            if s.closing { return Turn.Failed("Thews is stopping") }
+            let .Some(i) = s.find(p.profile) else {
+                if s.chromes.len() >= (if watches { MAX_WATCHED } else { MAX_CHROMES }) { return Turn.Full }
+                s.chromes.push(Chrome { profile: p.profile.clone(), hosts: p.hosts.clone(), home: p.home.clone(), open: person || p.hosts.contains(core.ANYWHERE), person, mine: if person { p.hosts.clone() } else { [] }, size: size.clone(), since: asked, late: [p.cookies.clone()] })
+                return Turn.Started
+            }
+            let c: view Chrome = s.chromes[i]
+            match c.phase {
+                .Starting | .Ending => Turn.Wait
+                .Gone => {
+                    let why = c.why.clone()
+                    let _ = try s.chromes.remove(i)
+                    Turn.Failed(why)
+                }
+                .Up => if c.stop { Turn.Wait } else {
+                    if person { s.chromes[i].mine = p.hosts.clone() }
+                    // Apps can name different hosts for one profile. While pages of both are in use, the browser reaches all of them.
+                    s.reach(i, p.hosts)
+                    s.chromes[i].since = asked
+                    Turn.Ready
+                }
+            }
+        }
+        match turn {
+            .Ready => return
+            .Started => { let _ = b.jobs.try_send(p.profile.clone()) }
+            .Wait => {}
+            .Full => if watches { fail core.fault("busy", "$MAX_WATCHED profiles are open already. The others stay free for runs, so this one waits") } else if now_ms() > until { fail core.fault("busy", "$MAX_CHROMES profiles are in use, which is the most at a time. Try again later") }
+            .Failed(why) => fail core.fault("unsupported", why)
+        }
+        if now_ms() > until && !(turn is .Full) { fail core.fault("busy", "the profile's browser took too long to start") }
+        nap(10)
+    }
+}
+
+/// Opens an address for a run. A page that an earlier run left there goes on as it was, unless `fresh` asks for a new load.
+priv fn open_page(b: Browsers, p: core.ProfilePage) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+    ensure(b, p, false, core.ViewSize {})?
+    check_goal(Rules { hosts: p.hosts.clone(), open: p.hosts.contains(core.ANYWHERE), ..rules_of(b, p.profile) }, p.url)?
+    let again = !p.fresh && !p.network && p.watch == ""
+    let kept = with(b) { s =>
+        let .Some(i) = s.find(p.profile) else { return "" }
+        if p.watch != "" { return "" }
+        for k in 0..s.chromes[i].tabs.len() {
+            let t: view Tab = s.chromes[i].tabs[k]
+            if t.owner == "" && t.hosts == p.hosts && t.opener == "" && !t.crashed && t.dialog.is_none() && !t.log.on && t.watch.key == "" {
+                let id = t.id.clone()
+                s.chromes[i].tabs[k].owner = p.owner.clone()
+                s.chromes[i].tabs[k].by = p.by.clone()
+                s.chromes[i].tabs[k].hand = .None
+                return id
+            }
+        }
+        ""
+    }
+    if kept != "" {
+        let f = facts(b, kept)?
+        if again && f.dom && same_page(f.url, p.url) {
+            on_tab(b, kept) { t => t.log = Log { seq: t.log.seq, answered: t.log.seq, active: t.log.active } }?
+            return kept
+        }
+        if p.network { close_page(b, kept) } else {
+            let _ = goto(b, kept, p.url, 30_000)?
+            return kept
+        }
+    }
+    let id = new_tab(b, p.profile, p.owner)?
+    errdefer close_page(b, id)
+    on_tab(b, id) { t =>
+        t.hosts = p.hosts.clone()
+        t.by = p.by.clone()
+    }?
+    // Someone may have come or gone since the browser was asked for these hosts.
+    with(b) { s => if s.find(p.profile) is .Some(i) { s.reach(i, []) } }
+    hold(b, p.profile, id)
+    if p.network {
+        on_tab(b, id) { t => t.log.on = true }?
+        // A service worker could answer from its own store, and then there would be nothing to see.
+        let _ = on_page(b, id, "Network.setBypassServiceWorker", "{\"bypass\":true}", 5000)?
+        let _ = on_page(b, id, "Network.setCacheDisabled", "{\"cacheDisabled\":true}", 5000)?
+    }
+    if p.watch != "" { begin_watch(b, id, std.json.decode<Sources>(p.watch) catch { _ => fail core.fault("invalid", "what to watch isn't valid") })? }
+    let _ = goto(b, id, p.url, 30_000)?
+    id
+}
+/// Whether two addresses show the same document. What follows a `#` doesn't count.
+priv fn same_page(a: str, b: str) -> bool {
+    a.split("#")[0] == b.split("#")[0]
+}
+priv fn new_tab(b: Browsers, profile: str, owner: str) -> str needs { std.sys.Clock } fails { core.Fault } {
+    let tabs = with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].tabs.len() } else { 0u64 } }
+    if tabs >= MAX_TABS { fail core.fault("busy", "this profile has $tabs pages open, which is the most at a time. Try again when a run is done") }
+    let made = call(b, profile, "", "Target.createTarget", "{\"url\":\"about:blank\",\"background\":${owner != PERSON}}", 15_000)?
+    let id = page_id(text_in(made, "targetId"))
+    let until = now_ms() + 10_000
+    // Going somewhere before the page has heard everything crashes it.
+    while !with(b, { s => if s.place(id) is .Some((i, k)) { s.chromes[i].tabs[k].runs } else { false } }) {
+        if now_ms() > until { fail core.fault("internal", "The browser didn't open a page.") }
+        nap(2)
+    }
+    on_tab(b, id) { t => t.owner = owner.clone() }?
+    id
+}
+/// A text field of a JSON object, or empty.
+priv fn text_in(json: str, name: str) -> str { std.json.Cursor.new(std.bytes.of_str(json)).str_or(name, "") ?? "" }
+
+/// The profile and the session of a page.
+priv fn where_is(b: Browsers, page: str) -> (str, str) fails { core.Fault } {
+    with(b) { s =>
+        let (i, k) = s.place(page) ?? fail gone()
+        if s.chromes[i].tabs[k].crashed { fail core.fault("conflict", "the page crashed. Open it again") }
+        (s.chromes[i].profile.clone(), s.chromes[i].tabs[k].session.clone())
+    }?
+}
+/// Sends a command to a page.
+priv fn on_page(b: Browsers, page: str, method: str, params: str, ms: u64) -> str fails { core.Fault } {
+    let (profile, session) = where_is(b, page)?
+    call(b, profile, session, method, params, ms)?
+}
+priv fn close_page(b: Browsers, page: str) needs { std.sys.Clock } {
+    let (profile, _) = where_is(b, page) catch { core.Fault { .. } => return }
+    let target = with(b) { s => if s.place(page) is .Some((i, k)) { s.chromes[i].tabs[k].target.clone() } else { "" } }
+    let _ = try call(b, profile, "", "Target.closeTarget", "{\"targetId\":${core.quote(target)}}", 5000)
+    // The browser says when it's really gone. Until then, nobody else should be given this page.
+    let until = now_ms() + 3000
+    while with(b, { s => s.place(page).is_some() }) && now_ms() < until { nap(5) }
+}
+/// The pages of a run that ended wait for the next one. Its popups, recordings and watches are closed.
+priv fn leave(b: Browsers, owner: str) -> Vec<str> needs { std.sys.Clock } {
+    if owner == "" { return [] }
+    let now = now_ms()
+    let used: Vec<str> = []
+    let gone = with(b) { s =>
+        let out: Vec<str> = []
+        for i in 0..s.chromes.len() { for k in 0..s.chromes[i].tabs.len() {
+            if s.chromes[i].tabs[k].owner != owner { continue }
+            if !used.contains(s.chromes[i].profile) { used.push(s.chromes[i].profile.clone()) }
+            let t: view Tab = s.chromes[i].tabs[k]
+            let keeps = t.opener == "" && !t.crashed && !t.log.on && t.watch.key == "" && t.dialog.is_none()
+            if !keeps { out.push(t.id.clone()) }
+            s.chromes[i].tabs[k].owner = ""
+            s.chromes[i].tabs[k].used = now
+        } }
+        for i in 0..s.chromes.len() { s.settle_view(i) }
+        out
+    }
+    for id in gone { close_page(b, id) }
+    used
+}
+
+/// Profiles whose time is over: all pages waited for long, or more wait than may. Those with a person or a run are never among them.
+priv fn idle(b: Browsers, now: i64) -> Vec<str> {
+    let free = with(b) { s =>
+        let out: Vec<(str, i64)> = []
+        for c in s.chromes {
+            if c.phase != .Up || c.stop || c.is_used() { continue }
+            let used = c.since
+            for t in c.tabs { used = std.num.max(used, t.used) }
+            out.push((c.profile.clone(), used))
+        }
+        out
+    }
+    free.sort_by { x, y => y.1.cmp(x.1) }
+    let full = with(b) { s => s.chromes.len() >= MAX_CHROMES }
+    let out: Vec<str> = []
+    for i in 0..free.len() { if i >= MAX_IDLE || now - free[i].1 > IDLE_MS || (full && i + 1 == free.len()) { out.push(free[i].0.clone()) } }
+    out
+}
+/// Asks the browser to end and waits until its data is saved.
+priv fn quit(b: Browsers, profile: str, keep: bool) needs { std.sys.Clock } fails { core.Fault } {
+    let until = now_ms() + TURN_MS
+    loop {
+        let there = with(b) { s =>
+            let .Some(i) = s.find(profile) else { return false }
+            if s.chromes[i].phase == .Gone { let _ = try s.chromes.remove(i); return false }
+            s.chromes[i].stop = true
+            if s.chromes[i].phase == .Up && keep { s.chromes[i].phase = .Ending }
+            true
+        }
+        if !there { return }
+        if now_ms() > until { fail core.fault("internal", "the profile's browser doesn't end") }
+        nap(10)
+    }
+}
+
+// ---- What requests without a browser share with it ----
+
+/// Chromium's own form of a cookie has more in it than the host needs, and this keeps what it can take back.
+@derive(std.Json)
+priv struct Cookie {
+    name: str, value: str, domain: str = "", path: str = "/", expires: f64 = -1.0, httpOnly: bool = false, secure: bool = false
+    sameSite: str = "", partitionKey: std.json.Value = std.json.Value.Null
+}
+@derive(std.Json)
+priv struct Cookies { cookies: Vec<Cookie> = [] }
+
+priv fn cookies(b: Browsers, profile: str) -> Option<str> fails { core.Fault } {
+    if !is_up(b, profile) { return .None }
+    let all = std.json.decode<Cookies>(call(b, profile, "", "Storage.getCookies", "", 10_000)?) catch { _ => fail core.fault("internal", "The browser sent bad cookies.") }
+    .Some(std.json.encode(all.cookies))
+}
+/// `list` is a JSON array in the same form. One that Chromium refuses is left out, so a single odd one can't stop the rest.
+/// Adds cookies to a browser that runs, or for when it has started. Does nothing without one.
+priv fn add_cookies(b: Browsers, profile: str, list: str) fails { core.Fault } {
+    let all = std.json.decode<Vec<Cookie>>(list) catch { _ => fail core.fault("internal", "The saved cookies can't be read.") }
+    let up = with(b) { s =>
+        let .Some(i) = s.find(profile) else { return false }
+        if s.chromes[i].phase == .Starting { s.chromes[i].late.push(list.clone()) }
+        s.chromes[i].phase == .Up
+    }
+    if !up || all.is_empty() { return }
+    let texts = [cookie_param(c) for c in all]
+    if (try call(b, profile, "", "Storage.setCookies", "{\"cookies\":[${std.text.join(texts, ",")}]}", 10_000)).is_ok() { return }
+    for t in texts { let _ = try call(b, profile, "", "Storage.setCookies", "{\"cookies\":[$t]}", 10_000) }
+}
+priv fn cookie_param(c: Cookie) -> str {
+    let same = match core.lower(c.sameSite) { "strict" => "Strict", "lax" => "Lax", "none" => "None", _ => "" }
+    let out = "{\"name\":${core.quote(c.name)},\"value\":${core.quote(c.value)},\"domain\":${core.quote(c.domain)},\"path\":${core.quote(c.path)},\"httpOnly\":${c.httpOnly},\"secure\":${c.secure}"
+    if c.expires > 0.0 { out.push(",\"expires\":${c.expires.to_i64()}") }
+    if same != "" { out.push(",\"sameSite\":\"$same\"") }
+    if !c.partitionKey.is_null() { out.push(",\"partitionKey\":${c.partitionKey.encode()}") }
+    out.push("}")
+    out
+}
+
+const MAX_STORAGE: u64 = 8_388_608
+/// localStorage of every site that a page of this profile shows now. It's read in each page's own origin, and one that has too much is
+/// left out as a whole and named, so nothing is missing without a word.
+priv fn storage(b: Browsers, profile: str) -> str needs { std.sys.Clock } {
+    let pages = with(b) { s => if s.find(profile) is .Some(i) { [t.id.clone() for t in s.chromes[i].tabs if !t.crashed && t.dialog.is_none()] } else { [] } }
+    let parts: Vec<str> = []
+    let seen: Vec<str> = []
+    for id in pages {
+        let f = facts(b, id) catch { core.Fault { .. } => continue }
+        let origin = origin_text(f.url)
+        if !origin.starts_with("http") || seen.contains(origin) { continue }
+        let text = run(b, id, on_page_script(STORAGE), with_number(no_args(), "most", MAX_STORAGE.to_i64()), 5000) catch { core.Fault { .. } => continue }
+        // The page may have moved on meanwhile, so it says itself whose this is.
+        let from = text_in(text, "origin")
+        if seen.contains(from) || from == "" { continue }
+        seen.push(from.clone())
+        let items = std.json.Cursor.new(std.bytes.of_str(text)).opt_field("items") ?? .None
+        if items is .Some(x) { parts.push("${core.quote(from)}:${std.text.from_utf8_lossy(x.raw() ?? [])}") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}

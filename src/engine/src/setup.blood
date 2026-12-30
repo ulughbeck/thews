@@ -1,0 +1,136 @@
+/// Which browser there is on this computer, and how it starts.
+namespace engine
+
+/// `engine`: auto for Helium, blood for Blood Browser, none, or the path of a browser of either kind that is already here. `places` are
+/// folders that may have the one that Thews gets, and it's put into the last. `data_dir` holds the profiles. `sandbox` false runs it
+/// without a sandbox. `lock` is the path of thews-confine, which Blood Browser needs on Linux. `any` lets profiles reach private addresses, as far as their hosts name them, and `listed` only these.
+pub struct Config { engine: str = "auto", places: Vec<str> = [], data_dir: str, sandbox: bool = true, lock: str = "", any: bool = false, listed: Vec<str> = [] }
+pub struct Setup {
+    priv config: Config, priv release: Option<Release>, priv env: Vec<str>, priv blood: bool
+}
+
+/// A ready-made build from the browser's own releases. Nothing is ever built from source. It's unpacked into `folder`, and `inside` is
+/// the program there. `chromium` is the version that pages see.
+priv struct Release { name: str, version: str, chromium: str, url: str, sha256: str, size: u64, folder: str, inside: str }
+/// Helium is Chromium without Google's services.
+const VERSION: str = "0.23.4.1"
+priv fn release_for(os: std.os.Os, arm: bool) -> Option<Release> {
+    let at = "https://github.com/imputnet"
+    let (url, sha256, size): (str, str, u64) = match os {
+        .MacOs => if arm { ("$at/helium-macos/releases/download/$VERSION/helium_${VERSION}_arm64-macos.dmg", "58cfa73de95d0a0ee843680797baa93819bd82e33dff40a266162f550ef85337", 111513841) }
+            else { ("$at/helium-macos/releases/download/$VERSION/helium_${VERSION}_x86_64-macos.dmg", "f824ecced3350b65df7c2a21e2259a63418dcfcc4097a6708ceb99be08648e41", 130954902) }
+        .Linux => if arm { ("$at/helium-linux/releases/download/$VERSION/helium-$VERSION-arm64_linux.tar.xz", "3a7c85705098e1cf9ec539686e954a7eab4ab1a639402d1f1bd9e52410bb410f", 117913620) }
+            else { ("$at/helium-linux/releases/download/$VERSION/helium-$VERSION-x86_64_linux.tar.xz", "05ecfa04c5a3297046156afccb72c3962d2108fa46d9566399e03a763d3fd3fa", 133325748) }
+        _ => return .None
+    }
+    .Some(Release { name: "Helium", version: VERSION.clone(), chromium: "159.0.8154.112", url, sha256, size, folder: "helium-$VERSION", inside: INSIDE.clone() })
+}
+
+/// Checks the settings. Starts and fetches nothing.
+pub fn choose(config: Config) -> Setup needs { std.sys.Env, std.sys.Fs } fails { core.Fault } {
+    if !config.data_dir.starts_with("/") { fail core.fault("invalid", "The browser's data folder must be an absolute path.") }
+    match config.engine {
+        "auto" | "blood" | "none" => {}
+        path => {
+            if !path.starts_with("/") { fail core.fault("invalid", "The browser must be auto, blood, none or the full path of one, not ${core.cut(path, 100)}.") }
+            if !(std.sys.Fs.exists(path) ?? false) { fail core.fault("invalid", "There is no browser at ${core.cut(path, 200)}.") }
+        }
+    }
+    let env: Vec<str> = []
+    for name in ["PATH", "LANG", "TZ", "FONTCONFIG_PATH", "FONTCONFIG_FILE"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    let arm = std.os.host_cpu() is .Aarch64
+    let release: Option<Release> = match config.engine { "auto" => release_for(std.os.target(), arm), "blood" => blood_release(std.os.target(), arm), _ => .None }
+    let blood = config.engine == "blood" || (std.path.file_name(config.engine) ?? "").starts_with("blood-browser")
+    Setup { config: config.clone(), release, env, blood }
+}
+
+/// The program, if it's here. `THEWS_BROWSER` can also name a macOS app instead of the program inside.
+priv fn program(s: Setup) -> str needs { std.sys.Fs } {
+    if s.config.engine == "none" { return "" }
+    if s.config.engine.starts_with("/") {
+        let app = (std.path.file_name(s.config.engine) ?? "").replace(".app", "")
+        return if s.config.engine.ends_with(".app") { "${s.config.engine}/Contents/MacOS/$app" } else { s.config.engine.clone() }
+    }
+    let .Some(r) = s.release else { return "" }
+    for p in s.config.places {
+        let path = "$p/${r.folder}/${r.inside}"
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    ""
+}
+const INSIDE: str = if std.os.target() is .MacOs { "Helium.app/Contents/MacOS/Helium" } else { "helium" }
+
+/// Chromium's version, such as 159.0.8154.112, which pages see the first number of. Empty when the program doesn't run.
+priv fn chromium_version(s: Setup, path: str) -> str needs { std.sys.Process } {
+    if s.release is .Some(r) { return r.chromium.clone() }
+    if s.blood { return if output(path, ["--version"]).starts_with("blood-browser ") { BB_LIKE.clone() } else { "" } }
+    let said = output(path, ["--version"])
+    for word in said.replace("(", " ").replace(")", " ").split(" ") { if word.split(".").len() == 4 && word.split(".")[0].len() >= 3 { return word.trim() } }
+    for word in said.split(" ") { if word.split(".").len() == 4 { return word.trim() } }
+    ""
+}
+/// What a program prints, or empty if it fails.
+priv fn output(path: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    if out.status is .Code { code: 0 } { out.stdout.trim() } else { "" }
+}
+
+priv fn works(path: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 20_000_000_000
+    (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code: 0 }
+}
+
+/// The libraries that Chromium needs on Linux and the Debian packages that have them.
+const LIBRARIES: [(str, str); 21] = [
+    ("libX11.so", "libx11-6"), ("libXcomposite.so", "libxcomposite1"), ("libXdamage.so", "libxdamage1"), ("libXext.so", "libxext6")
+    ("libXfixes.so", "libxfixes3"), ("libXrandr.so", "libxrandr2"), ("libasound.so", "libasound2t64"), ("libatk-1.0.so", "libatk1.0-0t64")
+    ("libatk-bridge-2.0.so", "libatk-bridge2.0-0t64"), ("libatspi.so", "libatspi2.0-0t64"), ("libcairo.so", "libcairo2"), ("libcups.so", "libcups2t64")
+    ("libdbus-1.so", "libdbus-1-3"), ("libgbm.so", "libgbm1"), ("libg", "libglib2.0-0t64"), ("libnspr4.so", "libnspr4"), ("libns", "libnss3")
+    ("libsmime3.so", "libnss3"), ("libpango-1.0.so", "libpango-1.0-0"), ("libxcb.so", "libxcb1"), ("libxkbcommon.so", "libxkbcommon0")
+]
+/// What `ldd` misses, in words that say how to install it. Empty when it's all there.
+priv fn missing_libraries(ldd: str) -> str {
+    let gone: Vec<str> = []
+    let packages: Vec<str> = []
+    for line in ldd.lines() {
+        if !line.contains("not found") { continue }
+        let name = line.trim().split(" ")[0].clone()
+        if gone.contains(name) { continue }
+        gone.push(name.clone())
+        for (lib, package) in LIBRARIES { if name.starts_with(lib) { if !packages.contains(package) { packages.push(package.clone()) }; break } }
+    }
+    if gone.is_empty() { return "" }
+    "Linux lacks libraries that the browser needs: ${std.text.join(gone, ", ")}. On Debian 13 or Ubuntu 24.04: sudo apt install ${std.text.join(packages, " ")} fonts-liberation. Older ones have the same names without t64."
+}
+/// Why the program that's here can't run, or empty.
+priv fn why_broken(path: str) -> str needs { std.sys.Process } {
+    if std.os.target() is .Linux { missing_libraries(output("ldd", [path.clone()])) } else { "" }
+}
+
+/// The user agent of an ordinary Chromium. A headless one would call itself HeadlessChrome, which some sites don't know.
+priv fn user_agent(major: str) -> str {
+    let system = if std.os.target() is .MacOs { "Macintosh; Intel Mac OS X 10_15_7" } else { "X11; Linux x86_64" }
+    "Mozilla/5.0 ($system) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+}
+/// The same in the form that sites ask for with client hints, as parameters of `Emulation.setUserAgentOverride`. Chromium leaves them
+/// blank once the user agent is set. Its made-up brand depends on the version, so that sites don't rely on a fixed list.
+priv fn agent_params(version: str, system: str) -> str {
+    let mac = std.os.target() is .MacOs
+    let major = std.num.parse_u64(version.split(".")[0]) ?? 0
+    let list = "[${brands(major, "$major", "")}]"
+    let full = "[${brands(major, version, ".0.0.0")}]"
+    let about = "\"platform\":\"${if mac { "macOS" } else { "Linux" }}\",\"platformVersion\":${core.quote(system)},\"architecture\":\"${if std.os.host_cpu() is .Aarch64 { "arm" } else { "x86" }}\",\"bitness\":\"64\",\"model\":\"\",\"mobile\":false,\"wow64\":false"
+    "{\"userAgent\":${core.quote(user_agent("$major"))},\"userAgentMetadata\":{\"brands\":$list,\"fullVersionList\":$full,$about}}"
+}
+priv fn brands(major: u64, version: str, zeros: str) -> str {
+    let marks = " (:-./);=?_"
+    let (a, b) = (major % 11, (major + 1) % 11)
+    let filler = "{\"brand\":\"Not${marks[a..a + 1]}A${marks[b..b + 1]}Brand\",\"version\":\"${[8u64, 99, 24][major % 3]}$zeros\"}"
+    let real = "{\"brand\":\"Chromium\",\"version\":\"$version\"}"
+    if major % 2 == 1 { "$real,$filler" } else { "$filler,$real" }
+}

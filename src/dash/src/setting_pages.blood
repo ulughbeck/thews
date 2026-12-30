@@ -1,0 +1,73 @@
+namespace dash
+
+/// What the app asks the person to set, above the settings that every app has. `typed` is what they entered when it wasn't accepted.
+priv fn app_settings(c: Ctx, v: AppView, typed: Vec<core.Field>, problem: html.Html, shown: core.Field) -> html.Html needs { core.Host } {
+    let all = core.Host.settings(v.app.slug) catch { core.Fault { .. } => return html"" }
+    if all.is_empty() { return html"" }
+    let fields = html""
+    let missing = false
+    for s in all {
+        if s.missing { missing = true }
+        fields.add(setting_field(s, if has(typed, "set.${s.def.name}") { .Some(val(typed, "set.${s.def.name}")) } else { .None }, if shown.name == s.def.name { shown.value } else { "" }))
+    }
+    let note = if missing { notice(.Warn, "This app needs settings", "Parts of it don't work until you fill in the marked ones.") } else { html"" }
+    html"<section class='box p' id='app'><h2>This app's settings</h2>$problem$note${form(c, "${v.base}/setup", "f gapup", html"<button name='action' value='save' class='sr' tabindex='-1' aria-hidden='true'></button>$fields<div class='row'>${submit("Save", "")}</div>")}</section>"
+}
+priv fn setting_field(s: core.Setting, typed: Option<str>, shown: str) -> html.Html {
+    let d = s.def
+    let name = "set.${d.name}"
+    let label = "${titled(d.title, d.name)}${if s.missing { " (needed)" } else { "" }}"
+    let now = typed.clone() ?? s.value.clone()
+    let check = if d.check && !s.missing { html"<button class='btn g s' name='action' value='check:${html.raw(d.name)}'>Check it<span class='sr'>: ${titled(d.title, d.name)}</span></button>" } else { html"" }
+    let goes = if d.hosts.is_empty() { "" } else { " Goes only to ${std.text.join([h.replace("https://", "") for h in d.hosts], ", ")}." }
+    let kept = "${d.description}${if s.set { " One is saved. Leave this empty to keep it." } else { "" }}$goes"
+    let made = "${d.description} Thews makes this value.$goes"
+    let body = match d.kind {
+        "choice" => select(name, label, if d.optional { "None" } else { "" }, [Choice { value: x.clone(), label: x.clone() } for x in d.choices], now)
+        "switch" => html"${hidden("on.${d.name}", "1")}${pick("checkbox", name, "true", label, d.description, now == "true")}"
+        "number" => input(Input { name, label, kind: "number", value: now, hint: d.description.clone(), optional: d.optional, loose: true, extra: html" step='any'${if d.min is .Some(x) { html" min='${"$x"}'" } else { html"" }}${if d.max is .Some(x) { html" max='${"$x"}'" } else { html"" }}" })
+        "secret" => html"${input(Input { name, label, kind: "password", hint: kept.trim().clone(), optional: d.optional, loose: true })}${if s.set { html"<button class='btn g s' name='action' value='clear:${html.raw(d.name)}'>Remove<span class='sr'> ${titled(d.title, d.name)}</span></button>" } else { html"" }}"
+        "generated" => html"<div class='fld'><span class='lab'>$label</span>${if shown.is_empty() { html"" } else { html"<pre class='code copy' tabindex='0'>$shown</pre>" }}<p class='hint'>${made.trim().clone()}</p><div class='row'><button class='btn o s' name='action' value='show:${html.raw(d.name)}'>Show</button><button class='btn g s' name='action' value='make:${html.raw(d.name)}'>Make a new one</button></div></div>"
+        _ => input(Input { name, label, value: now, hint: d.description.clone(), optional: d.optional, loose: true })
+    }
+    html"<div class='set'>$body$check</div>"
+}
+priv fn setup_post(c: Ctx, v: AppView) -> core.Res needs { core.Host } fails { core.Fault } {
+    let slug = v.app.slug.clone()
+    let action = val(c.form, "action")
+    let colon = action.find(":") ?? action.len()
+    let name = if colon < action.len() { action[colon + 1..action.len()].clone() } else { "" }
+    try {
+        match action[0..colon].clone() {
+            "clear" | "make" => core.Host.set_setting(slug, name, .None)?
+            "show" => return settings_page(c, v, SetupView { shown: core.Field { name: name.clone(), value: core.Host.reveal_setting(slug, name)? } })
+            "check" => {
+                save_settings(c, slug)?
+                let r = core.Host.check_setting(slug, name)?
+                let said = if state_of(r) == .Done { notice(.Good, "It works", "The app checked this setting.") } else if is_live(state_of(r)) { notice(.Plain, "Still checking", html"<a class='u' href='/activity/${enc(r.id)}'>See the run</a>") } else { notice(.Bad, "The app refused it", r.error) }
+                return settings_page(c, v, SetupView { problem: said })
+            }
+            _ => save_settings(c, slug)?
+        }
+        go("${v.base}/settings?done=saved")
+    } catch { core.Fault { code, message } => settings_page(c, v, SetupView { typed: c.form.clone(), problem: fault_notice(core.fault(code, message)), status: problem(code).status }) }
+}
+/// Saves what changed. An empty field goes back to the default, except that an empty secret keeps the one there is.
+priv fn save_settings(c: Ctx, slug: str) needs { core.Host } fails { core.Fault } {
+    for s in core.Host.settings(slug)? {
+        let field = "set.${s.def.name}"
+        let secret = s.def.kind == "secret"
+        if s.def.kind == "generated" || (!has(c.form, field) && !has(c.form, "on.${s.def.name}")) { continue }
+        let typed = if s.def.kind == "switch" { if val(c.form, field) == "true" { "true" } else { "false" } } else { unix(val(c.form, field)) }
+        if typed == s.value && (s.set || typed == s.def.default) { continue }
+        if typed.is_empty() { if !secret && s.set { core.Host.set_setting(slug, s.def.name, .None)? } } else { core.Host.set_setting(slug, s.def.name, .Some(if secret { typed.trim() } else { typed }))? }
+    }
+}
+/// Programs that the app keeps running between calls.
+priv fn app_programs(c: Ctx, v: AppView) -> html.Html needs { core.Host } {
+    let rows = html""
+    for p in core.Host.app_programs(v.app.slug) {
+        rows.add(html"<li><div><code class='wrap'>${p.command}</code><p class='meta'><span>Started ${when(c.now, p.started)}</span><span>Used ${when(c.now, p.used)}</span></p></div>${form(c, "${v.base}/programs", "", html"${hidden("id", p.id)}<button class='btn o s'>Stop<span class='sr'> ${p.command}</span></button>")}</li>")
+    }
+    if rows.is_empty() { html"" } else { html"<section class='box'><h2>Running programs</h2><ul class='list'>$rows</ul><p class='hint under'>They answer the app's calls. One that isn't used for ten minutes stops by itself, and the next call starts it again.</p></section>" }
+}

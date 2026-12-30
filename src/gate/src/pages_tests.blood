@@ -1,0 +1,34 @@
+namespace gate
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":CAN,\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+priv const SHOWS: str = "{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}}"
+
+test "a client that shows pages gets a tool and a document for each" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        std.sync.Shared.with_mutex(s) { mut x => for a in mut x.apps { a.manifest = .Some(core.Manifest { ui: true, ..(a.manifest.clone() ?? core.Manifest { title: "" }) }) } }
+        for (can, shown) in [(SHOWS, true), ("{}", false), ("{\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/plain\"]}}}", false)] {
+            let hello = send(s, core.Req { method: "POST", path: "/mcp", headers: rpc_headers("demo-agent", ""), body: HELLO.replace("CAN", can) })
+            let id = core.header(hello.headers, "mcp-session-id") ?? ""
+            let headers = rpc_headers("demo-agent", "2025-11-25")
+            headers.push(core.Field { name: "Mcp-Session-Id", value: id })
+            let list = send(s, core.Req { method: "POST", path: "/mcp", headers: headers.clone(), body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" }).body
+            assert list.contains("\"name\":\"notes_page\"") == shown && list.contains("ui://notes/page") == shown
+            let opened = send(s, core.Req { method: "POST", path: "/mcp", headers: headers.clone(), body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"notes_page\",\"arguments\":{\"path\":\"/x\"}}}" }).body
+            assert opened.contains("is open in the chat") == shown
+        }
+    }
+}
+test "a page's document is whole and only for apps the caller sees" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"URI\"}}"
+        let page = rpc(s, "demo-agent", "2025-11-25", ask.replace("URI", "ui://notes/page")).body
+        assert page.contains("text/html;profile=mcp-app") && page.contains("chat()\\npage()") && page.contains("data:image/svg+xml;base64,PHN2Zy8+")
+        assert rpc(s, "thews_at_1", "2025-11-25", ask.replace("URI", "ui://notes/page")).body.contains("chat()")
+        assert rpc(s, "thews_at_1", "2025-11-25", ask.replace("URI", "ui://vault/page")).body.contains("\"error\"")
+        for uri in ["ui://notes/other", "ui://notes/page/page", "ui://"] { assert rpc(s, "demo-agent", "2025-11-25", ask.replace("URI", uri)).body.contains("\"error\"") }
+    }
+}

@@ -1,0 +1,259 @@
+/// The app that comes with Thews. It builds the other apps and sets them up, with tools like any app's, so agents find them the same way
+/// and the person sees each change under Activity. The host answers `thews.do` only to this app.
+namespace app
+
+@derive(std.Json, sdk.Schema)
+pub struct Nothing {}
+@derive(std.Json, sdk.Schema)
+pub struct OneApp {
+    /// The app's slug.
+    slug: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct SearchCatalog {
+    /// Words to look for, such as `calendar`. There are thousands of apps, so give some.
+    query: str = ""
+    /// Up to 100.
+    limit: u64 = 20
+    offset: u64 = 0
+}
+@derive(std.Json, sdk.Schema)
+pub struct Install {
+    /// The `entry` of an app in the catalog.
+    entry: str
+    /// The new app's slug. Made from the title when it's left out.
+    slug: str = ""
+    title: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct File {
+    /// Such as `app.blood` or `skills/use/SKILL.md`.
+    path: str
+    text: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct Create {
+    /// Up to 48 lowercase letters, digits, - or _, starting with a letter.
+    slug: str
+    title: str = ""
+    /// The whole source, with `app.blood` among the files.
+    files: Vec<File>
+    /// Whether to go on with `apps_deploy` right away. The reply is then the one of `apps_deploy`.
+    deploy: bool = false
+}
+@derive(std.Json, sdk.Schema)
+pub struct Edit {
+    path: str
+    /// The text to replace, exactly as it is in the file. It has to be there once, so give enough of it.
+    old: str
+    new: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub enum Origin { mcp, openapi, graphql }
+@derive(std.Json, sdk.Schema)
+pub struct Import {
+    slug: str
+    /// The address of a remote MCP server, an OpenAPI or Swagger document, or a GraphQL endpoint.
+    url: str
+    /// What the address leads to.
+    kind: Origin = .mcp
+    title: str = ""
+    /// For a large OpenAPI document: only the paths that start with this, such as `/repos`.
+    only: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct Source {
+    slug: str
+    /// One file. Leave it out for all of them.
+    path: str = ""
+    /// An older revision. Leave it out for the newest.
+    revision: str = ""
+    /// Where to go on in a long file, from `next`.
+    offset: u64 = 0
+}
+@derive(std.Json, sdk.Schema)
+pub struct Save {
+    slug: str
+    /// The files that are new or rewritten. The others stay as they are.
+    files: Vec<File> = []
+    /// Smaller changes, made one after the other. If one doesn't fit, nothing is saved.
+    edits: Vec<Edit> = []
+    /// Paths to delete.
+    remove: Vec<str> = []
+    /// Whether `files` is the whole source.
+    replace: bool = false
+    /// The revision that you changed. Saving fails if someone changed the app since then.
+    base: str = ""
+    /// What changed, in a few words.
+    note: str = ""
+    /// Whether to go on with `apps_deploy` right away. The reply is then the one of `apps_deploy`.
+    deploy: bool = false
+}
+@derive(std.Json, sdk.Schema)
+pub struct Deploy {
+    slug: str
+    /// Leave it out for the newest source.
+    revision: str = ""
+}
+/// `Upload` gives a file to a field for files, `Wait` waits until the page shows a text, and `Goto` opens another path of the page.
+@derive(std.Json, sdk.Schema)
+pub enum Do { Click, Fill, Select, Press, Upload, Wait, Goto, Scroll }
+@derive(std.Json, sdk.Schema)
+pub struct Step {
+    do: Do
+    /// The name of the button, link, tab or field, as the page shows it, such as `Save`. For `Press`, empty means whatever has the focus.
+    on: str = ""
+    /// Which one, counted from 1, when several have that name.
+    nth: u64 = 0
+    /// The text for `Fill` and `Wait`, the option for `Select`, the key for `Press`, the path for `Goto`, or what is in the file for `Upload`.
+    value: str = ""
+    /// The file's name for `Upload`, such as `may.csv`.
+    file: str = ""
+    /// Pixels to scroll down by.
+    by: i64 = 0
+}
+@derive(std.Json, sdk.Schema)
+pub struct Look {
+    slug: str
+    /// The path of the page to open, as the app's `v.path()` sees it.
+    path: str = "/"
+    /// What to do in the page first, in order, up to 25 steps. Each look starts with a fresh page.
+    steps: Vec<Step> = []
+    /// As on a phone.
+    phone: bool = false
+    /// Whether to return a picture. `text` and `elements` always come.
+    picture: bool = true
+}
+@derive(std.Json, sdk.Schema)
+pub struct Activate {
+    slug: str
+    /// The version's ID, from `apps_versions`.
+    version: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct Rename { slug: str, title: str }
+@derive(std.Json, sdk.Schema)
+pub struct Copy {
+    slug: str
+    /// The slug of the copy.
+    new_slug: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct SomeApp {
+    /// Only this app's. Leave it out for all of them.
+    app: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct Connect {
+    app: str
+    /// The slot in the app that needs an account, from `accounts_list`.
+    slot: str
+    /// The ID of an account that gets new credentials. Leave it out for a new account.
+    account: str = ""
+}
+@derive(std.Json, sdk.Schema)
+pub struct ALink {
+    /// The link from `accounts_connect`, `apps_install` or `apps_import`.
+    link: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct Linked {
+    app: str
+    slot: str
+    /// The account's ID.
+    account: str
+}
+@derive(std.Json, sdk.Schema)
+pub struct Schedule {
+    app: str
+    /// The schedule to change. Leave it out for a new one, which needs `tool` and a time.
+    name: str = ""
+    enabled: Option<bool> = .None
+    title: str = ""
+    /// At least 60. Give this or `cron`.
+    every_seconds: u64 = 0
+    /// Five fields: minute, hour, day, month and weekday.
+    cron: str = ""
+    /// The time zone of `cron`, such as `Europe/Berlin`.
+    zone: str = ""
+    /// The tool that a new schedule calls.
+    tool: str = ""
+    /// What the tool gets.
+    @std.Json(omit_empty) input: Option<sdk.Json> = .None
+}
+@derive(std.Json, sdk.Schema)
+pub struct Named { app: str, name: str }
+@derive(std.Json, sdk.Schema)
+pub struct Switch { app: str, name: str, enabled: bool }
+@derive(std.Json, sdk.Schema)
+pub struct Delivery {
+    app: str
+    /// The webhook's name.
+    name: str
+    /// What the service would send, such as JSON as text.
+    body: str = ""
+    /// Its headers. No signature is needed.
+    headers: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+struct Ask { tool: str, input: sdk.Json }
+
+/// The tools that only look. The host knows them too, and refuses a change that comes this way.
+const LOOKS: [str; 9] = ["apps_list", "apps_catalog", "apps_source", "apps_versions", "capabilities", "accounts_list", "accounts_status", "schedules_list", "webhooks_list"]
+/// Where the profiles for exploring are. An app for a site gets the same profile with `accounts_link`.
+const SITE: str = "site"
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        let tools: Vec<sdk.ToolDef> = [
+            sdk.tool<Nothing, sdk.Json>("apps_list", "Lists the apps.", .Read, title: "List apps")
+            sdk.tool<SearchCatalog, sdk.Json>("apps_catalog", "Searches thousands of services whose own MCP server or API can be added as an app. Look here first when the person wants a service, and prefer `mcp` when there are both. `signs_in` says how, and the page at `docs` how to get access.", .Read, title: "Search the catalog")
+            sdk.tool<Install, sdk.Json>("apps_install", "Adds an app from the catalog and deploys it, or returns a link for the person when the service wants a sign-in first.", .Write, title: "Add an app")
+            sdk.tool<Import, sdk.Json>("apps_import", "Writes an app for a remote MCP server, an OpenAPI document or a GraphQL endpoint, one tool for each of theirs, ready for `apps_deploy`. Returns a link for the person when the server wants a sign-in first.", .Write, title: "Import an app")
+            sdk.tool<OneApp, sdk.Json>("apps_refresh", "Reads an imported app's server again and deploys the new tools.", .Write, title: "Refresh an app's tools")
+            sdk.tool<Create, sdk.Json>("apps_create", "Creates an app from source files. Read the app-authoring skill first. `apps_deploy` makes it live.", .Write, title: "Create an app")
+            sdk.tool<Source, sdk.Json>("apps_source", "Reads an app's source.", .Read, title: "Read source")
+            sdk.tool<Save, sdk.Json>("apps_save", "Changes an app's source, as a new revision. `edits` is enough to fix a line. `apps_deploy` makes it live, or `deploy` here.", .Write, title: "Save source")
+            sdk.tool<Deploy, sdk.Json>("apps_deploy", "Compiles an app and makes the version live. `log` has the compiler's errors, and `url` is where the person finds the app: give it to them.", .Write, title: "Deploy an app")
+            sdk.tool<Look, sdk.Json>("apps_look", "Opens the page of a deployed app, does `steps` in it, and returns a picture, its text and what can be used. Look at each page that you made or changed. What you click is real: the page calls the app's tools on its real data.", .Write, title: "Look at a page")
+            sdk.tool<OneApp, sdk.Json>("apps_versions", "Lists an app's versions, the newest first.", .Read, title: "List versions")
+            sdk.tool<Activate, sdk.Json>("apps_activate", "Goes back to an older version, or forward again.", .Write, title: "Activate a version")
+            sdk.tool<Rename, sdk.Json>("apps_rename", "Gives an app another title. Its slug stays.", .Write, title: "Rename an app", approval: .Always)
+            sdk.tool<Copy, sdk.Json>("apps_copy", "Copies an app's source to a new app, without its data and accounts.", .Write, title: "Copy an app", approval: .Always)
+            sdk.tool<OneApp, sdk.Json>("apps_delete", "Deletes an app with its data, source and history. This can't be undone.", .Destructive, title: "Delete an app", approval: .Always)
+            sdk.tool<Nothing, sdk.Json>("capabilities", "Lists what sites, browsers and programs can do on this computer.", .Read, title: "List capabilities")
+            sdk.tool<SomeApp, sdk.Json>("accounts_list", "Lists saved accounts and the slots that apps have for them. `missing` marks a slot that still needs one.", .Read, title: "List accounts")
+            sdk.tool<Connect, sdk.Json>("accounts_connect", "Returns a link where the person connects an account, or gives new credentials to an old one. Never ask for a secret in the chat.", .Write, title: "Connect an account")
+            sdk.tool<ALink, sdk.Json>("accounts_status", "Says how it went behind a link.", .Read, title: "Check a link")
+            sdk.tool<Linked, sdk.Json>("accounts_link", "Lets an app use a saved account.", .Write, title: "Link an account", approval: .Always)
+            sdk.tool<Linked, sdk.Json>("accounts_unlink", "Stops an app from using an account. The account stays saved.", .Write, title: "Unlink an account", approval: .Always)
+            sdk.tool<SomeApp, sdk.Json>("schedules_list", "Lists schedules.", .Read, title: "List schedules")
+            sdk.tool<Schedule, sdk.Json>("schedules_set", "Changes a schedule or, with `tool`, makes a new one.", .Write, title: "Set a schedule", approval: .Always)
+            sdk.tool<Named, sdk.Json>("schedules_remove", "Removes a schedule, or puts one of the app's own back to how the app set it.", .Write, title: "Remove a schedule", approval: .Always)
+            sdk.tool<Named, sdk.Json>("schedules_run", "Runs a schedule now.", .Write, title: "Run a schedule", approval: .Always)
+            sdk.tool<SomeApp, sdk.Json>("webhooks_list", "Lists webhooks.", .Read, title: "List webhooks")
+            sdk.tool<Switch, sdk.Json>("webhooks_set", "Turns a webhook on or off.", .Write, title: "Switch a webhook", approval: .Always)
+            sdk.tool<Delivery, sdk.Json>("webhooks_try", "Gives a webhook of an app a made-up delivery, as if its service had sent and signed it, and says how that went. The app does all that it would do with a real one.", .Write, title: "Try a webhook", approval: .Always)
+        ]
+        for t in sdk.explore.tools() { tools.push(t.clone()) }
+        sdk.Manifest {
+            title: "Thews", description: "Builds, imports and sets up your other apps. It comes with Thews."
+            accounts: [sdk.SlotDef { name: SITE, title: "Sites to explore", provider: "web", hosts: ["https://*"], methods: [sdk.auth.browser()], many: true, optional: true }]
+            tools
+        }
+    }
+    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {
+        if name.starts_with("explore_") { return explore(name, input)? }
+        let args = sdk.json(Ask { tool: name.clone(), input: input.clone() })
+        if LOOKS.to_vec().contains(name) { sdk.Read.op("thews.do", args)? } else { sdk.Write.change("thews.do", args)? }
+    }
+}
+/// Looks at a site with a profile of its own. The first look makes an empty one, and the person signs in to it when the site wants that.
+fn explore(name: str, input: sdk.Json) -> sdk.Json needs { sdk.Read, sdk.Send } fails { sdk.Error } {
+    if name == "explore_profiles" || !((input.get("profile").as_str() ?? "") is "" | "new") { return sdk.explore.call(SITE, name, input)? }
+    let page = input.get(if name == "explore_try" { "page" } else { "url" }).as_str() ?? ""
+    let ask = sdk.json(Ask { tool: "site_profile", input: sdk.obj().set("url", page).set("another", (input.get("profile").as_str() ?? "") == "new") })
+    let id = sdk.Read.op("thews.do", ask)?.get("account").as_str()?
+    sdk.explore.call(SITE, name, input.clone().set("profile", id))?
+}

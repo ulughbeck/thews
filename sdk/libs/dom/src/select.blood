@@ -1,0 +1,262 @@
+/// Finding things in a page with CSS selectors. A node is known by its number in the page, so it can be kept and asked about again:
+///
+///     let page = dom.parse(html)
+///     for row in page.all("table.prices tr")? {
+///         let cells = page.within(row, "td")?
+///         if cells.len() > 1 { out.push(Price { name: page.text(cells[0]), link: page.attr(row, "data-url") }) }
+///     }
+namespace dom
+
+/// A selector that can't be read.
+@derive(Eq)
+pub struct BadSelector { message: str }
+impl Show for BadSelector { fn show(x: BadSelector, mut s: str) { s.push(x.message) } }
+
+/// Everything that `selector` matches, in the page's order. It knows tags, `*`, `#id`, `.class`, `[name]` and `[name="value"]` with `=`, `~=`, `^=`, `$=`
+/// and `*=`, `:first-child`, `:last-child`, `:nth-child(2)`, `:not(..)`, the combinators space, `>`, `+` and `~`, and lists with commas.
+pub fn Doc.all(d: Doc, selector: str) -> Vec<u64> fails { BadSelector } { d.within(0, selector)? }
+/// The first match.
+pub fn Doc.first(d: Doc, selector: str) -> Option<u64> fails { BadSelector } { d.within(0, selector)?.get_cloned(0) }
+/// The matches inside node `of`. The selector is held against the whole page, as in a browser.
+pub fn Doc.within(d: Doc, of: u64, selector: str) -> Vec<u64> fails { BadSelector } {
+    let list = read(selector)?
+    if of >= d.nodes.len() { return [] }
+    // The page itself can only be found from outside of it.
+    [i for i in (if of == 0 { 0 } else { of + 1 })..d.nodes[of].end if !d.nodes[i].tag.is_empty() && list.any({ s => fits(d, i, s, s.len() - 1) })]
+}
+/// The text in a node, as one line: words with single spaces, and a space where a block or a cell begins. Scripts and styles have none.
+pub fn Doc.text(d: Doc, i: u64) -> str {
+    let out = ""
+    if i >= d.nodes.len() { return out }
+    let at = i
+    let gap = false
+    while at < d.nodes[i].end {
+        let n: view Node = d.nodes[at]
+        if n.tag == "script" || n.tag == "style" || n.tag == "template" {
+            at = n.end
+            continue
+        }
+        if !n.tag.is_empty() { if is_block(n.tag) || is_table(n.tag) || n.tag == "td" || n.tag == "th" || n.tag == "br" { gap = true } }
+        // A space that doesn't break lines is one like any other here.
+        let words = n.text.replace("\u{a0}", " ")
+        let from = 0u64
+        for k in 0..=words.len() {
+            if k < words.len() && !blank(words.byte(k)) { continue }
+            if k > from {
+                if gap && !out.is_empty() { out.push(" ") }
+                out.push(words[from..k])
+                gap = false
+            }
+            if k < words.len() { gap = true }
+            from = k + 1
+        }
+        at += 1
+    }
+    out
+}
+/// An attribute's value, or empty.
+pub fn Doc.attr(d: Doc, i: u64, name: str) -> str { if i < d.nodes.len() { d.nodes[i].attr(name).to_owned() } else { "" } }
+/// A table's cells as text, row by row. Tables inside its cells don't count, and a cell over several columns is there once.
+pub fn Doc.rows(d: Doc, table: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if table >= d.nodes.len() { return out }
+    for i in table + 1..d.nodes[table].end {
+        let tag: view str = d.nodes[i].tag
+        if !(tag == "tr" || tag == "td" || tag == "th") || d.around(i, "table") != table { continue }
+        if tag == "tr" { out.push([]) } else if !out.is_empty() { out[out.len() - 1].push(d.text(i)) }
+    }
+    out
+}
+
+// ---- Selectors ----
+
+@derive(Copy, Eq)
+priv enum Join { Inside, Child, Next, After }
+priv enum Test { Tag(str), Id(str), Class(str), Has(str), Value { name: str, how: u8, value: str }, First, Last, Nth(u64), Not(Vec<Test>) }
+/// What one element has to be, and how it stands to the element before it.
+priv struct Part { join: Join, tests: Vec<Test> = [] }
+
+priv fn fits(d: Doc, i: u64, s: Vec<Part>, k: u64) -> bool {
+    for t in s[k].tests { if !passes(d, i, t) { return false } }
+    if k == 0 { return true }
+    match s[k].join {
+        .Child => i > 0 && fits(d, d.nodes[i].parent, s, k - 1)
+        .Inside => {
+            let at = i
+            while at > 0 {
+                at = d.nodes[at].parent
+                if fits(d, at, s, k - 1) { return true }
+            }
+            false
+        }
+        .Next | .After => {
+            let at = before(d, i)
+            while at != NONE {
+                if fits(d, at, s, k - 1) { return true }
+                if s[k].join == .Next { return false }
+                at = before(d, at)
+            }
+            false
+        }
+    }
+}
+priv fn passes(d: Doc, i: u64, t: Test) -> bool {
+    let n: view Node = d.nodes[i]
+    match t {
+        .Tag(name) => n.tag == name
+        .Id(id) => n.attr("id") == id
+        .Class(name) => has_word(n.attr("class"), name)
+        .Has(name) => n.has(name)
+        .Value { name, how, value } => {
+            let v = n.attr(name)
+            if !n.has(name) { return false }
+            // An empty part would be in everything, and CSS says that it's in nothing.
+            match how {
+                '~' => has_word(v, value)
+                '^' => !value.is_empty() && v.starts_with(value)
+                '$' => !value.is_empty() && v.ends_with(value)
+                '*' => !value.is_empty() && v.contains(value)
+                _ => v == value
+            }
+        }
+        .First => n.nth == 1
+        .Last => i > 0 && next(d, i) == NONE
+        .Nth(at) => n.nth == at
+        .Not(list) => list.any({ x => !passes(d, i, x) })
+    }
+}
+priv fn has_word(text: str, word: str) -> bool {
+    let from = 0u64
+    for k in 0..=text.len() {
+        if k < text.len() && !blank(text.byte(k)) { continue }
+        if k > from && text[from..k] == word { return true }
+        from = k + 1
+    }
+    false
+}
+/// The element right before `i` with the same parent.
+priv fn before(d: Doc, i: u64) -> u64 {
+    if d.nodes[i].nth < 2 { return NONE }
+    let up = d.nodes[i].parent
+    let at = i - 1
+    while d.nodes[at].parent != up || d.nodes[at].tag.is_empty() { at -= 1 }
+    at
+}
+priv fn next(d: Doc, i: u64) -> u64 {
+    let up = d.nodes[i].parent
+    let at = d.nodes[i].end
+    while at < d.nodes[up].end {
+        if !d.nodes[at].tag.is_empty() { return at }
+        at = d.nodes[at].end
+    }
+    NONE
+}
+
+priv const LONGEST: u64 = 2000
+priv fn bad(s: str, why: str) -> BadSelector { BadSelector { message: "the selector ${if s.len() > 100 { "" } else { "$s " }}can't be read: $why" } }
+priv fn read(s: str) -> Vec<Vec<Part>> fails { BadSelector } {
+    if s.len() > LONGEST { fail bad(s, "it's too long") }
+    let out: Vec<Vec<Part>> = []
+    let one: Vec<Part> = []
+    let join = Join.Inside
+    let open = true
+    let at = 0u64
+    while at < s.len() {
+        let c = s.byte(at)
+        if blank(c) {
+            at += 1
+            continue
+        }
+        if c == ',' || c == '>' || c == '+' || c == '~' {
+            if one.is_empty() || (open && join != .Inside) { fail bad(s, "something is missing before ${s[at..at + 1]}") }
+            join = match c { '>' => .Child, '+' => .Next, '~' => .After, _ => .Inside }
+            open = true
+            if c == ',' { out.push(std.mem.take(mut one)) }
+            at += 1
+            continue
+        }
+        let tests = read_tests(s, mut at)?
+        one.push(Part { join, tests })
+        join = .Inside
+        open = false
+    }
+    if one.is_empty() || open { fail bad(s, "something is missing at its end") }
+    out.push(one)
+    out
+}
+/// The tests of one element, up to a space or a combinator.
+priv fn read_tests(s: str, mut at: u64) -> Vec<Test> fails { BadSelector } {
+    let out: Vec<Test> = []
+    let from = at
+    while at < s.len() {
+        let c = s.byte(at)
+        if blank(c) || c == ',' || c == '>' || c == '+' || c == '~' || c == ')' { break }
+        if c == '*' && at == from { at += 1 } else if c == '#' || c == '.' {
+            at += 1
+            let name = read_name(s, mut at)?
+            out.push(if c == '#' { .Id(name) } else { .Class(name) })
+        } else if c == '[' { out.push(read_attribute(s, mut at)?) } else if c == ':' { out.push(read_state(s, mut at)?) }
+        else if at == from { out.push(.Tag(std.text.ascii_lower_str(read_name(s, mut at)?))) } else { fail bad(s, "a space or a dot may be missing") }
+    }
+    if at == from { fail bad(s, "an element is missing") }
+    out
+}
+/// A name. A backslash takes the next character as it is.
+priv fn read_name(s: str, mut at: u64) -> str fails { BadSelector } {
+    let out = ""
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '\\' && at + 1 < s.len() && s.byte(at + 1) < 128 {
+            out.push(s[at + 1..at + 2])
+            at += 2
+            continue
+        }
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 128) { break }
+        let end = at + 1
+        while !s.is_char_boundary(end) { end += 1 }
+        out.push(s[at..end])
+        at = end
+    }
+    if out.is_empty() { fail bad(s, "a name is missing") }
+    out
+}
+priv fn skip(s: str, mut at: u64) { while at < s.len() && blank(s.byte(at)) { at += 1 } }
+priv fn take(s: str, mut at: u64, c: u8) -> bool {
+    if at >= s.len() || s.byte(at) != c { return false }
+    at += 1
+    true
+}
+priv fn read_attribute(s: str, mut at: u64) -> Test fails { BadSelector } {
+    at += 1
+    skip(s, mut at)
+    let name = std.text.ascii_lower_str(read_name(s, mut at)?)
+    skip(s, mut at)
+    if take(s, mut at, ']') { return .Has(name) }
+    let how: u8 = '='
+    for c in std.bytes.of_str("~^$$*") { if take(s, mut at, c) { how = c } }
+    if !take(s, mut at, '=') { fail bad(s, "a = is missing in [$name") }
+    skip(s, mut at)
+    let value = ""
+    if at < s.len() && (s.byte(at) == '"' || s.byte(at) == '\'') {
+        let end = std.text.find_byte_in(s, at + 1, s.len(), s.byte(at))
+        if end == s.len() { fail bad(s, "a quote doesn't end") }
+        value = s[at + 1..end].clone()
+        at = end + 1
+    } else { value = read_name(s, mut at)? }
+    skip(s, mut at)
+    if !take(s, mut at, ']') { fail bad(s, "a ] is missing after $name") }
+    .Value { name, how, value }
+}
+priv fn read_state(s: str, mut at: u64) -> Test fails { BadSelector } {
+    at += 1
+    let name = std.text.ascii_lower_str(read_name(s, mut at)?)
+    if name == "first-child" { return .First }
+    if name == "last-child" { return .Last }
+    if name != "nth-child" && name != "not" { fail bad(s, "only :first-child, :last-child, :nth-child(..) and :not(..) are known, not :$name") }
+    if !take(s, mut at, '(') { fail bad(s, "a ( is missing after :$name") }
+    skip(s, mut at)
+    let t: Test = if name == "not" { .Not(read_tests(s, mut at)?) } else { .Nth(std.num.parse_u64(read_name(s, mut at)?) ?? fail bad(s, ":nth-child takes one number here")) }
+    skip(s, mut at)
+    if !take(s, mut at, ')') { fail bad(s, "a ) is missing after :$name") }
+    t
+}

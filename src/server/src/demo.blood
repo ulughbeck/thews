@@ -1,0 +1,25 @@
+namespace server.demo
+
+/// The `thews` command over made-up apps, for trying the server, API and MCP. `gate.FakeHost` lists the tokens.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let e = cli.parse<server.Thews>(std.os.args()) catch { u => return cli.report(u) }
+        let .Serve(asked) = e.command else { return provide { net.Curl, net.CurlNet } { server.command(e) } }
+        let o = server.open_server(e, asked) catch { core.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("thews: $message")
+            return 1
+        } }
+        let s = std.sync.Shared.new_mutex(gate.fake_state(o.site.address))
+        let code: u8 = try {
+            provide { net.Crypto, net.FileVault("${o.data}/key"), gate.FakeHost(s), core.Host.Local(o.token, "demo"), gate.Skills.Dir(o.root) } { server.serve(o, std.sync.Atomic.new(false))? }
+            0
+        } catch { core.Fault { message, .. } => {
+            std.sys.Stdio.eprintln("thews: $message")
+            1
+        } }
+        std.sync.Shared.release_mutex(move s)
+        server.close_server(move o)
+        code
+    }
+}

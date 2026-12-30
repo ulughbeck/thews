@@ -1,0 +1,158 @@
+/// What an app keeps. Its folder has three databases: `data.db` belongs to the app, and its SQL reaches nothing else. `keys.db` has
+/// its key-value data and the list of its files, and `cache.db` what may be lost at any time.
+namespace host
+
+const MAX_VALUE: u64 = 2_097_152
+/// Of a list of keys, as JSON.
+const MAX_LIST_BYTES: u64 = 16_777_216
+
+priv fn app_dir(c: Core, uid: str) -> str { "${c.opt.data_dir}/apps/$uid" }
+
+@derive(Copy, Eq)
+priv enum Store { Data, Keys, Cache }
+priv const STORES: [Store; 3] = [.Data, .Keys, .Cache]
+priv fn store_name(s: Store) -> str {
+    match s {
+        .Data => "data"
+        .Keys => "keys"
+        .Cache => "cache"
+    }
+}
+priv fn store_path(c: Core, uid: str, s: Store) -> str { "${app_dir(c, uid)}/${store_name(s)}.db" }
+/// The right to one database of an app. Whoever wants several takes them in the order of `STORES` from last to first.
+priv fn lease_store(c: Core, uid: str, s: Store) -> Lease needs { std.sys.Clock } fails { core.Fault } { lease(c, "${store_name(s)}:$uid", 15_000)? }
+
+/// Opens one of an app's databases for one op. Ops on one of them take turns, other apps aren't held up. `writes` says
+/// whether `body` may change it.
+priv fn with_store<T>(c: Core, uid: str, s: Store, writes: bool, body: (mut bsqlite.Database) -> T from { body } fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { core.Fault, E } {
+    let held = lease_store(c, uid, s)?
+    defer release(c, move held)
+    let db = open_store(c, uid, s, writes)?
+    defer bsqlite.Database.close(move db)
+    body(mut db)?
+}
+@derive(Copy, Eq)
+priv enum Opening { Read, Write, Trusted }
+/// A program that is just being started has a copy of every open file for a moment, and with it the lock on one that was closed right
+/// then. So a locked file is tried again for a while.
+priv fn open_soon(path: str, how: Opening) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let got: Result<bsqlite.Database, bsqlite.Error> = match how { .Read => try bsqlite.Database.open(path), .Write => try bsqlite.Database.open_writer(path, ""), .Trusted => try bsqlite.Database.open_writer_trusted(path, "") }
+        match move got {
+            .Ok(db) => return db
+            .Err(e) => if !(e is .Busy) || std.sys.Clock.now() >= until { fail db_fault(e) }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+/// The caller holds the lease.
+priv fn open_store(c: Core, uid: str, s: Store, writes: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    // Deleting an app takes the same lease, so a file can't come back after it.
+    if row(c, "SELECT 1 FROM apps WHERE uid=?", [txt(uid)])?.is_none() { fail core.fault("not_found", "the app was deleted") }
+    let path = store_path(c, uid, s)
+    if !(std.sys.Fs.exists(path) ?? false) { make_store(c, uid, s)? }
+    // The host alone writes these files, so they aren't checked from end to end each time.
+    let db = open_soon(path, if writes { .Trusted } else { .Read })?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    if writes { script(mut db, "PRAGMA foreign_keys=ON")? }
+    db
+}
+/// Makes a new database under another name first, so one that has its name is complete.
+priv fn make_store(c: Core, uid: str, s: Store) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let dir = app_dir(c, uid)
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail core.fault("internal", "can't create the app's data folder") }
+    }
+    let new = "$dir/new-${store_name(s)}.db"
+    for end in ["", "-wal", "-shm"] { std.sys.Fs.remove("$new$end") ?? () }
+    fill_store(c, uid, s, new)?
+    std.sys.Fs.rename(new, store_path(c, uid, s)) catch { std.sys.IoError { .. } => fail core.fault("internal", "can't create the app's database") }
+}
+priv fn fill_store(c: Core, uid: str, s: Store, path: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    match s {
+        .Data => {}
+        .Keys => {
+            script(mut db, "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE files(name TEXT PRIMARY KEY, blob TEXT NOT NULL, size INTEGER NOT NULL, type TEXT NOT NULL, changed INTEGER NOT NULL)")?
+            copy_old_keys(c, uid, mut db)?
+        }
+        .Cache => script(mut db, "CREATE TABLE cache(scope TEXT, key TEXT, size INTEGER, fresh INTEGER, until INTEGER, claimed INTEGER, value TEXT, PRIMARY KEY(scope, key));
+CREATE INDEX cache_until ON cache(until)")?
+    }
+}
+/// Key-value data used to be a table in `data.db`.
+priv fn copy_old_keys(c: Core, uid: str, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let path = store_path(c, uid, .Data)
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let old = open_soon(path, .Read)?
+    defer bsqlite.Database.close(move old)
+    if !appdb.has_table(mut old, "thews_kv")? { return }
+    let kept = all(mut old, "SELECT key,value FROM thews_kv", [])?
+    let done = tx(mut db) { d => try { for r in kept { let _ = run(mut d, "INSERT INTO kv VALUES(?,?)", [txt(r.s(0)), txt(r.s(1))])? } } }
+    done?
+}
+priv fn drop_app_data(c: Core, uid: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let cache = lease_store(c, uid, .Cache)?
+    defer release(c, move cache)
+    let keys = lease_store(c, uid, .Keys)?
+    defer release(c, move keys)
+    let data = lease_store(c, uid, .Data)?
+    defer release(c, move data)
+    if std.sys.Fs.exists(app_dir(c, uid)) ?? false {
+        std.sys.Fs.remove_tree(app_dir(c, uid)) catch { std.sys.IoError { .. } => fail core.fault("internal", "the app is gone, but its data folder couldn't be removed") }
+    }
+}
+
+// ---- Key-value data ----
+
+priv fn check_key(key: str) fails { core.Fault } {
+    if key.is_empty() || key.len() > 512 { fail core.fault("invalid", "keys need 1 to 512 bytes") }
+}
+priv fn kv_get(c: Core, uid: str, key: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    check_key(key)?
+    let found = with_store(c, uid, .Keys, false) { d => one(mut d, "SELECT value FROM kv WHERE key=?", [txt(key)])? }?
+    if found is .Some(r) { r.s(0) } else { "null" }
+}
+priv fn kv_set(c: Core, uid: str, key: str, value: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    check_key(key)?
+    if value.len() > MAX_VALUE { fail core.fault("limit", "a value can have up to 2 MB. Use a file for more") }
+    let _ = with_store(c, uid, .Keys, true) { d => run(mut d, "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", [txt(key), txt(value)])? }?
+    "null"
+}
+priv fn kv_delete(c: Core, uid: str, key: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    check_key(key)?
+    let _ = with_store(c, uid, .Keys, true) { d => run(mut d, "DELETE FROM kv WHERE key=?", [txt(key)])? }?
+    "null"
+}
+/// Sorts after anything that a key goes on with.
+const LAST: str = "\u{10ffff}\u{10ffff}\u{10ffff}\u{10ffff}"
+/// Entries after the key `after`, or from the first one. It gives fewer than asked for when they are large, so the end is where
+/// the list is empty.
+priv fn kv_list(c: Core, uid: str, prefix: str, limit: u64, after: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let n = std.num.clamp(limit, 1, 1000).to_i64()
+    let found = with_store(c, uid, .Keys, false) { d => all(mut d, "SELECT key,value FROM kv WHERE key>=?1 AND key>?2 AND key<?3 AND substr(key,1,length(?1))=?1 ORDER BY key LIMIT ?4", [txt(prefix), txt(after), txt("$prefix$LAST"), int(n)])? }?
+    let out: Vec<str> = []
+    let total = 0u64
+    for r in found {
+        total += r.s(1).len()
+        if total > MAX_LIST_BYTES && !out.is_empty() { break }
+        out.push("{\"key\":${core.quote(r.s(0))},\"value\":${r.s(1)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// ---- SQL ----
+
+/// `appdb` says what a statement may be, and why that's enough.
+priv fn data_op(c: Core, uid: str, op: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    match op {
+        "sql.query" => with_store(c, uid, .Data, false) { d => appdb.query(mut d, gets(args, "sql"), args.get_view("params"))? }?
+        "sql.exec" => with_store(c, uid, .Data, true) { d => appdb.change(mut d, gets(args, "sql"), args.get_view("params"))? }?
+        _ => with_store(c, uid, .Data, true) { d => appdb.batch(mut d, args.get_view("statements"))? }?
+    }
+}

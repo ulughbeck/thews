@@ -1,0 +1,188 @@
+/// Git over HTTP, so that `git clone ADDRESS/git/APP`, `git pull` and `git push` work with the source of an app. It speaks
+/// the protocol's first version, which every Git understands. Pushing saves without deploying, unless Git is told
+/// `-o deploy`.
+namespace gate
+
+const BRANCH: str = "refs/heads/main"
+/// A request can grow by this much when it's unpacked.
+const MAX_UNPACKED: u64 = 16777216
+
+@derive(Copy, Eq)
+priv enum Side { Fetch, Push }
+priv fn side_name(s: Side) -> str { if s == .Fetch { "git-upload-pack" } else { "git-receive-pack" } }
+
+priv fn git_http(req: core.Req) -> core.Res needs { core.Host } {
+    let who = git_caller(req) catch { core.Fault { .. } => {
+        let r = say(401, "Sign in with any name and, as the password, the token of a connection. Make one in the dashboard, under Connections.")
+        r.headers.push(core.Field { name: "WWW-Authenticate", value: "Basic realm=\"Thews\", charset=\"UTF-8\"" })
+        return r
+    } }
+    let parts = req.path["/git/".len()..].clone().split("/")
+    let slug = parts[0].clone()
+    if slug.ends_with(".git") { slug = slug[0..slug.len() - 4].clone() }
+    let rest = std.text.join(parts.slice(1, parts.len()), "/")
+    // Nothing tells a missing app from a hidden one.
+    // Source and its history belong to those who build apps.
+    if !who.manages() { return say(403, "This connection can use apps, but not build or manage them. The owner can allow that in the dashboard, under Connections.") }
+    let app = try {
+        visible(who, slug)?
+        core.Host.app(slug)?
+    } catch { core.Fault { .. } => return say(404, "There is no app called ${core.cut(slug, 60)} here.") }
+    if (try whole(who, slug)) is .Err(e) { return say(403, e.message) }
+    for side in [Side.Fetch, Side.Push] {
+        let name = side_name(side)
+        if req.method == "GET" && rest == "info/refs" && param(req.query, "service") == name { return answer("$name-advertisement", greeting(side, app.revision)) }
+        if req.method != "POST" || rest != name { continue }
+        // A page of another site can't send this type without asking first.
+        if core.header(req.headers, "content-type") != .Some("application/x-$name-request") { return say(415, "This address is for Git.") }
+        let body = unzipped(req) catch { core.Fault { message, .. } => return say(400, message) }
+        let out = std.bytes.Bytes.new()
+        try { if side == .Fetch { fetch(slug, body, mut out)? } else { receive(who, slug, body, mut out)? } } catch { core.Fault { code, message } => {
+            if side == .Push { return say(status_of(code), message) }
+            out.clear()
+            git.line(mut out, "ERR ${one_line(message)}\n")
+        } }
+        return answer("$name-result", move out)
+    }
+    say(404, "Clone this address with Git: git clone ${core.Host.status().address}/git/$slug")
+}
+priv fn say(status: u16, text: str) -> core.Res { core.Res { status, content_type: "text/plain; charset=utf-8", body: "$text\n" } }
+priv fn answer(kind: str, move out: std.bytes.Bytes) -> core.Res { core.Res { content_type: "application/x-$kind", bytes: out.into_vec() } }
+priv fn one_line(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+/// Git sends a name and a password. The password is the token, and the name can be anything.
+priv fn git_caller(req: core.Req) -> core.Caller needs { core.Host } fails { core.Fault } {
+    let bad = core.fault("denied", "sign in first")
+    let given: Vec<str> = []
+    for h in req.headers { if core.lower(h.name) == "authorization" { given.push(h.value.clone()) } }
+    if given.len() != 1 || given[0].len() < 7 || given[0].len() > 1024 || core.lower(given[0][0..6]) != "basic " { fail bad }
+    let plain = std.text.from_utf8_lossy(std.enc.base64_decode_vec(given[0][6..].trim(), .Standard) catch { std.Malformed { .. } => fail bad })
+    let at = plain.find(":") ?? fail bad
+    let token = plain[at + 1..].clone()
+    if token.is_empty() { fail bad }
+    core.Host.authenticate(token)?
+}
+priv fn unzipped(req: core.Req) -> Vec<u8> fails { core.Fault } {
+    let how = core.lower(core.header(req.headers, "content-encoding") ?? "")
+    if how == "" || how == "identity" { return req.bytes.clone() }
+    if how != "gzip" && how != "x-gzip" { fail core.fault("invalid", "The request is compressed in an unknown way.") }
+    std.compress.gzip.decompress(req.bytes, MAX_UNPACKED) catch { e => fail core.fault("invalid", "The request doesn't unpack, or it's too large.") }
+}
+
+/// The first answer: which branch there is, where it stands and what this server can do.
+priv fn greeting(side: Side, head: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    git.line(mut out, "# service=${side_name(side)}\n")
+    git.flush(mut out)
+    let common = "side-band-64k ofs-delta object-format=sha1 agent=thews/${core.VERSION}"
+    if side == .Fetch {
+        git.line(mut out, "$head HEAD\u{0}symref=HEAD:$BRANCH $common\n")
+        git.line(mut out, "$head $BRANCH\n")
+    } else { git.line(mut out, "$head $BRANCH\u{0}report-status delete-refs push-options no-thin $common\n") }
+    git.flush(mut out)
+    out
+}
+
+// ---- Clone and pull ----
+
+/// The client names what it wants and what it has, over as many requests as it takes to find something in common.
+priv fn fetch(slug: str, body: [u8], mut out: std.bytes.Bytes) needs { core.Host } fails { core.Fault } {
+    let wants: Vec<str> = []
+    let haves: Vec<str> = []
+    let done = false
+    let banded = false
+    let at: u64 = 0
+    loop {
+        match git.next(body, mut at)? {
+            .End => break
+            .Flush => {}
+            .Text(t) => {
+                let words = t.split(" ")
+                if words.len() > 1 && words[0] == "want" {
+                    if wants.is_empty() { banded = words.contains("side-band-64k") }
+                    wants.push(words[1].clone())
+                } else if words.len() == 2 && words[0] == "have" { haves.push(words[1].clone()) }
+                else if t == "done" { done = true }
+                else if words[0] == "deepen" || words[0] == "shallow" { fail core.fault("unsupported", "Thews only does full clones. Leave out --depth.") }
+                else { fail core.fault("invalid", "Thews doesn't know what \"${core.cut(words[0], 40)}\" means here.") }
+            }
+        }
+    }
+    if wants.is_empty() { return }
+    let common = core.Host.known_revisions(slug, haves)?
+    git.line(mut out, if common.is_empty() { "NAK\n" } else { "ACK ${common[0]}\n" })
+    if !done { return }
+    let pack = core.Host.git_pack(slug, wants, common)?
+    if !banded {
+        out.push_bytes(pack)
+        return
+    }
+    git.band(mut out, 1, pack)
+    git.flush(mut out)
+}
+
+// ---- Push ----
+
+/// What the client wants a branch or tag to become.
+priv struct Update { from: str, to: str, name: str }
+
+priv fn receive(who: core.Caller, slug: str, body: [u8], mut out: std.bytes.Bytes) needs { core.Host } fails { core.Fault } {
+    let updates: Vec<Update> = []
+    let abilities: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let .Text(t) = git.next(body, mut at)? else { break }
+        let end = t.find("\u{0}") ?? t.len()
+        if updates.is_empty() && end < t.len() { abilities = t[end + 1..].clone().split(" ") }
+        let words = t[0..end].clone().split(" ")
+        if words[0] == "shallow" { fail core.fault("unsupported", "A shallow clone can't push. Clone again without --depth.") }
+        if words.len() != 3 || !git.id_ok(words[0]) || !git.id_ok(words[1]) { fail core.fault("invalid", "this isn't what Git sends") }
+        updates.push(Update { from: words[0].clone(), to: words[1].clone(), name: words[2].clone() })
+        if updates.len() > 100 { fail core.fault("limit", "a push can change up to 100 branches and tags") }
+    }
+    // Git asks this way whether it's signed in, before a large push.
+    if updates.is_empty() { return }
+    let options: Vec<str> = []
+    if abilities.contains("push-options") { loop {
+        let .Text(t) = git.next(body, mut at)? else { break }
+        options.push(t)
+    } }
+
+    let report = std.bytes.Bytes.new()
+    let said = ""
+    git.line(mut report, "unpack ok\n")
+    for u in updates {
+        let wrong = try {
+            if u.name != BRANCH { fail core.fault("invalid", "Thews keeps one branch, main") }
+            if u.to == git.NO_ID { fail core.fault("invalid", "main can't be deleted") }
+            let made = core.Host.git_push(who, slug, u.from, u.to, body[at..].to_vec())?
+            said.push(after_push(who, slug, u.to, made.len(), options.contains("deploy")))
+            ""
+        } catch { core.Fault { message, .. } => one_line(message) }
+        git.line(mut report, if wrong.is_empty() { "ok ${u.name}\n" } else { "ng ${u.name} $wrong\n" })
+    }
+    git.flush(mut report)
+    if !abilities.contains("side-band-64k") {
+        out.push_bytes(report)
+        return
+    }
+    if !said.is_empty() { git.band(mut out, 2, std.bytes.of_str(printable(said))) }
+    git.band(mut out, 1, report)
+    git.flush(mut out)
+}
+
+/// Deploys if that was asked for, and says how it went. The commits are saved either way.
+priv fn after_push(who: core.Caller, slug: str, revision: str, commits: u64, now: bool) -> str needs { core.Host } {
+    let home = "${core.Host.status().address}/apps/$slug"
+    let saved = "Saved $commits commit${if commits == 1 { "" } else { "s" }}."
+    if !now { return "$saved Nothing is deployed yet. Do that at $home/source\nor add -o deploy to your next push.\n" }
+    let b = core.Host.deploy(who, slug, revision) catch { core.Fault { message, .. } => return "$saved Deploying failed: $message\n" }
+    if !b.ok { return "$saved It didn't build, so the running version stays:\n${b.log}\n" }
+    "$saved Deployed.\n"
+}
+/// Git shows this in a terminal, so nothing in it may move the cursor or change colors.
+priv fn printable(s: str) -> str {
+    let out = ""
+    for ch in s.chars() { if ch == '\n' || ch == '\t' || (ch >= 32 && (ch < 127 || ch > 159)) { std.text.push_scalar(mut out, ch) } }
+    out
+}

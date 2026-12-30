@@ -1,0 +1,14 @@
+/// Events of apps that MCP clients hear about, at an address that the client gives.
+namespace core
+
+/// One event that an app publishes.
+@derive(std.Json)
+pub struct AppEvent { app: str, name: str }
+/// `app` and `event` narrow it, and empty means all. `name` is what the client called it, and its deliveries say so too.
+/// `secret` is a Standard Webhooks `whsec_` one that the client chose. `ttl_ms` is a wish, and `.None` leaves it to the host.
+pub struct Subscribe { name: str, app: str = "", event: str = "", url: str, secret: str = "", ttl_ms: Option<u64> = .None }
+@derive(std.Json)
+pub struct Subscribed { id: str, until: str }
+/// A subscription as the owner sees it. `failed` says what went wrong last, or is empty.
+@derive(std.Json)
+pub struct Feed { id: str, name: str, app: str, event: str, url: str, until: str, failed: str = "" }
