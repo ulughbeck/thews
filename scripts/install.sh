@@ -91,6 +91,8 @@ if ! "${BLOOD_CC:-clang}" --version >/dev/null 2>&1; then
   if [ "$system" = macos-arm64 ]; then say "Thews also needs Apple's command line tools: xcode-select --install"; else say "Thews also needs Clang 16 or later. On Debian or Ubuntu: sudo apt install clang"; fi
 fi
 [ "$system" = macos-arm64 ] || command -v xz >/dev/null || say "To unpack its browser, Thews also needs xz. On Debian or Ubuntu: sudo apt install xz-utils"
+# An upgrade needs no first steps.
+[ -z "$cur" ] || exit 0
 case ":$PATH:" in
   *":$bin:"*) say "Start it, and open its dashboard, with: thews";;
   *) case "${SHELL:-}" in */zsh) rc="~/.zprofile";; */bash) [ "$system" = macos-arm64 ] && rc="~/.bash_profile" || rc="~/.bashrc";; *) rc="~/.profile";; esac

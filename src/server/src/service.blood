@@ -173,13 +173,16 @@ priv fn upgrade(e: Thews, o: UpgradeOptions) -> u8 needs { std.sys.Env, std.sys.
     env.push("THEWS_HOME=$home")
     for s in set { if s.0 == "THEWS_RELEASES" { env.push("THEWS_RELEASES=${s.1}") } }
     let was = alive(data).is_some()
+    let old = std.sys.Fs.read_link("$home/current") ?? ""
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["$root/install.sh", if o.rollback { "--rollback" } else { o.from.clone() ?? "latest" }]
     cmd.env = .Some(env)
     let done = std.sys.Process.run_status(cmd) catch { x => fail core.fault("internal", "The installer didn't run: ${x.kind.message()}") }
     print(done.stdout)
     if !(done.status is .Code { code: 0 }) { fail core.fault("internal", "Nothing was changed. ${core.cut(done.stderr.trim(), 2000)}") }
-    if !was { return 0 }
+    // It was the newest already, so what runs goes on.
+    let same = !o.rollback && o.from.is_none() && (std.sys.Fs.read_link("$home/current") ?? "") == old
+    if !was || same { return 0 }
     let _ = stop(e)?
     // The new version starts itself, with its own idea of how.
     let next = std.sys.command("$home/current/bin/thews")
