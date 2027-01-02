@@ -202,7 +202,22 @@ priv fn check_responses(port: u16) needs { core.Net, std.test.Asserts } fails { 
     assert l.body == "" && l.bytes == b"caf\xe9".to_vec()
 }
 
-priv fn check_limits(port: u16) needs { core.Net, std.sys.Clock, std.test.Asserts } {
+priv fn cancel_soon(token: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    token.cancel()
+}
+/// What a request says whose scope is cancelled after a moment.
+priv fn cancelled(req: core.HttpReq, policy: core.NetPolicy) -> str needs { core.Net, std.sys.Clock, std.tasks.Tasks } {
+    let said = ""
+    scope {
+        let scoped = std.tasks.scope_token()
+        let other = fork { cancel_soon(scoped) }
+        said = try_fetch(req, policy)
+        std.tasks.Task.join_ok(move other)
+    }
+    said
+}
+priv fn check_limits(port: u16) needs { core.Net, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
     let small = core.NetPolicy { max_bytes: 100000, ..local(port) }
     let too_big = "limit: the response is larger than 100000 bytes"
     assert try_fetch(at(port, "/large"), small) == too_big
@@ -219,6 +234,11 @@ priv fn check_limits(port: u16) needs { core.Net, std.sys.Clock, std.test.Assert
     assert try_fetch(at(port, "/slow"), hurry) == "limit: the request timed out"
     assert try_fetch(core.HttpReq { method: "POST", ..at(port, "/slow") }, hurry) == "outcome_unknown: the request timed out after it may have been sent"
     assert std.sys.Clock.now() - before < 1200000000
+    // A scope that is cancelled doesn't wait for its request.
+    for (method, says) in [("GET", "busy: the request was stopped"), ("POST", "outcome_unknown: the request was stopped after it may have been sent")] {
+        let began = std.sys.Clock.now()
+        assert cancelled(core.HttpReq { method: method.clone(), ..at(port, "/slow") }, local(port)) == says && std.sys.Clock.now() - began < 1200000000
+    }
     assert try_fetch(at(port, "/drop"), local(port)).starts_with("upstream: ")
     assert try_fetch(core.HttpReq { method: "POST", body: "x", ..at(port, "/drop") }, local(port)).starts_with("outcome_unknown: ")
 }

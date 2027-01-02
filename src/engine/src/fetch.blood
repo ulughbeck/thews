@@ -109,7 +109,8 @@ priv fn fetch_release(b: Browsers, r: Release, to: str) needs { core.Net, std.sy
     let file = "$work/file"
     let over = std.sync.Atomic.new(false)
     let got: Result<(), core.Fault> = scope {
-        let watch = fork { progress(b, file, over) }
+        let token = std.tasks.scope_token()
+        let watch = fork { progress(b, file, over, token) }
         let got = try load(b, r, file)
         over.store(true, .SeqCst)
         std.tasks.Task.join_ok(move watch)
@@ -126,8 +127,10 @@ priv fn fetch_release(b: Browsers, r: Release, to: str) needs { core.Net, std.sy
     let why = why_broken("$home/${r.inside}")
     if why != "" { fail core.fault("broken", why) }
 }
-priv fn progress(b: Browsers, file: str, over: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } {
+/// Also ends the download when Thews stops, since a slow connection could take minutes for a part.
+priv fn progress(b: Browsers, file: str, over: std.sync.Atomic<bool>, download: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while !over.load(.SeqCst) {
+        if (with(b) { s => s.closing }) { download.cancel(); return }
         let n = if (try std.sys.Fs.stat(file)) is .Ok(st) { st.len } else { 0 }
         with(b) { s => s.getting.got = n }
         nap(200)

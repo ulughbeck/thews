@@ -30,7 +30,9 @@ if [ "$system" = macos-arm64 ] && otool -L "$d/bin/thews" | grep -q "^[[:space:]
 "$d/bin/thews" --version >/dev/null
 echo "$version $system" > "$d/RELEASE"
 name="thews-$version-$system.tar.gz"
-tar -czf "$out/$name.new" -C "$d" .
+# The files belong to nobody in particular, rather than to whoever builds this.
+case "$system" in macos-*) plain="--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata";; *) plain="--owner=root:0 --group=root:0";; esac
+tar $plain -czf "$out/$name.new" -C "$d" .
 mv -f "$out/$name.new" "$out/$name"
 (cd "$out" && { command -v sha256sum >/dev/null && sha256sum "$name" || shasum -a 256 "$name"; } > "$name.sha256")
 echo "Made $out/$name ($(du -h "$out/$name" | cut -f1))"

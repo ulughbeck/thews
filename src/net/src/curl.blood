@@ -384,7 +384,7 @@ priv fn info(h: u64, what: i32) -> i64 needs { Curl } {
 }
 
 /// Drives one transfer and returns its CURLcode. It sleeps between steps rather than waiting inside libcurl,
-/// because only waits that Blood knows about lend the thread's task slot.
+/// because only waits that Blood knows about lend the thread's task slot. A cancelled scope ends the transfer.
 priv fn run(h: u64, body: u64, head: u64, pool: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>, plan: Plan, account: str, reuse: bool) -> i32
     needs { Curl, std.sys.Clock } fails { core.Fault } {
     let (m, until) = if reuse { take(pool, plan, account) } else { (0u64, 0u64) }
@@ -405,6 +405,7 @@ priv fn perform(m: u64, h: u64, body: u64, head: u64) -> i32 needs { Curl, std.s
     let seen: u64 = 0
     let pause: i64 = 100
     while running > 0 {
+        if std.tasks.scope_cancelled() { return STOPPED }
         if Curl.multi_perform(m, mut running) != 0 { fail core.fault("internal", "libcurl stopped") }
         let got = if body == 0 { 0 } else { sink_at(body).len + sink_at(head).len + info(h, 0x600007).to_u64() } // SIZE_UPLOAD_T
         if got != seen { pause = 100 } else { pause = std.num.min(pause * 2, 10000) }
@@ -420,6 +421,8 @@ priv fn perform(m: u64, h: u64, body: u64, head: u64) -> i32 needs { Curl, std.s
     code
 }
 
+/// Libcurl's own code for a transfer that its program ended.
+const STOPPED: i32 = 42
 priv fn timed_out() -> core.Fault { core.fault("limit", "the request timed out") }
 
 /// Names the failure without the URL, headers or body.
@@ -429,6 +432,8 @@ priv fn explain(code: i32, h: u64, req: core.HttpReq, policy: core.NetPolicy, bi
     if big_head { return core.fault("limit", "the response headers are too large") }
     let why = if code == 28 {
         timed_out()
+    } else if code == STOPPED {
+        core.fault("busy", "the request was stopped")
     } else if code == 7 {
         core.fault("upstream", "could not connect")
     } else if code == 60 || code == 51 {

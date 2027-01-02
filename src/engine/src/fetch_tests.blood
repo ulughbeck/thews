@@ -74,3 +74,37 @@ test "the browser is downloaded, checked and unpacked, or not there at all" { pr
     assert output("$d/unpacked/out/blood-browser", []) == "ho"
     assert std.sys.Fs.read_text("$d/place/helium-9.9/$INSIDE")? == "#!/bin/sh\necho hi\n" && std.sys.Fs.list("$d/place")?.len() == 1
 } }
+
+/// Promises a file and never sends it. Gives up once `over`, or after 10 s.
+priv fn hold_back(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let c = std.sys.Net.accept(listener) catch { _ => return }
+    let head = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(c, mut head, 4096)
+    let _ = try std.sys.Net.send(c, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nx")
+    for _ in 0..200 { if over.load(.SeqCst) { break }; nap(50) }
+    std.sys.Net.close_quiet(move c)
+}
+test "stopping doesn't wait for a slow download" { provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.CurlNet } {
+    let dir = std.test.TempDir.with_prefix("fetch")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let d = dir.path().clone()
+    let (site, port) = listen()?
+    defer std.sys.Net.close_quiet(move site)
+    let late = Release { name: "Helium", version: "9", chromium: "9", url: "http://127.0.0.1:$port/file", sha256: "", size: 1000, folder: "helium-9", inside: INSIDE.clone() }
+    let b = open_browsers(choose(Config { places: ["$d/place"], data_dir: "$d/profiles" })?)
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { hold_back(site, over) }
+        let download = fork { try fetch_release(b, late, "$d/place") }
+        nap(500)
+        let began = now_ms()
+        stop(b)
+        assert std.tasks.Task.join_ok(move download) is .Err(_)
+        let took = now_ms() - began
+        over.store(true, .SeqCst)
+        assert took < 2000
+        std.tasks.Task.join_ok(move server)
+    }
+    assert (std.sys.Fs.list("$d/place") ?? []).is_empty()
+    release(move b)
+} }
