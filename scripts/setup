@@ -98,7 +98,8 @@ if [ "$(cat "$dir/libs/.lock" 2>/dev/null)" != "$lock" ]; then
         Dep { name: "ansi", source: .Path { path: "../ansi" } }
         Dep { name: "html", source: .Path { path: "../html" } }
     ]'
-    chmod -R u+w "$tmp/libs/$n"
+    # Blood keeps its files to the user who got them, but another one may run Thews.
+    chmod -R u+w,a+rX "$tmp/libs/$n"
     printf 'Package {\n    name: "%s", src: ".", caps: []%s\n}\n' "$n" "$deps" > "$tmp/libs/$n/package.blood"
   done
   rm "$tmp/libs/time/load.blood"
