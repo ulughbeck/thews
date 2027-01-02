@@ -11,7 +11,7 @@ pub struct Limits {
     files: u64 = 64, file_bytes: u64 = 262_144, source_bytes: u64 = 1_048_576, module_bytes: u64 = 16_777_216
 }
 /// `tools` holds `blood` with its `std-store`, `wasmtime` and `wasm-ld`, which is `src/wasmld`. `sdk` is the `guest` package's directory.
-/// `data` is a directory for this runner alone. `cc` is a Clang 18 or newer, or Apple's from 17, found automatically when empty.
+/// `data` is a directory for this runner alone. `cc` is a Clang from `find_cc`, which is also asked when it's empty.
 /// `confine` is the path of `thews-confine`, which Linux needs. When empty, it's beside this program.
 /// Without an OS sandbox builds are refused, unless `allow_unsandboxed_builds` accepts that code which runs
 /// while an app compiles can then do whatever this process can.

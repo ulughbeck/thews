@@ -102,6 +102,7 @@ priv fn listed_processes() -> Vec<(u64, u64, u64)> needs { std.sys.Process } {
     rows
 }
 
+const NO_CLANG: str = "Builds are off: Thews found no Clang that can make WebAssembly. Run `thews doctor` to see what to install, and then `thews restart`."
 fn no_sandbox() -> str {
     "Builds are off: this machine has no build sandbox. Compiling runs code from the app, so Thews needs /usr/bin/sandbox-exec on macOS, or thews-confine on Linux 5.13 or later with Landlock."
 }
@@ -119,15 +120,33 @@ pub fn confine_path() -> str needs { std.sys.Fs, std.sys.Process } {
     let own = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
     "${std.path.parent(own) ?? ""}/thews-confine"
 }
-/// The real Clang. Apple's /usr/bin/clang is a launcher that needs to write a cache outside the sandbox.
-priv fn find_cc() -> str needs { std.sys.Fs } {
-    let known = [
+/// The Clang that builds apps, or empty when none here can make WebAssembly. Apple's can't before version 27 of its tools, whatever number
+/// it has, so each one is asked. `asked` comes before the usual ones: a path, or a name that's looked up in `path`, which is a PATH.
+/// Apple's /usr/bin/clang is a launcher that needs to write a cache outside the sandbox, so the real one is taken.
+pub fn find_cc(asked: str = "", path: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let places: Vec<str> = []
+    if asked.contains("/") { places.push(asked.clone()) } else if asked != "" { for d in path.split(":") { places.push("$d/$asked") } }
+    for p in [
         "/Library/Developer/CommandLineTools/usr/bin/clang",
         "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
-        "/usr/bin/clang", "/usr/local/bin/clang"
-    ]
-    for p in known { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+        "/opt/homebrew/opt/llvm/bin/clang", "/usr/bin/clang", "/usr/local/bin/clang"
+    ] { places.push(p.clone()) }
+    for p in places {
+        let real = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => continue }
+        let cmd = std.sys.command(real)
+        cmd.args = ["--print-targets"]
+        if execute(cmd, 65536, 20000).out.contains("wasm32") { return real }
+    }
     ""
+}
+/// Where a Clang outside the system has its own programs and libraries.
+priv fn cc_places(cc: str) -> Vec<str> {
+    let top = std.path.parent(std.path.parent(cc) ?? "") ?? ""
+    if top == "" || top == "/usr" { return [] }
+    let out = ["$top/bin", "$top/lib"]
+    // Homebrew's uses libraries of its neighbours.
+    if cc.starts_with("/opt/homebrew/") { for p in ["/opt/homebrew/Cellar", "/opt/homebrew/opt"] { out.push(p.clone()) } }
+    out
 }
 
 /// Wraps a command: no network, writes only under `dir`, reads only the system, the tools and `dir`.
@@ -142,6 +161,8 @@ fn sandboxed(r: Runner, dir: str, cmd: std.sys.Command) -> std.sys.Command {
 }
 priv fn sb(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
 priv fn profile(r: Runner, dir: str) -> str {
+    let more = ""
+    for p in cc_places(r.cfg.cc) { more = "$more (subpath ${sb(p)})" }
     """
     (version 1)
     (deny default)
@@ -152,7 +173,7 @@ priv fn profile(r: Runner, dir: str) -> str {
     (allow signal (target same-sandbox))
     (allow sysctl-read)
     (allow file-read-metadata)
-    (allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/System") (subpath "/Library") (subpath "/Applications/Xcode.app") (subpath ${sb(r.cfg.tools)}) (subpath ${sb(dir)}))
+    (allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/System") (subpath "/Library") (subpath "/Applications/Xcode.app")$more (subpath ${sb(r.cfg.tools)}) (subpath ${sb(dir)}))
     (allow file-write* (subpath ${sb(dir)}))
     (allow file-read* file-write* (literal "/dev/null"))
     """
@@ -161,6 +182,10 @@ priv fn profile(r: Runner, dir: str) -> str {
 priv fn confine_args(r: Runner, dir: str) -> Vec<str> {
     let a: Vec<str> = []
     for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/alternatives", "/dev/urandom", r.cfg.tools.clone()] {
+        a.push("--read")
+        a.push(p.clone())
+    }
+    for p in cc_places(r.cfg.cc) {
         a.push("--read")
         a.push(p.clone())
     }

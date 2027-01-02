@@ -87,13 +87,17 @@ done
 mkdir -p "$bin"
 if [ -e "$bin/thews" ] && [ "$(readlink "$bin/thews" 2>/dev/null)" != "$home/current/bin/thews" ]; then say "$bin/thews is something else, so it was left alone. Run $home/current/bin/thews instead."; else ln -sfn "$home/current/bin/thews" "$bin/thews"; fi
 say "Installed Thews $version."
-cc=$("${BLOOD_CC:-clang}" --version 2>/dev/null || :)
-case "$system$cc" in macos-arm64Apple*) need=17;; linux-x86_64*) need=16;; *) need=18;; esac
-major=$(echo "$cc" | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1)
-if [ "${major:-0}" -lt "$need" ]; then
-  if [ "$system" != macos-arm64 ]; then say "Thews also needs Clang $need or later${major:+, and this one is $major}. On Debian or Ubuntu: sudo apt install clang. If that is older, install clang-19 and set BLOOD_CC=clang-19"
-  elif [ -n "$major" ]; then say "Thews needs newer command line tools from Apple, with Clang 17 or later. Get them in System Settings, Software Update"
-  else say "Thews also needs Apple's command line tools: xcode-select --install"; fi
+if [ "$system" = macos-arm64 ]; then
+  # Apple's Clang only makes WebAssembly, which apps are, from version 27 of its tools on.
+  can=""
+  for cc in "${BLOOD_CC:-}" /Library/Developer/CommandLineTools/usr/bin/clang /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang /opt/homebrew/opt/llvm/bin/clang; do
+    [ -z "$cc" ] || ! "$cc" --print-targets 2>/dev/null | grep -q wasm32 || can=1
+  done
+  [ -n "$can" ] || say "To make apps, Thews also needs Apple's command line tools 27 or later: xcode-select --install, or Software Update if you have older ones. Homebrew's Clang works too: brew install llvm"
+else
+  case "$system" in linux-x86_64) need=16;; *) need=18;; esac
+  major=$("${BLOOD_CC:-clang}" --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1)
+  [ "${major:-0}" -ge "$need" ] || say "Thews also needs Clang $need or later${major:+, and this one is $major}. On Debian or Ubuntu: sudo apt install clang. If that is older, install clang-19 and set BLOOD_CC=clang-19"
 fi
 [ "$system" = macos-arm64 ] || command -v xz >/dev/null || say "To unpack its browser, Thews also needs xz. On Debian or Ubuntu: sudo apt install xz-utils"
 # An upgrade needs no first steps.

@@ -9,11 +9,11 @@ priv fn doctor(root: str, data: str) -> u8 needs { std.sys.Env, std.sys.Process,
     version(mut bad, "Wasmtime", "$tools/wasmtime", "52.0.1")
     let ld = output("$tools/wasm-ld", ["--version"])
     line(mut bad, ld != "", "WebAssembly linker", ld, "Run scripts/build.")
-    let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
-    let clang = output(cc, ["--version"])
-    // Clang names its target itself.
-    let need: u64 = if clang.starts_with("Apple") { 17 } else if clang.contains("Target: aarch64") || clang.contains("Target: arm64") { 18 } else { 16 }
-    line(mut bad, clang_major(clang) >= need, "Clang $need or newer", clang, clang_help(need))
+    let cc = clang()
+    let about = if cc == "" { "" } else { output(cc, ["--version"]) }
+    // Clang names its target itself. Apple counts in its own way, and any of its that makes WebAssembly is new enough.
+    let need: u64 = if about.contains("Target: aarch64") || about.contains("Target: arm64") { 18 } else { 16 }
+    line(mut bad, about.starts_with("Apple") || clang_major(about) >= need, "Clang", about, clang_help(need))
     line(mut bad, there("$root/sdk/package.blood"), "App SDK", "$root/sdk", "Run Thews from the project, or pass --root DIR.")
     line(mut bad, there("$root/apps/thews/skills/thews/SKILL.md"), "Agent skills", "$root/apps/thews/skills", "Run Thews from the project, or pass --root DIR.")
 
@@ -74,7 +74,11 @@ priv fn clang_major(text: str) -> u64 {
     std.num.parse_u64(text[at + 8..].clone().split(".").get_cloned(0) ?? "") ?? 0
 }
 priv fn clang_help(need: u64) -> str {
-    if std.os.target() is .MacOs { "Install or update Apple's command line tools: xcode-select --install" } else { "Install clang $need or newer, or set BLOOD_CC to it." }
+    if std.os.target() is .MacOs { "Apple's command line tools make apps from version 27 on. Get them with xcode-select --install, or in Software Update if you have\n      older ones. Homebrew's Clang works too: brew install llvm" } else { "Install clang $need or newer, or set BLOOD_CC to it." }
+}
+/// The Clang that builds apps. `BLOOD_CC` can name another one.
+priv fn clang() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    runner.find_cc(std.sys.Env.var("BLOOD_CC") ?? "", std.sys.Env.var("PATH") ?? "")
 }
 /// The data folder holds credentials, so nobody else may open it.
 priv fn folder(mut bad: u64, data: str) needs { std.sys.Fs, std.sys.Stdio } {

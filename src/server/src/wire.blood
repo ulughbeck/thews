@@ -15,7 +15,7 @@ pub fn main() -> u8 {
             return 1
         } }
         let code: u8 = try {
-            let r = runner.open(runner.Config { tools: "${o.root}/.tools", sdk: "${o.root}/sdk", data: "${o.data}/runner", env: variables(), home: std.sys.Env.var("HOME") ?? "/", limits: build_limits() })?
+            let r = runner.open(runner.Config { tools: "${o.root}/.tools", sdk: "${o.root}/sdk", data: "${o.data}/runner", cc: clang(), env: variables(), home: std.sys.Env.var("HOME") ?? "/", limits: build_limits() })?
             defer runner.close(move r)
             let own = only_here(o.site)
             let out = host.Outbound { any: allowed("THEWS_PRIVATE_NETWORK", own), listed: origins(std.sys.Env.var("THEWS_PRIVATE_ORIGINS") ?? "") }

@@ -38,7 +38,7 @@ Then open a new terminal and run `thews`. It starts in the background and opens 
 
 | | What it needs |
 |---|---|
-| macOS | Apple's command line tools, with Clang 17 or later: `xcode-select --install` |
+| macOS | Apple's command line tools, version 27 or later: `xcode-select --install`. With older ones, `brew install llvm` |
 | Linux | arm64, or x86-64 with AVX2 (Intel from 2013 on, AMD from 2017 on), such as Debian 13, Ubuntu 24.04 or newer. Older ones need a newer Clang (18 or later on arm64, 16 on x86-64, named in `BLOOD_CC`) and kernel (5.13). Not Alpine. `sudo apt install ca-certificates clang curl libcurl4 tzdata xz-utils` |
 | Windows | WSL 2. The installer sets it up, and Thews gets a small Linux of its own there |
 | Any | 2 GB of memory and 2 GB of disk |
