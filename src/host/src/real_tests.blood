@@ -1,7 +1,7 @@
 /// The host with the real runner, vault and disk. These build apps, so they take a while the first time.
 namespace host
 
-priv fn real_runner(name: str) -> runner.Config needs { std.sys.Fs } { runner.Config { data: "${runner.fake.root()}/.tmp/host-runner-$name", ..runner.fake.config() } }
+priv fn real_runner(name: str) -> runner.Config needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } { runner.Config { data: "${runner.fake.root()}/.tmp/host-runner-$name", ..runner.fake.config() } }
 /// Runs what's queued and returns the run.
 priv fn finish(c: Core, id: str) -> core.Run needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     pump(c)?

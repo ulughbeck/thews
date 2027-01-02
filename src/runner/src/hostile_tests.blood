@@ -4,6 +4,22 @@ namespace runner
 const HEAD: str = "namespace app\npub layer Main: sdk.App needs { sdk.Host } {\n  fn manifest() -> sdk.Manifest { sdk.Manifest { title: \"T\", tools: [sdk.tool<sdk.Empty, sdk.Json>(\"go\", \"\", .Read)] } }\n  fn tool(_name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } { sdk.json(go(input.get(\"n\").as_u64() ?? 1)?) }\n}\n"
 const GO: str = "{\"entry\":\"tool\",\"name\":\"go\",\"input\":{\"n\":9}}"
 
+test "the Clang that was asked for counts, when it can make WebAssembly" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let make = std.sys.command("/bin/sh")
+        make.args = ["-c", "cd \"$0\" && mkdir old new && printf '#!/bin/sh\\necho arm64\\n' > old/clang-x && printf '#!/bin/sh\\necho wasm32\\n' > new/clang-x && chmod +x old/clang-x new/clang-x", dir.clone()]
+        assert execute(make, 4096, 10000).code == 0
+        // By its name, the first one that can. By its path, and another one when that can't.
+        assert find_cc("clang-x", "$dir/none:$dir/old:$dir/new") == "$dir/new/clang-x"
+        assert find_cc("$dir/new/clang-x") == "$dir/new/clang-x"
+        assert find_cc("$dir/old/clang-x") == find_cc()
+        assert cc_places("$dir/new/clang-x") == ["$dir/bin", "$dir/lib"]
+        assert cc_places("/usr/bin/clang") == []
+    }
+}
 test "source that asks for more than the protocol is refused" {
     let cases: Vec<(str, str, str)> = [
         ("file", "fn go(_n: u64) -> str needs { sdk.Host } fails { sdk.Error } { provide { std.sys.SystemFs } { std.sys.Fs.read_text(\"/etc/passwd\") ?? \"\" } }", "does not declare capabilit"),

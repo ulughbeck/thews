@@ -5,9 +5,10 @@ namespace runner.fake
 pub struct Seen { value: str = "", code: str = "", message: str = "", ops: Vec<str> = [] }
 
 pub fn root() -> str needs { std.sys.Fs } { std.sys.Fs.resolve("../../..") ?? "" }
-pub fn config() -> runner.Config needs { std.sys.Fs } {
+pub fn config() -> runner.Config needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let r = root()
-    runner.Config { tools: "$r/.tools", sdk: "$r/sdk", data: "$r/.tmp/runner-data", confine: "$r/bin/thews-confine", shared: true }
+    let cc = runner.find_cc(std.sys.Env.var("BLOOD_CC") ?? "", std.sys.Env.var("PATH") ?? "")
+    runner.Config { tools: "$r/.tools", sdk: "$r/sdk", data: "$r/.tmp/runner-data", cc, confine: "$r/bin/thews-confine", shared: true }
 }
 pub fn app(text: str) -> Vec<core.SourceFile> { [core.SourceFile { path: "app.blood", text: text.clone() }] }
 /// The files of `tests/apps/NAME`.

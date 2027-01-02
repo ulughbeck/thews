@@ -38,8 +38,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.runner }}", path: release/, if-no-files-found: error }
 
+  # Apple's tools make apps from version 27 on.
   macos:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
@@ -59,16 +60,20 @@ jobs:
         include:
           - { runner: ubuntu-24.04, from: ubuntu-24.04 }
           - { runner: ubuntu-24.04-arm, from: ubuntu-24.04-arm }
+          - { runner: xcode-27, from: macos }
+          # Its tools from Apple are too old for apps, so it gets Homebrew's Clang.
           - { runner: macos-15, from: macos }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: "${{ matrix.from }}", path: release }
+      - if: matrix.runner == 'macos-15'
+        run: brew install --quiet llvm
       - run: |
           sh scripts/install.sh release/thews-*.tar.gz
-          ~/.local/bin/thews start
+          tests/installed
           ~/.local/bin/thews status
           ~/.local/bin/thews uninstall --delete-data
           test ! -e ~/.thews
