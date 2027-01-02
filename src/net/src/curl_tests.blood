@@ -118,11 +118,12 @@ priv fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.tasks
     }
     std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
 }
-/// The second connection wakes the accept loop so it can see the flag.
+/// The second connection wakes the accept loop so it can see the flag. It doesn't wait for an answer, because the loop may have seen it already.
 priv fn stop_server(port: u16) needs { std.sys.Net } {
-    for _ in 0u64..2 {
+    for i in 0u64..2 {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return }
         defer std.sys.Net.close_quiet(move fd)
+        if i == 1 { return }
         let _ = try std.sys.Net.send(fd, b"GET /stop HTTP/1.1\r\n\r\n")
         let _ = get_request(fd) ?? std.bytes.Bytes.new()
     }
