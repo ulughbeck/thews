@@ -68,7 +68,7 @@ test "the app decides when to ask, also by the input" {
             assert r.status == "waiting"
             let _ = answer_request(c, agent(), r.approval, "approve")?
             pump(c)?
-            assert state_text(run_row(c, r.id)?.status) == end
+            assert run_row(c, r.id)?.status.name() == end
         }
     }
 }

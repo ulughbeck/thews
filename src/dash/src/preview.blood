@@ -61,10 +61,6 @@ priv fn write_all(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 priv fn broken() -> str { "namespace app\n\npub layer Main: sdk.App needs { sdk.Host } {\n    fn tool(name: str, input: sdk.Json) -> sdk.Json fails { sdk.Error } {\n        let i: NewIssue = input.read()?\n        i.title\n    }\n}\n" }
-priv fn escape(s: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, s, .Component)
-    out
-}
+priv fn escape(s: str) -> str { std.enc.percent_encode(s, .Component) }
 /// Pages opened as files need relative asset links.
 priv fn local(html: str) -> str { html.replace("='/assets/", "='assets/").replace("http-equiv='refresh'", "name='refresh'") }

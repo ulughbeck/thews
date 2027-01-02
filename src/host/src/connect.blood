@@ -157,14 +157,14 @@ priv fn slot_for_account(c: Core, a: AccountRow) -> core.SlotDef needs { std.sys
     core.SlotDef { name: "", provider: a.provider.clone(), hosts: a.hosts.clone(), methods: [a.method.clone()] }
 }
 
-priv fn connect(c: Core, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn connect(c: Core, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let p = place_of(c, f)?
     try { connect_at(c, p, f)? } catch { core.Fault { code, message } => {
         note_link(c, p.link, message)
         fail core.Fault { code, message }
     } }
 }
-priv fn connect_at(c: Core, p: Place, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn connect_at(c: Core, p: Place, f: core.ConnectForm) -> core.Connected needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let m = method_in(p.slot, f.method)?
     let kind = auth_of(m)?
     if kind == .Browser {
@@ -214,9 +214,9 @@ priv fn ready_to_sign_in(c: Core, p: Place, m: core.AuthMethod, f: core.ConnectF
 priv fn read_fields(m: core.AuthMethod, kind: Auth, fields: Vec<core.Field>) -> host.vault.Creds fails { core.Fault } {
     let wanted = wanted_fields(m, kind)
     for f in fields {
-        if wanted.find_index({ w => w.name == f.name }).is_none() { fail core.fault("invalid", "unknown field ${core.cut(f.name, 60)}") }
+        if !wanted.any({ w => w.name == f.name }) { fail core.fault("invalid", "unknown field ${core.cut(f.name, 60)}") }
         if f.value.len() > 16_384 { fail core.fault("limit", "${f.name} is too long") }
-        for i in 0..f.value.len() { if f.value.byte(i) < 32 || f.value.byte(i) == 127 { fail core.fault("invalid", "${f.name} has a line break or control character") } }
+        if has_control(f.value) { fail core.fault("invalid", "${f.name} has a line break or control character") }
     }
     let x = host.vault.Creds { fields: [host.vault.Item { name: f.name.clone(), value: host.vault.plain(f.value) } for f in fields] }
     for w in wanted { if !w.optional && x.field(w.name).is_empty() { fail core.fault("invalid", "${w.name} is required") } }
@@ -226,12 +226,11 @@ priv fn read_fields(m: core.AuthMethod, kind: Auth, fields: Vec<core.Field>) -> 
 /// The site that a profile is for. `core.ANYWHERE` stands for any.
 priv fn site_of(s: core.SlotDef) -> str fails { core.Fault } {
     if s.hosts.contains(core.ANYWHERE) { return core.ANYWHERE.clone() }
-    for h in s.hosts { if !h.contains("*") { return h.clone() } }
-    fail core.fault("invalid", "slot ${s.name} needs one exact host to sign in to")
+    s.hosts.find({ h => !h.contains("*") }) ?? fail core.fault("invalid", "slot ${s.name} needs one exact host to sign in to")
 }
 
 /// Asks the service about new credentials, and saves them unless it refuses them.
-priv fn keep(c: Core, p: Place, m: core.AuthMethod, label: str, x: host.vault.Creds) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn keep(c: Core, p: Place, m: core.AuthMethod, label: str, x: host.vault.Creds) -> core.Connected needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let trial = trial_account(p.slot, m)?
     // Renewing works only for a stored account, so a trial goes without.
     let seen = if has_check(p.slot) && !p.slot.check.entry { ask_service(c, p.slot, trial, host.vault.Creds { refresh: host.vault.plain(""), ..x.clone() }) } else { Checked {} }
@@ -252,14 +251,14 @@ priv fn keep(c: Core, p: Place, m: core.AuthMethod, label: str, x: host.vault.Cr
 }
 
 /// The browser comes back from the provider.
-priv fn oauth_return(c: Core, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn oauth_return(c: Core, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let (uid, label, p) = take_answer(c, value_of(answer, "state"))?
     try { finish_oauth(c, uid, label, p, answer)? } catch { core.Fault { code, message } => {
         note_link(c, p.link, message)
         fail core.Fault { code, message }
     } }
 }
-priv fn finish_oauth(c: Core, uid: str, label: str, p: host.vault.Pending, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn finish_oauth(c: Core, uid: str, label: str, p: host.vault.Pending, answer: Vec<core.Field>) -> core.Connected needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let code = value_of(answer, "code")
     let error = value_of(answer, "error")
     if error == "access_denied" { fail core.fault("denied", "you didn't allow access, so no account was connected") }
@@ -273,8 +272,7 @@ priv fn finish_oauth(c: Core, uid: str, label: str, p: host.vault.Pending, answe
     keep(c, Place { uid: uid.clone(), slug, title: "", slot: p.slot.clone(), account, link: p.link.clone() }, p.method, label, x)?
 }
 priv fn value_of(fields: Vec<core.Field>, name: str) -> str {
-    for f in fields { if f.name == name { return f.value.clone() } }
-    ""
+    if fields.find({ f => f.name == name }) is .Some(f) { f.value } else { "" }
 }
 priv fn as_object(fields: Vec<core.Field>) -> std.json.Value {
     let o = std.json.object()
@@ -314,12 +312,7 @@ priv fn ask_service(c: Core, s: core.SlotDef, a: AccountRow, x: host.vault.Creds
 /// The text at a path such as `data.0.email` in a JSON answer.
 priv fn owner_in(body: str, path: str) -> str {
     if path.is_empty() { return "" }
-    let at = std.json.Value.parse(body) catch { std.json.Bad { .. } => return "" }
-    for part in path.split(".") {
-        let next = if at.is_array() { at.at_view(std.num.parse_u64(part) ?? 0) } else { at.get_view(part) }
-        let one = if next is .Some(x) { x.to_owned() } else { return "" }
-        at = one
-    }
+    let at = follow(std.json.Value.parse(body) ?? .Null, path.split(".")) ?? return ""
     tidy(at.as_str() ?? if at.is_number() { at.encode() } else { "" }, 200)
 }
 /// An MCP server has no request that says who's asking. Listing its tools proves something only when it doesn't answer strangers.

@@ -33,11 +33,7 @@ priv fn unescape(s: str, form: bool) -> str fails { core.Fault } {
 }
 
 /// Escapes one path segment or query value.
-priv fn enc(s: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, s, .Component)
-    out
-}
+priv fn enc(s: str) -> str { std.enc.percent_encode(s, .Component) }
 
 /// The first value of a field, or empty.
 priv fn val(fields: Vec<core.Field>, name: str) -> str {

@@ -12,7 +12,7 @@ pub struct Migration { path: str, number: u64, sql: str }
 /// Whether it could change or remove what's there. One that only adds tables, columns, indexes and rows can't.
 pub fn Migration.can_lose(m: Migration) -> bool {
     for s in statements(m.sql) ?? return true {
-        let words = [w.clone() for w in core.lower(s).replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()]
+        let words = std.text.split_whitespace(core.lower(s))
         let adds = match first_word(s) {
             "create" => !words.contains("trigger")
             "insert" => !words.any({ w => w.contains("replace") || w.contains("conflict") })
@@ -39,19 +39,14 @@ pub fn migrations(files: Vec<core.SourceFile>) -> Vec<Migration> fails { core.Fa
         for s in all { allow(s, false) catch { core.Fault { message, .. } => fail core.fault("invalid", "${f.path}: $message") } }
         out.push(Migration { path: f.path.clone(), number, sql: f.text.clone() })
     }
-    out.sort_by { a, b => a.number.cmp(b.number) }
-    out
+    out.sorted_by_key({ m => m.number })
 }
 /// The number that a name such as `0001_notes.sql` starts with.
 priv fn number_of(name: str) -> Option<u64> {
-    let line = name.find("_") ?? return .None
-    if !name.ends_with(".sql") || line == 0 || line > 15 || name.len() < line + 6 { return .None }
-    for i in 0..line { if name.byte(i) < '0' || name.byte(i) > '9' { return .None } }
-    for i in line + 1..name.len() - 4 {
-        let b = name.byte(i)
-        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return .None }
-    }
-    .Some(std.num.parse_u64(name[0..line].clone()) ?? return .None)
+    let line = std.text.skip_bytes(name, 0, { b => std.text.is_ascii_digit(b) })
+    if line == 0 || line > 15 || name.len() < line + 6 || name.byte(line) != '_' || !name.ends_with(".sql") { return .None }
+    if std.text.skip_bytes(name, line + 1, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) != name.len() - 4 { return .None }
+    (try std.num.parse_u64(name[0..line])).ok()
 }
 
 /// The ones that weren't applied yet. Fails when one that was applied has changed, or when a new one would have to go before
@@ -60,13 +55,12 @@ pub fn pending(mut d: bsqlite.Database, all: Vec<Migration>) -> Vec<Migration> n
     let done = applied(mut d)?
     let out: Vec<Migration> = []
     for m in all {
-        let same = done.find_index({ a => a.number == m.number }) ?? done.len()
-        if same < done.len() {
-            if done[same].path != m.path { fail core.fault("conflict", "${done[same].path} was applied already, so it can't be called ${m.path} now. Give it its old name back") }
-            if done[same].hash != hash(m) { fail core.fault("conflict", "${m.path} was applied already, so it can't change. Put it back as it was, and add another migration for the change") }
+        if done.find({ a => a.number == m.number }) is .Some(a) {
+            if a.path != m.path { fail core.fault("conflict", "${a.path} was applied already, so it can't be called ${m.path} now. Give it its old name back") }
+            if a.hash != hash(m) { fail core.fault("conflict", "${m.path} was applied already, so it can't change. Put it back as it was, and add another migration for the change") }
             continue
         }
-        for a in done { if a.number > m.number { fail core.fault("conflict", "${a.path} was applied already, so ${m.path} would come too late. Give it a higher number") } }
+        if done.find({ a => a.number > m.number }) is .Some(a) { fail core.fault("conflict", "${a.path} was applied already, so ${m.path} would come too late. Give it a higher number") }
         out.push(m.clone())
     }
     out

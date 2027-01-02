@@ -3,7 +3,7 @@
 namespace host
 
 /// Opens the data directory for this process alone and sorts out what the last one left.
-pub fn open(opt: Options) -> Core needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+pub fn open(opt: Options) -> Core needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let dir = opt.data_dir.clone()
     let lock = lock_dir(dir)?
     errdefer std.sys.Fs.close_quiet(move lock)
@@ -25,6 +25,8 @@ pub fn open(opt: Options) -> Core needs { core.Vault, std.sys.Fs, std.sys.Clock 
     let _ = try sweep_files(c)
     c
 }
+/// Pages that wait for news hear at once that there won't be any. Serving can't end before.
+pub fn hang_up(c: Core) { with_live(c) { l => l.no_news = true } }
 /// Asks workers and guests to stop. Work that was under way is sorted out at the next `open`.
 pub fn stop(c: Core) needs { core.Runner, core.Engine, core.Vault, std.sys.Fs, std.sys.Clock } {
     let (handles, signins) = with_live(c) { l =>
@@ -178,6 +180,8 @@ pub layer Live(c: Core): core.Host needs { core.Net, core.Vault, core.Runner, co
     fn app_events(who: core.Caller) -> Vec<core.AppEvent> { app_events(c, who) ?? [] }
     fn subscribe(who: core.Caller, x: core.Subscribe) -> core.Subscribed fails { core.Fault } { subscribe(c, who, x)? }
     fn unsubscribe(who: core.Caller, x: core.Subscribe) fails { core.Fault } { unsubscribe(c, who, x)? }
+    fn heard(who: core.Caller, to: core.Listen, since: core.Since) -> core.Heard fails { core.Fault } { news_since(c, who, to, since)? }
+    fn last_event() -> str { "${news_head(c) ?? 0}" }
     fn feeds(connection: str) -> Vec<core.Feed> { feeds(c, connection) ?? [] }
     fn tools_mark(who: core.Caller) -> str { tools_mark(c, who) ?? "" }
 

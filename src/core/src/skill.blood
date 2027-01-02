@@ -7,8 +7,7 @@ pub struct SkillText { name: str, description: str, more: Vec<str>, text: str }
 
 /// Lowercase letters, digits and single hyphens between them, up to 64.
 pub fn skill_name_ok(s: str) -> bool {
-    for c in s.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
-    !s.is_empty() && s.len() <= 64 && !s.starts_with("-") && !s.ends_with("-") && !s.contains("--")
+    std.text.skip_bytes(s, 0, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) == s.len() && !s.is_empty() && s.len() <= 64 && !s.starts_with("-") && !s.ends_with("-") && !s.contains("--")
 }
 /// Never fails, so that a draft with mistakes can be shown and repaired. What `skill_problem` complains about is empty here.
 pub fn read_skill(file: str) -> SkillText {
@@ -24,9 +23,8 @@ pub fn read_skill(file: str) -> SkillText {
     SkillText { name, description, more, text }
 }
 pub fn write_skill(s: SkillText) -> str {
-    let about = std.text.join([w.clone() for w in s.description.split("\n")], " ").trim()
-    let front = ["name: ${yaml_text(s.name)}", "description: ${yaml_text(about)}"].to_vec()
-    for l in s.more { front.push(l.clone()) }
+    let front: Vec<str> = ["name: ${yaml_text(s.name)}", "description: ${yaml_text(s.description.replace("\n", " ").trim())}"]
+    front.append_cloned(s.more)
     "---\n${std.text.join(front, "\n")}\n---\n\n${s.text.trim()}\n"
 }
 /// What the standard says against the `SKILL.md` in the folder `name`, or "".
@@ -36,9 +34,7 @@ pub fn skill_problem(name: str, file: str) -> str {
     let (called, about) = named(front) catch { yaml.Error { line, msg, .. } => return "has front matter that isn't YAML: ${cut(msg, 200)} in line $line. A description with a colon needs quotes" }
     if called != name { return "must say name: $name, like its folder" }
     if about.is_empty() { return "needs a description, which says what it's for and when to use it" }
-    let long = 0u64
-    for _ in about.chars() { long += 1 }
-    if long > 1024 { return "has a description of over 1024 characters" }
+    if about.char_count() > 1024 { return "has a description of over 1024 characters" }
     ""
 }
 
@@ -58,14 +54,13 @@ priv fn cut_front(file: str) -> Option<(str, str)> {
 }
 /// In quotes when a YAML reader could take it for something else, such as a colon, a number or `yes`.
 priv fn yaml_text(s: str) -> str {
-    let first = if s.is_empty() { 0u8 } else { s.byte(0) }
-    let word = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
-    let other = ["yes", "no", "on", "off", "true", "false", "null", "y", "n"].to_vec().contains(lower(s))
+    let word = !s.is_empty() && std.text.is_ascii_alpha(s.byte(0))
+    let other = lower(s) is "yes" | "no" | "on" | "off" | "true" | "false" | "null" | "y" | "n"
     if word && !other && !s.contains("---") && (named("description: $s") ?? ("", "")).1 == s { s.clone() } else { std.json.encode(s) }
 }
 priv fn named(front: str) -> (str, str) fails { yaml.Error } {
-    let o = yaml.Options { max_depth: 20, max_nodes: 2000, allow_duplicate_keys: false, ..yaml.Options.default() }
-    let d = yaml.parse_with(front, o)?
+    let o = yaml.Options { max_depth: 20, max_nodes: 2000, allow_duplicate_keys: false }
+    let d = yaml.Doc.parse(front, o)?
     let (name, about) = ("", "")
     let .Some(root) = d.root_id() else { return ("", "") }
     if !(d.kind(root) is .Map) { return ("", "") }

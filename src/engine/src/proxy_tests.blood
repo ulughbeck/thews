@@ -1,0 +1,104 @@
+/// The proxy by itself, with clients and a site of the test's own in place of a browser.
+namespace engine
+
+/// Connects to the proxy and sends `text`.
+priv fn knock(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+/// What comes until the other side closes, or "still open" behind it when that takes too long.
+priv fn hear(fd: std.os.Fd, ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let until = now_ms() + ms
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) => if n == 0 { return std.text.from_utf8_lossy(rx) }
+            .Err(e) => if !(e.kind is .WouldBlock) { return std.text.from_utf8_lossy(rx) }
+        }
+        if now_ms() > until { return "${std.text.from_utf8_lossy(rx)}still open" }
+        nap(2)
+    }
+}
+priv fn ask_through(port: u16, text: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = knock(port, text)?
+    let out = hear(fd, 5000)
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+/// How many sockets this process has open. Everyone may write to those, by their mode, and not to what its threads open for themselves.
+priv fn open_sockets() -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    for e in std.sys.Fs.list("/dev/fd") ?? [] { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/dev/fd/${e.name}"))) is .Ok(s) && s.kind is .Other && s.mode & 2 != 0 { n += 1 } }
+    n
+}
+
+/// Everything that a connection can go through, from the proxy's start to its end.
+priv fn one_round(b: Browsers, near: std.os.Fd, port: u16, site: std.os.Fd, there: u16) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let home = "http://127.0.0.1:$there"
+    with(b) { s => s.chromes = [Chrome { profile: "one", hosts: [home.clone(), "http://127.0.0.1:1"] }] }
+    let file: Vec<u8> = Vec.filled(3_000_000, 120)
+    let (over, stop_now) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+    scope {
+        let proxy = fork { keep_to_hosts(b, "one", near, over) }
+        let host = fork { hand_out(site, file, stop_now) }
+        let done = try {
+            let whole = ask_through(port, "GET $home/file HTTP/1.1\r\nHost: x\r\n\r\n")?
+            assert whole.starts_with("HTTP/1.1 200 OK") && whole.ends_with("xxx") && whole.len() > file.len()
+            let tunnel = ask_through(port, "CONNECT 127.0.0.1:$there HTTP/1.1\r\n\r\nGET /moved HTTP/1.1\r\n\r\n")?
+            assert tunnel.starts_with("HTTP/1.1 200 Connection Established\r\n\r\nHTTP/1.1 302 Found")
+            assert ask_through(port, "GET http://127.0.0.1:2/ HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 403")
+            assert ask_through(port, "GET http://127.0.0.1:1/ HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 502")
+            assert ask_through(port, "nonsense\r\n\r\n")?.starts_with("HTTP/1.1 400")
+            // One that reads nothing holds up nobody else, and gets the rest once it reads.
+            let slow = knock(port, "GET $home/file HTTP/1.1\r\n\r\n")?
+            defer std.sys.Net.close_quiet(move slow)
+            nap(200)
+            assert ask_through(port, "GET $home/moved HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 302")
+            assert hear(slow, 5000).len() > file.len()
+            // No more than it has room for. The one too many is closed, and leaving makes room again.
+            let crowd = Vec.new_linear<std.os.Fd>()
+            for _ in 0..MAX_LINES { if (try knock(port, "GET ")) is .Ok(fd) { crowd.push_linear(move fd) } }
+            let all = crowd.len() == MAX_LINES
+            nap(300)
+            let extra = ask_through(port, "") ?? "no connection"
+            crowd.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+            assert all && extra == ""
+            nap(300)
+            assert ask_through(port, "GET $home/moved HTTP/1.1\r\n\r\n")?.starts_with("HTTP/1.1 302")
+            // Hosts that are taken away end what goes to them.
+            let cut_off = knock(port, "CONNECT 127.0.0.1:$there HTTP/1.1\r\n\r\n")?
+            defer std.sys.Net.close_quiet(move cut_off)
+            nap(200)
+            with(b) { s => s.chromes[0].hosts = []; s.chromes[0].changed += 1 }
+            let last = hear(cut_off, 5000)
+            assert last.contains("200 Connection Established") && !last.contains("still open")
+            // Half a request is open when the proxy ends.
+            let open = knock(port, "GET ")?
+            defer std.sys.Net.close_quiet(move open)
+            nap(200)
+            over.store(true, .SeqCst)
+            assert hear(open, 5000) == ""
+        }
+        over.store(true, .SeqCst)
+        stop_now.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move proxy)
+        std.tasks.Task.join_ok(move host)
+        done?
+    }
+}
+
+test "the proxy keeps to the hosts and closes every connection" { provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (near, port) = listen()?
+    defer std.sys.Net.close_quiet(move near)
+    let (site, there) = listen()?
+    defer std.sys.Net.close_quiet(move site)
+    let b = open_browsers(choose(Config { engine: "none", data_dir: "/tmp", any: true })?)
+    defer release(move b)
+    let before = open_sockets()
+    assert before >= 2
+    one_round(b, near, port, site, there)?
+    assert open_sockets() == before
+} }

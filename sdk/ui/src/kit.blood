@@ -140,7 +140,7 @@ pub fn View.tabs<Msg>(mut v: View<Msg>, current: str, all: Vec<(str, str)>, pick
     leave(mut v)
 }
 /// A window over the page. Show it only while it's open: `close` is sent by Escape and by its × button.
-pub fn View.dialog<Msg>(mut v: View<Msg>, title: str, close: () -> Msg from {}, body: (mut View<Msg>) -> ()) {
+pub fn View.dialog<Msg: std.Storable>(mut v: View<Msg>, title: str, close: () -> Msg from {}, body: (mut View<Msg>) -> ()) {
     enter(mut v, "dialog")
     v.attr("aria-label", title)
     v.on("cancel", close())
@@ -254,7 +254,7 @@ pub fn View.checkbox<Msg>(mut v: View<Msg>, label: str, checked: bool, change: (
 ///     }
 ///
 /// Give the form another `v.key(..)` to empty it.
-pub fn View.form<Msg, T: std.Json>(mut v: View<Msg>, send: (T) -> Msg from {}, body: (mut View<Msg>) -> ()) {
+pub fn View.form<Msg: std.Storable, T: std.Json>(mut v: View<Msg>, send: (T) -> Msg from {}, body: (mut View<Msg>) -> ()) {
     enter(mut v, "form")
     v.attr("class", "form")
     ui.tree.put_listener(mut v.out, "submit")

@@ -16,7 +16,8 @@ pub shareable service Host {
     /// The tools that always ask, beside the ones that the app marks itself.
     fn ask_before(slug: str, tools: Vec<str>) -> App fails { Fault } { fail fault("unsupported", "this host can't mark single tools") }
     fn delete_app(slug: str) fails { Fault }
-    fn source(slug: str, revision: str) -> Vec<SourceFile> fails { Fault }
+    /// Of a revision, or the working source when it's empty.
+    fn source(slug: str, revision: str = "") -> Vec<SourceFile> fails { Fault }
     /// Replaces the working source. An empty `base` skips the conflict check.
     fn save_source(who: Caller, slug: str, files: Vec<SourceFile>, note: str, base: str) -> Revision fails { Fault }
     /// Newest first. A revision is a Git commit, and its ID is the commit's.
@@ -30,7 +31,7 @@ pub shareable service Host {
     fn git_push(who: Caller, slug: str, from: str, to: str, pack: Vec<u8>) -> Vec<Revision> fails { Fault }
     /// Builds a revision, or the working source when it's empty. A compile error returns `ok: false`, changes nothing and
     /// keeps the old version. Otherwise the new version is the active one.
-    fn deploy(who: Caller, slug: str, revision: str) -> Built fails { Fault }
+    fn deploy(who: Caller, slug: str, revision: str = "") -> Built fails { Fault }
     fn versions(slug: str) -> Vec<Version> fails { Fault }
     fn activate(who: Caller, slug: str, version: str) fails { Fault }
     /// Puts back the data from before a version, and the version that was in use then. What was saved since is lost.
@@ -116,10 +117,15 @@ pub shareable service Host {
 
     /// The events that a caller's apps publish.
     fn app_events(who: Caller) -> Vec<AppEvent> { [] }
+    /// Those that happened since a cursor. Fails `not_found` when the caller can't hear that event, or not any more.
+    fn heard(who: Caller, to: Listen, since: Since) -> Heard fails { Fault } { fail fault("unsupported", "this host sends no events") }
+    /// The cursor after the last event of all, so it changes with each.
+    fn last_event() -> str { "" }
     /// Sends those events to an address that the client gives, once it has shown that the address is its own. Asking again with the
     /// same address and choice refreshes it. Fails `upstream` with connection_refused, timeout, http_4xx, http_5xx or
     /// challenge_failed when the address doesn't answer as it should.
     fn subscribe(who: Caller, x: Subscribe) -> Subscribed fails { Fault } { fail fault("unsupported", "this host sends no events") }
+    /// Fails `not_found` when there's no such subscription.
     fn unsubscribe(who: Caller, x: Subscribe) fails { Fault } { fail fault("unsupported", "this host sends no events") }
     /// What a connection has subscribed to.
     fn feeds(connection: str) -> Vec<Feed> { [] }
@@ -132,7 +138,7 @@ pub shareable service Host {
     fn run_steps(id: str) -> Vec<RunStep> fails { Fault }
     /// Where a run spent its time, with the runs that it called. At most `limit` rows.
     fn trace(id: str, limit: u64) -> Trace fails { Fault }
-    fn approvals(status: str) -> Vec<Approval>
+    fn approvals(status: str = "") -> Vec<Approval>
     fn approval(id: str) -> Approval fails { Fault }
     /// `answer` is approve, deny or, for kind input, JSON text. Besides the owner, a connection can answer for its own runs when
     /// its mode is model, native or automatic, but never a request marked `only`.
@@ -144,7 +150,7 @@ pub shareable service Host {
     fn start_workflow(who: Caller, app: str, name: str, input: str) -> Run fails { Fault }
     fn webhooks(app: str) -> Vec<Webhook> fails { Fault }
     /// An empty secret keeps the current one.
-    fn set_webhook(app: str, name: str, enabled: bool, secret: str) fails { Fault }
+    fn set_webhook(app: str, name: str, enabled: bool, secret: str = "") fails { Fault }
     /// The public receiver. `key` is the unguessable path part. Answers what the app answers.
     fn deliver(key: str, req: Req) -> Res fails { Fault }
     /// Changes a schedule of the app, or makes one of the person's own.

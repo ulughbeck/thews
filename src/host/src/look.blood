@@ -29,7 +29,7 @@ priv fn look_of(c: Core, token: str) -> Option<AgentLook> { with_live(c) { l => 
 /// Remembers a call of the page, whose end the look waits for.
 priv fn looks_for(c: Core, token: str, run: str) { with_live(c) { l => { let _ = l.looks.modify(token) { mut k => k.calls.push(run.clone()) } } } }
 
-priv fn look_at(c: Core, ctx: Ctx, who: core.Caller, slug: str, input: std.json.Value) -> str needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn look_at(c: Core, ctx: Ctx, who: core.Caller, slug: str, input: std.json.Value) -> str needs { core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let x = std.json.decode<LookAsk>(input.encode()) catch { e => fail core.fault("invalid", "the input can't be read: ${e.format()}") }
     if x.steps.len() > 25 { fail core.fault("limit", "a look has up to 25 steps") }
     if !x.path.starts_with("/") { fail core.fault("invalid", "path starts with /, such as /notes/12") }
@@ -46,7 +46,7 @@ priv fn look_at(c: Core, ctx: Ctx, who: core.Caller, slug: str, input: std.json.
     // Nobody can use the token later, but it has no place in an answer either.
     try { look_through(c, ctx, token, x)? } catch { core.Fault { code, message } => fail core.fault(code, message.replace(token, "..")) }
 }
-priv fn look_through(c: Core, ctx: Ctx, token: str, x: LookAsk) -> str needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn look_through(c: Core, ctx: Ctx, token: str, x: LookAsk) -> str needs { core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let run = ctx.run.id.clone()
     let began = now_ms()
     let page = core.Engine.open(core.ProfilePage { profile: core.LOOKS.clone(), url: "${c.opt.here}/ui/$token/#${x.path}", hosts: [c.opt.here.clone()], owner: run.clone(), fresh: true, by: worker_name(c, ctx) })?

@@ -6,5 +6,7 @@ Package {
     deps: [
         Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
         Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        // For `net.Crypto` in the tests.
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
     ]
 }

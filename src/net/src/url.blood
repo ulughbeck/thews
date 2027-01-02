@@ -53,7 +53,7 @@ pub fn resolve(base: str, link: str) -> str fails { core.Fault } {
         } else if path.byte(0) == '/' {
             clean_path(path)
         } else {
-            clean_path("${b.path[0..last_slash(b.path) + 1]}$path")
+            clean_path("${b.path[0..(std.text.rfind(b.path, "/") ?? 0) + 1]}$path")
         },
         query: if same_page { b.query.clone() } else { query }
     }
@@ -115,9 +115,8 @@ priv fn has_scheme(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b == ':' { return i > 0 }
-        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-        let other = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
-        if !(letter || (i > 0 && other)) { return false }
+        let other = std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.'
+        if !(std.text.is_ascii_alpha(b) || (i > 0 && other)) { return false }
     }
     false
 }
@@ -125,12 +124,6 @@ priv fn has_scheme(s: str) -> bool {
 priv fn until(s: str, from: u64, stops: str) -> u64 {
     for i in from..s.len() { for j in 0..stops.len() { if s.byte(i) == stops.byte(j) { return i } } }
     s.len()
-}
-
-priv fn last_slash(path: str) -> u64 {
-    let at: u64 = 0
-    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
-    at
 }
 
 priv fn split_target(s: str) -> (str, str) {
@@ -182,15 +175,9 @@ priv fn authority(s: str, scheme: str) -> (str, u16) fails { core.Fault } {
 }
 
 priv fn port_of(s: str) -> u16 fails { core.Fault } {
-    if s.len() == 0 || s.len() > 5 || s.byte(0) == '0' { fail bad("the URL has a bad port") }
-    let n: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { fail bad("the URL has a bad port") }
-        n = n * 10 + (b - '0').to_u64()
-    }
-    if n > 65535 { fail bad("the URL has a bad port") }
-    n.to_u16()
+    // A sign or a zero in front is a number too, but not a port.
+    if s == "" || s.byte(0) == '0' || !digits(s) { fail bad("the URL has a bad port") }
+    std.num.parse_u16(s) catch { _ => fail bad("the URL has a bad port") }
 }
 
 priv fn ipv6_host(s: str) -> str fails { core.Fault } {
@@ -199,9 +186,7 @@ priv fn ipv6_host(s: str) -> str fails { core.Fault } {
 }
 
 priv fn host_name(raw: str) -> str fails { core.Fault } {
-    let ascii = true
-    for i in 0..raw.len() { if raw.byte(i) > 127 { ascii = false } }
-    let host = if ascii {
+    let host = if std.text.is_ascii(raw) {
         core.lower(raw)
     } else {
         std.url.domain_to_ascii(raw) catch { std.Malformed { .. } => fail bad("the URL has a bad host") }
@@ -211,12 +196,13 @@ priv fn host_name(raw: str) -> str fails { core.Fault } {
     for l in labels { if l.len() == 0 || l.len() > 63 { fail bad("the URL has a bad host") } }
     for i in 0..host.len() {
         let b = host.byte(i)
-        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_') {
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '.' || b == '_') {
             fail bad("the URL has a bad host")
         }
     }
     // Resolvers read a numeric last label as IPv4 shorthand (127.1, 0x7f000001, 2130706433).
-    if numeric(labels[labels.len() - 1]) {
+    let last = labels[labels.len() - 1].clone()
+    if last.starts_with("0x") || digits(last) {
         let _ = std.sys.Ipv4Addr.parse(host) catch {
             std.Malformed { .. } => fail bad("the URL has an unusual IP address spelling")
         }
@@ -224,8 +210,4 @@ priv fn host_name(raw: str) -> str fails { core.Fault } {
     host
 }
 
-priv fn numeric(label: str) -> bool {
-    if label.starts_with("0x") { return true }
-    for i in 0..label.len() { if label.byte(i) < '0' || label.byte(i) > '9' { return false } }
-    true
-}
+priv fn digits(s: str) -> bool { std.slice.all(std.bytes.of_str(s), { b => std.text.is_ascii_digit(b) }) }

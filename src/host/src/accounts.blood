@@ -45,7 +45,7 @@ priv fn jar_forms(c: Core, id: str) -> Vec<str> needs { core.Vault, std.sys.Fs }
 priv fn hidden_forms(secrets: Vec<host.vault.Plain>) -> Vec<str> { forms([s.reveal() for s in secrets]) }
 /// For a line in the run's record: what the account behind a request's slot would hide. Empty when there's none.
 priv fn slot_forms(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> Vec<str> needs { core.Vault, std.sys.Fs, std.sys.Clock } {
-    if !(op_from(op) is .Some(k) && k is .HttpFetch | .SocketOpen | .SiteGet | .SiteSubmit | .SiteFetch | .BrowserOpen | .McpList | .McpCall) || gets(args, "slot").is_empty() { return [] }
+    if !(Op.from_name(op) is .Some(k) && k is .HttpFetch | .SocketOpen | .SiteGet | .SiteSubmit | .SiteFetch | .BrowserOpen | .McpList | .McpCall) || gets(args, "slot").is_empty() { return [] }
     try {
         let .Some(a) = linked(c, ctx, slot_of(ctx.manifest, gets(args, "slot"))?, gets(args, "account"))? else { return [] }
         if a.kind == .Browser { jar_forms(c, a.id)? } else { hidden_forms(cred_secrets(a.method, creds_of(a)?)) }
@@ -87,8 +87,7 @@ priv fn cred_secrets(method: core.AuthMethod, x: host.vault.Creds) -> Vec<host.v
 /// Whether a field isn't secret, such as a user name or a region.
 priv fn is_open(m: core.AuthMethod, field: str) -> bool {
     if m.kind == "basic" { return field == "username" }
-    for f in m.fields { if f.name == field { return !f.secret } }
-    false
+    m.fields.any({ f => f.name == field && !f.secret })
 }
 priv fn basic_pair(x: host.vault.Creds) -> host.vault.Plain { host.vault.plain("${x.field("username").reveal()}:${x.field("password").reveal()}") }
 /// Whether a cookie holds nothing but the address of a site, such as the one that the person came from.
@@ -108,18 +107,12 @@ priv fn jar_secrets(jar: web.Jar) -> Vec<host.vault.Plain> {
 // ---- Slots and links ----
 
 priv fn slot_of(m: core.Manifest, name: str) -> core.SlotDef fails { core.Fault } {
-    for s in m.accounts { if s.name == name { return s.clone() } }
-    fail core.fault("invalid", "the app has no account slot called '${core.cut(name, 60)}'")
+    m.accounts.find({ s => s.name == name }) ?? fail core.fault("invalid", "the app has no account slot called '${core.cut(name, 60)}'")
 }
 priv fn method_in(s: core.SlotDef, name: str) -> core.AuthMethod fails { core.Fault } {
-    for m in s.methods { if m.name == name || (name.is_empty() && s.methods.len() == 1) { return m.clone() } }
-    fail core.fault("invalid", "slot ${s.name} has no sign-in method called '${core.cut(name, 60)}'")
+    s.methods.find({ m => m.name == name || (name.is_empty() && s.methods.len() == 1) }) ?? fail core.fault("invalid", "slot ${s.name} has no sign-in method called '${core.cut(name, 60)}'")
 }
-priv fn same_hosts(a: Vec<str>, b: Vec<str>) -> bool {
-    for x in a { if !b.contains(x) { return false } }
-    for x in b { if !a.contains(x) { return false } }
-    true
-}
+priv fn same_hosts(a: Vec<str>, b: Vec<str>) -> bool { a.all({ x => b.contains(x) }) && b.all({ x => a.contains(x) }) }
 /// The same way of signing in, wherever the parts that decide what is sent where agree.
 priv fn same_method(a: core.AuthMethod, b: core.AuthMethod) -> bool {
     let (x, y) = (a.oauth.clone(), b.oauth.clone())
@@ -177,7 +170,7 @@ priv fn wanted_fields(m: core.AuthMethod, kind: Auth) -> Vec<core.FieldDef> {
     [core.FieldDef { name: "token", title: "Token" }]
 }
 /// For a method with fields, or a browser profile, which then waits for its sign-in.
-priv fn add_account(c: Core, app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn add_account(c: Core, app: str, slot: str, method: str, label: str, fields: Vec<core.Field>) -> core.Account needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let (_, s) = slot_def(c, app, slot)?
     if auth_of(method_in(s, method)?)? == .OAuth { fail core.fault("invalid", "this method signs in at the provider. Start OAuth instead") }
     let done = connect(c, core.ConnectForm { app: app.clone(), slot: s.name.clone(), method: method.clone(), label: label.clone(), fields: fields.clone() })?
@@ -265,4 +258,5 @@ priv fn slot_accounts(c: Core, ctx: Ctx, slot: str) -> str needs { std.sys.Clock
 }
 priv fn mark_account(c: Core, id: str, state: str, problem: str) needs { std.sys.Fs } fails { core.Fault } {
     let _ = exec(c, "UPDATE accounts SET state=?, problem=? WHERE id=?", [txt(state), txt(core.cut(problem, 500)), txt(id)])?
+    if state != "ready" { due_by(c, 0) }
 }

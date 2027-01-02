@@ -1,5 +1,6 @@
-/// Events for MCP clients, as webhooks. A client names an address and a secret, proves that the address is its own, and then gets
-/// each matching event, signed as Standard Webhooks does. What a connection may see is looked at again before each delivery.
+/// Events for MCP clients. All are kept for a while and numbered. A client asks for what came after a number, its cursor, or it
+/// names an address and a secret, proves that the address is its own, and gets each event there, signed as Standard Webhooks does.
+/// What a connection may see is looked at again each time.
 namespace host
 
 const NEWS_TTL_MS: i64 = 86_400_000
@@ -8,19 +9,18 @@ const NEWS_MIN_TTL_MS: i64 = 60_000
 const NEWS_TIMEOUT_MS: u64 = 10_000
 /// After a secret changes, deliveries carry a signature with the old one too for this long.
 const NEWS_OVERLAP_MS: i64 = 300_000
-const NEWS_ATTEMPTS: i64 = 14
-const NEWS_FIRST_WAIT_MS: i64 = 5_000
-const NEWS_LONGEST_WAIT_MS: i64 = 3_600_000
+/// Eight minutes in all. After that, the client can still ask for the event with its cursor.
+const NEWS_ATTEMPTS: i64 = 6
+const NEWS_FIRST_WAIT_MS: i64 = 15_000
 /// A delivery that a worker took is free for another one after this.
 const NEWS_LEASE_MS: i64 = 60_000
 const NEWS_KEEP_MS: i64 = 3 * 86_400_000
+const NEWS_KEEP: i64 = 5000
 const MAX_FEEDS: u64 = 50
 
 /// How long until the next try, after this many.
 priv fn news_wait(attempts: i64) -> i64 {
-    let ms = NEWS_FIRST_WAIT_MS
-    for i in 1..attempts { ms = std.num.min(ms * 2, NEWS_LONGEST_WAIT_MS) }
-    ms
+    NEWS_FIRST_WAIT_MS << (attempts - 1)
 }
 /// The bytes of a `whsec_` secret.
 priv fn news_key(secret: str) -> Vec<u8> fails { core.Fault } {
@@ -47,21 +47,91 @@ priv fn feed_of(r: Row) -> Feed {
     Feed { id: r.s(0), connection: r.s(1), url: r.s(2), name: r.s(3), app: r.s(4), event: r.s(5), secret: host.vault.stored(r.s(6)), old: host.vault.stored(r.s(7)), old_until: r.i(8), until: r.i(9) }
 }
 
-/// The events that a caller's apps publish.
+/// The events that a caller's apps publish, and those of Thews.
 priv fn app_events(c: Core, who: core.Caller) -> Vec<core.AppEvent> needs { std.sys.Fs } fails { core.Fault } {
     let out: Vec<core.AppEvent> = []
     for f in visible_apps(c, Reach { who: who.clone() })? { if who.hears(f.app.slug) { for e in f.manifest.events { out.push(core.AppEvent { app: f.app.slug.clone(), name: e.clone() }) } } }
+    for (name, about) in OWN_EVENTS { out.push(core.AppEvent { app: core.BUILT_IN, name: name.clone(), about: about.clone() }) }
     out
 }
+priv fn need_event(c: Core, who: core.Caller, to: core.Listen) needs { std.sys.Fs } fails { core.Fault } {
+    if to.app.is_empty() && to.event.is_empty() { return }
+    for e in app_events(c, who)? { if e.app == to.app && (to.event.is_empty() || e.name == to.event) { return } }
+    fail core.fault("not_found", "none of this connection's apps publishes that event")
+}
+
+// ---- What happened ----
+
+const EVENT_COLS: str = "seq,id,app,name,payload,at"
+const EVENT_MATCH: str = "seq>? AND (?='' OR app=?) AND (?='' OR name=?)"
+priv fn matching(to: core.Listen, after: i64) -> Vec<bsqlite.OwnedVal> { [int(after), txt(to.app), txt(to.app), txt(to.event), txt(to.event)] }
+/// The number of the last event.
+priv fn news_head(c: Core) -> i64 needs { std.sys.Fs } fails { core.Fault } { with_db(c) { d => head_in(mut d)? }? }
+priv fn head_in(mut d: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { core.Fault } { if one(mut d, "SELECT seq FROM feed_head", [])? is .Some(r) { r.i(0) } else { 0 } }
+/// Where a client goes on, and whether something is missing between that and its cursor.
+priv fn news_from(mut d: bsqlite.Database, since: core.Since, head: i64, now: i64) -> (i64, bool) needs { std.sys.Fs } fails { core.Fault } {
+    if since.cursor.is_empty() { return (head, false) }
+    let given = std.num.parse_u64(since.cursor) ?? return (head, true)
+    // From before the data was put back to an older state.
+    if given > head.to_u64() { return (head, true) }
+    let first = given.to_i64()
+    let at = first
+    let oldest = if one(mut d, "SELECT min(seq) FROM feed_events", [])? is .Some(r) && r.i(0) > 0 { r.i(0) } else { head + 1 }
+    at = std.num.max(at, oldest - 1)
+    if since.max_age_ms is .Some(ms) {
+        let floor = now - std.num.min(ms, NEWS_KEEP_MS.to_u64()).to_i64()
+        if one(mut d, "SELECT max(seq) FROM feed_events WHERE at<?", [int(floor)])? is .Some(r) { at = std.num.max(at, r.i(0)) }
+    }
+    (at, at > first)
+}
+priv fn news_since(c: Core, who: core.Caller, to: core.Listen, since: core.Since) -> core.Heard needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    need_event(c, who, to)?
+    let max = std.num.min(std.num.max(since.max, 1), 100)
+    let now = now_ms()
+    let (head, cut, list) = with_db(c) { d =>
+        let head = head_in(mut d)?
+        let (at, cut) = news_from(mut d, since, head, now)?
+        let params = matching(to, at)
+        params.push(int(max.to_i64() + 1))
+        (head, cut, all(mut d, "SELECT $EVENT_COLS FROM feed_events WHERE $EVENT_MATCH ORDER BY seq LIMIT ?", params)?)
+    }?
+    let more = list.len() > max
+    let events: Vec<core.Happened> = []
+    let last = head
+    for i in 0..std.num.min(list.len(), max) {
+        if more { last = list[i].i(0) }
+        if may_hear(c, who, list[i].s(2), list[i].s(4))? { events.push(core.Happened { cursor: "${list[i].i(0)}", ..happened(list[i], to.name) }) }
+    }
+    core.Heard { events, cursor: "$last", cut, more }
+}
+/// An event as a client hears it that called it `name`. MCP wants an object.
+priv fn happened(e: Row, name: str) -> core.Happened {
+    let data = if name != "${e.s(2)}.${e.s(3)}" { "{\"app\":${core.quote(e.s(2))},\"event\":${core.quote(e.s(3))},\"data\":${e.s(4)}}" } else if e.s(4).trim().starts_with("{") { e.s(4) } else { "{\"value\":${e.s(4)}}" }
+    core.Happened { id: e.s(1), name: name.clone(), timestamp: iso(e.i(5)), data }
+}
+/// Saves an event, and what is to be sent of it, in the transaction that publishes it.
+priv fn queue_news(mut d: bsqlite.Database, app: str, name: str, payload: str, at: i64) -> bool needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let seq = head_in(mut d)? + 1
+    let _ = run(mut d, "UPDATE feed_head SET seq=?", [int(seq)])?
+    let _ = run(mut d, "INSERT INTO feed_events($EVENT_COLS) VALUES(?,?,?,?,?,?)", [int(seq), txt(core.uid("evt")), txt(app), txt(name), txt(payload), int(at)])?
+    let list = all(mut d, "SELECT id FROM feeds WHERE (app='' OR app=?) AND (event='' OR event=?) AND until>?", [txt(app), txt(name), int(at)])?
+    for r in list { queue_post(mut d, r.s(0), seq, at)? }
+    !list.is_empty()
+}
+/// `message` stays the same for every try, so that the receiver can tell a repeat.
+priv fn queue_post(mut d: bsqlite.Database, feed: str, seq: i64, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let _ = run(mut d, "INSERT OR IGNORE INTO feed_posts(feed,seq,message,attempts,next) VALUES(?,?,?,0,?)", [txt(feed), int(seq), txt(core.uid("msg")), int(at)])?
+}
+
+// ---- Sending ----
+
 /// The same connection, address and choice are the same subscription, so asking again refreshes it.
-priv fn feed_id(who: core.Caller, x: core.Subscribe) -> str needs { core.Vault } { "evs_${core.Vault.sha256(enc([who.id.clone(), x.url.clone(), x.name.clone(), x.app.clone(), x.event.clone()].to_vec()))[0..32]}" }
+priv fn feed_id(who: core.Caller, x: core.Subscribe) -> str needs { core.Vault } { "evs_${core.Vault.sha256(enc([who.id.clone(), x.url.clone(), x.to.name.clone(), x.to.app.clone(), x.to.event.clone()].to_vec()))[0..32]}" }
 
 priv fn subscribe(c: Core, who: core.Caller, x: core.Subscribe) -> core.Subscribed needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let _ = news_address(c, x.url)?
     let _ = news_key(x.secret)?
-    let known = x.app.is_empty() && x.event.is_empty()
-    for e in app_events(c, who)? { if e.app == x.app && (x.event.is_empty() || e.name == x.event) { known = true } }
-    if !known { fail core.fault("not_found", "none of this connection's apps publishes that event") }
+    need_event(c, who, x.to)?
     // Deliveries go on after this request, for as long as the connection does.
     if row(c, "SELECT 1 FROM connections WHERE id=?", [txt(who.id)])?.is_none() { fail core.fault("unsupported", "events need a connection of their own") }
     let id = feed_id(who, x)
@@ -81,21 +151,41 @@ priv fn subscribe(c: Core, who: core.Caller, x: core.Subscribe) -> core.Subscrib
     if !same { verify_address(c, x, id)? }
     let wish = if x.ttl_ms is .Some(ms) { std.num.min(ms, NEWS_MAX_TTL_MS.to_u64()).to_i64() } else { NEWS_TTL_MS }
     let until = now + std.num.max(wish, NEWS_MIN_TTL_MS)
-    let _ = exec(c, "INSERT INTO feeds($FEED_COLS,created,failed) VALUES(?,?,?,?,?,?,?,?,?,?,?,'') ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, old=excluded.old, old_until=excluded.old_until, until=excluded.until",
-        [txt(id), txt(who.id), txt(x.url), txt(x.name), txt(x.app), txt(x.event), host.vault.plain(x.secret).seal("feed:$id")?.value(), before.value(), int(before_until), int(until), int(now)])?
-    core.Subscribed { id, until: iso(until) }
+    let sealed = host.vault.plain(x.secret).seal("feed:$id")?
+    // One that goes on is where it is, whatever the client saw last.
+    let live = old is .Some(r) && feed_of(r).until > now
+    let (cursor, cut) = (0i64, false)
+    atomically(c) { d => try {
+        let _ = run(mut d, "INSERT INTO feeds($FEED_COLS,created,failed) VALUES(?,?,?,?,?,?,?,?,?,?,?,'') ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, old=excluded.old, old_until=excluded.old_until, until=excluded.until",
+            [txt(id), txt(who.id), txt(x.url), txt(x.to.name), txt(x.to.app), txt(x.to.event), sealed.value(), before.value(), int(before_until), int(until), int(now)])?
+        let head = head_in(mut d)?
+        if !live {
+            let (at, gap) = news_from(mut d, x.since, head, now)?
+            cut = gap
+            for r in all(mut d, "SELECT seq FROM feed_events WHERE $EVENT_MATCH", matching(x.to, at))? { queue_post(mut d, id, r.i(0), now)? }
+        }
+        cursor = done_until(mut d, id, head)?
+    } }?
+    due_by(c, 0)
+    core.Subscribed { id, until: iso(until), cursor: "$cursor", cut }
+}
+/// Up to where a subscription needs nothing any more, once `seq` has arrived.
+priv fn done_until(mut d: bsqlite.Database, feed: str, seq: i64) -> i64 needs { std.sys.Fs } fails { core.Fault } {
+    if one(mut d, "SELECT min(seq) FROM feed_posts WHERE feed=? AND seq<?", [txt(feed), int(seq)])? is .Some(r) && r.i(0) > 0 { r.i(0) - 1 } else { seq }
 }
 /// The address has to send a random text back, which takes its owner's help.
 priv fn verify_address(c: Core, x: core.Subscribe, id: str) needs { core.Net, core.Vault, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let challenge = secret_token("")
     let body = "{\"type\":\"verification\",\"challenge\":${core.quote(challenge)}}"
     let at = now_ms() / 1000
-    let message = core.uid("msg")
-    let res = post_news(c, x.url, id, message, at, news_signature(x.secret, message, at, body)?, body) catch { core.Fault { code, message } => fail core.fault("upstream", if code == "denied" { "connection_refused" } else if message.contains("time") { "timeout" } else { "connection_refused" }) }
+    let message = core.uid("msg_verification")
+    let res = post_news(c, x.url, id, message, at, news_signature(x.secret, message, at, body)?, body) catch { f => fail core.fault("upstream", unreached(f)) }
     if res.status < 200 || res.status >= 300 { fail core.fault("upstream", if res.status >= 500 { "http_5xx" } else { "http_4xx" }) }
     let said = std.json.Value.parse(res.body) catch { e => std.json.Value.Null }
     if !core.Vault.same(gets(said, "challenge"), challenge) { fail core.fault("upstream", "challenge_failed") }
 }
+/// Why an address wasn't reached, in the words of MCP.
+priv fn unreached(f: core.Fault) -> str { if f.code == "timeout" || f.message.contains("time") { "timeout" } else if f.message.contains("certificate") || f.message.contains("TLS") { "tls_error" } else { "connection_refused" } }
 priv fn post_news(c: Core, url: str, id: str, message: str, at: i64, signature: str, body: str) -> core.HttpRes needs { core.Net } fails { core.Fault } {
     let u = news_address(c, url)?
     let headers: Vec<core.Field> = [
@@ -105,7 +195,11 @@ priv fn post_news(c: Core, url: str, id: str, message: str, at: i64, signature: 
     let open = c.opt.out.trusts(u)
     core.Net.fetch(core.HttpReq { method: "POST", url: u.text(), headers, body: body.clone() }, core.NetPolicy { hosts: [u.origin()], private: if open { [u.origin()] } else { [] }, plain: open, max_bytes: 16384, timeout_ms: NEWS_TIMEOUT_MS })?
 }
-priv fn unsubscribe(c: Core, who: core.Caller, x: core.Subscribe) needs { core.Vault, std.sys.Fs } fails { core.Fault } { drop_feed(c, feed_id(who, x))? }
+priv fn unsubscribe(c: Core, who: core.Caller, x: core.Subscribe) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    let id = feed_id(who, x)
+    if row(c, "SELECT 1 FROM feeds WHERE id=?", [txt(id)])?.is_none() { fail core.fault("not_found", "there's no such subscription") }
+    drop_feed(c, id)?
+}
 priv fn drop_feed(c: Core, id: str) needs { std.sys.Fs } fails { core.Fault } {
     atomically(c) { d => try { for sql in ["DELETE FROM feeds WHERE id=?", "DELETE FROM feed_posts WHERE feed=?"] { let _ = run(mut d, sql, [txt(id)])? } } }?
 }
@@ -113,64 +207,57 @@ priv fn feeds(c: Core, connection: str) -> Vec<core.Feed> needs { std.sys.Fs } f
     [core.Feed { id: r.s(0), name: r.s(1), app: r.s(2), event: r.s(3), url: r.s(4), until: iso(r.i(5)), failed: r.s(6) } for r in rows(c, "SELECT id,name,app,event,url,until,failed FROM feeds WHERE connection=? ORDER BY created", [txt(connection)])?]
 }
 
-/// Saves an event for everyone who listens, in the transaction that publishes it.
-priv fn queue_news(mut d: bsqlite.Database, app: str, name: str, payload: str, at: i64) -> bool needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
-    let list = all(mut d, "SELECT id FROM feeds WHERE (app='' OR app=?) AND (event='' OR event=?) AND until>?", [txt(app), txt(name), int(at)])?
-    if list.is_empty() { return false }
-    let event = core.uid("evt")
-    let _ = run(mut d, "INSERT INTO feed_events(id,app,name,payload,at) VALUES(?,?,?,?,?)", [txt(event), txt(app), txt(name), txt(payload), int(at)])?
-    for r in list { let _ = run(mut d, "INSERT INTO feed_posts(feed,event,attempts,next) VALUES(?,?,0,?)", [txt(r.s(0)), txt(event), int(at)])? }
-    true
-}
-
 /// Sends one delivery that is due. False when there's none.
-priv fn send_news(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } { send_one(c) ?? false }
-priv fn send_one(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn send_news(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } { send_one(c) ?? false }
+priv fn send_one(c: Core) -> bool needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let now = now_ms()
     let .Some(p) = with_db(c) { d => take_post(mut d, now)? }? else { return false }
-    let (feed, event, attempts) = (p.s(0), p.s(1), p.i(2) + 1)
-    let why = try { deliver_news(c, feed, event, now)? } catch { core.Fault { code, .. } => if code == "gone" { "gone" } else { "connection_refused" } }
+    let (feed, seq, attempts) = (p.s(0), p.i(1), p.i(2) + 1)
+    let why = try { deliver_news(c, feed, seq, p.s(3), now)? } catch { f => if f.code == "gone" { "gone" } else { unreached(f) } }
     // An empty reason is success, and `gone` means that nobody wants it any more.
     if why.is_empty() || why == "gone" || attempts >= NEWS_ATTEMPTS {
-        let _ = exec(c, "DELETE FROM feed_posts WHERE feed=? AND event=?", [txt(feed), txt(event)])?
+        let _ = exec(c, "DELETE FROM feed_posts WHERE feed=? AND seq=?", [txt(feed), int(seq)])?
     } else {
         let next = now_ms() + news_wait(attempts)
-        let _ = exec(c, "UPDATE feed_posts SET attempts=?, next=? WHERE feed=? AND event=?", [int(attempts), int(next), txt(feed), txt(event)])?
+        let _ = exec(c, "UPDATE feed_posts SET attempts=?, next=? WHERE feed=? AND seq=?", [int(attempts), int(next), txt(feed), int(seq)])?
         due_by(c, next)
     }
     let _ = exec(c, "UPDATE feeds SET failed=? WHERE id=?", [txt(if why == "gone" { "" } else { why }), txt(feed)])?
     true
 }
 priv fn take_post(mut d: bsqlite.Database, now: i64) -> Option<Row> needs { std.sys.Fs } fails { core.Fault } {
-    let .Some(r) = one(mut d, "SELECT feed,event,attempts FROM feed_posts WHERE next<=? ORDER BY next LIMIT 1", [int(now)])? else { return .None }
-    let _ = run(mut d, "UPDATE feed_posts SET next=? WHERE feed=? AND event=?", [int(now + NEWS_LEASE_MS), txt(r.s(0)), txt(r.s(1))])?
+    let .Some(r) = one(mut d, "SELECT feed,seq,attempts,message FROM feed_posts WHERE next<=? ORDER BY next,seq LIMIT 1", [int(now)])? else { return .None }
+    let _ = run(mut d, "UPDATE feed_posts SET next=? WHERE feed=? AND seq=?", [int(now + NEWS_LEASE_MS), txt(r.s(0)), int(r.i(1))])?
     .Some(r)
 }
 /// Returns why it failed, or an empty text.
-priv fn deliver_news(c: Core, feed: str, event: str, now: i64) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn deliver_news(c: Core, feed: str, seq: i64, message: str, now: i64) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let gone = core.fault("gone", "")
     let .Some(r) = row(c, "SELECT $FEED_COLS FROM feeds WHERE id=? AND until>?", [txt(feed), int(now)])? else { fail gone }
-    let .Some(e) = row(c, "SELECT app,name,payload,at FROM feed_events WHERE id=?", [txt(event)])? else { fail gone }
+    let .Some(e) = row(c, "SELECT $EVENT_COLS FROM feed_events WHERE seq=?", [int(seq)])? else { fail gone }
     let f = feed_of(r)
     // The owner may have taken the app away from this connection, or the connection may have ended.
     let .Some(k) = row(c, "SELECT $CONNECTION_COLS FROM connections WHERE id=?", [txt(f.connection)])? else { fail gone }
-    let x = connection_of(k)
-    if (k.i(10) > 0 && k.i(10) <= now) || !caller_from(x).hears(e.s(0)) { fail gone }
-    let data = if f.name == "${e.s(0)}.${e.s(1)}" { e.s(2) } else { "{\"app\":${core.quote(e.s(0))},\"event\":${core.quote(e.s(1))},\"data\":${e.s(2)}}" }
-    let body = "{\"eventId\":${core.quote(event)},\"name\":${core.quote(f.name)},\"timestamp\":${core.quote(iso(e.i(3)))},\"data\":$data,\"cursor\":null}"
-    let at = now / 1000
-    // The same for every try, so that the receiver can tell a repeat.
-    let message = "msg_${core.Vault.sha256("$feed/$event")[0..32]}"
-    let signature = news_signature(f.secret.open("feed:$feed")?.reveal(), message, at, body)?
-    if f.old_until > now && !f.old.is_empty() { signature = "$signature ${news_signature(f.old.open("feed:$feed")?.reveal(), message, at, body)?}" }
-    let res = post_news(c, f.url, feed, message, at, signature, body)?
-    if res.status >= 200 && res.status < 300 { return "" }
-    if res.status == 410 {
+    let who = caller_from(connection_of(k))
+    if k.i(10) > 0 && k.i(10) <= now { fail gone }
+    if !f.app.is_empty() && f.app != core.BUILT_IN && !who.hears(f.app) {
         drop_feed(c, feed)?
+        let _ = try send_signed(c, f, core.uid("msg_terminated"), "{\"type\":\"terminated\",\"error\":{\"code\":-32024,\"message\":\"This connection can't use the app any more\"}}", now)
         fail gone
     }
-    if res.status == 413 { fail gone }
+    if !may_hear(c, who, e.s(2), e.s(4))? { fail gone }
+    let cursor = with_db(c) { d => done_until(mut d, feed, seq)? }?
+    let res = send_signed(c, f, message, enc(core.Happened { cursor: "$cursor", ..happened(e, f.name) }), now)?
+    if res.status >= 200 && res.status < 300 { return "" }
+    // The receiver doesn't want this one, and the others go on.
+    if res.status == 410 || res.status == 413 { fail gone }
     if res.status >= 500 { "http_5xx" } else { "http_4xx" }
+}
+priv fn send_signed(c: Core, f: Feed, message: str, body: str, now: i64) -> core.HttpRes needs { core.Net, core.Vault } fails { core.Fault } {
+    let at = now / 1000
+    let signature = news_signature(f.secret.open("feed:${f.id}")?.reveal(), message, at, body)?
+    if f.old_until > now && !f.old.is_empty() { signature = "$signature ${news_signature(f.old.open("feed:${f.id}")?.reveal(), message, at, body)?}" }
+    post_news(c, f.url, f.id, message, at, signature, body)?
 }
 /// Wakes a worker for each delivery that is due, and forgets what is over.
 priv fn wake_news(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fault } {
@@ -181,6 +268,6 @@ priv fn wake_news(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fault } {
 }
 priv fn sweep_news(mut d: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { core.Fault } {
     let _ = run(mut d, "DELETE FROM feeds WHERE until<=? OR connection NOT IN (SELECT id FROM connections)", [int(now)])?
-    let _ = run(mut d, "DELETE FROM feed_events WHERE at<=? OR id NOT IN (SELECT event FROM feed_posts)", [int(now - NEWS_KEEP_MS)])?
-    let _ = run(mut d, "DELETE FROM feed_posts WHERE feed NOT IN (SELECT id FROM feeds) OR event NOT IN (SELECT id FROM feed_events)", [])?
+    let _ = run(mut d, "DELETE FROM feed_events WHERE at<=? OR seq<=?", [int(now - NEWS_KEEP_MS), int(head_in(mut d)? - NEWS_KEEP)])?
+    let _ = run(mut d, "DELETE FROM feed_posts WHERE feed NOT IN (SELECT id FROM feeds) OR seq NOT IN (SELECT seq FROM feed_events)", [])?
 }

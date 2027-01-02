@@ -43,7 +43,7 @@ priv fn publish(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs 
     let t = moment(s)
     atomically(c) { d => try {
         still_running(mut d, ctx.run.id)?
-        for i in 0..drafts.len() { insert_run(mut d, ids[i], drafts[i], t.at)? }
+        for i in 0..drafts.len() { insert_run(c, mut d, ids[i], drafts[i], t.at)? }
         heard = queue_news(mut d, ctx.run.slug, name, payload, t.at)?
         put_step(mut d, ctx.run.id, s, Note { status: .Done, reply: reply.clone() }, t)?
     } }?
@@ -56,7 +56,7 @@ priv fn publish(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next needs 
 
 /// Call this about once a second. It wakes sleeping runs, fires schedules, ends what has expired and trims history. It
 /// remembers when something is due next, so most calls return at once.
-pub fn tick(c: Core) needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+pub fn tick(c: Core) needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let now = now_ms()
     // Set before reading storage and only lowered afterwards. So whatever is saved during this call isn't missed.
     let early = with_live(c) { l =>
@@ -75,7 +75,7 @@ pub fn tick(c: Core) needs { core.Net, core.Vault, core.Runner, core.Engine, std
     let next = rows(c, "SELECT min(wake) FROM runs WHERE status='sleeping' AND parked='' UNION ALL SELECT min(next) FROM schedules WHERE enabled=1", [])?
     for r in next { if r.i(0) > 0 { due_by(c, r.i(0)) } }
 }
-priv fn catch_up(c: Core, now: i64) needs { core.Vault, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn catch_up(c: Core, now: i64) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     for r in rows(c, "SELECT id FROM runs WHERE status='sleeping' AND parked='' AND wake<=?", [int(now)])? {
         let wall = now_us()
         atomically(c) { d => try {
@@ -88,6 +88,7 @@ priv fn catch_up(c: Core, now: i64) needs { core.Vault, core.Engine, std.sys.Fs,
     fire_schedules(c)?
     sync_hooks(c)?
     expire_requests(c, now)?
+    tell_signins(c, now)?
     wake_news(c, now)?
     let due = with_live(c) { l =>
         if now - l.swept < SWEEP_MS && l.swept <= now { false } else {
@@ -121,7 +122,7 @@ pub fn modules(c: Core) -> Vec<str> needs { std.sys.Fs } fails { core.Fault } {
     [r.s(0) for r in rows(c, "SELECT DISTINCT module FROM versions UNION SELECT DISTINCT module FROM runs WHERE module<>'' AND status IN ($LIVE_STATES)", [])?]
 }
 /// Sorts out what the last process left. Paused runs stay as they are.
-priv fn recover(c: Core) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn recover(c: Core) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let at = now_ms()
     atomically(c) { d => try {
         let _ = run(mut d, "UPDATE connects SET state='working' WHERE state='building'", [])?
@@ -129,7 +130,7 @@ priv fn recover(c: Core) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault 
         for r in all(mut d, "SELECT id FROM runs WHERE status='running' AND parked=''", [])? {
             let id = r.s(0)
             if one(mut d, "SELECT 1 FROM steps WHERE run=? AND status='started'", [txt(id)])?.is_some() {
-                let _ = settle_in(mut d, id, .Unknown(LOST), at)?
+                if settle_in(mut d, id, .Unknown(LOST), at)? { tell_failed(c, mut d, id, at)? }
             } else { let _ = run(mut d, "UPDATE runs SET status='queued' WHERE id=?", [txt(id)])? }
         }
     } }?

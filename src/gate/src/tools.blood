@@ -111,7 +111,7 @@ priv fn apps_on(who: core.Caller, slugs: Vec<str>, a: SearchArgs) -> (Vec<Search
         let on = slugs.contains(x.slug)
         if !on && !(a.app == x.slug || named.contains(core.lower(x.slug)) || named.contains(core.lower(x.title))) { continue }
         let links = links_for(who, x.slug)
-        if on { apps.push(SearchApp { app: x.slug.clone(), title: flat(x.title), description: core.cut(flat(x.description), 200), accounts: [flat(y.label) for y in accounts if links.find_index({ l => l.account == y.id }).is_some()] }) }
+        if on { apps.push(SearchApp { app: x.slug.clone(), title: flat(x.title), description: core.cut(flat(x.description), 200), accounts: [flat(y.label) for y in accounts if links.any({ l => l.account == y.id })] }) }
         let why = why_not(x, links, accounts)
         if why != "" { gaps.push(Unavailable { app: x.slug.clone(), title: flat(x.title), reason: why }) }
     }
@@ -122,7 +122,7 @@ priv fn why_not(x: core.App, links: Vec<core.Link>, accounts: Vec<core.Account>)
     if x.active == "" { return "It isn't deployed yet." }
     let .Some(m) = x.manifest.clone() else { return "" }
     for s in m.accounts {
-        let states = [y.state.clone() for y in accounts if links.find_index({ l => l.slot == s.name && l.account == y.id }).is_some()]
+        let states = [y.state.clone() for y in accounts if links.any({ l => l.slot == s.name && l.account == y.id })]
         if states.is_empty() && !s.optional { return "It needs an account for ${s.name} (${s.provider}). The user connects one in the dashboard, or through a link from the setup tool." }
         if !states.is_empty() && !states.contains("ready") { return "Its account for ${s.name} (${s.provider}) has to be signed in again. The user does that in the dashboard, or through a link from the setup tool." }
     }
@@ -155,10 +155,8 @@ priv fn describe_tool(who: core.Caller, a: DescribeArgs) -> str needs { core.Hos
             break
         }
         let t = core.Host.describe(who, p) catch { core.Fault { .. } => {
-            let near: Vec<str> = []
             let last = p.split(".")
-            for m in core.Host.search(who, last[last.len() - 1], 3) { near.push(m.path.clone()) }
-            out.missing.push(Missing { path: core.cut(p, 120), matches: near })
+            out.missing.push(Missing { path: core.cut(p, 120), matches: [m.path.clone() for m in core.Host.search(who, last[last.len() - 1], 3)] })
             continue
         } }
         size += t.tool.description.len() + t.tool.input.len() + t.tool.output.len()

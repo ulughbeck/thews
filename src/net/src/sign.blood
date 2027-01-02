@@ -2,52 +2,124 @@ namespace net
 
 priv fn signing_failed() -> core.Fault { core.fault("internal", "couldn't sign the message") }
 
-/// RS256 uses PKCS#1 v1.5 and ES256 uses P-256. A private key is PEM text, without a password.
-priv fn private_signature(algorithm: core.Signing, pem: [u8], data: [u8]) -> Vec<u8> needs { Crypto } fails { core.Fault } {
-    let invalid = core.fault("invalid", "the setting needs a PEM private key without a password")
-    if pem.len == 0 || pem.len > 65536 || std.bytes.find(pem, 0, pem.len, b"ENCRYPTED PRIVATE KEY") < pem.len || std.bytes.find(pem, 0, pem.len, b",ENCRYPTED") < pem.len { fail invalid }
-    defer Crypto.clear_errors()
-    let bio = Crypto.memory(pem, pem.len.to_i32())
-    if bio == 0 { fail signing_failed() }
-    defer Crypto.free_bio(bio)
-    // Supplying a password keeps OpenSSL from ever prompting on the server's terminal.
-    let key = Crypto.read_key(bio, 0, 0, c"")
-    if key == 0 { fail invalid }
-    defer Crypto.free_key(key)
-    if algorithm == .RS256 {
-        if Crypto.is_a(key, c"RSA") != 1 || Crypto.bits(key) < 2048 || Crypto.bits(key) > 8192 {
-            fail core.fault("invalid", "RS256 needs an RSA key of 2048 to 8192 bits")
-        }
-    } else {
-        let name: [u8; 40] = [0; 40]
-        let len = 0u64
-        if Crypto.is_a(key, c"EC") != 1 || Crypto.group(key, mut name, 40, mut len) != 1 || len >= 40 || name[0..len] != b"prime256v1" {
-            fail core.fault("invalid", "ES256 needs a P-256 key")
-        }
-    }
-    let c = Crypto.md_new()
-    if c == 0 { fail signing_failed() }
-    defer Crypto.md_free(c)
-    let out: [u8; 1024] = [0; 1024]
-    let n = 1024u64
-    if Crypto.sign_init(c, 0, Crypto.sha256(), 0, key) != 1 || Crypto.sign(c, mut out, mut n, data, data.len) != 1 || n > 1024 { fail signing_failed() }
-    if algorithm == .ES256 { return jose_signature(out[0..n])? }
-    out[0..n].to_vec()
+priv fn hmac_sha1(key: [u8], data: [u8]) -> Vec<u8> needs { Sha1 } fails { core.Fault } {
+    let out: [u8; 20] = [0; 20]
+    let size: u32 = 0
+    if Sha1.hmac(Sha1.kind(), key, data, mut out, mut size) == 0 || size != 20 { fail signing_failed() }
+    out.to_vec()
 }
 
-/// OpenSSL returns two signed DER integers. JWT takes the same two numbers as 32 unsigned bytes each.
-priv fn jose_signature(der: [u8]) -> Vec<u8> fails { core.Fault } {
-    if der.len < 8 || der[0] != 48 || der[1].to_u64() + 2 != der.len { fail signing_failed() }
-    let out: [u8; 64] = [0; 64]
-    let at = 2u64
-    for end in [32u64, 64] {
-        if at + 2 > der.len || der[at] != 2 { fail signing_failed() }
-        let n = der[at + 1].to_u64()
-        at += 2
-        if n == 0 || n > 33 || at + n > der.len || (n == 33 && der[at] != 0) { fail signing_failed() }
-        for i in 0..std.num.min(n, 32u64) { out[end - 1 - i] = der[at + n - 1 - i] }
-        at += n
+/// RSA with PKCS#1 v1.5. AWS-LC takes the key as PKCS#8.
+priv fn rs256(pem: [u8], data: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { core.Fault } {
+    let (form, der) = private_key(pem)?
+    defer std.crypto.Wipe.wipe_in_place(mut der)
+    if form is .Pkcs1 {
+        let whole = pkcs8_of(der)
+        std.crypto.Wipe.wipe_transfer(mut whole, mut der)
     }
-    if at != der.len { fail signing_failed() }
-    out.to_vec()
+    crypto.Crypto.rsa_sign(der, .Pkcs1v15, .Sha256, data) catch {
+        crypto.Error.InvalidKey => fail core.fault("invalid", "RS256 needs an RSA key of 2048 to 8192 bits, with an exponent of 65537 or more")
+        _ => fail signing_failed()
+    }
+}
+
+/// ECDSA with P-256. The signature is two numbers of 32 bytes, as in a JWT.
+priv fn es256(pem: [u8], data: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { core.Fault } {
+    let (form, der) = private_key(pem)?
+    defer std.crypto.Wipe.wipe_in_place(mut der)
+    let invalid = core.fault("invalid", "ES256 needs a P-256 key")
+    let number = p256_number(form, der) ?? fail invalid
+    defer std.crypto.Wipe.wipe_in_place(mut number)
+    (crypto.Crypto.p256_sign(number, data) catch {
+        crypto.Error.InvalidKey => fail invalid
+        _ => fail signing_failed()
+    }).to_vec()
+}
+
+/// How a PEM file can have a private key: in the form for every kind, or in the older ones for RSA and for curves.
+@derive(Copy)
+priv enum KeyForm { Pkcs8, Pkcs1, Sec1 }
+
+/// The first private key in a PEM text. Whatever else is there is skipped, such as `EC PARAMETERS` or a certificate.
+priv fn private_key(pem: [u8]) -> (KeyForm, Vec<u8>) fails { core.Fault } {
+    let invalid = core.fault("invalid", "the setting needs a PEM private key without a password")
+    if pem.len > 65536 { fail invalid }
+    let at = 0u64
+    while true {
+        let from = std.bytes.find(pem, at, pem.len, "-----BEGIN ") + 11
+        if from > pem.len { fail invalid }
+        let to = std.bytes.find(pem, from, pem.len, "-----") + 5
+        if to > pem.len { fail invalid }
+        at = std.bytes.find(pem, to, pem.len, "-----END ")
+        if at == pem.len { fail invalid }
+        let name = pem[from..to - 5]
+        let form: KeyForm = if name.eq("PRIVATE KEY") { .Pkcs8 } else if name.eq("RSA PRIVATE KEY") { .Pkcs1 } else if name.eq("EC PRIVATE KEY") { .Sec1 } else { continue }
+        // An old key with a password has headers here, which aren't base64.
+        let text = std.bytes.Bytes.with_capacity(at - to)
+        defer text.zeroize()
+        for b in pem[to..at] { if b > ' ' { text.push_byte(b) } }
+        return (form, std.enc.base64_decode_vec_with(text, .Standard, .Strict) catch { std.Malformed { .. } => fail invalid })
+    }
+    fail invalid
+}
+
+/// An RSA key of 2048 bits or more has over 255 bytes, so each length takes two. AWS-LC refuses a smaller one either way.
+priv fn pkcs8_of(rsa: Vec<u8>) -> Vec<u8> {
+    let n = rsa.len()
+    let out = Vec.with_capacity<u8>(n + 26)
+    let head: [u8; 22] = [48, 130, ((n + 22) >> 8).to_u8(), ((n + 22) & 255).to_u8(), 2, 1, 0, 48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]
+    for b in head { out.push(b) }
+    for b in [4u8, 130, (n >> 8).to_u8(), (n & 255).to_u8()] { out.push(b) }
+    for b in rsa { out.push(b) }
+    out
+}
+
+/// P-256 as an object identifier, and the one for curves in front of it in PKCS#8.
+const P256: [u8; 10] = [6, 8, 42, 134, 72, 206, 61, 3, 1, 7]
+const EC_P256: [u8; 19] = [6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7]
+
+/// The secret number of a P-256 key, as 32 bytes.
+priv fn p256_number(form: KeyForm, der: [u8]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    let at = 0u64
+    let key = item(der, mut at, 48) ?? return .None
+    at = 0
+    let named = false
+    if form is .Pkcs8 {
+        let _ = item(key, mut at, 2) ?? return .None
+        named = (item(key, mut at, 48) ?? return .None).eq(EC_P256)
+        let inner = item(key, mut at, 4) ?? return .None
+        at = 0
+        key = item(inner, mut at, 48) ?? return .None
+        at = 0
+    }
+    let _ = item(key, mut at, 2) ?? return .None
+    let number = item(key, mut at, 4) ?? return .None
+    // Some programs leave out its leading zeros, or add one.
+    while number.len > 32 && number[0] == 0 { number = number[1..number.len] }
+    if number.len > 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out[32 - number.len..32], number)
+    if item(key, mut at, 160) is .Some(curve) && curve.eq(P256) { named = true }
+    if named { return .Some(out) }
+    // A Mac's own openssl writes the whole curve down instead of its name. Then the public key shows which one it is.
+    let point = item(key, mut at, 161) ?? return .None
+    let own = (try crypto.Crypto.p256_public_key(out)).ok() ?? return .None
+    if point.len == 68 && point[4..68].eq(own) { .Some(out) } else { .None }
+}
+
+/// The content of the DER item at `at`, if it has this tag. `at` moves on to the next one.
+priv fn item(der: [u8], mut at: u64, tag: u8) -> Option<[u8]> from { der } {
+    if at + 2 > der.len || der[at] != tag { return .None }
+    let n = der[at + 1].to_u64()
+    let from = at + 2
+    if n > 127 {
+        let more = n - 128
+        if more == 0 || more > 2 || from + more > der.len { return .None }
+        n = 0
+        for b in der[from..from + more] { n = n * 256 + b.to_u64() }
+        from += more
+    }
+    if from + n > der.len { return .None }
+    at = from + n
+    .Some(der[from..from + n])
 }

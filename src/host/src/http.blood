@@ -49,11 +49,13 @@ priv fn read_headers(args: std.json.Value) -> Vec<core.Field> fails { core.Fault
     let kept: Vec<core.Field> = []
     for h in out {
         if !header_name_ok(h.name) { fail core.fault("invalid", "bad header name ${core.cut(h.name, 60)}") }
-        for i in 0..h.value.len() { if (h.value.byte(i) < 32 && h.value.byte(i) != '\t') || h.value.byte(i) == 127 { fail core.fault("invalid", "header ${h.name} has a line break or control character") } }
+        if has_control(h.value.replace("\t", "")) { fail core.fault("invalid", "header ${h.name} has a line break or control character") }
         if !dropped_header(core.lower(h.name)) { kept.push(h.clone()) }
     }
     kept
 }
+/// Whether text has a line break or another control character, with which it could end the line it's put in.
+priv fn has_control(s: str) -> bool { std.text.skip_bytes(s, 0, { b => b >= 32 && b != 127 }) < s.len() }
 priv fn without(headers: Vec<core.Field>, names: Vec<str>) -> Vec<core.Field> { [h.clone() for h in headers if !names.contains(core.lower(h.name))] }
 
 priv fn renew_sender(c: Core, mut s: Sender, a: AccountRow) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {

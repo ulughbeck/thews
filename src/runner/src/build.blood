@@ -1,7 +1,7 @@
 namespace runner
 
 /// Changes whenever a build would come out differently for the same source, SDK and tools.
-const FORMAT: str = "6"
+const FORMAT: str = "7"
 
 /// Module IDs are BLAKE3 hashes in hex, so they are safe in paths.
 fn module_ok(s: str) -> bool {
@@ -152,7 +152,7 @@ priv fn seed(r: Runner) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
         lay_out(r, source, true)?
         lay_out_libs(lib_files(r.cfg)?, source)?
         for f in sdk_files(r.cfg.sdk)? { write("$source/sdk/${f.path}", f.text)? }
-        write("$source/app/entry.blood", APP_ENTRY)?
+        write("$source/start/src/entry.blood", APP_ENTRY)?
         write("$source/app/src/app.blood", SAMPLE)?
         lay_out_page(r, source)?
     } catch {
@@ -257,7 +257,7 @@ priv fn clean(r: Runner, dir: str, log: str) -> str {
     let out = ""
     let last = ""
     for raw in log.replace(PROLOGUE, "").replace("namespace program; ", "").lines() {
-        let line = raw.replace("$dir/", "").replace("app/src/", "").replace("app/entry.blood", "(entry)").replace("sdk/src/", "sdk/").replace("ui/src/", "ui/").replace("page/src/entry.blood", "(page entry)")
+        let line = raw.replace("$dir/", "").replace("app/src/", "").replace("start/src/entry.blood", "(entry)").replace("sdk/src/", "sdk/").replace("ui/src/", "ui/").replace("page/src/entry.blood", "(page entry)")
         line = line.replace("${r.cfg.tools}/", "").replace("app:", "").replace("guest:", "")
         // Expression numbers only mean something to the compiler.
         if (try line.find(" (expr ")).ok() is .Some(at) {
@@ -366,7 +366,7 @@ fn make(r: Runner, kind: str, files: Vec<core.SourceFile>) -> core.Built needs {
             if kind == "program" { write("$dir/app/src/program.blood", program_text(f.text))? }
             else if f.path.ends_with(".blood") && !beside_code(f.path) && !beside_page(f.path) { write("$dir/app/src/${f.path}", f.text)? }
         }
-        if kind == "program" { write("$dir/app/entry.blood", PROGRAM_ENTRY)? }
+        if kind == "program" { write("$dir/start/src/entry.blood", PROGRAM_ENTRY)? }
         if !page { lay_out(r, dir, false)? }
     } catch { e => fail io(e) }
     let got = if l.wide { compile_wide(r, box, page, l.build_ms)? } else { compile(r, dir, page, l.build_ms) }

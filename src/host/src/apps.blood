@@ -3,13 +3,13 @@ namespace host
 const MAX_SOURCE: u64 = 1_048_576
 const MAX_FILES: u64 = 100
 /// What people keep beside an app's code. It's part of the source but not of the build.
-priv fn beside(path: str) -> bool { ["README.md", "LICENSE", ".gitignore", ".gitattributes", ".editorconfig"].to_vec().contains(path) }
+priv fn beside(path: str) -> bool { path is "README.md" | "LICENSE" | ".gitignore" | ".gitattributes" | ".editorconfig" }
 
 priv struct AppRow { uid: str, slug: str, title: str, policy: Policy, active: str, revision: str, created: i64, entry: str = "" }
 const APP_COLS: str = "uid,slug,title,policy,active,revision,created,entry"
 
 priv fn app_of(r: Row) -> AppRow {
-    AppRow { uid: r.s(0), slug: r.s(1), title: r.s(2), policy: policy_from(r.s(3)) ?? .Ask, active: r.s(4), revision: r.s(5), created: r.i(6), entry: r.s(7) }
+    AppRow { uid: r.s(0), slug: r.s(1), title: r.s(2), policy: Policy.from_name(r.s(3)) ?? .Ask, active: r.s(4), revision: r.s(5), created: r.i(6), entry: r.s(7) }
 }
 priv fn find_app(mut d: bsqlite.Database, slug: str) -> AppRow needs { std.sys.Fs } fails { core.Fault } {
     let .Some(r) = one(mut d, "SELECT $APP_COLS FROM apps WHERE slug=?", [txt(slug)])? else { fail core.fault("not_found", "there is no app called ${core.cut(slug, 60)}") }
@@ -34,13 +34,14 @@ priv fn active_manifest(c: Core, a: AppRow) -> core.Manifest needs { std.sys.Fs 
     let .Some(m) = manifest_of(c, a.active)? else { fail core.fault("conflict", "${a.slug} isn't deployed yet") }
     m
 }
+/// An app that was never given a name goes by the one in its source.
+priv fn title_of(title: str, slug: str, m: Option<core.Manifest>) -> str { if title == slug && m is .Some(x) && !x.title.trim().is_empty() { core.cut(x.title.trim(), 200) } else { title.clone() } }
 priv fn show_app(c: Core, a: AppRow) -> core.App needs { std.sys.Fs } fails { core.Fault } {
     let m = manifest_of(c, a.active)?
     let about: str = if m is .Some(x) { x.description.clone() } else { "" }
-    // An app that was never given a name goes by the one in its source.
-    let title: str = if a.title == a.slug && m is .Some(x) && !x.title.trim().is_empty() { core.cut(x.title.trim(), 200) } else { a.title.clone() }
+    let title = title_of(a.title, a.slug, m)
     core.App {
-        slug: a.slug.clone(), title, description: about, policy: policy_text(a.policy), active: a.active.clone()
+        slug: a.slug.clone(), title, description: about, policy: a.policy.name(), active: a.active.clone()
         revision: a.revision.clone(), created: iso(a.created), manifest: m, asks: asks_of(c, a.uid)?, entry: a.entry.clone()
     }
 }
@@ -95,7 +96,7 @@ priv fn add_app(c: Core, slug: str, title: str, policy: Policy, files: Vec<core.
     let name: str = if title.trim().is_empty() { slug.clone() } else { core.cut(title.trim(), 200) }
     atomically(c) { d => try {
         if one(mut d, "SELECT 1 FROM apps WHERE slug=?", [txt(slug)])?.is_some() { fail core.fault("conflict", "there is already an app called $slug") }
-        let _ = run(mut d, "INSERT INTO apps($APP_COLS) VALUES(?,?,?,?,'',?,?,?)", [txt(uid), txt(slug), txt(name), txt(policy_text(policy)), txt(add_revision(mut d, uid, "", note, files, at, by)?), int(at), txt(entry)])?
+        let _ = run(mut d, "INSERT INTO apps($APP_COLS) VALUES(?,?,?,?,'',?,?,?)", [txt(uid), txt(slug), txt(name), txt(policy.name()), txt(add_revision(mut d, uid, "", note, files, at, by)?), int(at), txt(entry)])?
     } }?
     show_app(c, app_row(c, slug)?)?
 }
@@ -106,16 +107,16 @@ priv fn copy_app(c: Core, slug: str, new_slug: str) -> core.App needs { std.sys.
 }
 priv fn update_app(c: Core, slug: str, title: str, policy: str) -> core.App needs { std.sys.Fs } fails { core.Fault } {
     let a = app_row(c, slug)?
-    let next = if policy.is_empty() { a.policy } else { policy_from(policy) ?? fail core.fault("invalid", "the policy must be app, destructive, writes or ask") }
+    let next = if policy.is_empty() { a.policy } else { Policy.from_name(policy) ?? fail core.fault("invalid", "the policy must be app, destructive, writes or ask") }
     let name: str = if title.trim().is_empty() { a.title.clone() } else { core.cut(title.trim(), 200) }
-    let _ = exec(c, "UPDATE apps SET title=?, policy=? WHERE uid=?", [txt(name), txt(policy_text(next)), txt(a.uid)])?
+    let _ = exec(c, "UPDATE apps SET title=?, policy=? WHERE uid=?", [txt(name), txt(next.name()), txt(a.uid)])?
     show_app(c, app_row(c, slug)?)?
 }
 
 priv fn source_of(c: Core, a: AppRow, revision: str) -> Vec<core.SourceFile> needs { std.sys.Fs } fails { core.Fault } {
     with_db(c) { d => files_of(mut d, a.uid, if revision.is_empty() { a.revision } else { revision })? }?
 }
-priv fn save_source(c: Core, slug: str, files: Vec<core.SourceFile>, note: str, base: str, by: str = "owner") -> core.Revision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn save_source(c: Core, slug: str, files: Vec<core.SourceFile>, note: str, base: str, by: str = "owner") -> core.Revision needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     check_files(files)?
     let saved = ""
     atomically(c) { d => try {
@@ -140,6 +141,7 @@ priv fn deploy(c: Core, who: core.Caller, slug: str, revision: str) -> core.Buil
     let .Some(m) = built.manifest else { return core.Built { ok: false, log: "the app did not describe itself" } }
     let problems = manifest_problems(m, c.opt.out)
     for p in zone_problems(m) { problems.push(p.clone()) }
+    if !who.sees_every_app() && m.subscriptions.any({ s => s.source == core.BUILT_IN }) { problems.push("Thews' own events are about every app, and this connection has only some. So the owner has to deploy an app that hears them, in the dashboard") }
     if !problems.is_empty() { return core.Built { ok: false, log: "The manifest has problems:\n${std.text.join(problems, "\n")}" } }
     let id = core.uid("ver")
     let at = now_ms()
@@ -237,9 +239,6 @@ priv fn read_tree(c: Core, dir: str, prefix: str, mut out: Vec<core.SourceFile>,
             out.push(core.SourceFile { path: rel, text })
         }
     }
-    out.sort_by { a, b => a.path.cmp(b.path) }
+    out.sort_by_key({ f => f.path.clone() })
 }
-priv fn find_tool_def(m: core.Manifest, name: str) -> Option<core.ToolDef> {
-    for t in m.tools { if t.name == name { return .Some(t.clone()) } }
-    .None
-}
+priv fn find_tool_def(m: core.Manifest, name: str) -> Option<core.ToolDef> { m.tools.find({ t => t.name == name }) }

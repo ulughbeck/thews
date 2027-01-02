@@ -168,7 +168,7 @@ priv fn flat_form(schema: str) -> bool {
     let .Object { keys, values } = p else { return false }
     for i in 0..values.len() {
         let f = values.get(i)
-        let plain = ["string", "number", "integer", "boolean"].to_vec().contains(text_member(f, "type"))
+        let plain = text_member(f, "type") is "string" | "number" | "integer" | "boolean"
         let choices = text_member(f, "type") == "array" && f.get_view("items") is .Some(x) && (x.get_view("enum").is_some() || x.get_view("anyOf").is_some())
         if !plain && !choices { return false }
     }

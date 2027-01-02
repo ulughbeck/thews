@@ -99,7 +99,7 @@ priv fn browser_act(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core
 }
 /// Files come from the app's own and go there, so they never pass through its memory.
 priv fn act_with_files(c: Core, ctx: Ctx, page: str, op: str, args: std.json.Value) -> str needs { core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
-    let step = page_step(op) ?? fail core.fault("unsupported", "there is no browser step called ${core.cut(op, 40)}")
+    let step = PageStep.from_name(op) ?? fail core.fault("unsupported", "there is no browser step called ${core.cut(op, 40)}")
     let owner = page_owner(ctx, page, step)?
     let uid = ctx.run.app.clone()
     match step {

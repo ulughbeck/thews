@@ -9,8 +9,7 @@ const SECOND: str = "f1edc3f708ed2630ca20494ccc80fb13f2306baf"
 
 fn bytes_of(b64: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(b64, .Standard)? }
 fn find(all: Vec<Object>, id: str) -> Vec<u8> {
-    for o in all { if o.id() == id { return o.view().to_vec() } }
-    []
+    if all.view_of().find({ o => o.id() == id }) is .Some(o) { o.view().to_vec() } else { [] }
 }
 /// Every file below a folder, as `path=text`.
 fn files_in(all: Vec<Object>, id: str, prefix: str) -> Vec<core.SourceFile> fails { core.Fault } {
@@ -70,9 +69,7 @@ test "what goes into a pack comes out of it" {
         let id = tree(files, mut all)
         let back = unpack(pack([o.packed() for o in all]), Limits {}) catch { core.Fault { .. } => return false }
         let got = files_in(back, id, "") catch { core.Fault { .. } => return false }
-        got.sort_by { a, b => std.text.cmp(a.path, b.path) }
-        files.sort_by { a, b => std.text.cmp(a.path, b.path) }
-        got == files
+        got.sorted_by_key({ f => f.path.clone() }) == files.sorted_by_key({ f => f.path.clone() })
     }
 }
 

@@ -10,8 +10,8 @@ priv struct Room { nodes: u64, bytes: u64 = YAML_BYTES }
 priv fn yaml_fault(what: str) -> Fault { fault("invalid", "the YAML can't be read: $what") }
 
 pub fn parse_yaml(text: str, most: u64 = YAML_NODES) -> std.json.Value fails { Fault } {
-    let o = yaml.Options { max_depth: YAML_DEPTH, max_nodes: YAML_NODES, allow_duplicate_keys: false, ..yaml.Options.default() }
-    let d = yaml.parse_with(text, o) catch { yaml.Error { line, msg, .. } => fail yaml_fault("${cut(msg, 200)} in line $line") }
+    let o = yaml.Options { max_depth: YAML_DEPTH, max_nodes: YAML_NODES, allow_duplicate_keys: false }
+    let d = yaml.Doc.parse(text, o) catch { yaml.Error { line, msg, .. } => fail yaml_fault("${cut(msg, 200)} in line $line") }
     let .Some(root) = d.root_id() else { return .Null }
     let room = Room { nodes: most }
     yaml_value(d, root, mut room, 0)?

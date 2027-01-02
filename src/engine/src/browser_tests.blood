@@ -21,6 +21,7 @@ priv fn check_actions(p: str, base: str, dir: str) needs { core.Engine, std.test
     assert lacks(home, ["\"title\":\"Home\"", "\"status\":200", "\"complete\":true"]) == ""
     assert code(p, "click", "{\"selector\":\"#go\"}") == "ok null"
     assert says(p, "document.querySelector('#go').textContent") == "ok \"Clicked\""
+    assert says(p, "const a = document.hidden, q = 2; return [a, q]") == "ok [false,2]"
     assert code(p, "click", "{\"selector\":\".two\"}") == "invalid"
     assert code(p, "click", "{\"selector\":\"#missing\",\"ms\":200}") == "not_found"
     assert code(p, "click", "{\"selector\":\"#off\",\"ms\":200}") == "conflict"
@@ -297,9 +298,7 @@ priv fn check_keeping(base: str, dir: str, setup: Setup) needs { core.Engine, st
     let sealed = std.sys.Fs.read_text(state_path(setup, "keeper")) ?? ""
     assert sealed.starts_with("thews-profile 1 ") && !sealed.contains("visits") && (std.sys.Fs.list("$dir/profiles/live") ?? []).len() < 2
     let q = core.Engine.open(page("keeper", "$base/keeper", hosts, false))?
-    // Blood Browser 0.1.12 keeps localStorage and forgets IndexedDB. Once this fails for it, a new version does better.
-    let want = if setup.blood { "new2" } else { "kept2" }
-    assert code(q, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(q, note) == "ok \"$want\""
+    assert code(q, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(q, note) == "ok \"kept2\""
     core.Engine.forget("keeper")?
     let r = core.Engine.open(page("keeper", "$base/keeper", hosts, false))?
     assert code(r, "wait", "{\"selector\":\"#note:not(:empty)\"}") == "ok null" && says(r, note) == "ok \"new1\""
@@ -440,7 +439,9 @@ test "in the browser" { provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, n
     defer std.test.TempDir.close_quiet(move dir)
     let setup = choose(Config { engine: path, data_dir: "${dir.path()}/profiles", lock: std.sys.Env.var("THEWS_TEST_LOCK") ?? "", sandbox: std.sys.Env.var("THEWS_TEST_SANDBOX") != .Some("off"), any: true })?
     let (a, port) = listen()?
+    defer std.sys.Net.close_quiet(move a)
     let (b, away) = listen()?
+    defer std.sys.Net.close_quiet(move b)
     let base = "http://127.0.0.1:$port"
     let other = "http://127.0.0.1:$away"
     let stop_now = std.sync.Atomic.new(false)

@@ -3,7 +3,7 @@ namespace server
 /// MCP over stdio. Each line goes to the running server's /mcp, and what comes back is written as lines, events as soon as they
 /// arrive. THEWS_TOKEN picks a connection. Without it the server treats the caller as an agent that can use every app.
 /// `name` tells this process's requests from those of others with the same token.
-priv struct Relay { version: str = "", session: str = "", name: str = "", closing: bool = false, dropped: Vec<str> = [], finished: Vec<u64> = [] }
+priv struct Relay { version: str = "", session: str = "", name: str = "", closing: bool = false, dropped: Vec<str> = [] }
 
 @derive(std.Json)
 priv struct Line { @std.Json(raw) id: str = "", method: str = "", @std.Json(raw) params: str = "" }
@@ -12,10 +12,11 @@ priv fn proxy(data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.P
     let token = std.sys.Env.var("THEWS_TOKEN") ?? ""
     let state = std.sync.Mutex.new(Relay { name: core.uid("client") })
     let out = std.sync.Mutex.new(true)
+    let finished = std.sync.Mutex.new<Vec<u64>>([])
     let room = std.sync.Semaphore.new(32)
     let lines = std.sync.Channel.unbounded<str>()
     scope {
-        let open = Vec.new_linear<Open>()
+        let open: std.BTreeMap<u64, std.tasks.Task<(), std.tasks.NoError>> = std.BTreeMap.new()
         let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 8388608, buffer_bytes: 0 })
         let next: u64 = 0
         while next_line(mut input) is .Some(line) {
@@ -24,39 +25,41 @@ priv fn proxy(data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.P
             next += 1
             let id = next
             let _ = lines.send(line)
-            let t = fork { relay(lines, data, token, state, out, room, id) }
-            open.push_linear(Open { id: id, task: move t })
-            join_done(mut open, state)
+            if open.replace(id, fork {
+                relay(lines, data, token, state, out, room)
+                finished.with { mut f => f.push(id) }
+            }) is .Some(t) { std.tasks.Task.join_ok(move t) }
+            reap(mut open, finished)
         }
         // The client is gone, or piped its messages in. Give what's running a moment, then leave.
         state.with { mut s => s.closing = true }
         let began = now_ms()
         while open.len() > 0 && now_ms() - began < 3000 {
             std.sys.Clock.sleep(std.time.millis(10))
-            join_done(mut open, state)
+            reap(mut open, finished)
         }
         if open.len() > 0 { std.sys.Process.exit(0) }
-        open.drain_with { move o => join(move o) }
+        open.into_values().drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move lines)
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move out)
+    let _ = std.sync.Mutex.into_inner(move finished)
 }
 priv fn next_line(mut input: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } { input.next_line() ?? .None }
-priv fn join_done(mut open: Vec<Open>, state: std.sync.Mutex<Relay>) needs { std.tasks.Tasks } {
-    join_ids(mut open, state.with { mut s => std.mem.take(mut s.finished) })
-}
 
-priv fn relay(lines: std.sync.Channel<str>, data: str, token: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>, room: std.sync.Semaphore, id: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn relay(lines: std.sync.Channel<str>, data: str, token: str, state: std.sync.Mutex<Relay>, out: std.sync.Mutex<bool>, room: std.sync.Semaphore) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let line = lines.recv() ?? ""
     let m = std.json.decode<Line>(line) ?? Line {}
     if m.method == "notifications/cancelled" { cancel(state, field(m.params, "requestId")) }
+    // These stay open, and would take the room that short ones need.
+    let stays = m.method == "events/stream" || m.method == "subscriptions/listen"
+    if stays { room.release(1) }
     let answer = forward(line, m, data, token, state, out)
     if answer != "" && !cancelled(state, m.id) { write_line(out, answer) }
     // From here on the client may hear about changes, for as long as it stays.
     if m.method == "notifications/initialized" { listen(data, token, state, out) }
-    finish(state, id)
-    room.release(1)
+    if !stays { room.release(1) }
 }
 priv fn cancel(state: std.sync.Mutex<Relay>, id: str) {
     state.with { mut s =>
@@ -66,7 +69,6 @@ priv fn cancel(state: std.sync.Mutex<Relay>, id: str) {
 }
 priv fn cancelled(state: std.sync.Mutex<Relay>, id: str) -> bool { state.with { mut s => id != "" && s.dropped.contains(id) } }
 priv fn closing(state: std.sync.Mutex<Relay>) -> bool { state.with { mut s => s.closing } }
-priv fn finish(state: std.sync.Mutex<Relay>, id: u64) { state.with { mut s => s.finished.push(id) } }
 priv fn write_line(out: std.sync.Mutex<bool>, text: str) needs { std.sys.Stdio } {
     // In valid JSON a line break is only ever spacing between values.
     let one = "${text.replace("\r", " ").replace("\n", " ")}\n"
@@ -157,7 +159,7 @@ priv fn headers_for(m: Line, state: std.sync.Mutex<Relay>) -> str {
         return "$me${if v == "" { "" } else { "MCP-Protocol-Version: $v\r\n" }}${if session == "" { "" } else { "Mcp-Session-Id: ${header_text(session)}\r\n" }}"
     }
     let out = "${me}MCP-Protocol-Version: ${header_text(version)}\r\nMcp-Method: ${header_text(m.method)}\r\n"
-    let what = if m.method == "tools/call" { text_of_json(field(m.params, "name")) } else if m.method == "resources/read" { text_of_json(field(m.params, "uri")) } else { "" }
+    let what = text_of_json(field(m.params, if m.method == "resources/read" { "uri" } else { "name" }))
     if what != "" { out.push("Mcp-Name: ${header_text(what)}\r\n") }
     out
 }

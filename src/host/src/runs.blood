@@ -27,15 +27,15 @@ priv fn run_of(r: Row) -> RunRow fails { core.Fault } {
         id: r.s(0), kind: kind_from(r.s(1))?, app: r.s(2), slug: r.s(3), version: r.s(4), module: r.s(5), name: r.s(6), input: r.s(7), sealed: host.vault.stored(r.s(8))
         status: state_from(r.s(9))?, result: r.s(10), error: r.s(11), code: r.s(12), via: r.s(13), parent: r.s(14)
         caller: std.json.decode<core.Caller>(r.s(15)) ?? nobody
-        created: r.i(16), finished: r.i(17), approval: r.s(18), wake: r.i(19), parked: r.s(20), depth: r.i(21), hops: r.i(22), leash: leash_from(r.s(23)), accounts: r.s(24), taken: r.i(25)
+        created: r.i(16), finished: r.i(17), approval: r.s(18), wake: r.i(19), parked: r.s(20), depth: r.i(21), hops: r.i(22), leash: Leash.from_name(r.s(23)) ?? .Read, accounts: r.s(24), taken: r.i(25)
     }
 }
 priv fn show_run(r: RunRow) -> core.Run {
     core.Run {
-        id: r.id.clone(), kind: kind_text(r.kind), app: r.slug.clone(), version: r.version.clone(), name: r.name.clone(), input: veil(r.input)
-        status: state_text(r.status), result: r.result.clone(), error: r.error.clone(), via: r.via.clone(), parent: r.parent.clone()
+        id: r.id.clone(), kind: r.kind.name(), app: r.slug.clone(), version: r.version.clone(), name: r.name.clone(), input: veil(r.input)
+        status: r.status.name(), result: r.result.clone(), error: r.error.clone(), via: r.via.clone(), parent: r.parent.clone()
         created: iso(r.created), finished: iso(r.finished), approval: r.approval.clone(), wake: iso(r.wake), code: r.code.clone()
-        reads: r.leash != .Free, accounts: [a.clone() for a in r.accounts.split(" ") if !a.is_empty()]
+        reads: r.leash != .Free, accounts: std.text.split_whitespace(r.accounts)
     }
 }
 
@@ -75,18 +75,21 @@ priv fn need_room(mut d: bsqlite.Database, x: Draft) needs { std.sys.Fs } fails 
 priv fn unfinished(mut d: bsqlite.Database, more: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { core.Fault } {
     if one(mut d, "SELECT count(*) FROM runs WHERE status IN ($LIVE_STATES) $more", params)? is .Some(r) { r.i(0) } else { 0 }
 }
-priv fn insert_run(mut d: bsqlite.Database, id: str, x: Draft, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn insert_run(c: Core, mut d: bsqlite.Database, id: str, x: Draft, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
     need_room(mut d, x)?
     let status = if x.ask { State.Waiting } else if x.running { State.Running } else { State.Queued }
     let approval = if x.ask { core.uid("apr") } else { "" }
     let _ = run(mut d, "INSERT INTO runs($RUN_COLS,caller_id,who) VALUES(?,?,?,?,?,?,?,?,?,?,'','','',?,?,?,?,0,?,0,'',?,?,?,'',?,?,?)", [
-        txt(id), txt(kind_text(x.kind)), txt(x.app), txt(x.slug), txt(x.version), txt(x.module), txt(x.name), txt(x.input), txt(""), txt(state_text(status)),
-        txt(x.via), txt(x.parent), txt(enc(x.caller)), int(at), txt(approval), int(x.depth), int(x.hops), txt(leash_text(x.leash)),
+        txt(id), txt(x.kind.name()), txt(x.app), txt(x.slug), txt(x.version), txt(x.module), txt(x.name), txt(x.input), txt(""), txt(status.name()),
+        txt(x.via), txt(x.parent), txt(enc(x.caller)), int(at), txt(approval), int(x.depth), int(x.hops), txt(x.leash.name()),
         // One that starts on its caller's worker is taken as it's made.
         int(if x.running { at * 1000 } else { 0 }), txt(x.caller.id), txt(x.caller.kind)
     ])?
     if x.undecided { let _ = run(mut d, "UPDATE runs SET undecided=1 WHERE id=?", [txt(id)])? }
-    if x.ask { insert_approval(mut d, approval, id, -1, .Approval, x.slug, x.name, x.title, x.detail, "", at)? }
+    if x.ask {
+        insert_approval(mut d, approval, id, -1, .Approval, x.slug, x.name, x.title, x.detail, "", at)?
+        tell_waiting(c, mut d, id, approval, at)?
+    }
     if x.passed {
         let passed = core.uid("apr")
         insert_approval(mut d, passed, id, -1, .Approval, x.slug, x.name, x.title, x.detail, "", at)?
@@ -95,7 +98,7 @@ priv fn insert_run(mut d: bsqlite.Database, id: str, x: Draft, at: i64) needs { 
 }
 priv fn insert_approval(mut d: bsqlite.Database, id: str, run_id: str, seq: i64, kind: Request, app: str, tool: str, title: str, detail: str, schema: str, at: i64) needs { std.sys.Fs } fails { core.Fault } {
     let _ = run(mut d, "INSERT INTO approvals(id,run,seq,kind,app,tool,title,detail,schema,status,created,answered) VALUES(?,?,?,?,?,?,?,?,?,'pending',?,0)",
-        [txt(id), txt(run_id), int(seq), txt(request_text(kind)), txt(app), txt(tool), txt(title), txt(detail), txt(schema), int(at)])?
+        [txt(id), txt(run_id), int(seq), txt(kind.name()), txt(app), txt(tool), txt(title), txt(detail), txt(schema), int(at)])?
 }
 
 /// Ends a run once. Returns false when it had already ended.
@@ -107,7 +110,7 @@ priv fn settle_in(mut d: bsqlite.Database, id: str, end: Ending, at: i64) -> boo
         .Unknown(why) => (State.Unknown, "", "outcome_unknown", why.clone())
     }
     let n = run(mut d, "UPDATE runs SET status=?, result=?, code=?, error=?, finished=?, approval='', wake=0, parked='' WHERE id=? AND status IN ($LIVE_STATES)",
-        [txt(state_text(status)), txt(result), txt(code), txt(error), int(at), txt(id)])?
+        [txt(status.name()), txt(result), txt(code), txt(error), int(at), txt(id)])?
     if n == 0 { return false }
     let _ = run(mut d, "UPDATE approvals SET status='cancelled', answered=? WHERE run=? AND status='pending'", [int(at), txt(id)])?
     wake_parent(mut d, id)?
@@ -125,7 +128,7 @@ priv fn mirror_up(mut d: bsqlite.Database, from: str) needs { std.sys.Fs } fails
     for i in 0..(MAX_DEPTH + 2).to_u64() {
         let .Some(p) = one(mut d, "SELECT id FROM runs WHERE parked=? AND status IN ($LIVE_STATES)", [txt(child.id)])? else { return }
         let status = if child.status is .Waiting | .Sleeping { child.status } else { State.Running }
-        let _ = run(mut d, "UPDATE runs SET status=?, approval=?, wake=? WHERE id=?", [txt(state_text(status)), txt(child.approval), int(child.wake), txt(p.s(0))])?
+        let _ = run(mut d, "UPDATE runs SET status=?, approval=?, wake=? WHERE id=?", [txt(status.name()), txt(child.approval), int(child.wake), txt(p.s(0))])?
         child = find_run(mut d, p.s(0))?
     }
 }
@@ -138,9 +141,9 @@ priv fn park(c: Core, id: str, child: str) needs { std.sys.Fs } fails { core.Fau
     } }?
     nudge(c)
 }
-priv fn settle(c: Core, id: str, end: Ending) needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn settle(c: Core, id: str, end: Ending) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let at = now_ms()
-    atomically(c) { d => try { let _ = settle_in(mut d, id, end, at)? } }?
+    atomically(c) { d => try { if settle_in(mut d, id, end, at)? && end is .Failed { .. } | .Unknown(_) { tell_failed(c, mut d, id, at)? } } }?
     drop_replies(c, id)
     nudge(c)
 }
@@ -210,7 +213,7 @@ priv fn wait_run(c: Core, id: str, wait_ms: u64, from: Option<str>) -> core.Run 
         if from is .Some(old) {
             if r.status == .Waiting && r.approval != old { return show_run(r) }
         } else if r.status is .Waiting | .Sleeping { return show_run(r) }
-        if std.sys.Clock.now() >= until { return show_run(r) }
+        if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { return show_run(r) }
         std.sys.Clock.sleep(std.time.millis(nap))
         nap = std.num.min(nap * 2, 50)
     }
@@ -306,7 +309,7 @@ priv fn expire_requests(c: Core, now: i64) needs { std.sys.Fs } fails { core.Fau
 /// Exactly one answer wins. The rest get a conflict.
 priv fn answer_request(c: Core, who: core.Caller, id: str, text: str) -> core.Run needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let a = approval(c, id)?
-    let r = visible_run(c, who, a.run)?
+    let _ = visible_run(c, who, a.run)?
     let .Some(by) = host.permit.answerer(who, passes_on(mode_of(who))) else {
         fail core.fault("denied", "this connection's requests are answered in the dashboard")
     }

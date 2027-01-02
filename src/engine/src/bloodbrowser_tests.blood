@@ -24,7 +24,9 @@ test "Blood Browser finds its own folder, and no way out but the proxy" { provid
     let s = choose(Config { engine: "blood", data_dir: "$d/profiles", lock })?
     assert why_no_lock(s) == ""
     let (open, port) = listen()?
+    defer std.sys.Net.close_quiet(move open)
     let (closed, other) = listen()?
+    defer std.sys.Net.close_quiet(move closed)
     let stop_now = std.sync.Atomic.new(false)
     scope {
         let a = fork { hand_out(open, std.bytes.of_str("proxy"), stop_now) }

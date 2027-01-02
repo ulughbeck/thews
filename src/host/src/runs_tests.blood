@@ -252,7 +252,7 @@ test "paused, queued and interrupted runs survive a restart" {
         assert shown(c, ids[0])?.status == "done"
     }
 }
-priv fn reopen() -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn reopen() -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let c = open(options())?
     close(move c)
     core.Run { id: "", kind: "" }
@@ -320,7 +320,7 @@ test "versions change under a paused run, and data stays" {
         assert app_row(c, "ops")?.active == first
     }
 }
-priv fn resave(c: Core, base: str) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn resave(c: Core, base: str) -> core.Run needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let _ = save_source(c, "ops", app_files("x", "{}"), "", base)?
     core.Run { id: "", kind: "" }
 }

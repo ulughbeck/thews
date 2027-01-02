@@ -8,7 +8,7 @@ priv fn finish(c: Core, id: str) -> core.Run needs { core.Net, core.Vault, core.
     show_run(run_row(c, id)?)
 }
 
-priv fn reopen_at(opt: Options) -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn reopen_at(opt: Options) -> core.Run needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let c = open(opt)?
     close(move c)
     core.Run { id: "", kind: "" }
@@ -17,9 +17,9 @@ test "real: a built app runs, pauses and resumes on a real disk" {
     let f = new_fake()
     defer std.sync.Shared.release_mutex(move f)
     provide { std.sys.Host, net.Crypto } {
-        let tmp = std.r#test.TempDir.with_prefix("host")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+        let tmp = std.test.TempDir.with_prefix("host")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
         let run_tools = runner.open(real_runner("a"))?
         defer runner.close(move run_tools)
         provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {
@@ -75,9 +75,9 @@ test "real: the built-in app looks after the others" {
     let f = new_fake()
     defer std.sync.Shared.release_mutex(move f)
     provide { std.sys.Host, net.Crypto } {
-        let tmp = std.r#test.TempDir.with_prefix("host")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+        let tmp = std.test.TempDir.with_prefix("host")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
         let run_tools = runner.open(real_runner("own"))?
         defer runner.close(move run_tools)
         provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {
@@ -150,9 +150,9 @@ test "real: imported servers become apps that build and call them" {
     let f = new_fake()
     defer std.sync.Shared.release_mutex(move f)
     provide { std.sys.Host, net.Crypto } {
-        let tmp = std.r#test.TempDir.with_prefix("host")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+        let tmp = std.test.TempDir.with_prefix("host")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
         let run_tools = runner.open(real_runner("b"))?
         defer runner.close(move run_tools)
         provide { net.FileVault("$dir/key"), std.tasks.PoolTasks, runner.Local(run_tools), FakeNet(f), FakeEngine(f) } {

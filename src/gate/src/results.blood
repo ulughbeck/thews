@@ -138,9 +138,7 @@ pub fn page(text: str, offset: u64, size: u64) -> Page {
 /// its place: MCP's image, audio, resource and resource link blocks, and what this host's own steps return, such as a
 /// screenshot's `{mimeType, base64}` or a download's `{name, type, base64}`.
 priv fn lift(json: str, mut media: Vec<str>) -> str {
-    let marked = false
-    for m in ["\"image\"", "\"audio\"", "\"resource\"", "\"resource_link\"", "\"base64\""] { if json.contains(m) { marked = true } }
-    if !marked { return json.clone() }
+    if !["\"image\"", "\"audio\"", "\"resource\"", "\"resource_link\"", "\"base64\""].any({ m => json.contains(m) }) { return json.clone() }
     let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return json.clone() }
     let before = media.len()
     let out = lifted(v, mut media, 0)
@@ -202,7 +200,5 @@ priv fn plain_base64(s: str) -> str {
     out
 }
 priv fn escaped(s: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, s, .Component)
-    out
+    std.enc.percent_encode(std.bytes.of_str(s), .Component)
 }

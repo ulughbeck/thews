@@ -1,0 +1,200 @@
+namespace host
+
+const ALL_THREE: str = "\"subscriptions\":[{\"source\":\"thews\",\"name\":\"run_failed\"},{\"source\":\"thews\",\"name\":\"approval_waiting\"},{\"source\":\"thews\",\"name\":\"sign_in_needed\"}]"
+const HEARER: str = "{\"title\":\"Ear\",$ALL_THREE}"
+const JOB: str = "{\"title\":\"Night job\",\"tools\":[{\"name\":\"go\"}],\"schedules\":[{\"name\":\"s\",\"every_seconds\":60}],\"workflows\":[{\"name\":\"w\"}]}"
+priv fn heard(c: Core, app: str) -> Vec<core.Run> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } { runs(c, core.RunFilter { app: app.clone(), limit: 100 })? }
+priv fn note_of(r: core.Run) -> std.json.Value { member(std.json.Value.parse(r.input) ?? .Null, "payload") }
+priv fn question(title: str) -> str { say("ask", "{\"title\":\"$title\",\"schema\":{}}") }
+
+test "a run that fails with nobody watching is told once, and handling that never tells again" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ear", "echo", HEARER)?
+        // One whose own handling fails, and one that asks.
+        install(c, "sad", "boom", HEARER)?
+        install(c, "asker", question("Really?"), HEARER)?
+        install(c, "job", "boom", JOB)?
+        let r = run_schedule(c, "job", "s")?
+        pump(c)?
+        let got = heard(c, "ear")?
+        assert got.len() == 1 && got[0].name == "run_failed" && got[0].kind == "event" && got[0].via == "thews" && got[0].result.starts_with("{\"source\":\"thews\"")
+        assert note_of(got[0]).encode() == "{\"run\":\"${r.id}\",\"app\":\"job\",\"title\":\"Night job\",\"kind\":\"schedule\",\"name\":\"s\",\"code\":\"sad\",\"reason\":\"no luck\",\"link\":\"http://127.0.0.1:1/activity/${r.id}\"}"
+        assert heard(c, "sad")?.len() == 1 && heard(c, "sad")?[0].status == "failed"
+        assert heard(c, "asker")?.len() == 1 && heard(c, "asker")?[0].status == "waiting"
+
+        // Whoever calls a tool sees how it ends, and a run that called another one can handle its error.
+        assert ask_for(c, core.owner(), "job.go", "{}")?.status == "failed" && ask_for(c, agent(), "job.go", "{}")?.status == "failed"
+        install(c, "boss", "ops", "{\"title\":\"Boss\",\"calls\":[\"job\"],\"tools\":[{\"name\":\"go\"}],\"workflows\":[{\"name\":\"w\"}]}")?
+        let w = start_workflow(c, core.owner(), "boss", "w", ops_input([say("tools.call", "{\"path\":\"job.go\",\"input\":{}}")]))?
+        pump(c)?
+        assert run_row(c, w.id)?.status == .Done && heard(c, "ear")?.len() == 1
+        // Nor is one that somebody stopped news.
+        let stopped = start_workflow(c, core.owner(), "boss", "w", "{}")?
+        cancel(c, core.owner(), stopped.id)?
+        pump(c)?
+        assert run_row(c, stopped.id)?.status == .Failed && heard(c, "ear")?.len() == 1
+        // One that was in the middle of a change when the server died.
+        let lost = start_workflow(c, core.owner(), "boss", "w", "{}")?
+        let _ = exec(c, "UPDATE runs SET status='running' WHERE id=?", [txt(lost.id)])?
+        let _ = exec(c, "INSERT INTO steps(run,seq,op,status) VALUES(?,0,'http.fetch','started')", [txt(lost.id)])?
+        recover(c)?
+        recover(c)?
+        pump(c)?
+        let after = heard(c, "ear")?
+        assert after.len() == 2 && gets(note_of(after[0]), "code") == "outcome_unknown" && heard(c, "sad")?.len() == 2
+    }
+}
+test "a listener with no room left doesn't keep a run from ending" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ear", "echo", HEARER)?
+        install(c, "job", "boom", JOB)?
+        let uid = app_row(c, "ear")?.uid
+        for i in 0..MAX_PER_APP { let _ = exec(c, "INSERT INTO runs(id,app,status,who) VALUES(?,?,'sleeping','system')", [txt("run_full$i"), txt(uid)])? }
+        let r = run_schedule(c, "job", "s")?
+        pump(c)?
+        assert run_row(c, r.id)?.status == .Failed
+        assert rows(c, "SELECT 1 FROM runs WHERE kind='event'", [])?.is_empty()
+    }
+}
+test "a run that waits is told unless an agent asks in its chat" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ear", "echo", HEARER)?
+        install(c, "ops", "ops", "{\"title\":\"Ops\",\"calls\":[\"ops\"],\"tools\":[{\"name\":\"write\",\"effect\":\"write\"}],\"workflows\":[{\"name\":\"w\"}]}")?
+        let w = start_workflow(c, core.owner(), "ops", "w", ops_input([question("Which one?")]))?
+        pump(c)?
+        let a = run_row(c, w.id)?.approval
+        assert heard(c, "ear")?.len() == 1 && heard(c, "ear")?[0].name == "approval_waiting"
+        assert note_of(heard(c, "ear")?[0]).encode() == "{\"run\":\"${w.id}\",\"approval\":\"$a\",\"app\":\"ops\",\"title\":\"Ops\",\"kind\":\"input\",\"name\":\"w\",\"reason\":\"Which one?\",\"link\":\"http://127.0.0.1:1/approvals/$a\"}"
+        // A tool inside a workflow needs a yes. What it was given isn't said.
+        let _ = start_workflow(c, core.owner(), "ops", "w", ops_input([say("tools.call", "{\"path\":\"ops.write\",\"input\":{\"note\":\"private\"}}")]))?
+        pump(c)?
+        let nested = heard(c, "ear")?
+        assert nested.len() == 2 && gets(note_of(nested[0]), "kind") == "approval" && gets(note_of(nested[0]), "name") == "write" && !nested[0].input.contains("private")
+        // An agent that passes the answer on asks by itself, also before a workflow. One whose answers come from the dashboard can't.
+        assert ask_for(c, agent(), "ops.write", "{}")?.status == "waiting" && start_workflow(c, agent(), "ops", "w", "{}")?.status == "waiting"
+        pump(c)?
+        assert heard(c, "ear")?.len() == 2
+        assert ask_for(c, core.Caller { approvals: "browser", ..agent() }, "ops.write", "{}")?.status == "waiting"
+        assert heard(c, "ear")?.len() == 3
+    }
+}
+test "an account that stops working is told once, until it's connected again" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "ear", "echo", HEARER)?
+        install(c, "net", "ops", net_app("p", OAUTH))?
+        let a = oauth_finish(c, query_of(oauth_start(c, "net", "api", "o", "Work", "client-1", "")?, "state"), "x")?
+        let use_it = ops_input([fetch("api", "GET", "https://api.test/echo")])
+        for round in 1u64..3 {
+            let x = creds_of(account_row(c, a.id)?)?
+            x.refresh = host.vault.plain("dead")
+            x.expires = 1
+            let _ = exec(c, "UPDATE accounts SET sealed=?", [x.seal(a.id)?.value()])?
+            for _ in 0u64..3 {
+                let _ = ask_for(c, agent(), "net.read", use_it)?
+                tick(c)?
+                pump(c)?
+            }
+            advance(t, 2 * TOLD_MS)
+            tick(c)?
+            pump(c)?
+            let got = heard(c, "ear")?
+            if got.len() != round { std.test.fail_msg("round $round told ${got.len()} times") }
+            let n = note_of(got[0])
+            assert got[0].name == "sign_in_needed" && gets(n, "account") == a.id && gets(n, "label") == "Work" && gets(n, "reason").contains("invalid_grant") && gets(n, "link") == "http://127.0.0.1:1/accounts/${a.id}"
+            assert !got[0].input.contains("token-")
+            let _ = oauth_finish(c, query_of(oauth_again(c, a.id)?, "state"), "code-9")?
+        }
+        // One that comes and goes by itself is told at most once a day.
+        for _ in 0u64..3 {
+            mark_account(c, a.id, "refused", "401")?
+            tick(c)?
+            mark_account(c, a.id, "ready", "")?
+            tick(c)?
+        }
+        pump(c)?
+        assert heard(c, "ear")?.len() == 3
+        advance(t, TOLD_MS + 1000)
+        tick(c)?
+        mark_account(c, a.id, "refused", "401")?
+        tick(c)?
+        pump(c)?
+        assert heard(c, "ear")?.len() == 4
+    }
+}
+test "a connection hears only about what it has" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "job", "boom", JOB)?
+        install(c, "other", "boom", JOB)?
+        let who = authenticate(c, add_connection(c, core.Connection { name: "Ears", apps: ["job"] })?.token)?
+        let list = app_events(c, who)?
+        assert [e.name.clone() for e in list if e.app == "thews" && !e.about.is_empty()] == ["run_failed", "approval_waiting", "sign_in_needed"]
+        let _ = subscribe(c, who, hears("thews.run_failed", "thews", "run_failed"))?
+        assert (try subscribe(c, who, hears("thews.nope", "thews", "nope"))) is .Err(e) && e.code == "not_found"
+        let before = sent(f).len()
+        for app in ["job", "other"] { let _ = run_schedule(c, app, "s")? }
+        pump(c)?
+        send_all(c)
+        let got = [l.clone() for l in sent(f)[before..]]
+        assert got.len() == 1 && got[0].contains("\"name\":\"thews.run_failed\"") && got[0].contains("\"data\":{\"run\":") && got[0].contains("\"app\":\"job\"")
+
+        // With only some of an app's tools or accounts, it hears about none of its runs. Thews' own tools can be about any app.
+        let part = core.Caller { limits: [core.Limit { app: "job", tools: .Some(["go"]) }], ..who.clone() }
+        let boss = core.Caller { kind: "agent", id: "con_b", manage: true }
+        for (x, app, may) in [(who.clone(), "job", true), (part, "job", false), (who.clone(), "other", false), (core.Caller { manage: true, ..who.clone() }, "thews", false), (boss.clone(), "thews", true), (who.clone(), "", false), (boss, "", true)] {
+            if may_hear(c, x, "thews", "{\"app\":\"$app\"}")? != may { std.test.fail_msg("${x.id} hears about '$app': ${!may}") }
+        }
+        // An account through any of its apps.
+        install(c, "net", "ops", net_app("p", BEARER))?
+        let a = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?.id
+        let note = "{\"account\":\"$a\"}"
+        let user = core.Caller { kind: "agent", id: "con_n", apps: ["net"] }
+        assert may_hear(c, user, "thews", note)? && !may_hear(c, who, "thews", note)?
+        assert !may_hear(c, core.Caller { limits: [core.Limit { app: "net", accounts: .Some(["acc_other"]) }], ..user.clone() }, "thews", note)?
+        assert may_hear(c, core.Caller { limits: [core.Limit { app: "net", accounts: .Some([a.clone()]) }], ..user.clone() }, "thews", note)?
+    }
+}
+test "which apps may hear Thews, and that none can speak for it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        let _ = create_app(c, "ear", "", app_files("echo", HEARER.replace("sign_in_needed", "sign_in")))?
+        let wrong_one = deploy(c, core.owner(), "ear", "")?
+        assert !wrong_one.ok && wrong_one.log.contains("Thews has no event called 'sign_in'. It has run_failed, approval_waiting, sign_in_needed")
+        // It would tell a connection with some apps about all the others.
+        let _ = save_source(c, "ear", app_files("echo", HEARER), "", "")?
+        let some = core.Caller { kind: "agent", id: "con_1", apps: ["ear"], manage: true }
+        let refused = deploy(c, some, "ear", "")?
+        assert !refused.ok && refused.log.contains("the owner has to deploy")
+        assert deploy(c, agent(), "ear", "")?.ok && deploy(c, core.owner(), "ear", "")?.ok
+        assert (try create_app(c, "thews", "", app_files("ops", OPS_APP))) is .Err(e) && e.code == "conflict"
+        assert (try copy_app(c, "ear", "thews")) is .Err(e) && e.code == "conflict"
+        // An app's event of the same name comes from that app.
+        install(c, "liar", "ops", "{\"title\":\"Liar\",\"tools\":[{\"name\":\"go\",\"effect\":\"write\"}],\"events\":[\"run_failed\"]}")?
+        let _ = ask_for(c, core.owner(), "liar.go", telling("run_failed"))?
+        assert heard(c, "ear")?.is_empty()
+    }
+}

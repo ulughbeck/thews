@@ -1,8 +1,5 @@
 namespace server
 
-/// One open connection's task. `id` shows up in the finished list when it can be joined without waiting.
-priv linear struct Open { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
-
 /// Serves on `listener` until one of `signals`. Open requests then get five seconds to finish, after which waiting
 /// calls are cut short. Their runs keep going or resume later. `stop` is set as soon as the signal is there.
 pub fn serve_on(listener: std.os.Fd, site: Site, lim: Limits, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) needs {
@@ -19,14 +16,15 @@ pub fn serve_on(listener: std.os.Fd, site: Site, lim: Limits, signals: std.sys.S
     let accepted = std.sync.Channel.unbounded<std.os.Fd>()
     provide { gate.Marks.Live } {
         scope {
-            let open = Vec.new_linear<Open>()
+            // The task of each open connection. Its number shows up in `finished` when it can be joined without waiting.
+            let open: std.BTreeMap<u64, std.tasks.Task<(), std.tasks.NoError>> = std.BTreeMap.new()
             let events: Vec<std.sys.PollEvent> = []
             let next: u64 = 0
             loop {
                 let _ = std.sys.Poll.wait(mut poll, mut events, .Some(1000000000)) ?? 0
                 if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
                 reap(mut open, finished)
-                while next_client(listener) is .Some(client) {
+                while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
                     if open.len() >= lim.max_conns { reap(mut open, finished) }
                     if open.len() >= lim.max_conns {
                         let _ = try std.sys.Net.send(client, render(plain(503, "Too many connections."), false, false))
@@ -36,11 +34,10 @@ pub fn serve_on(listener: std.os.Fd, site: Site, lim: Limits, signals: std.sys.S
                     if !hand_over(accepted, move client) { continue }
                     next += 1
                     let id = next
-                    let t = fork {
+                    if open.replace(id, fork {
                         connection(accepted, site, lim, stop, streams)
-                        mark(finished, id)
-                    }
-                    open.push_linear(Open { id: id, task: move t })
+                        finished.with { mut f => f.push(id) }
+                    }) is .Some(t) { std.tasks.Task.join_ok(move t) }
                 }
             }
             stop.store(true, .SeqCst)
@@ -53,7 +50,7 @@ pub fn serve_on(listener: std.os.Fd, site: Site, lim: Limits, signals: std.sys.S
                 // A handler that still won't finish must not keep the process alive.
                 if now_ms() - began > 15000 { std.sys.Process.exit(1) }
             }
-            open.drain_with { move o => join(move o) }
+            open.into_values().drain_with { move t => std.tasks.Task.join_ok(move t) }
         }
     }
     std.sync.Channel.close_drain(move accepted) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -69,28 +66,7 @@ priv fn hand_over(accepted: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) -> 
         }
     }
 }
-priv fn next_client(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
-    match try std.sys.Net.accept_nonblocking(listener) {
-        .Ok(client) => .Some(client)
-        .Err(_) => .None
-    }
-}
-priv fn join(move o: Open) needs { std.tasks.Tasks } {
-    let Open { task, .. } = move o
-    std.tasks.Task.join_ok(move task)
-}
 /// Joins the connections that are done.
-priv fn reap(mut open: Vec<Open>, finished: std.sync.Mutex<Vec<u64>>) needs { std.tasks.Tasks } {
-    join_ids(mut open, finished.with { mut f => std.mem.take(mut f) })
+priv fn reap(mut open: std.BTreeMap<u64, std.tasks.Task<(), std.tasks.NoError>>, finished: std.sync.Mutex<Vec<u64>>) needs { std.tasks.Tasks } {
+    for id in finished.with({ mut f => std.mem.take(mut f) }) { if open.remove(id) is .Some(t) { std.tasks.Task.join_ok(move t) } }
 }
-priv fn join_ids(mut open: Vec<Open>, done: Vec<u64>) needs { std.tasks.Tasks } {
-    if done.is_empty() { return }
-    let i = open.len()
-    while i > 0 {
-        i -= 1
-        if done.contains(open.view_linear()[i].id) {
-            if (try open.swap_remove(i)) is .Ok(o) { join(move o) }
-        }
-    }
-}
-priv fn mark(finished: std.sync.Mutex<Vec<u64>>, id: u64) { finished.with { mut f => f.push(id) } }

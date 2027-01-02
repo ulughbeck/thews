@@ -83,23 +83,37 @@ priv fn prompt_steps(w: World, b: Browser, id: str, mut p: Pipe) needs { Outside
     lacks("the tools after the change", list, "ledger.add")?
 }
 
-/// A client of the current revision subscribes to an event, and its address gets it.
+/// A client of the current revision hears an event in each of the three ways.
 priv fn events(w: World, b: Browser, a: Agent) needs { Outside } fails { Bad } {
     let about = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
     let listed = a.modern("events/list", "{$about}")?
     has("the events", listed, "\"name\":\"till.paid\"")?
     let ask = "{\"name\":\"till.paid\",\"delivery\":{\"mode\":\"webhook\",\"url\":\"${w.a}/PATH\",\"secret\":\"whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"},$about}"
-    has("an address that doesn't answer the challenge", a.modern("events/subscribe", ask.replace("PATH", "api/reflect"))?, "-32015")?
+    has("an address that doesn't answer the challenge", a.modern("events/subscribe", ask.replace("PATH", "api/reflect"))?, "-32027")?
     has("subscribing", a.modern("events/subscribe", ask.replace("PATH", "ear"))?, "\"refreshBefore\"")?
     let before = w.count("POST", "/ear")?
-    let _ = a.done("till.pay", "{\"amount\":2}")?
-    let end = now_ms() + 15_000
-    while w.count("POST", "/ear")? == before { if now_ms() > end { fail wrong("the event never arrived") } else { nap(200) } }
+    let from = text(at(parse("asking for events", a.modern("events/poll", "{\"name\":\"till.paid\",$about}")?)?, "result"), "cursor")
+    let p = w.stdio(a.token)?
+    let r = try streamed(a, mut p, about)
+    let _ = p.close()
+    r?
+    has("asking again", a.modern("events/poll", "{\"name\":\"till.paid\",\"cursor\":${quote(from)},$about}")?, "\"eventId\":\"evt_")?
+    want(std.test.wait_until(std.time.seconds(15), std.time.millis(200)) { w.count("POST", "/ear")? > before }, "the event never arrived")?
     let id = ""
     for c in items(w.api("GET", "/api/connections")?, "") { if text(c, "name") == "model" { id = text(c, "id") } }
     let page = b.open("/connections/$id")?.main()
     has("the connection's page", page, "till: paid")?
     lacks("the connection's page", page, "Last delivery failed")?
+}
+
+/// The same over standard input and output, where the stream shares the line with other requests.
+priv fn streamed(a: Agent, mut p: Pipe, about: str) needs { Outside } fails { Bad } {
+    p.tell(rpc(30, "events/stream", "{\"name\":\"till.paid\",$about}"))?
+    has("an open stream", p.next("the stream")?, "notifications/events/active")?
+    let _ = a.done("till.pay", "{\"amount\":2}")?
+    has("the stream", p.next("the event")?, "\"method\":\"notifications/events/event\"")?
+    p.tell("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":30}}")?
+    has("other requests beside it", p.ask(rpc(31, "events/list", "{$about}"))?, "\"id\":31")?
 }
 
 /// Building and managing apps.

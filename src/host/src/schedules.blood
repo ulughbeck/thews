@@ -142,7 +142,7 @@ priv fn set_schedule(c: Core, app: str, name: str, enabled: bool) needs { std.sy
 priv fn save_schedule(c: Core, app: str, e: core.ScheduleEdit) -> core.Schedule needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let a = app_row(c, app)?
     let m = active_manifest(c, a)?
-    let t = core.Timing { every_seconds: e.timing.every_seconds, cron: std.text.join([f.clone() for f in e.timing.cron.trim().split(" ") if !f.is_empty()], " "), zone: if e.timing.cron.trim().is_empty() { "" } else { e.timing.zone.trim() } }
+    let t = core.Timing { every_seconds: e.timing.every_seconds, cron: std.text.join(std.text.split_whitespace(e.timing.cron), " "), zone: if e.timing.cron.trim().is_empty() { "" } else { e.timing.zone.trim() } }
     check_timing(t)?
     if !among(e.approvals, ["skip", "ask"]) { fail core.fault("invalid", "approvals must be skip or ask") }
     if e.input.len() > MAX_INPUT { fail core.fault("limit", "the input is over 256 KB") }
@@ -226,7 +226,7 @@ priv fn run_schedule(c: Core, app: str, name: str) -> core.Run needs { std.sys.F
     let at = now_ms()
     atomically(c) { d => try {
         if is_live(mut d, last_in(mut d, a.uid, name)?)? { fail core.fault("busy", "the last run of this schedule hasn't finished") }
-        insert_run(mut d, id, x, at)?
+        insert_run(c, mut d, id, x, at)?
         let _ = run(mut d, "UPDATE schedules SET last=? WHERE app=? AND name=?", [txt(id), txt(a.uid), txt(name)])?
     } }?
     nudge(c)
@@ -263,7 +263,7 @@ priv fn fire_one(c: Core, app: str, name: str, planned: i64, now: i64) needs { s
         let last = last_in(mut d, a.uid, name)?
         let busy = is_live(mut d, last)?
         let took = run(mut d, "UPDATE schedules SET next=?, last=? WHERE app=? AND name=? AND enabled=1 AND next=?", [int(next), txt(if busy { last } else { id }), txt(a.uid), txt(name), int(planned)])?
-        if took == 1 && !busy { insert_run(mut d, id, x, now)? }
+        if took == 1 && !busy { insert_run(c, mut d, id, x, now)? }
     } }?
     nudge(c)
 }

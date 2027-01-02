@@ -1,14 +1,21 @@
-/// Events of apps that MCP clients hear about, at an address that the client gives.
+/// Events of apps that MCP clients hear about: by asking again, over a request that stays open, or at an address that the client gives.
 namespace core
 
-/// One event that an app publishes.
+/// One event that an app publishes, or Thews itself. Those of Thews say in `about` what they are.
 @derive(std.Json)
-pub struct AppEvent { app: str, name: str }
-/// `app` and `event` narrow it, and empty means all. `name` is what the client called it, and its deliveries say so too.
-/// `secret` is a Standard Webhooks `whsec_` one that the client chose. `ttl_ms` is a wish, and `.None` leaves it to the host.
-pub struct Subscribe { name: str, app: str = "", event: str = "", url: str, secret: str = "", ttl_ms: Option<u64> = .None }
+pub struct AppEvent { app: str, name: str, about: str = "" }
+/// What a client listens for. `app` and `event` narrow it, and empty means all. `name` is what the client called it, and its events say so too.
+pub struct Listen { name: str, app: str = "", event: str = "" }
+/// Where to go on. An empty `cursor` means from now. Nothing older than `max_age_ms` comes again.
+pub struct Since { cursor: str = "", max_age_ms: Option<u64> = .None, max: u64 = 50 }
+/// One event as MCP has it. `data` is always an object.
 @derive(std.Json)
-pub struct Subscribed { id: str, until: str }
+pub struct Happened { @std.Json(rename: "eventId") id: str, name: str, timestamp: str, @std.Json(raw) data: str, @std.Json(omit_empty) cursor: str = "" }
+/// `cursor` is where to go on. `cut` says that some are gone that came after the cursor before, and `more` that others are waiting.
+pub struct Heard { events: Vec<Happened> = [], cursor: str, cut: bool = false, more: bool = false }
+/// Sends the events to `url`. `secret` is a Standard Webhooks `whsec_` one that the client chose. `ttl_ms` is a wish, and `.None` leaves it to the host.
+pub struct Subscribe { to: Listen, url: str, secret: str = "", ttl_ms: Option<u64> = .None, since: Since = Since {} }
+pub struct Subscribed { id: str, until: str, cursor: str, cut: bool = false }
 /// A subscription as the owner sees it. `failed` says what went wrong last, or is empty.
 @derive(std.Json)
 pub struct Feed { id: str, name: str, app: str, event: str, url: str, until: str, failed: str = "" }

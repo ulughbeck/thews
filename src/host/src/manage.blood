@@ -48,14 +48,13 @@ priv fn label_of(c: Core, id: str) -> str needs { std.sys.Fs } fails { core.Faul
     if r.s(0).is_empty() { id.clone() } else { r.s(0) }
 }
 priv fn schedule_of(c: Core, app: str, name: str) -> Option<core.Schedule> needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
-    for s in schedules(c, app)? { if s.name == name { return .Some(s.clone()) } }
-    .None
+    schedules(c, app)?.find({ s => s.name == name })
 }
 
 priv fn read_change(args: str) -> Changing fails { core.Fault } {
     std.json.decode<Changing>(args) catch { e => fail core.fault("invalid", "the change's arguments can't be read: ${e.format()}") }
 }
-priv fn make_change(c: Core, kind: Chore, app: str, x: Changing) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn make_change(c: Core, kind: Chore, app: str, x: Changing) -> str needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     match kind {
         .Rename => "{\"title\":${core.quote(update_app(c, app, x.title, "")?.title)}}"
         .Copy => "{\"slug\":${core.quote(copy_app(c, app, x.slug)?.slug)}}"

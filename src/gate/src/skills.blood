@@ -43,9 +43,7 @@ priv fn beside(root: str, name: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 priv fn own_skill(root: str, name: str, file: str) -> str needs { std.sys.Fs } fails { core.Fault } {
-    let known = false
-    for n in NAMES { if n == name { known = true } }
-    if !known { fail core.fault("not_found", "No skill has that name. Call skills with {} to list them.") }
+    if !NAMES.any({ n => n == name }) { fail core.fault("not_found", "No skill has that name. Call skills with {} to list them.") }
     if name == AUTHORING {
         if file == "api.md" { return reference(usable(root), "")? }
         if file.starts_with("api/") { return reference(usable(root), std.text.strip_suffix(file[4..], ".md") ?? file[4..].clone())? }

@@ -1,11 +1,12 @@
 #!/bin/sh
 # Downloads the pinned Blood and Wasmtime into .tools and checks their SHA-256 hashes. Then it gets the packages that apps can use.
 # usage: scripts/setup [--dry-run] [--dir DIR] [--platform macos-arm64|linux-x86_64|linux-arm64]
-# What's already there is left alone, so it's safe to run again. Hashes are from the projects' release metadata.
+# What's already there is left alone, so it's safe to run again. Only a Blood of another version is replaced. Hashes are from the projects'
+# release metadata.
 set -eu
-blood=0.0.25 wasmtime=52.0.1
+blood=0.0.30 wasmtime=52.0.1
 root=$(cd "$(dirname "$0")/.." && pwd)
-dir="$root/.tools" dry="" platform=""
+dir="$root/.tools" dry="" platform="" old=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift;;
@@ -24,13 +25,13 @@ if [ -z "$platform" ]; then
 fi
 case "$platform" in
   macos-arm64) w=aarch64-macos
-    blood_sum=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+    blood_sum=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
     wasmtime_sum=3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3;;
   linux-x86_64) w=x86_64-linux
-    blood_sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+    blood_sum=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
     wasmtime_sum=d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b;;
   linux-arm64) w=aarch64-linux
-    blood_sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    blood_sum=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
     wasmtime_sum=58149ae79333e859908004dfeeac34648bf47b69a82e255a7971693365f829ca;;
   *) echo "Unknown platform $platform." >&2; exit 2;;
 esac
@@ -55,13 +56,23 @@ get() {
   tar -xf "$tmp/$1.archive" -C "$tmp/$1"
   rm "$tmp/$1.archive"
 }
-want() { [ -n "$dry" ] || return 0; if [ -e "$dir/$4" ]; then echo "$1: already in $dir"; else echo "$1: would download $2 ($3)"; fi; return 1; }
+# A Blood that doesn't run here, such as one for another platform, doesn't tell its version and stays.
+have=$("$dir/blood" --version 2>/dev/null | cut -d' ' -f2) || have=""
+[ -z "$have" ] || [ "$have" = "$blood" ] || old=1
+want() { [ -n "$dry" ] || return 0; if [ -e "$dir/$4" ] && [ "$1$old" != blood1 ]; then echo "$1: already in $dir"; else echo "$1: would download $2 ($3)"; fi; return 1; }
 
-if want blood "$blood_url" "$blood_sum" blood && [ ! -e "$dir/blood" ]; then
+if want blood "$blood_url" "$blood_sum" blood && { [ -n "$old" ] || [ ! -e "$dir/blood" ]; }; then
   get blood "$blood_url" "$blood_sum"
   [ -x "$tmp/blood/blood" ] && [ -s "$tmp/blood/std-store/sysroot.k2" ] || { echo "The Blood archive isn't laid out as expected." >&2; exit 1; }
-  # `blood` goes last, because it marks the install as complete.
-  for f in "$tmp"/blood/*; do case "$f" in */blood) ;; *) n=$(basename "$f"); [ -e "$dir/$n" ] || mv "$f" "$dir/$n";; esac; done
+  # `blood` goes first and comes last, because it marks the install as complete. The rest of .tools isn't Blood's and stays.
+  mkdir "$tmp/old"
+  [ ! -e "$dir/blood" ] || mv "$dir/blood" "$tmp/old/"
+  for f in "$tmp"/blood/*; do
+    n=$(basename "$f")
+    [ "$n" != blood ] || continue
+    [ ! -e "$dir/$n" ] || { chmod u+w "$dir/$n"; mv "$dir/$n" "$tmp/old/"; }
+    mv "$f" "$dir/$n"
+  done
   mv "$tmp/blood/blood" "$dir/blood"
 fi
 wd="wasmtime-v$wasmtime-$w"
@@ -94,13 +105,14 @@ if [ "$(cat "$dir/libs/.lock" 2>/dev/null)" != "$lock" ]; then
   echo "$lock" > "$tmp/libs/.lock"
   rm -rf "$dir/libs"; mv "$tmp/libs" "$dir/libs"
 fi
-command -v "${BLOOD_CC:-clang}" >/dev/null || echo "Blood also needs Clang 16 or newer to build. Install it, or set BLOOD_CC." >&2
+cc="${BLOOD_CC:-clang}"
+case "$("$cc" --version 2>/dev/null)" in Apple*) need=17;; *) case "$platform" in *arm64) need=18;; *) need=16;; esac;; esac
+major=$("$cc" --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1)
+[ "${major:-0}" -ge "$need" ] || echo "Blood also needs Clang $need or newer to build${major:+, and $cc is $major}. Install it, or set BLOOD_CC." >&2
 missing=""
 for t in git rsync; do command -v "$t" >/dev/null || missing="$missing $t"; done
-if [ "$(uname -s)" = Linux ] && command -v "${BLOOD_CC:-clang}" >/dev/null; then
-  for h in curl/curl.h:libcurl4-openssl-dev openssl/evp.h:libssl-dev; do
-    echo "#include <${h%%:*}>" | "${BLOOD_CC:-clang}" -E -x c - >/dev/null 2>&1 || missing="$missing ${h#*:}"
-  done
+if [ "$(uname -s)" = Linux ] && [ -n "$major" ]; then
+  echo "#include <curl/curl.h>" | "$cc" -E -x c - >/dev/null 2>&1 || missing="$missing libcurl4-openssl-dev"
 fi
 [ -z "$missing" ] || echo "scripts/build also needs:$missing. On Debian or Ubuntu: sudo apt install$missing" >&2
 echo "The tools are in $dir."

@@ -12,14 +12,8 @@ pub fn quote(s: str) -> str { std.json.encode(s) }
 
 /// Lowercase letters, digits and inner hyphens or underscores, starting with a letter, up to 48 bytes.
 pub fn slug_ok(s: str) -> bool {
-    if s.len() == 0 || s.len() > 48 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let letter = b >= 'a' && b <= 'z'
-        let other = b == '-' || b == '_' || (b >= '0' && b <= '9')
-        if !(letter || (i > 0 && other)) { return false }
-    }
-    true
+    if s.is_empty() || s.len() > 48 || !std.text.is_ascii_lower(s.byte(0)) { return false }
+    std.text.skip_bytes(s, 0, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' }) == s.len()
 }
 
 /// Escapes text for HTML content and double-quoted attributes.
@@ -39,7 +33,5 @@ pub fn lower(s: str) -> str {
     out
 }
 pub fn header(headers: Vec<Field>, name: str) -> Option<str> {
-    let want = lower(name)
-    for h in headers { if lower(h.name) == want { return .Some(h.value.clone()) } }
-    .None
+    headers.find({ h => std.text.eq_ignore_ascii_case(h.name, name) }).map({ move h => h.value })
 }

@@ -1,24 +1,10 @@
-/// States and kinds as enums, so that a missing case is a compile error. Storage and `core` use their text.
+/// States and kinds as enums, so that a missing case is a compile error. Storage and `core` use their names in snake case, so a renamed
+/// variant needs its old one with `std.Name`.
 namespace host
 
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Name, std.FromName, std.Variants)
 priv enum State { Queued, Running, Waiting, Sleeping, Done, Failed, Denied, Unknown }
-priv fn state_text(s: State) -> str {
-    match s {
-        .Queued => "queued"
-        .Running => "running"
-        .Waiting => "waiting"
-        .Sleeping => "sleeping"
-        .Done => "done"
-        .Failed => "failed"
-        .Denied => "denied"
-        .Unknown => "unknown"
-    }
-}
-priv fn state_from(s: str) -> State fails { core.Fault } {
-    for x in [State.Queued, State.Running, State.Waiting, State.Sleeping, State.Done, State.Failed, State.Denied, State.Unknown] { if state_text(x) == s { return x } }
-    fail damaged("run")
-}
+priv fn state_from(s: str) -> State fails { core.Fault } { State.from_name(s) ?? fail damaged("run") }
 priv fn is_final(s: State) -> bool {
     match s {
         .Queued | .Running | .Waiting | .Sleeping => false
@@ -30,81 +16,24 @@ priv fn is_final(s: State) -> bool {
 priv enum Ending { Done(str), Failed { code: str, message: str }, Denied(str), Unknown(str) }
 
 /// `Started` is a change under way. `Child` waits for a nested run and `Paused` for the owner or the clock.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName, std.Variants)
 priv enum StepState { Started, Child, Paused, Done, Failed }
-priv fn step_text(s: StepState) -> str {
-    match s {
-        .Started => "started"
-        .Child => "child"
-        .Paused => "paused"
-        .Done => "done"
-        .Failed => "failed"
-    }
-}
-priv fn step_from(s: str) -> StepState fails { core.Fault } {
-    for x in [StepState.Started, StepState.Child, StepState.Paused, StepState.Done, StepState.Failed] { if step_text(x) == s { return x } }
-    fail damaged("step")
-}
+priv fn step_from(s: str) -> StepState fails { core.Fault } { StepState.from_name(s) ?? fail damaged("step") }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName, std.Variants)
 priv enum Kind { Tool, Execute, Schedule, Workflow, Webhook, Event, Manage, Check, Register, Unregister, Setting, Watcher }
-priv fn kind_text(k: Kind) -> str {
-    match k {
-        .Tool => "tool"
-        .Execute => "execute"
-        .Schedule => "schedule"
-        .Workflow => "workflow"
-        .Webhook => "webhook"
-        .Event => "event"
-        .Check => "check"
-        .Manage => "manage"
-        .Register => "register"
-        .Unregister => "unregister"
-        .Setting => "setting"
-        .Watcher => "watcher"
-    }
-}
-priv fn kind_from(s: str) -> Kind fails { core.Fault } {
-    for x in [Kind.Tool, Kind.Execute, Kind.Schedule, Kind.Workflow, Kind.Webhook, Kind.Event, Kind.Manage, Kind.Check, Kind.Register, Kind.Unregister, Kind.Setting, Kind.Watcher] { if kind_text(x) == s { return x } }
-    fail damaged("run")
-}
+priv fn kind_from(s: str) -> Kind fails { core.Fault } { Kind.from_name(s) ?? fail damaged("run") }
 
 /// Ordered from harmless to worst.
-@derive(Copy, Eq, Ord, Show)
+@derive(Copy, Eq, Ord, Show, std.FromName)
 priv enum Effect { Read, Write, Destructive }
-priv fn effect_from(s: str) -> Option<Effect> {
-    match s {
-        "read" => .Some(.Read)
-        "write" => .Some(.Write)
-        "destructive" => .Some(.Destructive)
-        _ => .None
-    }
-}
-/// The same for a workflow.
-priv fn workflow_effect(w: core.WorkflowDef) -> Effect { effect_from(w.effect) ?? .Destructive }
 /// A stored manifest was checked when it was deployed. Anything odd counts as the worst.
-priv fn effect_of(t: core.ToolDef) -> Effect { effect_from(t.effect) ?? .Destructive }
+priv fn effect_of(t: core.ToolDef) -> Effect { Effect.from_name(t.effect) ?? .Destructive }
+priv fn workflow_effect(w: core.WorkflowDef) -> Effect { Effect.from_name(w.effect) ?? .Destructive }
 
 /// Before which tools the owner wants to be asked, on top of what the app asks for by itself. From least to most.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName)
 priv enum Policy { App, Destructive, Writes, Ask }
-priv fn policy_text(p: Policy) -> str {
-    match p {
-        .App => "app"
-        .Destructive => "destructive"
-        .Writes => "writes"
-        .Ask => "ask"
-    }
-}
-priv fn policy_from(s: str) -> Option<Policy> {
-    match s {
-        "app" => .Some(.App)
-        "destructive" => .Some(.Destructive)
-        "writes" => .Some(.Writes)
-        "ask" => .Some(.Ask)
-        _ => .None
-    }
-}
 priv fn wants(p: Policy, e: Effect) -> bool {
     match p {
         .App => false
@@ -115,55 +44,22 @@ priv fn wants(p: Policy, e: Effect) -> bool {
 }
 
 /// When an app asks by itself. An unknown rule counts as the strictest.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.FromName)
 priv enum Rule { Auto, Always, Input }
-priv fn rule_from(s: str) -> Rule {
-    match s {
-        "auto" => .Auto
-        "input" => .Input
-        _ => .Always
-    }
-}
+priv fn rule_from(s: str) -> Rule { Rule.from_name(s) ?? .Always }
 
 /// Where a connection's calls get their yes. `core.Connection` says what each one means.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName)
 priv enum Mode { Model, Native, Browser, Automatic, Deny }
-priv fn mode_text(m: Mode) -> str {
-    match m {
-        .Model => "model"
-        .Native => "native"
-        .Browser => "browser"
-        .Automatic => "automatic"
-        .Deny => "deny"
-    }
-}
-priv fn mode_from(s: str) -> Option<Mode> {
-    for m in [Mode.Model, Mode.Native, Mode.Browser, Mode.Automatic, Mode.Deny] { if mode_text(m) == s { return .Some(m) } }
-    .None
-}
 /// A run from before there were modes could only be answered in the dashboard.
-priv fn mode_of(who: core.Caller) -> Mode { mode_from(who.approvals) ?? .Browser }
+priv fn mode_of(who: core.Caller) -> Mode { Mode.from_name(who.approvals) ?? .Browser }
 
-@derive(Copy, Eq, Show)
-priv enum Auth { Bearer, Header, Query, Basic, OAuth, Browser, Custom, Aws }
-priv fn auth_from(s: str) -> Option<Auth> {
-    match s {
-        "bearer" => .Some(.Bearer)
-        "header" => .Some(.Header)
-        "query" => .Some(.Query)
-        "basic" => .Some(.Basic)
-        "oauth2" => .Some(.OAuth)
-        "browser" => .Some(.Browser)
-        "custom" => .Some(.Custom)
-        "aws" => .Some(.Aws)
-        _ => .None
-    }
-}
-priv fn auth_of(m: core.AuthMethod) -> Auth fails { core.Fault } { auth_from(m.kind) ?? fail damaged("account") }
+@derive(Copy, Eq, Show, std.FromName)
+priv enum Auth { Bearer, Header, Query, Basic, @std.Name(text: "oauth2") OAuth, Browser, Custom, Aws }
+priv fn auth_of(m: core.AuthMethod) -> Auth fails { core.Fault } { Auth.from_name(m.kind) ?? fail damaged("account") }
 
 /// What an approval asks for, and what became of it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 priv enum Request { Approval, Input }
-priv fn request_text(r: Request) -> str { if r == .Approval { "approval" } else { "input" } }
 
 priv fn damaged(what: str) -> core.Fault { core.fault("internal", "a stored $what is damaged") }

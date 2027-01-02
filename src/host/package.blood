@@ -26,6 +26,8 @@ Package {
             caps: [.Clock, .Fs, .Net, .Random]
             allow_ffi: true
         }
+        // Only for the tests that provide `net.Crypto`. Code outside of tests can't provide it.
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
         Dep {
             name: "git"
             source: .Path {
@@ -34,8 +36,10 @@ Package {
             caps: [.Clock, .Random]
         }
         Dep { name: "appdb", source: .Path { path: "../appdb" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.client", source: .Blood }
         Dep { name: "regex", source: .Blood }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]

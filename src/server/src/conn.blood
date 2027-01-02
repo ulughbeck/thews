@@ -157,7 +157,7 @@ priv fn next_request(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.
     let target = http.target(rx.view_of(), head)
     if !target.starts_with("/") { return .Refused { status: 400, why: "The request target must be a path." } }
     let req = core.Req {
-        method: method_name(head.method), path: http.path(rx.view_of(), head), query: http.query_text(rx.view_of(), head),
+        method: http.method_name(head.method), path: http.path(rx.view_of(), head), query: http.query_text(rx.view_of(), head),
         headers: fields(rx.view_of(), head), peer: "127.0.0.1"
     }
     if !head.chunked && head.content_length > lim.max_body { return .Refused { status: 413, why: "The body is larger than 8 MB." } }
@@ -200,20 +200,6 @@ priv fn next_request(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.
     .Request { req: req, keep: head.keep_alive, head: is_head }
 }
 
-priv fn method_name(m: http.Method) -> str {
-    match m {
-        .Get => "GET"
-        .Head => "HEAD"
-        .Post => "POST"
-        .Put => "PUT"
-        .Delete => "DELETE"
-        .Patch => "PATCH"
-        .Options => "OPTIONS"
-        .Connect => "CONNECT"
-        .Trace => "TRACE"
-        .Query => "QUERY"
-    }
-}
 priv fn fields(rx: [u8], head: http.RequestHead) -> Vec<core.Field> {
     let out: Vec<core.Field> = []
     let from = head.headers.off.to_u64()
@@ -225,28 +211,24 @@ priv fn fields(rx: [u8], head: http.RequestHead) -> Vec<core.Field> {
     out
 }
 
-/// The whole response. A header with a line break or no name is dropped.
+/// The whole response. A header that could add others, or has no proper name, is dropped.
 priv fn render(res: core.Res, keep: bool, head: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\n")
     let size = if res.bytes.is_empty() { res.body.len() } else { res.bytes.len() }
     let bare = res.status == 204 || res.status == 304
     if !bare { out.push_str("Content-Length: $size\r\n") }
-    if size > 0 && clean(res.content_type) { out.push_str("Content-Type: ${res.content_type}\r\n") }
+    if size > 0 && http.is_valid_header("Content-Type", res.content_type) { out.push_str("Content-Type: ${res.content_type}\r\n") }
     out.push_str("X-Content-Type-Options: nosniff\r\nConnection: ${if keep { "keep-alive" } else { "close" }}\r\n")
     if core.header(res.headers, "cache-control").is_none() { out.push_str("Cache-Control: no-store\r\n") }
     for h in res.headers {
         let n = core.lower(h.name)
-        if n == "" || n == "content-length" || n == "connection" || n == "transfer-encoding" { continue }
-        if clean(h.name) && clean(h.value) && !h.name.contains(":") { out.push_str("${h.name}: ${h.value}\r\n") }
+        if n == "content-length" || n == "connection" || n == "transfer-encoding" { continue }
+        if http.is_valid_header(h.name, h.value) { out.push_str("${h.name}: ${h.value}\r\n") }
     }
     out.push_str("\r\n")
     if !head && !bare { if res.bytes.is_empty() { out.push_str(res.body) } else { out.push_bytes(res.bytes) } }
     out
-}
-priv fn clean(s: str) -> bool {
-    for i in 0..s.len() { if s.byte(i) < 32 && s.byte(i) != '\t' || s.byte(i) == 127 { return false } }
-    true
 }
 
 priv fn write_all(fd: std.os.Fd, mut poll: std.sys.Poller, tx: std.bytes.Bytes, lim: Limits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -263,7 +245,7 @@ priv fn write_all(fd: std.os.Fd, mut poll: std.sys.Poller, tx: std.bytes.Bytes, 
                     break
                 }
                 if !watching {
-                    std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? ()
+                    std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? ()
                     watching = true
                 }
                 if !wait_for(mut poll, until) && now_ms() >= until {
@@ -273,7 +255,7 @@ priv fn write_all(fd: std.os.Fd, mut poll: std.sys.Poller, tx: std.bytes.Bytes, 
             }
         }
     }
-    if watching { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? () }
+    if watching { std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? () }
     ok
 }
 

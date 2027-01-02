@@ -34,10 +34,7 @@ priv fn usable_apps(who: core.Caller) -> Vec<core.App> needs { core.Host } {
     }
     out
 }
-priv fn has_slug(apps: Vec<core.App>, slug: str) -> bool {
-    for a in apps { if a.slug == slug { return true } }
-    false
-}
+priv fn has_slug(apps: Vec<core.App>, slug: str) -> bool { apps.any({ a => a.slug == slug }) }
 priv fn app_of(who: core.Caller, name: str) -> Option<core.App> needs { core.Host } {
     if who.tools != "per-app" { return .None }
     for (n, a) in app_tools(who) { if n == name { return .Some(a.clone()) } }
@@ -116,7 +113,7 @@ priv fn about_app(app: core.App, m: core.Manifest, accounts: Vec<core.Account>, 
     let need = if missing { " It needs an account first: connect one with the setup tool, or the person does in the dashboard." } else { "" }
     core.cut("${flat(app.title)}$using. ${core.cut(what, 240)}$need Tools: ${std.text.join(tools, ", ")}$more. Pass {operation, input}, or {} to list them with their input schemas.", 1200)
 }
-priv fn flat(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\t", " ").split(" ") if !w.is_empty()], " ") }
+priv fn flat(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
 
 /// A tool's name with the first fields it takes.
 priv fn hint(t: core.ToolDef) -> str {

@@ -90,10 +90,10 @@ priv fn put_step(mut d: bsqlite.Database, run_id: str, s: Step, n: Note, t: Mome
     let seq = int(s.seq.to_i64())
     let ended = n.status is .Done | .Failed
     let changed = run(mut d, "UPDATE steps SET status=?1, reply=?2, child=CASE WHEN ?3='' THEN child ELSE ?3 END, parts=?4, unsure=?11, took=CASE WHEN ?5=0 OR began=0 THEN took WHEN began=?6 THEN ?7 ELSE max(0,?8-began) END WHERE run=?9 AND seq=?10",
-        [txt(step_text(n.status)), txt(n.reply), txt(n.child), txt(n.parts), flag(ended), int(s.began), int(t.lap), int(t.wall), txt(run_id), seq.clone(), flag(n.unsure)])?
+        [txt(n.status.name()), txt(n.reply), txt(n.child), txt(n.parts), flag(ended), int(s.began), int(t.lap), int(t.wall), txt(run_id), seq.clone(), flag(n.unsure)])?
     if changed == 0 {
         let _ = run(mut d, "INSERT INTO steps(run,seq,op,hash,detail,status,reply,child,at,began,took,parts,unsure) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            txt(run_id), seq, txt(s.op), txt(s.hash), txt(s.detail), txt(step_text(n.status)), txt(n.reply), txt(n.child), int(s.began / 1000), int(s.began), int(if ended { t.lap } else { 0 }), txt(n.parts)
+            txt(run_id), seq, txt(s.op), txt(s.hash), txt(s.detail), txt(n.status.name()), txt(n.reply), txt(n.child), int(s.began / 1000), int(s.began), int(if ended { t.lap } else { 0 }), txt(n.parts)
             flag(n.unsure)
         ])?
     }
@@ -109,7 +109,7 @@ priv fn error_reply(code: str, message: str) -> str { "{\"error\":{\"code\":${co
 /// Answers one op, from the journal when it has the answer. Then nothing is written, so a replay changes no times.
 priv fn step(c: Core, ctx: Ctx, seq: u64, op: str, args: std.json.Value) -> Next needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let id = ctx.run.id.clone()
-    let known = op_from(op)
+    let known = Op.from_name(op)
     // An op that the host doesn't know shows none of its arguments.
     let detail = if known is .Some(k) { redact(step_detail(k, args), slot_forms(c, ctx, op, args)) } else { "" }
     let s = Step { seq, op: core.cut(op, 60), hash: core.Vault.sha256("$op\n${args.encode()}"), detail, began: now_us(), clock: std.sys.Clock.now() }

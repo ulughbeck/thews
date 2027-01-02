@@ -2,23 +2,11 @@
 /// which means something only in the run that asked for it and which the host replaces on the way to the setting's own hosts.
 namespace host
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.FromName)
 priv enum SettingKind { Text, Choice, Number, Switch, Secret, Generated }
-priv fn setting_kind(s: str) -> Option<SettingKind> {
-    match s {
-        "text" => .Some(.Text)
-        "choice" => .Some(.Choice)
-        "number" => .Some(.Number)
-        "switch" => .Some(.Switch)
-        "secret" => .Some(.Secret)
-        "generated" => .Some(.Generated)
-        _ => .None
-    }
-}
-priv fn is_secret(d: core.SettingDef) -> bool { setting_kind(d.kind) is .Some(k) && k is .Secret | .Generated }
+priv fn is_secret(d: core.SettingDef) -> bool { SettingKind.from_name(d.kind) is .Some(k) && k is .Secret | .Generated }
 priv fn setting_def(m: core.Manifest, name: str) -> core.SettingDef fails { core.Fault } {
-    for d in m.settings { if d.name == name { return d.clone() } }
-    fail core.fault("not_found", "the app declares no setting called ${core.cut(name, 60)}")
+    m.settings.find({ d => d.name == name }) ?? fail core.fault("not_found", "the app declares no setting called ${core.cut(name, 60)}")
 }
 priv fn setting_title(d: core.SettingDef) -> str { if d.title.is_empty() { d.name.clone() } else { d.title.clone() } }
 
@@ -30,7 +18,7 @@ priv fn setting_problems(mut out: Vec<str>, m: core.Manifest, o: Outbound) {
     for d in m.settings {
         name_problem(mut out, mut names, "setting", d.name)
         let at = "setting ${d.name}"
-        let .Some(kind) = setting_kind(d.kind) else {
+        let .Some(kind) = SettingKind.from_name(d.kind) else {
             out.push("$at: kind must be text, choice, number, switch, secret or generated")
             continue
         }
@@ -46,8 +34,7 @@ priv fn setting_problems(mut out: Vec<str>, m: core.Manifest, o: Outbound) {
     }
 }
 priv fn env_name_ok(s: str) -> bool {
-    if s.len() > 100 || std.text.is_ascii_digit(s.byte(0)) { return false }
-    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { return false } }
+    if s.len() > 100 || std.text.is_ascii_digit(s.byte(0)) || std.text.skip_bytes(s, 0, { b => std.text.is_ascii_alnum(b) || b == '_' }) < s.len() { return false }
     // These decide which code a program loads.
     !among(s, ["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT"]) && !s.starts_with("LD_") && !s.starts_with("DYLD_")
 }
@@ -55,8 +42,8 @@ priv fn env_name_ok(s: str) -> bool {
 priv fn check_value(d: core.SettingDef, value: str) fails { core.Fault } {
     let what = setting_title(d)
     if value.len() > 16_384 { fail core.fault("limit", "$what is too long") }
-    match setting_kind(d.kind) ?? .Text {
-        .Text | .Secret | .Generated => { for i in 0..value.len() { if value.byte(i) < 32 && !(value.byte(i) == '\n' || value.byte(i) == '\r' || value.byte(i) == '\t') { fail core.fault("invalid", "$what has a control character") } } }
+    match SettingKind.from_name(d.kind) ?? .Text {
+        .Text | .Secret | .Generated => if std.text.skip_bytes(value, 0, { b => b >= 32 || b == '\n' || b == '\r' || b == '\t' }) < value.len() { fail core.fault("invalid", "$what has a control character") }
         .Choice => if !d.choices.contains(value) { fail core.fault("invalid", "$what must be one of ${std.text.join(d.choices, ", ")}") }
         .Switch => if !among(value, ["true", "false"]) { fail core.fault("invalid", "$what must be true or false") }
         .Number => {
@@ -82,12 +69,11 @@ priv fn has_secret(c: Core, uid: str, name: str) -> bool needs { std.sys.Fs } fa
 priv fn secret_fits(c: Core, uid: str, d: core.SettingDef) -> bool needs { std.sys.Fs } fails { core.Fault } {
     let .Some(r) = row(c, "SELECT hosts FROM settings WHERE app=? AND name=?", [txt(uid), txt(d.name)])? else { return true }
     let was = std.json.decode<Vec<str>>(r.s(0)) ?? []
-    for h in d.hosts { if !was.contains(h) && !net.allowed(h, was) { return false } }
-    true
+    d.hosts.all({ h => was.contains(h) || net.allowed(h, was) })
 }
 /// A generated one is made the first time that something needs it.
-priv fn secret_value(c: Core, uid: str, d: core.SettingDef, signing: bool = false) -> Option<host.vault.Plain> needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
-    if setting_kind(d.kind) == .Some(.Generated) && !has_secret(c, uid, d.name)? { put_secret(c, uid, d, host.vault.plain(std.enc.hex_str(core.Vault.new_key()?)), false)? }
+priv fn secret_value(c: Core, uid: str, d: core.SettingDef, signing: bool = false) -> Option<host.vault.Plain> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
+    if SettingKind.from_name(d.kind) == .Some(.Generated) && !has_secret(c, uid, d.name)? { put_secret(c, uid, d, host.vault.plain(std.enc.hex_str(core.Vault.new_key()?)), false)? }
     let .Some(r) = row(c, "SELECT sealed FROM settings WHERE app=? AND name=?", [txt(uid), txt(d.name)])? else { return .None }
     let sealed = host.vault.stored(r.s(0))
     if sealed.is_empty() { return .None }
@@ -114,7 +100,7 @@ priv fn missing_settings(c: Core, a: AppRow, m: core.Manifest) -> Vec<str> needs
     out
 }
 priv fn is_missing(c: Core, uid: str, d: core.SettingDef) -> bool needs { std.sys.Fs } fails { core.Fault } {
-    if d.optional || setting_kind(d.kind) == .Some(.Generated) { return false }
+    if d.optional || SettingKind.from_name(d.kind) == .Some(.Generated) { return false }
     if is_secret(d) { !has_secret(c, uid, d.name)? || !secret_fits(c, uid, d)? } else { setting_text(c, uid, d)?.is_none() }
 }
 
@@ -128,10 +114,10 @@ priv fn settings(c: Core, app: str) -> Vec<core.Setting> needs { std.sys.Fs } fa
     }
     out
 }
-priv fn set_setting(c: Core, app: str, name: str, value: Option<str>) needs { core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn set_setting(c: Core, app: str, name: str, value: Option<str>) needs { core.Vault, core.Runner, std.sys.Fs } fails { core.Fault } {
     let a = app_row(c, app)?
     let d = setting_def(active_manifest(c, a)?, name)?
-    let made = setting_kind(d.kind) == .Some(.Generated)
+    let made = SettingKind.from_name(d.kind) == .Some(.Generated)
     if value is .Some(v) {
         if made { fail core.fault("invalid", "Thews makes ${setting_title(d)} itself") }
         check_value(d, v)?
@@ -146,14 +132,14 @@ priv fn set_setting(c: Core, app: str, name: str, value: Option<str>) needs { co
     if !d.env.is_empty() { end_locals(c, a.uid) }
     due_by(c, 0)
 }
-priv fn reveal_setting(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn reveal_setting(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let a = app_row(c, app)?
     let d = setting_def(active_manifest(c, a)?, name)?
-    if setting_kind(d.kind) != .Some(.Generated) { fail core.fault("denied", "only a value that Thews made can be shown") }
+    if SettingKind.from_name(d.kind) != .Some(.Generated) { fail core.fault("denied", "only a value that Thews made can be shown") }
     (secret_value(c, a.uid, d)? ?? fail core.fault("not_found", "there is no value")).reveal()
 }
 /// Runs the app's own test of a setting, which may only look.
-priv fn check_setting(c: Core, app: str, name: str) -> core.Run needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn check_setting(c: Core, app: str, name: str) -> core.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let a = app_row(c, app)?
     if !setting_def(active_manifest(c, a)?, name)?.check { fail core.fault("unsupported", "the app doesn't say how to check this setting") }
     let id = core.uid("run")
@@ -168,42 +154,40 @@ priv fn check_setting(c: Core, app: str, name: str) -> core.Run needs { core.Net
 const STAND_IN: str = "thews-secret-"
 priv fn settings_page(c: Core, slug: str) -> str { "${c.opt.address}/apps/$slug/settings" }
 /// An empty name stands for the signing secret of the webhook that is being registered.
-priv fn setting_get(c: Core, ctx: Ctx, name: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn setting_get(c: Core, ctx: Ctx, name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
     if name.is_empty() && ctx.run.kind is .Register | .Unregister { return core.quote("$STAND_IN${secret_token("")[0..32]}") }
     let d = setting_def(ctx.manifest, name)?
     if is_missing(c, ctx.run.app, d)? { fail no_value(c, ctx, d) }
     if is_secret(d) {
-        if setting_kind(d.kind) == .Some(.Secret) && !has_secret(c, ctx.run.app, name)? { return "null" }
+        if SettingKind.from_name(d.kind) == .Some(.Secret) && !has_secret(c, ctx.run.app, name)? { return "null" }
         return core.quote("$STAND_IN${secret_token("")[0..32]}")
     }
     let v = setting_text(c, ctx.run.app, d)? ?? return "null"
-    if setting_kind(d.kind) is .Some(k) && k is .Number | .Switch { v } else { core.quote(v) }
+    if SettingKind.from_name(d.kind) is .Some(k) && k is .Number | .Switch { v } else { core.quote(v) }
 }
 priv fn no_value(c: Core, ctx: Ctx, d: core.SettingDef) -> core.Fault {
     core.fault("setting_required", "the setting '${setting_title(d)}' has no value yet. The person sets it under Settings on the app's page: ${settings_page(c, ctx.run.slug)}")
 }
 /// A secret setting's value for the host's own use.
-priv fn need_secret(c: Core, ctx: Ctx, name: str, signing: bool = false) -> host.vault.Plain needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn need_secret(c: Core, ctx: Ctx, name: str, signing: bool = false) -> host.vault.Plain needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let d = setting_def(ctx.manifest, name)?
     if !is_secret(d) { fail core.fault("invalid", "the setting ${d.name} isn't a secret") }
     secret_value(c, ctx.run.app, d, signing)? ?? fail no_value(c, ctx, d)
 }
 /// Puts the secrets into a request in place of their stand-ins, and limits where the request may go to the hosts of all of them. A
 /// stand-in counts only in the run that got it, so text from elsewhere can't call for a secret.
-priv fn fill_secrets(c: Core, ctx: Ctx, mut s: Sender, mut req: core.HttpReq) needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn fill_secrets(c: Core, ctx: Ctx, mut s: Sender, mut req: core.HttpReq) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let found: Vec<str> = []
     stand_ins(mut found, req.url)
     stand_ins(mut found, req.body)
     for h in req.headers { stand_ins(mut found, h.value) }
     for x in found {
         let .Some(value) = filled(c, ctx, mut s, x)? else { continue }
-        let in_url = ""
-        std.enc.push_percent(mut in_url, value, .Component)
-        req.url = req.url.replace(x, in_url)
+        req.url = req.url.replace(x, std.enc.percent_encode(value, .Component))
         req.body = req.body.replace(x, in_body(value, core.lower(core.header(req.headers, "content-type") ?? "")))
         for i in 0..req.headers.len() {
             if !req.headers[i].value.contains(x) { continue }
-            for b in std.bytes.of_str(value) { if b < 32 || b == 127 { fail core.fault("invalid", "a secret with several lines can't go into a header") } }
+            if has_control(value) { fail core.fault("invalid", "a secret with several lines can't go into a header") }
             req.headers[i].value = req.headers[i].value.replace(x, value)
         }
     }
@@ -214,13 +198,10 @@ priv fn in_body(value: str, kind: str) -> str {
         let quoted = core.quote(value)
         return quoted[1..quoted.len() - 1].clone()
     }
-    if !kind.contains("x-www-form-urlencoded") { return value.clone() }
-    let out = ""
-    std.enc.push_percent(mut out, value, .Form)
-    out
+    if kind.contains("x-www-form-urlencoded") { std.enc.percent_encode(value, .Form) } else { value.clone() }
 }
 /// The value behind a stand-in of this run. It's a plain text only here, on its way into the request.
-priv fn filled(c: Core, ctx: Ctx, mut s: Sender, x: str) -> Option<str> needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn filled(c: Core, ctx: Ctx, mut s: Sender, x: str) -> Option<str> needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let .Some(r) = row(c, "SELECT detail FROM steps WHERE run=? AND op='setting.get' AND reply=?", [txt(ctx.run.id), txt(ok_reply(core.quote(x)))])? else { return .None }
     let (value, hosts) = if r.s(0).is_empty() { hook_secret(c, ctx)? } else {
         let d = setting_def(ctx.manifest, r.s(0))?
@@ -244,7 +225,7 @@ priv fn stand_ins(mut out: Vec<str>, text: str) {
 }
 @derive(std.Json) priv struct SignArgs { name: str, text: str = "", base64: str = "", algorithm: str = "hmac-sha256", encoding: str = "hex", key: str = "text" }
 /// Signs with a secret setting, for services that want each request signed.
-priv fn setting_sign(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn setting_sign(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let a = std.json.decode<SignArgs>(args.encode()) catch { e => fail core.fault("invalid", "bad arguments for setting.sign") }
     let text = if a.base64.is_empty() { std.bytes.of_str(a.text) } else { std.enc.base64_decode_vec(a.base64, .Standard) catch { std.Malformed { .. } => fail core.fault("invalid", "base64 can't be read") } }
     if !among(a.key, ["text", "base64"]) { fail core.fault("invalid", "key must be text or base64") }
@@ -264,7 +245,7 @@ priv fn setting_sign(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { cor
 
 /// Lines such as `GITHUB_TOKEN=..` for the programs that this app starts, and what to hide in their output.
 priv struct Variables { lines: Vec<str>, hide: Vec<str> }
-priv fn variables_of(c: Core, ctx: Ctx) -> Variables needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn variables_of(c: Core, ctx: Ctx) -> Variables needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let out = Variables { lines: [], hide: [] }
     let secrets: Vec<host.vault.Plain> = []
     for d in ctx.manifest.settings {

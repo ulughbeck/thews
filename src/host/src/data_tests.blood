@@ -68,6 +68,27 @@ test "keys can be listed to the end" {
         assert (try kv_set(c, uid, "k", core.quote(std.text.repeat("x", 2_097_152)))).is_err()
     }
 }
+test "every database that exists already flushes its commits" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        {
+            let c = open(options())?
+            defer close(move c)
+            install(c, "one", "ops", OPS_APP)?
+            let _ = kv_set(c, app_row(c, "one")?.uid, "a", "1")?
+        }
+        let c = open(options())?
+        defer close(move c)
+        let uid = app_row(c, "one")?.uid
+        // 2 is FULL.
+        assert row(c, "PRAGMA synchronous", [])? is .Some(r) && r.i(0) == 2
+        assert with_store(c, uid, .Keys, true) { d => one(mut d, "PRAGMA synchronous", [])? }? is .Some(r) && r.i(0) == 2
+        let d = open_soon(store_path(c, uid, .Keys), .Write)?
+        defer bsqlite.Database.close(move d)
+        assert one(mut d, "PRAGMA synchronous", [])? is .Some(r) && r.i(0) == 2
+    }
+}
 test "keys from an older data folder are still there" {
     let f = new_fake()
     defer std.sync.Shared.release_mutex(move f)
@@ -186,9 +207,9 @@ test "real: storage opens while other programs start" {
     let f = new_fake()
     defer std.sync.Shared.release_mutex(move f)
     provide { std.sys.Host, net.Crypto, std.tasks.PoolTasks, FakeRunner(f), FakeNet(f), FakeEngine(f) } {
-        let tmp = std.r#test.TempDir.with_prefix("lock")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
+        let tmp = std.test.TempDir.with_prefix("lock")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
         provide { net.FileVault("$dir/key") } {
             let c = open(Options { data_dir: "$dir/data" })?
             defer close(move c)

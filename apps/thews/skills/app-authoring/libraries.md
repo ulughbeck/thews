@@ -34,9 +34,9 @@ send with `sdk.http`. Each has its own errors, so turn them into yours with
 | `mail` | Mail messages, both ways, with attachments |
 | `decimal` | Money and other exact numbers |
 | `regex` | Regular expressions |
-| `xml`, `yaml` | These formats. RSS is XML |
+| `xml`, `yaml` | These formats. RSS is XML. Write it with `xml.Writer`, which escapes what it gets |
 | `pdftext` | The text of a PDF, page by page: `pdftext.read(sdk.files.read("bill.pdf")?)`. Not for scans or encrypted files |
-| `zip`, `pdf` | ZIP archives, and copying the pages of PDFs. For their text, take `pdftext` |
+| `zip`, `pdf` | ZIP archives, and the pages, title and bookmarks of PDFs. For their text, take `pdftext` |
 | `md`, `html` | Markdown to HTML, and HTML that is safe to put text into |
 
 Base64, SHA-256, checksums, gzip, JSON and URLs are in Blood's standard library: `std.enc`, `std.crypto`, `std.hash`, `std.compress`,

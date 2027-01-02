@@ -319,7 +319,7 @@ For an app that isn't about a site, `icon.svg` is its own picture and `icon-dark
 | Message | Fix |
 |---|---|
 | `cannot move out of read parameter` | Parameters are borrowed. Add `.clone()` where you keep the value |
-| `borrowed view`, `view_escapes` | The same, for something out of a loop or a field: `x.name.clone()` |
+| `this argument is view`, `borrowed view`, `view_escapes` | The same, for something out of a loop or a field: `x.name.clone()` |
 | `raises std.NotFound, which is not handled` | `text.find(..)` and `map.get(..)` fail when nothing is there: `text.find("/") ?? 0`, `map.lookup(k)` for an `Option` |
 | `this call needs sdk.Write` | Add it to `needs { .. }`. If the tool is `.Read`, it probably shouldn't call that |
 | `no impl of sdk.Schema for ..` | Add `sdk.Schema` to the struct's `@derive`, also for structs inside it |

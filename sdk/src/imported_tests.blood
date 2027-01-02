@@ -19,6 +19,21 @@ test "a list becomes tools, and a call goes to the right one" {
     }
 }
 
+test "a server's question goes to the person, and the call goes on with the answer" {
+    let first = r##"{"resultType":"input_required","inputRequests":{"choice":{"method":"elicitation/create","params":{"message":"Send it?","requestedSchema":{"type":"object","properties":{"choice":{"enum":["YES","NO"]}}}}}},"requestState":"abc"}"##
+    let page = r##"{"resultType":"input_required","inputRequests":{"p":{"method":"elicitation/create","params":{"mode":"url","url":"https://pay.test/1","message":"Pay"}}}}"##
+    provide { sdk.testing.Fake([("mcp.call", first), ("ask", r#"{"choice":"YES"}"#), ("mcp.call", page), ("ask", "{}"), ("mcp.call", r#"{"resultType":"input_required","requestState":"d"}"#), ("sleep", "null"), ("mcp.call", r#"{"resultType":"complete","content":[]}"#)]) } {
+        assert sdk.mcp.call("https://mail.test/mcp/v1", "send", sdk.obj())?.get("resultType").as_str()? == "complete"
+        let asked = sdk.testing.Sent.args(1)
+        assert asked.get("title").as_str()? == "mail.test asks" && asked.get("detail").as_str()? == "Send it?" && asked.get("schema").text.contains("YES")
+        let again = sdk.testing.Sent.args(2)
+        assert again.get("responses").text == r#"{"choice":{"action":"accept","content":{"choice":"YES"}}}"# && again.get("state").as_str()? == "abc" && again.get("tool").as_str()? == "send"
+        assert sdk.testing.Sent.args(3).get("detail").as_str()? == "Pay\n\nhttps://pay.test/1"
+        assert sdk.testing.Sent.args(4).get("responses").text == r#"{"p":{"action":"accept"}}"# && sdk.testing.Sent.args(4).get("state").is_null()
+        assert sdk.testing.Sent.args(6).get("responses").is_null() && sdk.testing.Sent.args(6).get("state").as_str()? == "d"
+    }
+}
+
 priv const API: str = r#"{"name":"get","effect":"read","input":{},"call":{"method":"GET","path":"/a/{id}?fixed=1#x","args":[{"name":"id","in":"path"},{"name":"tag","in":"query","explode":true},{"name":"ids","in":"query"},{"name":"f","in":"query","style":"deepObject","explode":true},{"name":"X-T","in":"header"}],"accept":"application/json"}}
 {"name":"form","input":{},"call":{"method":"POST","path":"/f","body":"form","media":"application/x-www-form-urlencoded"}}
 {"name":"up","input":{},"call":{"method":"POST","path":"/u","body":"multipart","media":"multipart/form-data","files":["file"]}}

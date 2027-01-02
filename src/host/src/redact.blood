@@ -13,14 +13,10 @@ priv fn forms(secrets: Vec<str>) -> Vec<str> {
         let quoted = std.json.encode(s)
         add_form(mut out, quoted[1..quoted.len() - 1].clone())
         add_form(mut out, core.html(s))
-        let part = ""
-        std.enc.push_percent(mut part, s, .Component)
-        let form = ""
-        std.enc.push_percent(mut form, s, .Form)
-        add_form(mut out, lower_hex(part))
-        add_form(mut out, lower_hex(form))
-        add_form(mut out, move part)
-        add_form(mut out, move form)
+        for form in [std.enc.percent_encode(s, .Component), std.enc.percent_encode(s, .Form)] {
+            add_form(mut out, lower_hex(form))
+            add_form(mut out, form.clone())
+        }
         for a in [std.enc.Base64.StandardNoPad, std.enc.Base64.UrlNoPad] { add_form(mut out, std.enc.base64_str(s, a)) }
         add_form(mut out, std.enc.hex_str(s))
     }
@@ -49,9 +45,7 @@ priv fn is_secret_field(name: str) -> bool {
 /// A run's input as the history shows it.
 priv fn veil(text: str) -> str {
     let low = core.lower(text)
-    let hit = false
-    for x in ["pass", "secret", "key", "token", "code"] { if low.contains(x) { hit = true } }
-    if !hit { return text.clone() }
+    if !["pass", "secret", "key", "token", "code"].to_vec().any({ x => low.contains(x) }) { return text.clone() }
     let v = std.json.Value.parse(text) catch { e => return text.clone() }
     let out = covered(v)
     if out == v { text.clone() } else { out.encode() }

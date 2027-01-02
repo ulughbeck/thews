@@ -87,7 +87,7 @@ const TOAST_MS: i64 = 5000
 const KEPT: u64 = 8
 
 /// One step of a page: `session` is what the last one gave, or empty at the start. Fails when they don't fit this page.
-pub fn step<P: Page<M> + std.Json, M: std.Json>(session: Vec<u8>, input: str) -> Step fails { sdk.Error } {
+pub fn step<P: Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(session: Vec<u8>, input: str) -> Step fails { sdk.Error } {
     let Input { now, what: asked } = read_input(input) catch { e => fail sdk.invalid("The loader's message can't be read: ${e.format_in(input)}") }
     let old = if session.is_empty() { Session {} } else { unpack(session) }
     let s = old.clone()
@@ -128,7 +128,7 @@ priv fn blank<M>() -> Drawn<M> {
     ui.tree.close(mut out, ui.tree.open(mut out, "div", ""))
     Drawn { out: move out }
 }
-priv fn draw<P: Page<M> + std.Json, M: std.Json>(page: P, s: Session, want: Option<Event>) -> Drawn<M> {
+priv fn draw<P: Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(page: P, s: Session, want: Option<Event>) -> Drawn<M> {
     let data = s.data.clone()
     for c in s.data.calls { if c.state is .New | .Sent { Page.expect<P>(Sent { id: c.id, tool: c.tool.clone(), input: c.input.clone() }, mut data) } }
     let v: View<M> = new_view(data, s.path, s.now, want)

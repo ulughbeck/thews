@@ -44,7 +44,19 @@ test "what the owner wants to be asked about" {
     let table = [(Policy.App, false, false, false), (Policy.Destructive, false, false, true), (Policy.Writes, false, true, true), (Policy.Ask, true, true, true)]
     for r in table {
         assert (wants(r.0, .Read), wants(r.0, .Write), wants(r.0, .Destructive)) == (r.1, r.2, r.3)
-        assert policy_from(policy_text(r.0)) == .Some(r.0)
+        assert Policy.from_name(r.0.name()) == .Some(r.0)
     }
-    assert policy_from("trust").is_none()
+    assert Policy.from_name("trust").is_none()
+}
+test "the names that are stored stay as they are" {
+    let said = (std.text.join([x.name() for x in State.values()], " "), std.text.join([x.name() for x in StepState.values()], " "), std.text.join([x.name() for x in Kind.values()], " "))
+    assert said.0 == "queued running waiting sleeping done failed denied unknown" && said.1 == "started child paused done failed"
+    assert said.2 == "tool execute schedule workflow webhook event manage check register unregister setting watcher"
+    for (l, name) in [(Leash.Read, "read"), (Leash.Unchecked, "unchecked"), (Leash.Free, "free")] { assert l.name() == name && Leash.from_name(name) == .Some(l) }
+    for (s, name) in [(Store.Data, "data"), (Store.Keys, "keys"), (Store.Cache, "cache")] { assert s.name() == name }
+    assert Request.Approval.name() == "approval" && Request.Input.name() == "input" && Auth.from_name("oauth2") == .Some(.OAuth) && Auth.from_name("o_auth").is_none()
+}
+test "an op goes only by the name that apps know" {
+    for (name, op) in [("kv.get", Op.KvGet), ("ask", Op.Ask), ("thews.do", Op.Desk), ("mcp.local.call", Op.LocalCall), ("step.begin", Op.StepBegin)] { assert Op.from_name(name) == .Some(op) }
+    for name in ["kv_get", "desk", "step_begin", "", "KvGet"] { assert Op.from_name(name).is_none() }
 }

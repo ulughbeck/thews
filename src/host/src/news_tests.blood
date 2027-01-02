@@ -2,16 +2,16 @@ namespace host
 
 const EAR: str = "{\"title\":\"Shop\",\"tools\":[{\"name\":\"read\"},{\"name\":\"tell\",\"effect\":\"write\"}],\"events\":[\"sold\",\"closed\"]}"
 const SECRET: str = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
-priv fn hears(name: str, app: str, event: str) -> core.Subscribe { core.Subscribe { name: name.clone(), app: app.clone(), event: event.clone(), url: "https://hear.test/ok", secret: SECRET } }
+priv fn hears(name: str, app: str, event: str) -> core.Subscribe { core.Subscribe { to: core.Listen { name: name.clone(), app: app.clone(), event: event.clone() }, url: "https://hear.test/ok", secret: SECRET } }
 priv fn telling(event: str) -> str { ops_input([say("event.publish", "{\"name\":\"$event\",\"payload\":{\"n\":1}}")]) }
-priv fn send_all(c: Core) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } { while send_news(c) {} }
+priv fn send_all(c: Core) needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } { while send_news(c) {} }
 
 test "secrets, signatures and waiting" {
     provide { FakeVault } {
         for bad in ["", "AAAA", "whsec_AAAA", "whsec_!"] { assert (try news_key(bad)).is_err() }
         // The example of the Standard Webhooks specification.
         assert news_signature("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, "{\"test\": 2432232314}")? == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
-        assert [news_wait(n) for n in [1i64, 2, 3, 11, 14]] == [5000i64, 10000, 20000, 3600000, 3600000]
+        assert [news_wait(n) for n in [1i64, 2, 5]] == [15_000i64, 30_000, 240_000]
     }
 }
 test "a client proves its address, and then hears what its connection may see" {
@@ -26,14 +26,14 @@ test "a client proves its address, and then hears what its connection may see" {
         install(c, "other", "ops", EAR)?
         let n = add_connection(c, core.Connection { name: "Ears", apps: ["shop"] })?
         let who = authenticate(c, n.token)?
-        assert [("${e.app}.${e.name}") for e in app_events(c, who)?] == ["shop.sold", "shop.closed"]
+        assert [("${e.app}.${e.name}") for e in app_events(c, who)? if e.app == "shop"] == ["shop.sold", "shop.closed"]
 
         for (x, code) in [
             (hears("other.sold", "other", "sold"), "not_found"), (hears("shop.nope", "shop", "nope"), "not_found"), (core.Subscribe { url: "http://hear.test/ok", ..hears("shop.sold", "shop", "sold") }, "invalid"),
             (core.Subscribe { secret: "short", ..hears("shop.sold", "shop", "sold") }, "invalid"), (core.Subscribe { url: "https://hear.test/mute", ..hears("shop.sold", "shop", "sold") }, "upstream")
         ] {
             let r = try subscribe(c, who, x)
-            if !(r is .Err(e) && e.code == code) { std.test.fail_msg("${x.name} at ${x.url} wasn't refused with $code") }
+            if !(r is .Err(e) && e.code == code) { std.test.fail_msg("${x.to.name} at ${x.url} wasn't refused with $code") }
         }
         assert code_text(try subscribe(c, agent(), hears("thews.app_event", "", ""))) == "unsupported"
         let one = subscribe(c, who, hears("shop.sold", "shop", "sold"))?
@@ -49,15 +49,16 @@ test "a client proves its address, and then hears what its connection may see" {
         let got = [l.clone() for l in sent(f)[before..]]
         assert got.len() == 2
         let named = got[got.find_index({ l => l.contains("\"name\":\"shop.sold\"") }) ?? 9]
-        assert named.contains("\"data\":{\"n\":1},\"cursor\":null}") && named.contains("webhook-signature=v1,") && named.contains("x-mcp-subscription-id=${one.id}")
+        assert named.contains("\"data\":{\"n\":1},\"cursor\":\"1\"}") && named.contains("webhook-signature=v1,") && named.contains("x-mcp-subscription-id=${one.id}")
         assert got[got.find_index({ l => l.contains("\"name\":\"thews.app_event\"") }) ?? 9].contains("\"data\":{\"app\":\"shop\",\"event\":\"sold\",\"data\":{\"n\":1}}")
 
         // Without the app there's nothing more to hear, also for what is on its way.
         let _ = ask_for(c, core.owner(), "shop.tell", telling("sold"))?
         let _ = update_connection(c, core.Connection { apps: ["other"], ..n.connection.clone() })?
         send_all(c)
-        assert sent(f).len() == before + 2
-        unsubscribe(c, who, hears("shop.sold", "shop", "sold"))?
+        let after = [l.clone() for l in sent(f)[before + 2..]]
+        assert after.len() == 1 && after[0].contains("\"type\":\"terminated\"") && after[0].contains("webhook-id=msg_terminated_") && feeds(c, who.id)?.len() == 1
+        assert code_text(try unsubscribe(c, who, hears("shop.sold", "shop", "sold"))) == "not_found"
         advance(t, NEWS_TTL_MS + SWEEP_MS)
         tick(c)?
         assert feeds(c, who.id)?.is_empty()
@@ -77,9 +78,9 @@ test "a delivery that fails is tried again, and one that is gone isn't" {
         let _ = subscribe(c, who, core.Subscribe { url: "https://hear.test/gone", ..hears("shop.sold", "shop", "sold") })?
         let _ = ask_for(c, core.owner(), "shop.tell", telling("sold"))?
         send_all(c)
-        // The one that answered 410 is forgotten, the other waits for its next try and says why.
-        let left = feeds(c, who.id)?
-        assert left.len() == 1 && left[0].failed == "http_5xx"
+        // The one that answered 410 doesn't want this event, but later ones. The other waits for its next try and says why.
+        assert [x.failed.clone() for x in feeds(c, who.id)?] == ["http_5xx", ""]
+        assert rows(c, "SELECT seq FROM feed_posts", [])?.len() == 1
         let tries = sent(f).len()
         send_all(c)
         assert sent(f).len() == tries
@@ -90,13 +91,68 @@ test "a delivery that fails is tried again, and one that is gone isn't" {
         assert ids.len() == 2 && ids[0] == ids[1]
         // A new secret is proved, and for a while both sign.
         let other = "whsec_${std.enc.base64_str(std.bytes.of_str("another secret, long enough"), .Standard)}"
-        let _ = subscribe(c, who, core.Subscribe { url: "https://hear.test/flaky", secret: other, ..hears("shop.sold", "shop", "sold") })?
+        let _ = subscribe(c, who, core.Subscribe { url: "https://hear.test/flaky", secret: other.clone(), ..hears("shop.sold", "shop", "sold") })?
         let _ = ask_for(c, core.owner(), "shop.tell", telling("sold"))?
         send_all(c)
-        let last = sent(f)[sent(f).len() - 1].clone()
-        assert last.split("v1,").len() == 3
+        let last = [l.clone() for l in sent(f) if l.contains("/flaky") && l.contains("\"n\":1")]
+        assert last[last.len() - 1].split("v1,").len() == 3
+        // The first event still waits, so the client's cursor stays before it.
+        assert last[last.len() - 1].contains("\"cursor\":\"0\"")
+        assert subscribe(c, who, core.Subscribe { url: "https://hear.test/flaky", secret: other, ..hears("shop.sold", "shop", "sold") })?.cursor == "0"
         delete_connection(c, who.id)?
         assert rows(c, "SELECT id FROM feeds", [])?.is_empty()
+    }
+}
+test "a client goes on from its cursor, and hears of a gap" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    let t = std.sync.Shared.new_atomic<i64>(0)
+    defer std.sync.Shared.release_atomic(move t)
+    provide { std.sys.MemFs, std.sys.Clock.Live, Shifted(t), std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "shop", "ops", EAR)?
+        install(c, "other", "ops", EAR)?
+        let n = add_connection(c, core.Connection { name: "Ears", apps: ["shop"] })?
+        let who = authenticate(c, n.token)?
+        let every = core.Listen { name: "thews.app_event" }
+        let sold = core.Listen { name: "shop.sold", app: "shop", event: "sold" }
+        for i in 0..3 { let _ = ask_for(c, core.owner(), "shop.tell", telling("sold"))? }
+        let _ = ask_for(c, core.owner(), "other.tell", telling("sold"))?
+        let _ = ask_for(c, core.owner(), "shop.tell", ops_input([say("event.publish", "{\"name\":\"closed\",\"payload\":\"now\"}")]))?
+
+        // Without a cursor it starts now.
+        let now = news_since(c, who, every, core.Since {})?
+        assert now.events.is_empty() && now.cursor == "5" && !now.cut && !now.more
+        let two = news_since(c, who, sold, core.Since { cursor: "0", max: 2 })?
+        assert [e.cursor.clone() for e in two.events] == ["1", "2"] && two.cursor == "2" && two.more && two.events[0].data == "{\"n\":1}"
+        let rest = news_since(c, who, sold, core.Since { cursor: two.cursor.clone() })?
+        assert rest.events.len() == 1 && rest.cursor == "5" && !rest.more
+        // The other app's event isn't for this connection, and what isn't an object is put into one.
+        let all_of = news_since(c, who, every, core.Since { cursor: "3" })?
+        assert [e.data.clone() for e in all_of.events] == ["{\"app\":\"shop\",\"event\":\"closed\",\"data\":\"now\"}"]
+        assert news_since(c, who, core.Listen { name: "shop.closed", app: "shop", event: "closed" }, core.Since { cursor: "0" })?.events[0].data == "{\"value\":\"now\"}"
+        assert code_text(try news_since(c, who, core.Listen { name: "other.sold", app: "other", event: "sold" }, core.Since {})) == "not_found"
+        for odd in ["6", "x", "-1", "99999999999999999999"] {
+            let r = news_since(c, who, sold, core.Since { cursor: odd.clone() })?
+            assert r.cut && r.cursor == "5" && r.events.is_empty()
+        }
+
+        // An address can catch up as well.
+        let seen = sent(f).len()
+        let s = subscribe(c, who, core.Subscribe { since: core.Since { cursor: "1" }, ..hears("shop.sold", "shop", "sold") })?
+        assert s.cursor == "1" && !s.cut
+        send_all(c)
+        assert sent(f).len() == seen + 3 && subscribe(c, who, hears("shop.sold", "shop", "sold"))?.cursor == "5"
+
+        advance(t, 60_000)
+        let _ = ask_for(c, core.owner(), "shop.tell", telling("sold"))?
+        let late = news_since(c, who, sold, core.Since { cursor: "0", max_age_ms: .Some(30_000) })?
+        assert late.cut && [e.cursor.clone() for e in late.events] == ["6"]
+        advance(t, NEWS_KEEP_MS + SWEEP_MS)
+        tick(c)?
+        let gone = news_since(c, who, sold, core.Since { cursor: "2" })?
+        assert gone.cut && gone.events.is_empty() && gone.cursor == "6" && !news_since(c, who, sold, core.Since { cursor: "6" })?.cut
     }
 }
 fn code_text<T>(r: Result<T, core.Fault>) -> str { if r is .Err(f) { f.code.clone() } else { "" } }

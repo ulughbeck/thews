@@ -9,12 +9,13 @@ const DISCOVER_MS: u64 = 15_000
 /// server doesn't say.
 priv struct Service { server: host.vault.Server, register: str = "", auth_methods: Vec<str> = [], refresh: bool = true }
 
-/// What a resource says when it's asked without a credential. `metadata` and `scope` are from its Bearer challenge.
-priv struct Challenge { status: u16, metadata: str = "", scope: str = "", bearer: bool = false }
+/// What a resource's Bearer challenge says when it's asked without a credential.
+priv struct Challenge { metadata: str = "", scope: str = "" }
 
-/// Reads `WWW-Authenticate`. Several challenges can share one line, and quoted values can have commas.
-priv fn read_challenge(status: u16, header: str) -> Challenge {
-    let out = Challenge { status }
+/// Reads `WWW-Authenticate`. Several challenges can share one line, and quoted values can have commas. `mcp.oauth` has this too, but it
+/// refuses the whole line for an address without quotes, which some servers send.
+priv fn read_challenge(header: str) -> Challenge {
+    let out = Challenge {}
     let scheme = ""
     for part in split_quoted(header) {
         let eq = part.find("=") ?? part.len()
@@ -24,7 +25,6 @@ priv fn read_challenge(status: u16, header: str) -> Challenge {
         if gap < eq || eq == part.len() {
             scheme = core.lower(part[0..gap])
             rest = part[std.num.min(gap + 1, part.len())..].trim()
-            if scheme == "bearer" { out.bearer = true }
         }
         if scheme != "bearer" || !rest.contains("=") { continue }
         let at = rest.find("=") ?? 0
@@ -175,11 +175,11 @@ priv fn challenge_of(c: Core, u: net.Url) -> Challenge needs { core.Net, core.Va
     need_secure(u, c.opt.out)?
     let accept = core.Field { name: "Accept", value: "application/json, text/event-stream" }
     let first = core.Net.fetch(core.HttpReq { url: u.text(), headers: [accept.clone()] }, document_policy(c, u)) catch { core.Fault { .. } => core.HttpRes { status: 405 } }
-    let x = read_challenge(first.status, core.header(first.headers, "www-authenticate") ?? "")
+    let x = read_challenge(core.header(first.headers, "www-authenticate") ?? "")
     if !x.metadata.is_empty() || !x.scope.is_empty() || (first.status != 401 && first.status != 403 && first.status != 405) { return x }
     let s = open_sender(if c.opt.out.guards(u) { [u.origin()] } else { [] })
     let res = mcp_post(c, mut s, Remote { url: u.text() }, hello_message(c)) catch { core.Fault { .. } => return x }
-    read_challenge(res.status, core.header(res.headers, "www-authenticate") ?? "")
+    read_challenge(core.header(res.headers, "www-authenticate") ?? "")
 }
 
 /// A client that a server gave us.

@@ -24,10 +24,10 @@ priv fn with_json(move a: Args, name: str, value: std.json.Value) -> Args { push
 priv fn on_element(body: str) -> Script { Script { body: "$FIND$body", finds: true } }
 priv fn on_page_script(body: str) -> Script { Script { body: "const q = JSON.parse(a);\n$body" } }
 
-/// The caller's own code, as an expression or as the body of an async function.
+/// The caller's own code, as an expression or as the body of an async function. Its own block lets it use our names for itself.
 priv fn own_code(code: str, expression: bool) -> Script {
     let head = "const args = JSON.parse(a).args;\n"
-    Script { body: if expression { "${head}return (\n$code\n);" } else { "$head$code\n" }, main: true }
+    Script { body: if expression { "${head}return (\n$code\n);" } else { "$head{\n$code\n}\n" }, main: true }
 }
 
 /// The pickers of date, time and color fields are windows of their own, also in a headless browser. So they never open: not by a script

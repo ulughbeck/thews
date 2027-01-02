@@ -22,21 +22,16 @@ A reply's struct needs only the fields you use. The others are ignored. It isn't
 /// Up to `most` items, over as many pages as that takes.
 pub fn items(query: str, most: u64) -> Vec<Item> needs { sdk.Read } fails { sdk.Error } {
     let out: Vec<Item> = []
-    let q = escaped(query)
+    // For a value in an address. Never put text there as it is.
+    let q = std.enc.percent_encode(query, .Component)
     let next = ""
     loop {
-        let page: RawPage = sdk.http.get_json("https://api.example.com/items?q=$q&cursor=${escaped(next)}", slot: "tracker")?
+        let page: RawPage = sdk.http.get_json("https://api.example.com/items?q=$q&cursor=${std.enc.percent_encode(next, .Component)}", slot: "tracker")?
         for x in page.items { if out.len() < most { out.push(Item { id: x.id, title: x.title.clone(), kind: x.kind.clone(), created: x.created.clone() }) } }
         let .Some(more) = page.next_cursor else { return out }
         if more == "" || out.len() >= most { return out }
         next = more
     }
-}
-/// For a value in an address. Never put text there as it is.
-fn escaped(text: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, text, .Component)
-    out
 }
 ```
 

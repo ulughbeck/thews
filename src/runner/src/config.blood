@@ -11,12 +11,12 @@ pub struct Limits {
     files: u64 = 64, file_bytes: u64 = 262_144, source_bytes: u64 = 1_048_576, module_bytes: u64 = 16_777_216
 }
 /// `tools` holds `blood` with its `std-store`, `wasmtime` and `wasm-ld`, which is `src/wasmld`. `sdk` is the `guest` package's directory.
-/// `data` is a directory for this runner alone. `cc` is a Clang 16 or newer, found automatically when empty.
+/// `data` is a directory for this runner alone. `cc` is a Clang 18 or newer, or Apple's from 17, found automatically when empty.
 /// `confine` is the path of `thews-confine`, which Linux needs. When empty, it's beside this program.
 /// Without an OS sandbox builds are refused, unless `allow_unsandboxed_builds` accepts that code which runs
 /// while an app compiles can then do whatever this process can.
 pub struct Config {
-    tools: str, sdk: str, data: str, cc: str = "", confine: str = "", toolchain: str = "0.0.25", allow_unsandboxed_builds: bool = false
+    tools: str, sdk: str, data: str, cc: str = "", confine: str = "", toolchain: str = "0.0.30", allow_unsandboxed_builds: bool = false
     /// What programs find in their environment, as `KEY=VALUE` lines, and where they start.
     env: Vec<str> = [], home: str = "/", limits: Limits = Limits {}
     /// Others use `data` at the same time, which only tests do. Then runs that a killed server left behind stay.

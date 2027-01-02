@@ -17,7 +17,7 @@ priv fn blood_release(os: std.os.Os, arm: bool) -> Option<Release> {
     .Some(Release { name: "Blood Browser", version: BB_VERSION.clone(), chromium: BB_LIKE.clone(), url, sha256, size, folder: "blood-browser-$BB_VERSION", inside: "blood-browser" })
 }
 
-/// What it's told at its start. It reads a profile, `localStorage` and lasting cookies, from the data folder and saves them there as it ends.
+/// What it's told at its start. It reads a profile, `localStorage`, IndexedDB and lasting cookies, from the data folder and saves them there.
 priv fn blood_arguments(dir: str, port: u16) -> Vec<str> {
     [
         // More than its own flags allow a page: they stop it at 768 MB, which is what WhatsApp's QR code takes. `--shared` saves the profile.
@@ -80,6 +80,8 @@ priv fn why_no_lock(s: Setup) -> str needs { std.sys.Process, std.sys.Fs } {
 }
 
 const BB_STORE: str = "blood-storage.json"
+/// A folder for each site with IndexedDB, with a file for each database.
+const BB_BASES: str = "blood-idb"
 /// What it saved, without the cookies: Thews keeps those itself, and an old one must not come back.
 priv fn without_cookies(saved: Vec<u8>) -> Vec<u8> {
     let v = std.json.Value.parse(std.text.from_utf8_lossy(saved)) ?? return []

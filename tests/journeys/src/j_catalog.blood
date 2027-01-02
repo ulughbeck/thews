@@ -44,7 +44,8 @@ priv fn catalog(mut w: World) needs { Outside } fails { Bad } {
     let link = a.manage("apps_install", "{\"entry\":\"guarded-notes\",\"slug\":\"second\"}")?
     want(!link.failed && link.text.contains("/connect/") && link.text.contains("wants a sign-in"), "an agent's install of a guarded server: ${cut(link.text, 400)}")?
 }
-priv fn ready(b: Browser, link: str) needs { Outside } fails { Bad } {
+/// Waits until the app behind a link of the importer is there.
+pub fn ready(b: Browser, link: str) needs { Outside } fails { Bad } {
     let end = now_ms() + 400_000
     loop {
         let now = b.open(link)?

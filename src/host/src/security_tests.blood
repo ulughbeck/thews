@@ -336,7 +336,7 @@ test "12: a read tool can't smuggle another method in a header" {
         assert !core.lower(sent(f)[0]).contains("override")
         assert !sent(f)[0].contains("x-http-method")
         // A write tool may, and it's journaled like any other change.
-        let w = ask_for(c, core.owner(), "net.write", ops_input([sneaky]))?
+        let _ = ask_for(c, core.owner(), "net.write", ops_input([sneaky]))?
         assert core.lower(sent(f)[1]).contains("x-http-method-override=delete")
         assert harm_of(.HttpFetch, std.json.Value.parse("{\"headers\":{\"X-HTTP-Method-Override\":\"DELETE\"}}")?) == .Outside
     }

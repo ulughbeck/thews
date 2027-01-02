@@ -1,7 +1,7 @@
 namespace host
 
 /// Makes a change as the built-in app would, once somebody has said yes to it.
-priv fn change(c: Core, who: core.Caller, tool: str, input: str) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn change(c: Core, who: core.Caller, tool: str, input: str) -> str needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let v = parse_json(input, "the input")?
     let (question, _) = chore_question(c, who, tool, v)?
     let (app, x) = chore_args(tool, v)?

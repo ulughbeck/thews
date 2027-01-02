@@ -66,6 +66,10 @@ fn try_guides(paths: Vec<str>) -> u64 needs { core.Runner, std.sys.Fs, std.tasks
     all.len()
 }
 const GUIDE: str = "apps/thews/skills/app-authoring"
+test "the first guide fits into what clients show, with the lines that Thews puts before it" {
+    // Claude Code cuts a server's instructions after 4096 characters.
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("${fake.root()}/apps/thews/skills/thews/SKILL.md")?.len() < 3500 }
+}
 test "the guide's snippets build: the SDK and storage" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // The compiler also checks functions that nothing calls.

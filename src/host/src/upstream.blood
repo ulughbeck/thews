@@ -168,10 +168,7 @@ priv fn ask_upstream(c: Core, who: core.Caller, slug: str, method: str, params: 
     for one in senders_of(c, a, u)?.all {
         let s = one.clone()
         if s.account is .Some(x) { touch(c, x)? }
-        let got = try {
-            let m = mcp_open(c, mut s, from.url)?
-            mcp_ask(c, mut s, mut m, 2, method, params)?
-        }
+        let got = try mcp_talk(c, mut s, from.url, "${a.uid} ${who.id}", false, method, params)
         let hide = sender_forms(s)
         match got {
             .Ok(text) => {

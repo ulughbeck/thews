@@ -31,7 +31,8 @@ pub fn Agent.post(a: Agent, body: str) -> Reply needs { Outside } fails { Bad } 
 }
 /// A request in the way of the 2026-07-28 revision, which has no session. Returns the body.
 pub fn Agent.modern(a: Agent, method: str, params: str) -> str needs { Outside } fails { Bad } {
-    let headers: Vec<Head> = [head("Authorization", "Bearer ${a.token}"), head("Content-Type", "application/json"), head("Accept", "application/json, text/event-stream"), head("MCP-Protocol-Version", "2026-07-28"), head("Mcp-Method", method)]
+    let headers: Vec<Head> = [head("Authorization", "Bearer ${a.token}"), head("Content-Type", "application/json"), head("Accept", "application/json, text/event-stream"), head("MCP-Protocol-Version", "2026-07-28"), head("Mcp-Method", method)].to_vec()
+    if method.starts_with("events/") && method != "events/list" { headers.push(head("Mcp-Name", text(parse(method, params)?, "name"))) }
     send(Ask { port: a.port, method: "POST", path: "/mcp", headers, body: rpc(9, method, params), wait_ms: 60_000 })?.body
 }
 /// What a tool answered. `failed` is MCP's isError.

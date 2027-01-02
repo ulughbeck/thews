@@ -6,6 +6,17 @@ priv fn opened(sealed: str, context: str) -> str needs { core.Vault } {
 }
 const REFUSED: str = "!a stored secret could not be decrypted"
 
+priv fn gcm_seal(key: [u8], nonce: [u8], context: [u8], plain: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { core.Fault, crypto.Error } {
+    let out: Vec<u8> = []
+    crypto.Crypto.aes_gcm_seal_into(key, nonce_of(nonce)?, context, plain, mut out)?
+    out
+}
+priv fn gcm_open(key: [u8], nonce: [u8], context: [u8], sealed: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { core.Fault, crypto.Error } {
+    let out: Vec<u8> = []
+    crypto.Crypto.aes_gcm_open_into(key, nonce_of(nonce)?, context, sealed, mut out)?
+    out
+}
+
 test "AES-256-GCM matches the published vectors" {
     provide { Crypto } {
         let zero = unhex("0000000000000000000000000000000000000000000000000000000000000000")
@@ -35,6 +46,7 @@ test "SHA-256 and HMAC match the published vectors" {
             let key = core.Vault.new_key()?
             assert key.len() == 32 && !core.Vault.same(key, core.Vault.new_key()?)
             assert std.enc.hex_str(core.Vault.sign(.HmacSha1, "Jefe", "what do ya want for nothing?")?) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+            assert std.enc.hex_str(core.Vault.sign(.HmacSha1, "", "")?) == "fbdb1d1b18aa6c08324b7d64b71fb76370690e1d"
             assert std.enc.hex_str(core.Vault.sign(.HmacSha512, "Jefe", "what do ya want for nothing?")?) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
             assert core.Vault.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             assert core.Vault.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -70,17 +82,32 @@ test "sealing round trips and refuses changes" {
     }
 }
 
-test "the key file is private, stable and checked" {
-    provide { std.sys.Host, Crypto } {
+test "what OpenSSL sealed in older versions still opens" {
+    provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("net")?
         defer std.test.TempDir.close_quiet(move t)
         let path = t.join("key")?
-        let sealed = provide { FileVault(path) } { core.Vault.seal("secret", "c")? }
+        write_new(std.path.OsPath.from_str(path), unhex("90e5b1d2f64310dcda1b6db965d439966bb1027a2a2a069af33e48832ffd880d"))?
+        provide { Crypto, FileVault(path) } {
+            let sealed = "v1.dKRdwpJ2sgEYuJG139bXdBdTXW25ypTDoVuIMTaU4oJxqmQoypDi3Ksa"
+            assert opened(sealed, "account:1") == "sk-live-héllo"
+            assert opened(sealed, "account:2") == REFUSED
+            assert core.Vault.open("v1.VWj6Cz23JjWdit2RVd8SGXypOkPsn5xDkVoJTw", "")? == ""
+        }
+    }
+}
+
+test "the key file is private, stable and checked" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("net")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("key")?
+        let sealed = provide { Crypto, FileVault(path) } { core.Vault.seal("secret", "c")? }
         let st = std.sys.Fs.stat(path)?
         assert st.mode & 0o777 == 0o600 && st.len == 32 && st.nlink == 1
         assert std.sys.Fs.list(t.path())?.len() == 1
-        provide { FileVault(path) } { assert opened(sealed, "c") == "secret" }
-        provide { FileVault(t.join("other")?) } { assert opened(sealed, "c") == REFUSED }
+        provide { Crypto, FileVault(path) } { assert opened(sealed, "c") == "secret" }
+        provide { Crypto, FileVault(t.join("other")?) } { assert opened(sealed, "c") == REFUSED }
 
         std.sys.Fs.symlink(path, t.join("link")?)?
         assert key_refusal(t.join("link")?) == "the key file can't be opened"
@@ -100,7 +127,7 @@ test "the key file is private, stable and checked" {
         }
     }
 }
-priv fn key_refusal(path: str) -> str needs { Crypto, std.sys.Fs } {
+priv fn key_refusal(path: str) -> str needs { std.sys.Fs, std.sys.Random } {
     let _ = load_key(path) catch { core.Fault { message, .. } => return message }
     "accepted"
 }
@@ -129,6 +156,16 @@ priv fn openssl(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.
     let _ = std.sys.Process.run(cmd)?
 }
 
+/// The older form of an RSA key is what the newer one has inside.
+priv fn as_pkcs1(pem: str) -> str fails { core.Fault } {
+    let (_, der) = private_key(std.bytes.of_str(pem))?
+    let at = 0u64
+    let all = item(der, mut at, 48) ?? []
+    at = 0
+    for tag in [2u8, 48] { let _ = item(all, mut at, tag) }
+    "-----BEGIN RSA PRIVATE KEY-----\n${std.enc.base64_str(item(all, mut at, 4) ?? [], .Standard)}\n-----END RSA PRIVATE KEY-----\n"
+}
+
 test "private signatures verify with the public key and require the right kind of key" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("sign")?
@@ -148,10 +185,53 @@ test "private signatures verify with the public key and require the right kind o
                 std.sys.Fs.write("$d/sig", if ec { as_der(signature) } else { signature })?
                 openssl(d, ["dgst", "-sha256", "-verify", "public.pem", "-signature", "sig", "input"])?
             }
+            // The older forms, with what programs put in front of a key, and line ends from Windows.
+            openssl(d, ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "rsa.pem"])?
+            let new = std.sys.Fs.read_text("$d/rsa.pem")?
+            let old = as_pkcs1(new)?
+            std.sys.Fs.write("$d/old.pem", std.bytes.of_str(old))?
+            openssl(d, ["pkey", "-in", "old.pem", "-pubout", "-out", "public.pem"])?
+            let signature = core.Vault.sign(.RS256, old, data)?
+            std.sys.Fs.write("$d/sig", signature)?
+            openssl(d, ["dgst", "-sha256", "-verify", "public.pem", "-signature", "sig", "input"])?
+            assert signature == core.Vault.sign(.RS256, new, data)? && signature == core.Vault.sign(.RS256, "Bag Attributes\n${old.replace("\n", "\r\n")}", data)?
+            openssl(d, ["ecparam", "-name", "prime256v1", "-genkey", "-out", "ec.pem"])?
+            openssl(d, ["pkey", "-in", "ec.pem", "-pubout", "-out", "public.pem"])?
+            assert std.sys.Fs.read_text("$d/ec.pem")?.starts_with("-----BEGIN EC PARAMETERS")
+            std.sys.Fs.write("$d/sig", as_der(core.Vault.sign(.ES256, std.sys.Fs.read("$d/ec.pem")?, data)?))?
+            openssl(d, ["dgst", "-sha256", "-verify", "public.pem", "-signature", "sig", "input"])?
+            // Half a file, a password, and no key at all.
+            openssl(d, ["pkcs8", "-topk8", "-in", "rsa.pem", "-passout", "pass:x", "-out", "locked.pem"])?
+            for bad in [new[0..new.len() / 2].clone(), old.replace("KEY-----\nM", "KEY-----\nProc-Type: 4,ENCRYPTED\n\nM"), std.sys.Fs.read_text("$d/locked.pem")?,
+                std.sys.Fs.read_text("$d/public.pem")?, "", "-----BEGIN ", "-----BEGIN PRIVATE KEY-----END "] {
+                let e = (try core.Vault.sign(.RS256, bad, data)).err()
+                assert e is .Some(f) && f.message == "the setting needs a PEM private key without a password"
+            }
             openssl(d, ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:secp384r1", "-out", "other.pem"])?
             let other = std.sys.Fs.read("$d/other.pem")?
             assert (try core.Vault.sign(.ES256, other, data)).is_err()
             assert (try core.Vault.sign(.RS256, "broken", data)).is_err()
+        }
+    }
+}
+
+test "a broken key never reads past its end" {
+    provide { std.sys.Host, Crypto } {
+        let t = std.test.TempDir.with_prefix("sign")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        openssl(d, ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", "key.pem"])?
+        let (_, der) = private_key(std.sys.Fs.read("$d/key.pem")?)?
+        assert p256_number(.Pkcs8, der).is_some()
+        for i in 0..der.len() {
+            // Cut short it's no key, and with any other byte there it mustn't trap.
+            assert p256_number(.Pkcs8, der.view_of()[0..i]).is_none()
+            for b in [0u8, 127, 128, 129, 130, 132, 255] {
+                let other = der.clone()
+                other[i] = b
+                let _ = p256_number(.Pkcs8, other)
+                let _ = p256_number(.Sec1, other)
+            }
         }
     }
 }

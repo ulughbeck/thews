@@ -225,6 +225,7 @@ test "the stateless revision checks its metadata and headers" {
         assert modern(s, "2026-07-28", "tools/call", "", call).body.contains("-32020")
         assert modern(s, "2026-07-28", "", "search", call).body.contains("-32020")
         assert modern(s, "", "tools/call", "search", call).body.contains("-32020")
+        for other in ["2025-11-25", "2030-01-01"] { assert modern(s, other, "tools/call", "search", call).body.contains("-32020") }
         let bare = modern(s, "2026-07-28", "tools/list", "", "\"tools/list\"")
         assert bare.status == 400 && bare.body.contains("-32602")
         let old = modern(s, "1900-01-01", "tools/list", "", "\"tools/list\"")
@@ -253,7 +254,7 @@ test "MCP clients get apps' skills with checksums" {
         let s = world()
         defer std.sync.Shared.release_mutex(move s)
         let m = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
-        assert modern(s, "2026-07-28", "server/discover", "", "\"server/discover\",\"params\":{$m}").body.contains("\"extensions\":{\"io.modelcontextprotocol/skills\":{}}")
+        assert modern(s, "2026-07-28", "server/discover", "", "\"server/discover\",\"params\":{$m}").body.contains("\"extensions\":{\"io.modelcontextprotocol/skills\":{},")
         let list = std.json.Value.parse(modern(s, "2026-07-28", "skills/list", "", "\"skills/list\",\"params\":{$m}").body)?
         let all = dig(list, "result.skills")
         assert all.len() == 2 && dig(all, "0.uri").encode() == "\"skill://thews/thews/SKILL.md\"" && dig(list, "result.cacheScope").encode() == "\"private\""
@@ -404,6 +405,76 @@ test "the current revision asks again with the answers" {
         let (_, slow) = prompted(s, "", true, h, calling("notes.slow", "{}").replace("\"name\":\"call\"", "\"name\":\"call\",$m"))
         assert std.sync.Shared.with_mutex(s) { mut x => x.runs[x.runs.len() - 1].status.clone() } == "failed"
     }
+}
+const NOW: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+/// A request of the current revision about an event.
+fn about_event(token: str, method: str, name: str, params: str) -> core.Req {
+    let headers = rpc_headers(token, "2026-07-28")
+    headers.push(core.Field { name: "Mcp-Method", value: method.clone() })
+    headers.push(core.Field { name: "Mcp-Name", value: name.clone() })
+    core.Req { method: "POST", path: "/mcp", headers, body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{\"name\":\"$name\"$params,$NOW}}" }
+}
+fn happens(s: std.sync.Shared<std.sync.Mutex<FakeState>>, n: u64) {
+    std.sync.Shared.with_mutex(s) { mut x => x.news.push(core.Happened { id: "evt_$n", name: "notes.added", timestamp: "2026-01-01T00:00:00Z", data: "{\"n\":$n}", cursor: "$n" }) }
+}
+test "events are listed, and a client can ask for them" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        let found = send(s, about_event("demo-agent", "server/discover", "", "")).body
+        assert found.contains("\"io.modelcontextprotocol/events\":{\"listChanged\":true}") && !found.contains("\"events\":")
+        let list = send(s, about_event("demo-notes", "events/list", "", "")).body
+        assert list.contains("\"name\":\"notes.added\"") && list.contains("\"delivery\":[\"poll\",\"push\",\"webhook\"]") && !list.contains("vault")
+        // An older client doesn't have them.
+        assert rpc(s, "demo-agent", "2025-11-25", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events/list\"}").body.contains("-32601") && !rpc(s, "demo-agent", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").body.contains("modelcontextprotocol/events")
+
+        for n in 1..4u64 { happens(s, n) }
+        let poll = send(s, about_event("demo-notes", "events/poll", "notes.added", ",\"cursor\":null")).body
+        assert poll.contains("\"events\":[],\"cursor\":\"3\",\"truncated\":false,\"hasMore\":false,\"nextPollMs\":5000")
+        let some = send(s, about_event("demo-notes", "events/poll", "notes.added", ",\"cursor\":\"1\",\"maxEvents\":1")).body
+        assert some.contains("\"events\":[{\"eventId\":\"evt_2\",\"name\":\"notes.added\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"data\":{\"n\":2}}],\"cursor\":\"2\",\"truncated\":false,\"hasMore\":true")
+        for (name, more, code) in [
+            ("vault.added", "", "-32023"), ("nothing", "", "-32023"), ("notes.added", ",\"arguments\":{\"app\":\"notes\"}", "-32602"), ("notes.added", ",\"maxEvents\":\"x\"", "-32602")
+        ] { assert send(s, about_event("demo-notes", "events/poll", name, more)).body.contains("\"code\":$code") }
+        for ttl in ["0", "-1", "\"9\""] { assert send(s, about_event("demo-notes", "events/subscribe", "notes.added", ",\"ttlMs\":$ttl,\"delivery\":{\"mode\":\"webhook\"}")).body.contains("\"code\":-32602,\"message\":\"ttlMs") }
+        let other = about_event("demo-notes", "events/poll", "notes.added", "")
+        other.headers[other.headers.len() - 1].value = "vault.added"
+        assert send(s, other).body.contains("-32020")
+    }
+}
+test "a stream sends events until the client leaves or may not hear them" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        for n in 1..3u64 { happens(s, n) }
+        let l = std.sync.Shared.new_mutex(Line {})
+        defer std.sync.Shared.release_mutex(move l)
+        let r = scope {
+            let t = fork { provide { FakeHost(s), Skills.Fixed, Marks.Live, Heard(l, s) } { handle(about_event("demo-notes", "events/stream", "notes.added", ",\"cursor\":\"1\",\"heartbeatMs\":1")) } }
+            wait_events(l, 2)
+            happens(s, 3)
+            wait_events(l, 4)
+            std.sync.Shared.with_mutex(l) { mut x => x.gone = true }
+            std.tasks.Task.join_ok(move t)
+        }
+        let e = std.sync.Shared.with_mutex(l) { mut x => x.events.clone() }
+        let tag = "\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}"
+        assert e[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"cursor\":\"2\",\"truncated\":false,\"heartbeatMs\":1000,$tag}}"
+        assert e[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{\"eventId\":\"evt_2\",\"name\":\"notes.added\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"data\":{\"n\":2},\"cursor\":\"2\",$tag}}"
+        for x in e {
+            let v = std.json.Value.parse(x)?
+            assert mcp.events.decode_notification(text_member(v, "method"), .Some(mcp.JsonValue.from_value(v.get("params")?)?)) is .Some(.Ok(_))
+        }
+        assert e[2].contains("\"evt_3\"") && e[3].contains("notifications/events/heartbeat\",\"params\":{\"cursor\":\"3\",")
+        // A client that is gone gets no last message, so that one behind a restart comes back.
+        assert r.body == ""
+        let (none, bad) = prompted(s, "", false, about_event("demo-notes", "events/stream", "vault.added", "").headers, about_event("demo-notes", "events/stream", "vault.added", "").body)
+        assert none.is_empty() && bad.body.contains("-32023")
+    }
+}
+fn wait_events(l: std.sync.Shared<std.sync.Mutex<Line>>, n: u64) needs { std.sys.Clock } {
+    let end = now_ms() + 5000
+    while std.sync.Shared.with_mutex(l, { mut x => x.events.len() }) < n && now_ms() < end { std.sys.Clock.sleep(std.time.millis(10)) }
 }
 test "a cancelled request stops its runs" {
     provide { std.sys.Clock.Live, std.sys.Random.Live } {
@@ -696,7 +767,7 @@ test "registering a client and getting tokens" {
         assert core.header(got.headers, "cache-control") == .Some("no-store")
         for (body, error) in [
             (good.replace("code=good", "code=bad"), "invalid_grant"), (good.replace("%2Fmcp", "%2Fx"), "invalid_target"), (good.replace("authorization_code", "password"), "unsupported_grant_type"),
-            ("$good&code=good", "invalid_request"), ("grant_type=refresh_token&refresh_token=thews_rt_1", "invalid_client"), ("grant_type=refresh_token&client_id=a&refresh_token=x", "invalid_grant"),
+            ("$good&code=good", "invalid_request"), ("$good&co%64e=good", "invalid_request"), ("$good&x=%zz", "invalid_request"), ("grant_type=refresh_token&refresh_token=thews_rt_1", "invalid_client"), ("grant_type=refresh_token&client_id=a&refresh_token=x", "invalid_grant"),
         ] {
             let r = ask_token(s, body)
             if r.status < 400 || str_at(r.body, "error", "") != error { std.test.fail_msg("$body: ${r.status} ${r.body}") }
@@ -792,4 +863,68 @@ test "a skill's other files are listed and read one by one, and apps have pictur
     assert two.len() == 2 && two[0].mime == "image/png" && two[0].theme == "light" && two[1].theme == "dark"
     let web = icons_of(core.App { slug: "x", title: "X", manifest: .Some(core.Manifest { title: "X", icon: "notion.so" }) })
     assert std.json.encode(web).contains("url=https://notion.so\",\"sizes\"") && icons_of(core.App { slug: "x", title: "X" })[0].src.starts_with("data:image/svg+xml;base64,")
+}
+
+/// Sends what Blood's own MCP client has to send, and gives it the answers. Returns the last one.
+fn exchange(s: std.sync.Shared<std.sync.Mutex<FakeState>>, mut c: mcp.client.Client) -> Option<mcp.client.Response> needs { std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let last: Option<mcp.client.Response> = .None
+    while c.has_outbound() {
+        for o in c.take_outbound() {
+            let h = rpc_headers("demo-agent", o.context.protocol_version ?? "")
+            if o.context.method is .Some(m) { h.push(core.Field { name: "Mcp-Method", value: m.clone() }) }
+            if o.context.mcp_name is .Some(n) { h.push(core.Field { name: "Mcp-Name", value: n.clone() }) }
+            let r = send(s, core.Req { method: "POST", path: "/mcp", headers: h, body: std.text.from_utf8_lossy(o.bytes) })
+            if r.body == "" { continue }
+            match c.feed(std.bytes.of_str(r.body)) {
+                .Some(.Response { response, .. }) => { last = .Some(response) }
+                .Some(.Ready { .. }) => {}
+                _ => std.test.fail_msg("the client can't use ${r.body}")
+            }
+        }
+    }
+    last
+}
+test "Blood's own MCP client reads every kind of answer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let s = world()
+        defer std.sync.Shared.release_mutex(move s)
+        for mode in [mcp.client.ProtocolMode.Auto, .Legacy] {
+            let c = mcp.client.Client.new(mcp.client.Client.Config { mode, ..mcp.client.Client.Config.new("test", "1") })?
+            let _ = c.start()?
+            assert exchange(s, mut c) is .None && c.server_info() is .Some(who) && who.name == "thews" && (c.instructions() ?? "").contains("# Thews")
+            assert c.protocol_version() == .Some(if mode is .Auto { "2026-07-28" } else { "2025-11-25" })
+            let _ = c.list_tools_page()?
+            assert exchange(s, mut c) is .Some(.Tools { page }) && page.skipped.is_empty() && page.tools.any({ t => t.name == "search" })
+            let _ = c.call_tool("search", .Some(mcp.JsonObject.parse("{}")?))?
+            assert exchange(s, mut c) is .Some(.CallTool { outcome: .Complete { result } }) && !result.is_error && result.structured.is_some()
+            let _ = c.list_resources_page()?
+            assert exchange(s, mut c) is .Some(.Resources { page }) && !page.resources.is_empty()
+            let _ = c.list_resource_templates_page()?
+            assert exchange(s, mut c) is .Some(.ResourceTemplates { page }) && !page.templates.is_empty()
+            let _ = c.list_prompts_page()?
+            assert exchange(s, mut c) is .Some(.Prompts { page }) && !page.prompts.is_empty()
+        }
+
+        let c = mcp.client.Client.new(mcp.client.Client.Config { mode: .Modern, ..mcp.client.Client.Config.new("test", "1") })?
+        let _ = mcp.skills.list_page(mut c)?
+        let .Some(.Raw { value }) = exchange(s, mut c) else { return std.test.fail_msg("no skills") }
+        let all = mcp.skills.decode_list(mcp.JsonObject.parse(value.as_str())?)?
+        assert all.skills.len() == 2 && all.skipped.is_empty()
+        for x in all.skills {
+            let .Manifest { items } = x.resources else { return std.test.fail_msg("no files") }
+            for f in items {
+                let _ = c.read_resource(f.uri)?
+                let .Some(.ReadResource { result }) = exchange(s, mut c) else { return std.test.fail_msg("no file") }
+                let _ = mcp.skills.verify_resource_contents(x, result.contents[0])?
+            }
+        }
+        let _ = mcp.events.list_page(mut c)?
+        let .Some(.Raw { value: kinds }) = exchange(s, mut c) else { return std.test.fail_msg("no events") }
+        let known = mcp.events.decode_list(kinds)?
+        assert known.skipped.is_empty() && known.events.any({ e => e.name == "notes.added" })
+        for n in 1..3u64 { happens(s, n) }
+        let _ = mcp.events.poll(mut c, "notes.added", .None, .Some("1"))?
+        let .Some(.Raw { value: news }) = exchange(s, mut c) else { return std.test.fail_msg("no news") }
+        assert [e.event_id.clone() for e in mcp.events.decode_poll(news)?.events] == ["evt_2"]
+    }
 }

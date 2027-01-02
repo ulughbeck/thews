@@ -8,8 +8,6 @@ pkg=$1; shift
 # BUILD_AS keeps the builds of several people or agents apart, in the same checkout.
 ws="$root/.tmp/ws/${BUILD_AS:+$BUILD_AS-}$pkg"
 export PATH="$root/.tools:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$root/.tmp/t" XDG_CACHE_HOME="$root/.tmp/cache"
-# Only OpenSSL's own folder. Blood looks at everything in a folder that it links from before it reuses a test's result.
-[ "$(uname -s)" != Darwin ] || export LIBRARY_PATH="/opt/homebrew/opt/openssl/lib:/usr/local/opt/openssl/lib"
 mkdir -p "$ws" "$TMPDIR"
 # Where a package lives. The SDK's package is called guest, because that's what an app is to the server.
 home() { for d in "src/$1" "tests/$1" "sdk/$1" "sdk/libs/$1" ".tools/libs/$1" "$1"; do [ ! -f "$root/$d/package.blood" ] || { echo "$root/$d"; return; }; done
@@ -27,7 +25,7 @@ while [ -n "$todo" ]; do
 done
 list=""
 for p in $members; do rsync -a --delete --exclude .blood --exclude package.lock --exclude /ui --exclude /libs "$(home "$p")/" "$ws/$p/"; list="$list\"$p\","; done
-{ echo "Workspace { members: [$list], toolchain: \"0.0.25\","
+{ echo "Workspace { members: [$list], toolchain: \"0.0.30\","
   # A package that one of ours uses itself has its rights there, and Blood refuses them a second time.
   uses() { (cd "$ws" && grep -q "name: \"$1\"" $(printf '%s/package.blood ' $members)); }
   if uses http; then if uses schedule; then grep -v '"schedule"' "$root/scripts/grants"; else cat "$root/scripts/grants"; fi; fi; echo "}"; } > "$ws/workspace.blood.new"

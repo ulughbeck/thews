@@ -76,11 +76,27 @@ priv fn type_of(s: std.json.Value) -> str {
 }
 
 /// The allowed values of an enum or const, or none.
-priv fn choices(s: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    if s.get_view("const") is .Some(v) { out.push(v.to_owned()) }
+priv fn choices(s: std.json.Value) -> Vec<std.json.Value> { [c.0.clone() for c in named_choices(s)] }
+/// The same with what to call them: `enumNames`, or the titles of a list of consts, which is how MCP servers name them.
+priv fn named_choices(s: std.json.Value) -> Vec<(std.json.Value, str)> {
+    let out: Vec<(std.json.Value, str)> = []
+    if s.get_view("const") is .Some(v) { out.push((v.to_owned(), label_of(v.to_owned()))) }
     if s.get_view("enum") is .Some(all) {
-        for i in 0..all.len() { if all.at_view(i) is .Some(v) { if !v.is_null() { out.push(v.to_owned()) } } }
+        for i in 0..all.len() {
+            let .Some(v) = all.at_view(i) else { continue }
+            let name = if s.get_view("enumNames") is .Some(names) && names.len() == all.len() && names.at_view(i) is .Some(n) { n.as_str() ?? "" } else { "" }
+            if !v.is_null() { out.push((v.to_owned(), if name.is_empty() { label_of(v.to_owned()) } else { name })) }
+        }
+    }
+    if !out.is_empty() { return out }
+    for key in ["oneOf", "anyOf"] {
+        let .Some(all) = s.get_view(key) else { continue }
+        for i in 0..all.len() {
+            let .Some(o) = all.at_view(i) else { return [] }
+            let .Some(v) = o.get_view("const") else { return [] }
+            let title = text_of(o.to_owned(), "title")
+            out.push((v.to_owned(), if title.is_empty() { label_of(v.to_owned()) } else { title }))
+        }
     }
     out
 }
@@ -352,12 +368,12 @@ priv fn controls(s: std.json.Value, root: std.json.Value, fields: Vec<core.Field
                 let more = if hint.is_empty() { html"" } else { html"<p class='hint'>${hint}</p>" }
                 out.add(html"<fieldset class='group nest'><legend>${label}${if p.required { html"" } else { html" <span class='opt'>optional</span>" }}</legend>$more$inner</fieldset>")
             }
-            .Choice => out.add(menu(base, [Choice { label: label_of(v), value: v.encode() } for v in choices(p.schema)], required))
+            .Choice => out.add(menu(base, [Choice { label: v.1.clone(), value: v.0.encode() } for v in named_choices(p.schema)], required))
             .Boolean => out.add(menu(base, [Choice { value: "true", label: "Yes" }, Choice { value: "false", label: "No" }], required))
             .Checks => {
                 let sent = vals(fields, name)
                 let boxes = html""
-                for v in choices(items(p.schema, root)) { boxes.add(pick("checkbox", name, v.encode(), label_of(v), "", sent.contains(v.encode()))) }
+                for v in named_choices(items(p.schema, root)) { boxes.add(pick("checkbox", name, v.0.encode(), v.1, "", sent.contains(v.0.encode()))) }
                 let more = if hint.is_empty() { html"" } else { html"<p class='hint'>${hint}</p>" }
                 let bad = if error.is_empty() { html"" } else { html"<p class='err bad small'>${error}</p>" }
                 out.add(html"<fieldset class='group nest'><legend>${label}${if p.required { html"" } else { html" <span class='opt'>optional</span>" }}</legend>$more$boxes$bad</fieldset>")

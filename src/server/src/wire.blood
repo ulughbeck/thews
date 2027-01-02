@@ -67,7 +67,7 @@ priv fn with_workers(c: host.Core, o: Opened, r: runner.Runner, b: engine.Browse
         engine.get_early(b)
         let talking = fork { socket.work(sockets) }
         tasks.push_linear(fork { get_ready(c, r, stop) })
-        tasks.push_linear(fork { end_builds(r, stop) })
+        tasks.push_linear(fork { end_waits(c, r, stop) })
         let r = try serve(o, stop)
         stop.store(true, .SeqCst)
         // Browsers are put away by the host first, and only then their own work ends.
@@ -81,9 +81,10 @@ priv fn with_workers(c: host.Core, o: Opened, r: runner.Runner, b: engine.Browse
     }
     result?
 }
-/// A build ends as soon as Thews is told to, because a request that waits for one would hold up everything else.
-priv fn end_builds(r: runner.Runner, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+/// Builds and pages stop waiting as soon as Thews is told to end, because their requests would hold up everything else.
+priv fn end_waits(c: host.Core, r: runner.Runner, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
     while !stop.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(200)) }
+    host.hang_up(c)
     runner.wind_down(r)
 }
 /// The built-in app needs the compiler, so it comes after it.

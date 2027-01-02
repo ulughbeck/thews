@@ -81,7 +81,8 @@ pub shareable extern service Curl {
     fn set_text(h: u64, opt: i32, ...v: std.ffi.CStr) -> i32 = "curl_easy_setopt"
     fn set_ptr(h: u64, opt: i32, ...v: u64) -> i32 = "curl_easy_setopt"
     fn set_writer(h: u64, opt: i32, ...v: std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>) -> i32 = "curl_easy_setopt"
-    fn get_long(h: u64, info: i32, ...v: u64) -> i32 = "curl_easy_getinfo"
+    fn get_long(h: u64, info: i32, ...mut v: i64) -> i32 = "curl_easy_getinfo"
+    fn get_int(h: u64, info: i32, ...mut v: i32) -> i32 = "curl_easy_getinfo"
     fn send(h: u64, from: u64, n: u64, mut sent: u64) -> i32 = "curl_easy_send"
     fn recv(h: u64, @ptr mut to: [u8], n: u64, mut got: u64) -> i32 = "curl_easy_recv"
     fn append(list: u64, s: std.ffi.CStr) -> u64 = "curl_slist_append"
@@ -110,7 +111,6 @@ pub shareable extern service Curl {
     fn load(mut to: Sink, from: u64, n: u64) -> u64 = "memcpy"
     fn store(to: u64, from: Sink, n: u64) -> u64 = "memcpy"
     fn load_i32(mut to: i32, from: u64, n: u64) -> u64 = "memcpy"
-    fn load_i64(mut to: i64, from: u64, n: u64) -> u64 = "memcpy"
 }
 
 /// Bytes libcurl has delivered, in C memory because its callback outlives any Blood borrow. With a `file` they go there
@@ -238,13 +238,8 @@ priv fn header_lines(headers: Vec<core.Field>) -> Vec<str> {
 }
 
 priv fn token(s: str) -> bool {
-    let marks = "!#$%&'*+-.^_`|~"
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        if !plain && (b > 127 || !marks.contains(s[i..i + 1])) { return false }
-    }
-    s.len() > 0
+    let marks = b"!#$%&'*+-.^_`|~"
+    s != "" && std.slice.all(std.bytes.of_str(s), { b => std.text.is_ascii_alnum(b) || std.slice.any(marks, { m => m == b }) })
 }
 
 priv fn ctext(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { core.Fault } {
@@ -384,13 +379,8 @@ priv fn start_of(file: u64) -> std.bytes.Bytes needs { Curl } fails { core.Fault
 const MAX_REFUSAL: u64 = 65536
 
 priv fn info(h: u64, what: i32) -> i64 needs { Curl } {
-    let slot = Curl.malloc(8)
-    if slot == 0 { return 0 }
-    defer Curl.free(slot)
-    if Curl.get_long(h, what, slot) != 0 { return 0 }
     let n: i64 = 0
-    let _ = Curl.load_i64(mut n, slot, 8)
-    n
+    if Curl.get_long(h, what, mut n) == 0 { n } else { 0 }
 }
 
 /// Drives one transfer and returns its CURLcode. It sleeps between steps rather than waiting inside libcurl,
@@ -481,10 +471,5 @@ priv fn response_headers(raw: str) -> (Vec<core.Field>, bool) {
 
 /// These describe the encoded body, which the caller never sees.
 priv fn without_encoding(fields: Vec<core.Field>) -> Vec<core.Field> {
-    let out: Vec<core.Field> = []
-    for f in fields {
-        let name = core.lower(f.name)
-        if name != "content-encoding" && name != "content-length" { out.push(f.clone()) }
-    }
-    out
+    fields.filter({ f => !std.text.eq_ignore_ascii_case(f.name, "content-encoding") && !std.text.eq_ignore_ascii_case(f.name, "content-length") })
 }

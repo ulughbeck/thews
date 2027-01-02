@@ -305,6 +305,8 @@ pub const BUILT_IN: str = "thews"
 pub fn owner() -> Caller { Caller { kind: "owner", id: "dashboard" } }
 /// Whether this caller can see an app.
 pub fn Caller.sees(c: Caller, slug: str) -> bool { if slug == BUILT_IN { c.manages() } else { c.kind != "agent" || c.apps.is_empty() || c.apps.contains(slug) } }
+/// Whether this caller has every app, also the ones that come later.
+pub fn Caller.sees_every_app(c: Caller) -> bool { c.kind != "agent" || c.apps.is_empty() }
 /// Whether this caller can find and use one tool.
 pub fn Caller.permits(c: Caller, slug: str, t: ToolDef) -> bool {
     if !c.sees(slug) { return false }

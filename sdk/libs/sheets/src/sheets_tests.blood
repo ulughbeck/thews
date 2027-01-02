@@ -80,6 +80,12 @@ test "a file as Excel saves it" {
     assert s[0].rows == [[], ["", "Name", "", "Apple "], [], ["2026-07-01", "2026-07-01T09:00:00", "1234.5", "2026-07-01", "12:00:00", "0.1", "true", "#N/A", "a < b", "0.0015", "", "7"]]
     assert read_xlsx(excel("<row><c s='1'><v>0</v></c></row>", "<workbookPr date1904='1'/>")?)?[0].rows == [["1904-01-01"]]
 }
+test "odd names of files inside don't keep a sheet from being read" {
+    let z = zip.Archive.from_bytes(excel("<row><c><v>1</v></c></row>")?)?
+    z.put("docProps\\thumbnail.jpeg", [], .Stored)?
+    z.put("/customXml/../item1.xml", [], .Stored)?
+    assert read_xlsx(zip.Archive.to_bytes(z))?[0].rows == [["1"]]
+}
 priv fn one(name: str, c: Cell) -> bool { (try write_xlsx([Table { name: name.clone(), rows: [[c.clone()]] }])).is_ok() }
 test "files that can't be read or written say why" {
     assert (try read_xlsx(std.bytes.of_str("a,b"))).is_err() && (try read_xlsx([])).is_err() && (try read_xlsx(made([("a", "b")])?)).is_err()

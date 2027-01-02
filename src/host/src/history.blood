@@ -94,7 +94,7 @@ priv struct Past { parents: Vec<str>, tree: str }
 priv fn history_of(c: Core, uid: str) -> std.SecureMap<str, Past> needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
     let out = keyed<Past>()?
     for r in rows(c, "SELECT id,parents,tree FROM revisions WHERE app=?", [txt(uid)])? {
-        out.insert(r.s(0), Past { parents: [p.clone() for p in r.s(1).split(" ") if !p.is_empty()], tree: r.s(2) })
+        out.insert(r.s(0), Past { parents: std.text.split_whitespace(r.s(1)), tree: r.s(2) })
     }
     out
 }

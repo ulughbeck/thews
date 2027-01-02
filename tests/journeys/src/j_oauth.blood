@@ -33,7 +33,8 @@ priv fn oauth(mut w: World) needs { Outside } fails { Bad } {
     same("token requests before expiry", "${w.count("POST", "/oauth/token")?}", "1")?
     nap(GOOD_MS)
     // Refresh tokens work once here, and a second use revokes the lot. So calls that race must share one refresh.
-    let got = std.tasks.for_n_bounded(4, 4) { _ => list_at_once(w.port, w.token) }
+    let (port, token) = (w.port, w.token.clone())
+    let got = std.tasks.for_n_bounded(4, 4) { _ => list_at_once(port, token) }
     for g in got { has("a call right after expiry", g, "Welcome note for bob")? }
     same("token requests after four calls at once", "${w.count("POST", "/oauth/token")?}", "2")?
     let _ = w.halt(9)?

@@ -40,6 +40,8 @@ priv fn background(mut w: World) needs { Outside } fails { Bad } {
     let _ = w.halt(15)?
     w.serve()?
     let link = b.waiting()?
+    // The app that listens to Thews can tell the person, with the page where they answer.
+    w.tells("approval_waiting: flow.brew http://127.0.0.1:${w.port}$link")?
     let ask = b.open(link)?
     has("the question", ask.main(), "How much tea?")?
     let wrong_kind = b.submit(ask, link, [head("in/cups", "many")], "send")?
@@ -70,15 +72,17 @@ priv fn background(mut w: World) needs { Outside } fails { Bad } {
     b.submit(b.open(list)?, sched, [], "pause")?
     has("the schedule after pausing", b.open(list)?.main(), "Paused")?
 }
+/// Waits until this tool returns exactly this.
+priv fn World.returns(w: World, tool: str, expected: str) needs { Outside } fails { Bad } {
+    let _ = std.test.wait_until(std.time.seconds(15), std.time.millis(150)) { w.call(tool)?.encode() == expected }?
+    same("what $tool returns", w.call(tool)?.encode(), expected)?
+}
 /// Waits until the listener has heard exactly this.
-pub fn World.hears(w: World, expected: str) needs { Outside } fails { Bad } {
-    let end = now_ms() + 15_000
-    loop {
-        let got = w.call("listener.heard")?.encode()
-        if got == expected { return }
-        if now_ms() > end { fail wrong("the listener should have heard $expected but heard ${cut(got, 400)}") }
-        nap(150)
-    }
+pub fn World.hears(w: World, expected: str) needs { Outside } fails { Bad } { w.returns("listener.heard", expected)? }
+/// Waits until the listener has heard from Thews what starts like this.
+pub fn World.tells(w: World, expected: str) needs { Outside } fails { Bad } {
+    let _ = std.test.wait_until(std.time.seconds(15), std.time.millis(150)) { w.call("listener.told")?.encode().contains("\"$expected") }?
+    has("what Thews said", w.call("listener.told")?.encode(), "\"$expected")?
 }
 
 priv fn hooks(w: World, b: Browser) needs { Outside } fails { Bad } {
@@ -108,6 +112,8 @@ priv fn hooks(w: World, b: Browser) needs { Outside } fails { Bad } {
     want(again == 200, "a repeated delivery answered $again")?
     same("another delivery", "${w.deliver(url, "five", "")?}", "200")?
     w.gets("[\"one\",\"five\"]")?
+    same("a delivery that the app can't handle", "${w.deliver(url, "broken", "")?}", "500")?
+    w.tells("run_failed: flow.incoming http://127.0.0.1:${w.port}/activity/run_")?
     w.not_on_disk("fixture-hook-secret")?
 }
 /// Has the fixture send a webhook and returns what the receiver answered.
@@ -116,12 +122,4 @@ pub fn World.deliver(w: World, url: str, id: str, more: str) -> u64 needs { Outs
     want(r.status == 200, "/send-hook answered ${r.status}: ${cut(r.body, 300)}")?
     at(parse("/send-hook", r.body)?, "status").as_u64() ?? 0
 }
-pub fn World.gets(w: World, expected: str) needs { Outside } fails { Bad } {
-    let end = now_ms() + 15_000
-    loop {
-        let got = w.call("flow.deliveries")?.encode()
-        if got == expected { return }
-        if now_ms() > end { fail wrong("the app should have stored $expected but has ${cut(got, 400)}") }
-        nap(150)
-    }
-}
+pub fn World.gets(w: World, expected: str) needs { Outside } fails { Bad } { w.returns("flow.deliveries", expected)? }

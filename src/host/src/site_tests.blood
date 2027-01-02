@@ -91,8 +91,47 @@ test "remote MCP tools" {
         let r = ask_for(c, core.owner(), "net.write", ops_input([say("mcp.list", "{\"slot\":\"api\",\"url\":\"https://api.test/mcp\"}"), say("mcp.call", "{\"slot\":\"api\",\"url\":\"https://api.test/mcp\",\"tool\":\"list\",\"input\":{\"a\":1}}")]))?
         assert r.result.contains("\"name\":\"add-note\"")
         assert r.result.contains("{\\\"name\\\":\\\"list\\\",\\\"arguments\\\":{\\\"a\\\":1}}")
-        assert sent(f)[5].contains("mcp-session-id=s1")
-        assert sent(f)[5].contains("authorization=Bearer tok-secret-1")
+        assert sent(f)[6].contains("mcp-session-id=s1")
+        assert sent(f)[6].contains("authorization=Bearer tok-secret-1")
+    }
+}
+priv fn remote_call(path: str, more: str) -> str { say("mcp.call", "{\"slot\":\"api\",\"url\":\"https://a.test/$path\",\"tool\":\"send\",\"input\":{\"mail\":{\"to\":\"Zoë\"}},\"asks\":true$more}") }
+test "a remote MCP server of the new revision gets its headers and may ask" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER).replace("https://api.test", "https://a.test"))?
+        let _ = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?
+        let r = ask_for(c, core.owner(), "net.write", ops_input([remote_call("new", ""), remote_call("new", ",\"responses\":{\"q\":{\"action\":\"accept\"}},\"state\":\"st\""), remote_call("tomorrow", ""), remote_call("down", "")]))?
+        let out = parse_json(r.result, "result")?
+        assert gets((out.at_view(0) ?? std.json.Value.Null).to_owned(), "resultType") == "input_required"
+        let done = getj((out.at_view(1) ?? std.json.Value.Null).to_owned(), "structuredContent")
+        assert done == "{\"answer\":{\"q\":{\"action\":\"accept\"}},\"state\":\"st\"}"
+        assert r.result.contains("speaks only 2030-01-01") && r.result.contains("answered 503: back at noon") && !r.result.contains("tok-secret-1")
+        // Met, called, asked which headers it wants, called again. After that it's known.
+        let all = [l.clone() for l in sent(f) if l.contains("https://a.test/new")]
+        assert all.len() == 5 && all[0].contains("server/discover") && all[2].contains("tools/list") && all[4].contains("mcp-param-to==?base64?Wm/Dqw==?=")
+    }
+}
+priv fn visit(c: Core, who: core.Caller) -> str needs { core.Net, core.Vault, core.Runner, core.Engine, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } { ask_for(c, who, "net.write", ops_input([remote_call("visits", "")]))?.result }
+test "a caller keeps its session with an older MCP server, and nobody else gets it" {
+    let f = new_fake()
+    defer std.sync.Shared.release_mutex(move f)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, FakeRunner(f), FakeNet(f), FakeVault, FakeEngine(f) } {
+        let c = open(options())?
+        defer close(move c)
+        install(c, "net", "ops", net_app("p", BEARER).replace("https://api.test", "https://a.test"))?
+        let a = add_account(c, "net", "api", "key", "Mine", token("tok-secret-1"))?
+        assert visit(c, core.owner())?.contains("\"visit\":1") && visit(c, core.owner())?.contains("\"visit\":1")
+        // The server forgot it, so there's a new one, and the call goes through.
+        with_fake(f) { x => x.visits += 1 }
+        assert visit(c, core.owner())?.contains("\"visit\":3") && visit(c, core.owner())?.contains("\"visit\":3")
+        assert visit(c, core.Caller { kind: "owner", id: "someone" })?.contains("\"visit\":4")
+        // Another sign-in can be another person.
+        replace_creds(c, a.id, host.vault.Creds { fields: [host.vault.Item { name: "token", value: host.vault.plain("tok-secret-2") }] })?
+        assert visit(c, core.Caller { kind: "owner", id: "someone" })?.contains("\"visit\":5")
     }
 }
 

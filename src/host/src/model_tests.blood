@@ -76,7 +76,7 @@ test "every order of answers, work, crashes and cancelling keeps the rules" {
 priv struct World { id: str = "", hand: Hand = .Idle, changes: u8 = 0, answers: u8 = 0 }
 priv fn forget_entry(move e: Entry) { let Entry { run, step } = move e }
 /// Does one act on the real host. False when the host refused it.
-priv fn do_act(c: Core, mut w: World, a: Act) -> bool needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn do_act(c: Core, mut w: World, a: Act) -> bool needs { core.Net, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let s = Step { seq: 0, op: "kv.set", hash: "h", detail: "" }
     match a {
         .Approve | .Deny => {
@@ -254,7 +254,7 @@ priv fn killed_after(n: i64) -> str needs { std.test.Asserts, std.sys.Fs, std.sy
             assert sent(f).len() == 1
             assert after.result.ends_with(",1]")
         }
-        if finished { "" } else { state_text(before) }
+        if finished { "" } else { before.name() }
     }
 }
 /// Tries every second write from `n` on, until the run gets through.

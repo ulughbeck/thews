@@ -40,7 +40,7 @@ priv fn drive_run(c: Core, id: str) needs { core.Net, core.Vault, core.Runner, c
     let r = run_row(c, id)?
     if r.status != .Running { return }
     if r.kind == .Tool && !decide_input(c, r)? { return }
-    let entry = if r.kind == .Execute { "program" } else { kind_text(r.kind) }
+    let entry = if r.kind == .Execute { "program" } else { r.kind.name() }
     let first = host.vault.plain("{\"entry\":${core.quote(entry)},\"name\":${core.quote(r.name)},\"input\":${raw_input(r)?.reveal()}}")
     let manifest = if r.version.is_empty() { core.Manifest { title: "" } } else { manifest_of(c, r.version)? ?? core.Manifest { title: "" } }
     let ctx = Ctx { run: r, manifest }
@@ -73,6 +73,7 @@ priv fn pause(c: Core, ctx: Ctx, p: Next) needs { std.sys.Fs, std.sys.Clock, std
             atomically(c) { d => try {
                 if run(mut d, "UPDATE runs SET status='waiting', approval=? WHERE id=? AND status='running'", [txt(request), txt(id)])? == 0 { return .Ok(()) }
                 insert_approval(mut d, request, id, seq.to_i64(), .Input, ctx.run.slug, ctx.run.name, title, detail, schema, at)?
+                tell_waiting(c, mut d, id, request, at)?
                 mirror_up(mut d, id)?
             } }?
         }

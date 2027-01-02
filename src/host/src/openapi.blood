@@ -49,16 +49,10 @@ priv fn read_api(text: str, from: str) -> Document fails { core.Fault } {
     if shelf is .Object { keys, values: _ } { for i in 0..keys.len() { at.insert(keys.get(i).clone(), i) } }
     Document { root, old, from: from.clone(), at, shelf }
 }
-priv fn follow(v: std.json.Value, path: Vec<str>, i: u64) -> Option<std.json.Value> {
-    if i == path.len() { return .Some(v.clone()) }
-    if v.is_array() { return if v.at_view(std.num.parse_u64(path[i]) ?? v.len()) is .Some(x) { follow(x, path, i + 1) } else { .None } }
-    if v.get_view(path[i]) is .Some(x) { follow(x, path, i + 1) } else { .None }
-}
 priv fn find_ref(d: Document, pointer: str) -> Option<std.json.Value> {
     if !pointer.starts_with("#/") { return .None }
     if shelf_place(d, pointer) is .Some(i) && d.shelf is .Object { keys: _, values } { return .Some(values.get(i).clone()) }
-    let rest = pointer[2..].clone()
-    follow(d.root, [p.replace("~1", "/").replace("~0", "~") for p in rest.split("/")], 0)
+    follow(d.root, pointer_keys(pointer[2..].clone()))
 }
 /// Where a shared schema is, if the pointer is to one.
 priv fn shelf_place(d: Document, pointer: str) -> Option<u64> {
@@ -93,7 +87,7 @@ priv fn api_base(c: Core, d: Document) -> str fails { core.Fault } {
     base_of(c, d, server_in(d.root) ?? "/")?
 }
 priv fn server_in(v: std.json.Value) -> Option<str> {
-    let .Some(s) = follow(v, ["servers", "0"], 0) else { return .None }
+    let .Some(s) = follow(v, ["servers", "0"]) else { return .None }
     let url = gets(s, "url")
     if s.get_view("variables") is .Some(vars) && vars is .Object { keys, values } { for i in 0..keys.len() { url = url.replace("{${keys.get(i)}}", gets(values.get(i), "default")) } }
     .Some(if url.is_empty() { "/" } else { url })
@@ -119,7 +113,7 @@ priv struct Need { scheme: str, scopes: Vec<str> }
 priv fn operations(c: Core, d: Document, base: str, only: str) -> Vec<Operation> fails { core.Fault } {
     let out: Vec<Operation> = []
     let used = Set.new<str>()
-    let .Some(paths) = follow(d.root, ["paths"], 0) else { return out }
+    let .Some(paths) = follow(d.root, ["paths"]) else { return out }
     let .Object { keys, values } = paths else { return out }
     let origin = net.origin_of(base)?
     for i in 0..keys.len() {
@@ -165,10 +159,10 @@ priv fn read_operation(d: Document, path: str, method: str, item: std.json.Value
                 o.body = "json"
                 o.media = "application/json"
                 o.required = is_true(p, "required")
-                o.schema = follow(p, ["schema"], 0) ?? empty_object()
+                o.schema = follow(p, ["schema"]) ?? empty_object()
                 continue
             }
-            let known = o.params.find_index({ x => x.name == name && x.place == place }).is_some()
+            let known = o.params.any({ x => x.name == name && x.place == place })
             if known || !among(place, ["path", "query", "header", "formData"]) { continue }
             if place == "header" && (!header_name_ok(name) || among(core.lower(name), ["authorization", "accept", "content-type"])) { continue }
             let x = read_param(d, p, name, place)
@@ -198,7 +192,7 @@ priv fn read_param(d: Document, p: std.json.Value, name: str, place: str) -> Par
     let style = if !gets(p, "style").is_empty() { gets(p, "style") } else if kind == "ssv" { "spaceDelimited" } else if kind == "pipes" { "pipeDelimited" } else if place == "query" { "form" } else { "simple" }
     let explode = if d.old { kind == "multi" } else if p.get_view("explode") is .Some(x) { x.as_bool() ?? false } else { style == "form" || style == "deepObject" }
     // Swagger 2 writes the schema's keywords on the parameter itself. A schema under `content` means JSON text.
-    let schema = follow(p, ["schema"], 0) ?? if d.old { p.clone() } else if p.get_view("content").is_some() { style = "json"; empty_object() } else { empty_object() }
+    let schema = follow(p, ["schema"]) ?? if d.old { p.clone() } else if p.get_view("content").is_some() { style = "json"; empty_object() } else { empty_object() }
     Param { name: name.clone(), place: place.clone(), arg: name.clone(), style, explode, required: is_true(p, "required") || place == "path", schema, about: gets(p, "description") }
 }
 /// Swagger 2 lists the fields of a form as parameters.
@@ -230,7 +224,7 @@ priv fn body_kind(media: str) -> str {
 }
 /// Takes the kind of body that is easiest to write. False when a required one has none that works.
 priv fn read_body(d: Document, body: std.json.Value, mut o: Operation) -> bool {
-    let .Some(kinds) = follow(body, ["content"], 0) else { return !is_true(body, "required") }
+    let .Some(kinds) = follow(body, ["content"]) else { return !is_true(body, "required") }
     let .Object { keys, values } = kinds else { return !is_true(body, "required") }
     for want in ["json", "form", "multipart", "text", "binary"] {
         for i in 0..keys.len() {
@@ -238,27 +232,27 @@ priv fn read_body(d: Document, body: std.json.Value, mut o: Operation) -> bool {
             o.body = want.clone()
             o.media = if keys.get(i).contains("*") { "application/octet-stream" } else { keys.get(i).clone() }
             o.required = is_true(body, "required")
-            o.schema = follow(values.get(i), ["schema"], 0) ?? empty_object()
+            o.schema = follow(values.get(i), ["schema"]) ?? empty_object()
             return true
         }
     }
     !is_true(body, "required")
 }
 priv fn read_answer(d: Document, op: std.json.Value, mut o: Operation) {
-    let .Some(all) = follow(op, ["responses"], 0) else { return }
+    let .Some(all) = follow(op, ["responses"]) else { return }
     let .Object { keys, values } = all else { return }
     for i in 0..keys.len() {
         if !keys.get(i).starts_with("2") { continue }
         let r = target(d, values.get(i))
         if d.old {
-            o.answer = follow(r, ["schema"], 0) ?? .Null
+            o.answer = member(r, "schema")
             return
         }
-        let .Some(kinds) = follow(r, ["content"], 0) else { continue }
+        let .Some(kinds) = follow(r, ["content"]) else { continue }
         let .Object { keys: names, values: media } = kinds else { continue }
         for j in 0..names.len() {
             if body_kind(names.get(j)) == "json" {
-                o.answer = follow(media.get(j), ["schema"], 0) ?? .Null
+                o.answer = member(media.get(j), "schema")
                 o.accept = names.get(j).clone()
                 return
             }
@@ -426,7 +420,7 @@ priv fn with_null(list: std.json.Value) -> std.json.Value {
 /// Alternatives, each with everything it needs at once. An operation without its own uses the document's.
 priv fn needs_of(d: Document, op: std.json.Value) -> Vec<Vec<Need>> {
     let out: Vec<Vec<Need>> = []
-    let list = follow(op, ["security"], 0) ?? follow(d.root, ["security"], 0) ?? .Null
+    let list = follow(op, ["security"]) ?? member(d.root, "security")
     for i in 0..list.len() {
         let .Some(x) = list.at_view(i) else { continue }
         let all: Vec<Need> = []
@@ -438,13 +432,13 @@ priv fn needs_of(d: Document, op: std.json.Value) -> Vec<Vec<Need>> {
 /// Whether some operation works without an account.
 priv fn takes_nobody(d: Document, ops: Vec<Operation>) -> bool {
     for o in ops {
-        if o.security.is_empty() && follow(d.root, ["security"], 0).is_some() { return true }
+        if o.security.is_empty() && follow(d.root, ["security"]).is_some() { return true }
         for x in o.security { if x.is_empty() { return true } }
     }
     false
 }
 /// Sign-in methods that the document describes and this host can do. Schemes that are always needed together become one method.
-priv fn auth_methods(c: Core, d: Document, ops: Vec<Operation>) -> Vec<core.AuthMethod> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } {
+priv fn auth_methods(c: Core, d: Document, ops: Vec<Operation>) -> Vec<core.AuthMethod> {
     let out: Vec<core.AuthMethod> = []
     let used = Set.new<str>()
     let .Some(schemes) = follow(d.root, if d.old { ["securityDefinitions"] } else { ["components", "securitySchemes"] }, 0) else { return out }
@@ -486,7 +480,7 @@ priv fn joined_method(d: Document, schemes: std.json.Value, names: Vec<str>, mut
     let m = core.AuthMethod { name: "", title: "Keys", kind: "custom" }
     let inner = Set.new<str>()
     for n in names {
-        let s = target(d, follow(schemes, [n.clone()], 0) ?? return .None)
+        let s = target(d, follow(schemes, [n.clone()]) ?? return .None)
         let field = safe_name(n, mut inner)
         let title = tidy(n, 60)
         match simple_kind(s) {
@@ -510,8 +504,8 @@ priv fn oauth_methods(c: Core, d: Document, s: std.json.Value, name: str, ops: V
         return out
     }
     if gets(s, "type") != "oauth2" { return out }
-    let person: std.json.Value = if d.old { if gets(s, "flow") == "accessCode" { s.clone() } else { .Null } } else { follow(s, ["flows", "authorizationCode"], 0) ?? .Null }
-    let machine: std.json.Value = if d.old { if gets(s, "flow") == "application" { s.clone() } else { .Null } } else { follow(s, ["flows", "clientCredentials"], 0) ?? .Null }
+    let person: std.json.Value = if d.old { if gets(s, "flow") == "accessCode" { s.clone() } else { .Null } } else { follow(s, ["flows", "authorizationCode"]) ?? .Null }
+    let machine: std.json.Value = if d.old { if gets(s, "flow") == "application" { s.clone() } else { .Null } } else { follow(s, ["flows", "clientCredentials"]) ?? .Null }
     let ask = net.resolve(d.from, gets(person, "authorizationUrl")) ?? ""
     let token = net.resolve(d.from, gets(person, "tokenUrl")) ?? ""
     if person.is_object() && secure(ask, c.opt.out) && secure(token, c.opt.out) {

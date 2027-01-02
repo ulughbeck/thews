@@ -104,9 +104,10 @@ test "a response can't grow headers" {
     let r = core.Res { body: "x", headers: [
         core.Field { name: "X-A", value: "1\r\nSet-Cookie: a=b" }, core.Field { name: "X:B", value: "1" }, core.Field { name: "Content-Length", value: "9" },
         core.Field { name: "X-Ok", value: "yes" },
+        core.Field { name: "", value: "nameless" }, core.Field { name: "X Y", value: "1" },
     ] }
     let text = std.text.from_utf8_lossy(render(r, true, false))
-    assert !text.contains("Set-Cookie") && !text.contains("X:B") && text.contains("Content-Length: 1\r\n") && text.contains("X-Ok: yes\r\n")
+    assert !text.contains("Set-Cookie") && !text.contains("X:B") && !text.contains("nameless") && !text.contains("X Y") && text.contains("Content-Length: 1\r\n") && text.contains("X-Ok: yes\r\n")
 }
 
 test "bytes go out as they are, and only Git may send them" {
@@ -121,6 +122,7 @@ test "stdio messages get the headers that HTTP needs" {
     let bad = std.json.decode<Line>("{\"id\":1,\"method\":\"x\\r\\nEvil: 1\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1\\r\\nHost: x\"}}}")?
     let state = std.sync.Mutex.new(Relay { name: "client_1" })
     assert headers_for(m, state) == "Thews-Client: client_1\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: =?base64?w6k=?=\r\n"
+    assert headers_for(Line { method: "events/stream", params: m.params.clone() }, state).contains("Mcp-Name: =?base64?w6k=?=\r\n")
     assert !headers_for(bad, state).contains("Evil: 1") && !headers_for(bad, state).contains("Host: x")
     keep_session(state, Heard { status: 200, body: "{\"result\":{\"protocolVersion\":\"2025-06-18\"}}", session: "s-f-1" })
     assert headers_for(Line { method: "ping" }, state) == "Thews-Client: client_1\r\nMCP-Protocol-Version: 2025-06-18\r\nMcp-Session-Id: s-f-1\r\n"

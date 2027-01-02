@@ -26,8 +26,8 @@ jobs:
       - name: What the build needs
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ca-certificates clang-16 curl git libcurl4-openssl-dev libssl-dev perl procps rsync sqlite3 tzdata xz-utils
-          ln -s clang-16 /usr/bin/clang
+          apt-get install -y -qq --no-install-recommends ca-certificates clang-19 curl git libcurl4-openssl-dev openssl perl procps rsync sqlite3 tzdata xz-utils
+          ln -s clang-19 /usr/bin/clang
           useradd --create-home thews
       - uses: actions/checkout@v7
       # Thews refuses some things to root, and nobody should run it that way.
@@ -43,7 +43,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - run: test -e /opt/homebrew/opt/openssl || brew install openssl
       - run: scripts/setup && scripts/build
       - run: scripts/test core appdb git net socket wasmld dom sheets mail pdftext web guest ui gate dash server host runner
       - run: THEWS_BROWSER_ENGINE=none scripts/journeys

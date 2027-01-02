@@ -6,6 +6,6 @@ Package {
     test_caps: [.Env, .Net, .Process, .Scheduler, .Tty]
     deps: [
         Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Random] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

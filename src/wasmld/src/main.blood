@@ -54,7 +54,7 @@ priv fn read_args(args: Vec<str>) -> Job needs { std.sys.Fs } fails { Bad, std.s
         else if a == "--allow-undefined" { job.want.missing = true }
         // These say what this linker always does, or are for LLVM's optimizer, which Clang runs.
         else if a == "--gc-sections" || a == "--stack-first" || a == "--export-memory" || a == "-O2" || a == "--rsp-quoting=posix" { }
-        else if a.starts_with("--lto-O") || a.starts_with("--mllvm=-mattr=") || a.starts_with("--thinlto-cache-dir=") { }
+        else if a.starts_with("--lto-O") || a.starts_with("--mllvm=-mattr=") || a.starts_with("--thinlto-") { }
         else if a.starts_with("-") { fail bad("unknown option $a") }
         else { job.inputs.push(a) }
     }
@@ -67,25 +67,25 @@ priv fn read_args(args: Vec<str>) -> Job needs { std.sys.Fs } fails { Bad, std.s
 /// The words of a file with options: separated by spaces and lines, with quotes and backslashes as in a shell.
 fn words(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let word = std.bytes.Writer.new()
+    let word = Vec.new<u8>()
     let (quote, started, escaped): (u8, bool, bool) = (0, false, false)
     for c in std.bytes.of_str(text) {
         if escaped {
-            word.push_u8(c)
+            word.push(c)
             escaped = false
         } else if c == '\\' && quote != '\'' {
             escaped = true
             started = true
-        } else if quote != 0 { if c == quote { quote = 0 } else { word.push_u8(c) } }
+        } else if quote != 0 { if c == quote { quote = 0 } else { word.push(c) } }
         else if c == '"' || c == '\'' {
             quote = c
             started = true
         } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
             if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
-            word = std.bytes.Writer.new()
+            word = Vec.new<u8>()
             started = false
         } else {
-            word.push_u8(c)
+            word.push(c)
             started = true
         }
     }

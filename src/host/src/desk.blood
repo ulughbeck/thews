@@ -281,7 +281,7 @@ priv fn desk_source(c: Core, a: DeskArgs) -> str needs { std.sys.Fs } fails { co
     enc(out)
 }
 /// Changes only the named files unless `replace` is set. `base` is the revision that the change was made from.
-priv fn desk_save(c: Core, who: core.Caller, a: DeskArgs) -> core.Revision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn desk_save(c: Core, who: core.Caller, a: DeskArgs) -> core.Revision needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     if a.files.is_empty() && a.remove.is_empty() && a.edits.is_empty() { fail core.fault("invalid", "give files, edits or remove") }
     if a.replace && !a.edits.is_empty() { fail core.fault("invalid", "replace gives the whole source, so it takes no edits") }
     if a.replace { return save_source(c, a.slug, a.files, a.note, a.base, author(who))? }
@@ -290,9 +290,8 @@ priv fn desk_save(c: Core, who: core.Caller, a: DeskArgs) -> core.Revision needs
     let merged = a.files.clone()
     let before = source_of(c, app, base)?
     for e in a.edits {
-        if merged.find_index({ f => f.path == e.path }).is_none() {
-            let at = before.find_index({ f => f.path == e.path }) ?? fail core.fault("not_found", "there is no file ${core.cut(e.path, 100)} to edit")
-            merged.push(before[at].clone())
+        if !merged.any({ f => f.path == e.path }) {
+            merged.push(before.find({ f => f.path == e.path }) ?? fail core.fault("not_found", "there is no file ${core.cut(e.path, 100)} to edit"))
         }
         for f in mut merged { if f.path == e.path { f.text = edited(f.text, e)? } }
     }

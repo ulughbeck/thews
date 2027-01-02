@@ -2,4 +2,5 @@
 Package {
     name: "wasmld", entry: "wasmld.main", caps: [.Env, .Fs, .Process, .Stdio]
     test_caps: [.Clock, .Random]
+    deps: [Dep { name: "binfmt", source: .Blood }]
 }

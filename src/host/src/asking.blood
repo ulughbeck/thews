@@ -101,6 +101,7 @@ priv fn decide_input(c: Core, r: RunRow) -> bool needs { core.Vault, core.Runner
     atomically(c) { d => try {
         if run(mut d, "UPDATE runs SET status='waiting', approval=?, undecided=0 WHERE id=? AND status='running'", [txt(request), txt(r.id)])? == 0 { return .Ok(()) }
         insert_approval(mut d, request, r.id, -1, .Approval, r.slug, r.name, title, r.input, "", at)?
+        tell_waiting(c, mut d, r.id, request, at)?
         mirror_up(mut d, r.id)?
     } }?
     false

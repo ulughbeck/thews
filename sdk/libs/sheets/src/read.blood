@@ -5,7 +5,8 @@ const MOST_CELLS: u64 = 5_000_000
 
 /// The sheets of an Excel file (`.xlsx`), in their order. Hidden ones are there too.
 pub fn read_xlsx(data: [u8]) -> Vec<Sheet> fails { BadFile } {
-    let z = zip.Archive.from_bytes(data) catch { e => fail bad("this isn't an .xlsx file. The older .xls has to be saved as .xlsx first") }
+    // Some programs put in files with a backslash in their name. Nothing is unpacked to a disk here, so names can't do harm.
+    let z = zip.Archive.from_bytes_with(data, zip.Options { validate_paths: false }) catch { e => fail bad("this isn't an .xlsx file. The older .xls has to be saved as .xlsx first") }
     let links: Map<str, str> = Map.new()
     let book = "xl/workbook.xml"
     each(part(z, "_rels/.rels")?) { t, b => if t.named(b, "Relationship") && value(t, b, "Type").ends_with("/officeDocument") { book = place("", value(t, b, "Target")) } }?

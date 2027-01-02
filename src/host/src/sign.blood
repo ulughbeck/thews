@@ -30,26 +30,12 @@ priv fn place(p: core.Placement, value: str, mut req: core.HttpReq) {
         "path" => {
             let end = req.url.find("?") ?? req.url.len()
             let from = req.url.find_from("/", 8) ?? end
-            let part = ""
-            std.enc.push_percent(mut part, value, .Component)
             // A colon is fine in a path, and some services insist on it.
+            let part = std.enc.percent_encode(value, .Component).replace("%3A", ":")
             let path = req.url[from..end].clone()
-            req.url = "${req.url[0..from]}${path.replace(p.name, part.replace("%3A", ":"))}${req.url[end..]}"
+            req.url = "${req.url[0..from]}${path.replace(p.name, part)}${req.url[end..]}"
         }
-        _ => {
-            let kind = core.lower(core.header(req.headers, "content-type") ?? "")
-            let text = value.clone()
-            if kind.contains("json") {
-                let quoted = std.json.encode(value)
-                text = quoted[1..quoted.len() - 1].clone()
-            }
-            if kind.contains("form-urlencoded") {
-                let part = ""
-                std.enc.push_percent(mut part, value, .Form)
-                text = part
-            }
-            req.body = req.body.replace(p.name, text)
-        }
+        _ => { req.body = req.body.replace(p.name, in_body(value, core.lower(core.header(req.headers, "content-type") ?? ""))) }
     }
 }
 
@@ -136,7 +122,7 @@ priv fn template_problem(template: str, fields: Vec<core.FieldDef>) -> str {
             if !inner.is_empty() { return inner }
             continue
         }
-        if fields.find_index({ f => f.name == what }).is_none() { return "there's no field called '${core.cut(what, 40)}'" }
+        if !fields.any({ f => f.name == what }) { return "there's no field called '${core.cut(what, 40)}'" }
     }
     ""
 }
@@ -167,11 +153,11 @@ priv fn sign_aws(service: str, zone: str, x: host.vault.Creds, at: i64, mut req:
     if !x.field("session_token").is_empty() { req.headers.push(core.Field { name: "X-Amz-Security-Token", value: x.field("session_token").reveal() }) }
     let signed: Vec<core.Field> = [core.Field { name: "host", value: host }]
     for h in req.headers { if core.lower(h.name).starts_with("x-amz-") || core.lower(h.name) == "content-type" { signed.push(core.Field { name: core.lower(h.name), value: h.value.trim() }) } }
-    signed.sort_by { a, b => a.name.cmp(b.name) }
+    signed.sort_by_key({ h => h.name.clone() })
     let names = std.text.join([h.name.clone() for h in signed], ";")
     let pairs = [p.clone() for p in u.query.split("&") if !p.is_empty()]
     pairs = [if p.contains("=") { p.clone() } else { "$p=" } for p in pairs]
-    pairs.sort_by { a, b => a.cmp(b) }
+    pairs.sort()
     let path = if u.path.is_empty() { "/" } else { u.path.clone() }
     // S3 signs the path as it is sent. The other services encode it once more.
     if service != "s3" { path = path.replace("%", "%25") }

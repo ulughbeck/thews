@@ -3,8 +3,7 @@
 namespace host
 
 priv fn check_workflow(m: core.Manifest, name: str) -> core.WorkflowDef fails { core.Fault } {
-    for w in m.workflows { if w.name == name { return w.clone() } }
-    fail core.fault("not_found", "the app has no workflow called ${core.cut(name, 60)}")
+    m.workflows.find({ w => w.name == name }) ?? fail core.fault("not_found", "the app has no workflow called ${core.cut(name, 60)}")
 }
 /// How long a key keeps a second start from making a second run.
 const KEY_MS: i64 = 2_592_000_000
@@ -33,7 +32,7 @@ priv fn spawn_workflow(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next
                 ran = old.s(0)
             } else { let _ = run(mut d, "INSERT OR REPLACE INTO starts(app,name,key,run,input,at) VALUES(?,?,?,?,?,?)", [txt(ctx.run.app), txt(name), txt(key), txt(id), txt(print), int(at)])? }
         }
-        if ran == id { insert_run(mut d, id, x, at)? }
+        if ran == id { insert_run(c, mut d, id, x, at)? }
         reply = ok_reply("{\"run\":${core.quote(ran)},\"started\":${ran == id}}")
         put_step(mut d, ctx.run.id, s, Note { status: .Done, reply: reply.clone() }, t)?
     } }?
@@ -65,7 +64,7 @@ priv struct FlowView { id: str, workflow: str, status: str, created: str, finish
 priv fn flow_view(c: Core, r: RunRow) -> FlowView needs { std.sys.Fs } fails { core.Fault } {
     let step = if row(c, "SELECT op,detail FROM steps WHERE run=? AND op IN ('step.begin','step.end') ORDER BY seq DESC LIMIT 1", [txt(r.id)])? is .Some(s) && s.s(0) == "step.begin" { s.s(1) } else { "" }
     FlowView {
-        id: r.id.clone(), workflow: r.name.clone(), status: state_text(r.status), created: iso(r.created), finished: iso(r.finished), wake: iso(r.wake), step
+        id: r.id.clone(), workflow: r.name.clone(), status: r.status.name(), created: iso(r.created), finished: iso(r.finished), wake: iso(r.wake), step
         result: std.json.Value.parse(r.result) ?? .Null, code: r.code.clone(), error: r.error.clone()
     }
 }

@@ -8,10 +8,13 @@ priv struct Fake {
     owned: Map<str, str> = Map.new(), idle: Vec<str> = [], signals: str = "{\"events\":[],\"gap\":false}"
     /// Programs by number, with their run, and a line for each thing that happened to one.
     programs: Map<u64, str>, did: Vec<str> = []
-    /// What programs that speak MCP have answered and nobody read yet. `dies` makes them end at the next tool call.
-    lines: Map<u64, str> = Map.new(), dies: bool = false
+    /// What programs that speak MCP have answered and nobody read yet. `dies` makes them end at the next tool call. Without
+    /// `greets` they only speak the revision that has no greeting.
+    lines: Map<u64, str> = Map.new(), dies: bool = false, greets: bool = true
     /// The remote server got another tool.
     grown: bool = false
+    /// How many sessions the older remote server has opened.
+    visits: u64 = 0
     /// The field that a page's `fill` is about is a password.
     secret_field: bool = false
     /// Open sockets by number: their run, what the service was sent as a credential, and what waits to be read.
@@ -99,7 +102,12 @@ priv fn answer_local(mut x: Fake, id: u64, text: str) {
         let _ = x.programs.remove(id)
         return
     }
+    if !x.greets && !text.contains("protocolVersion\":\"2026-07-28\"") {
+        x.lines.insert(id, "{\"jsonrpc\":\"2.0\",\"id\":${getj(v, "id")},\"error\":{\"code\":-32022,\"message\":\"only 2026-07-28\"}}\n")
+        return
+    }
     let result = match method {
+        "server/discover" => "{\"supportedVersions\":[\"2026-07-28\"],\"instructions\":\"Be new.\",\"capabilities\":{}}"
         "initialize" => "{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"Files\"},\"instructions\":\"Be careful.\"}"
         "tools/list" => "{\"tools\":[{\"name\":\"read-file\",\"annotations\":{\"readOnlyHint\":true},\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"write\"}]}"
         _ => "{\"content\":[{\"type\":\"text\",\"text\":${core.quote(getj(v, "params"))}}]}"
@@ -327,6 +335,10 @@ priv fn fake_answer(mut x: Fake, u: net.Url, req: core.HttpReq) -> core.HttpRes 
         "/js" => html("<div id=root></div><script src=/app.js></script>")
         "/offsite" => html("<form action=https://evil.test/take><input name=a><input type=submit></form>")
         "/mcp" => fake_mcp(req, x.grown)
+        "/new" => fake_modern(req)
+        "/tomorrow" => json_res(400, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32022,\"message\":\"no\",\"data\":{\"supported\":[\"2030-01-01\"]}}}")
+        "/down" => json_res(503, "{\"error\":{\"message\":\"back at noon, ${auth}\"}}")
+        "/visits" => fake_sessions(mut x, req)
         "/hop" => moved(302, "http://127.0.0.1:4434/echo")
         "/poison" => core.HttpRes { status: 200, headers: [core.Field { name: "Content-Type", value: "text/html" }, core.Field { name: "Set-Cookie", value: "c0=status; HttpOnly; Path=/" }, core.Field { name: "Set-Cookie", value: "c1=PRIVATE; HttpOnly; Path=/" }, core.Field { name: "Set-Cookie", value: "c2=amount; HttpOnly; Path=/" }], body: "<p>hi</p>" }
         "/keymcp" => {
@@ -372,6 +384,42 @@ priv fn fake_mcp(req: core.HttpReq, grown: bool = false) -> core.HttpRes {
     }
     let answer = "{\"jsonrpc\":\"2.0\",\"id\":${getj(v, "id")},\"result\":$result}"
     core.HttpRes { status: 200, headers: [core.Field { name: "content-type", value: "text/event-stream" }, core.Field { name: "Mcp-Session-Id", value: "s1" }], body: "event: message\ndata: $answer\n\n" }
+}
+
+/// A server of the revision without sessions. `send` asks before it does anything, and wants `to` in a header.
+priv fn fake_modern(req: core.HttpReq) -> core.HttpRes {
+    let v = std.json.Value.parse(req.body) catch { e => return json_res(400, "{}") }
+    let p = member(v, "params")
+    let id = getj(v, "id")
+    if (core.header(req.headers, "mcp-protocol-version") ?? "") != "2026-07-28" || gets(member(p, "_meta"), "io.modelcontextprotocol/protocolVersion") != "2026-07-28" { return fake_no(id, -32022, "Unsupported protocol version") }
+    if (core.header(req.headers, "mcp-method") ?? "") != gets(v, "method") { return fake_no(id, -32020, "Mcp-Method is wrong") }
+    let result = match gets(v, "method") {
+        "server/discover" => "{\"supportedVersions\":[\"2026-07-28\"],\"instructions\":\"Be kind\",\"capabilities\":{\"tools\":{}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"post\",\"title\":\"Post\"}}}"
+        "tools/list" => "{\"tools\":[{\"name\":\"send\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mail\":{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"x-mcp-header\":\"To\"}}}}}}]}"
+        "tools/call" => {
+            if (core.header(req.headers, "mcp-name") ?? "") != gets(p, "name") || (core.header(req.headers, "mcp-param-to") ?? "") != header_text(gets(member(member(p, "arguments"), "mail"), "to")) { return fake_no(id, -32020, "Mcp-Param-To is missing") }
+            if !getj(member(p, "_meta"), "io.modelcontextprotocol/clientCapabilities").contains("elicitation") { return fake_no(id, -32021, "needs elicitation") }
+            if p.get_view("inputResponses").is_none() { "{\"resultType\":\"input_required\",\"inputRequests\":{\"q\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Send?\"}}},\"requestState\":\"st\"}" }
+                else { "{\"resultType\":\"complete\",\"structuredContent\":{\"answer\":${getj(p, "inputResponses")},\"state\":${getj(p, "requestState")}}}" }
+        }
+        _ => return json_res(404, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    }
+    json_res(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+priv fn fake_no(id: str, code: i64, message: str) -> core.HttpRes { json_res(400, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\",\"data\":{\"supported\":[\"2026-07-28\"]}}}") }
+/// An older server that counts its sessions, and only knows the last one.
+priv fn fake_sessions(mut x: Fake, req: core.HttpReq) -> core.HttpRes {
+    let v = std.json.Value.parse(req.body) catch { e => return json_res(400, "{}") }
+    if gets(v, "method") == "server/discover" { return json_res(400, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"Bad Request: Server not initialized\"},\"id\":null}") }
+    if gets(v, "method") == "initialize" {
+        x.visits += 1
+        let r = json_res(200, "{\"jsonrpc\":\"2.0\",\"id\":${getj(v, "id")},\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}")
+        r.headers.push(core.Field { name: "Mcp-Session-Id", value: "visit-${x.visits}" })
+        return r
+    }
+    if (core.header(req.headers, "mcp-session-id") ?? "") != "visit-${x.visits}" { return json_res(404, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"Session not found\"},\"id\":null}") }
+    if v.get_view("id").is_none() { return core.HttpRes { status: 202 } }
+    json_res(200, "{\"jsonrpc\":\"2.0\",\"id\":${getj(v, "id")},\"result\":{\"content\":[],\"visit\":${x.visits}}}")
 }
 
 /// Reversible, bound to its context, and never shows the plain text.

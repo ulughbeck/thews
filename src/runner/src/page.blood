@@ -38,7 +38,7 @@ priv fn asset(f: core.SourceFile) -> Option<core.PageAsset> {
 /// `ui` is only there for apps with a page, so that others don't wait for it.
 priv fn workspace_text(r: Runner, page: bool) -> str {
     let members = std.text.join(["\"$n\"" for n in r.libs], ", ")
-    members.push(if page { ", \"sdk\", \"ui\", \"app\", \"page\"" } else { ", \"sdk\", \"app\"" })
+    members.push(if page { ", \"sdk\", \"ui\", \"app\", \"start\", \"page\"" } else { ", \"sdk\", \"app\", \"start\"" })
     "Workspace { members: [$members], toolchain: \"${r.cfg.toolchain}\" }\n"
 }
 priv fn package_text(r: Runner, page: bool) -> str {
@@ -46,17 +46,28 @@ priv fn package_text(r: Runner, page: bool) -> str {
     for n in r.libs { kit.push("\n        Dep { name: \"$n\", source: .Path { path: \"../$n\" }, caps: [] }") }
     """
     Package {
-        name: "app", entry: "entry.main", caps: [.Stdio]
+        name: "app", caps: [.Stdio]
         deps: [
             Dep { name: "guest", source: .Path { path: "../sdk" }, caps: [.Stdio] }$kit
         ]
     }
     """
 }
+/// What runs. It's beside the app, because a package that another one uses can't have an entry, and a page uses the app.
+priv const START_PACKAGE: str = """
+    Package {
+        name: "start", entry: "entry.main", caps: [.Stdio]
+        deps: [
+            Dep { name: "guest", source: .Path { path: "../sdk" }, caps: [.Stdio] }
+            Dep { name: "app", source: .Path { path: "../app" }, caps: [.Stdio] }
+        ]
+    }
+    """
 /// Writes which packages a build has.
 fn lay_out(r: Runner, dir: str, page: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     write("$dir/workspace.blood", workspace_text(r, page))?
     write("$dir/app/package.blood", package_text(r, page))?
+    write("$dir/start/package.blood", START_PACKAGE)?
 }
 priv const PAGE_PACKAGE: str = """
     Package {

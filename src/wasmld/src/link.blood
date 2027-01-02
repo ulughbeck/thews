@@ -289,7 +289,7 @@ priv fn fill(mut p: Program, objects: Vec<Object>, n: u64) fails { Bad } {
         }
     }
     all.sort_by { a, b => backwards(objects[b.0].bytes[b.2..b.3], objects[a.0].bytes[a.2..a.3]) }
-    let out = std.bytes.Writer.new()
+    let out = Vec.new<u8>()
     let last: (u64, u64, u64) = (0, 0, 0)
     for (o, j, from, to) in all {
         let size = to - from
@@ -297,14 +297,14 @@ priv fn fill(mut p: Program, objects: Vec<Object>, n: u64) fails { Bad } {
         let tail = last.2 - last.1 >= size && objects[last.0].bytes[last.2 - size..last.2] == objects[o].bytes[from..to] && up(at - size, p.pools[n].align) == at - size
         if tail { at -= size } else {
             at = up(at, p.pools[n].align)
-            out.resize(at, 0)
+            out.resize_u8(at, 0)
             out.push_bytes(objects[o].bytes[from..to])
             last = (o, from, to)
         }
         p.strings[o][j].push((from - objects[o].segments[j].from, at))
     }
     for (o, j) in p.pools[n].members { p.strings[o][j].sort() }
-    p.pools[n].bytes = std.bytes.Writer.into_vec(move out)
+    p.pools[n].bytes = out
 }
 /// Compares from the last byte to the first.
 priv fn backwards(a: [u8], b: [u8]) -> Ordering {
@@ -315,34 +315,14 @@ priv fn backwards(a: [u8], b: [u8]) -> Ordering {
 
 // ---- Writing ----
 
-priv fn put(mut w: std.bytes.Writer, n: u64) {
-    let v = n
-    while v >= 128 {
-        w.push_u8((v & 127 | 128).to_u8())
-        v >>= 7
-    }
-    w.push_u8(v.to_u8())
+priv fn put_text(mut w: Vec<u8>, s: str) {
+    binfmt.push_uleb128(mut w, s.len())
+    w.push_str(s)
 }
-priv fn put_signed(mut w: std.bytes.Writer, n: i64) {
-    let v = n
-    loop {
-        let low = (v & 127).to_u8()
-        v >>= 7
-        if (v == 0 && low & 64 == 0) || (v == -1 && low & 64 != 0) {
-            w.push_u8(low)
-            return
-        }
-        w.push_u8(low | 128)
-    }
-}
-priv fn put_text(mut w: std.bytes.Writer, s: str) {
-    put(mut w, s.len())
-    w.push_bytes(std.bytes.of_str(s))
-}
-priv fn section(mut w: std.bytes.Writer, id: u8, body: std.bytes.Writer) {
-    w.push_u8(id)
-    put(mut w, body.len())
-    w.push_bytes(body.view_of())
+priv fn section(mut w: Vec<u8>, id: u8, body: Vec<u8>) {
+    w.push(id)
+    binfmt.push_uleb128(mut w, body.len())
+    w.push_bytes(body)
 }
 
 priv fn place(p: Program, d: Def, add: i64, want: Want) -> i64 fails { Bad } {
@@ -371,7 +351,7 @@ priv fn pages(p: Program) -> u64 { (up(p.end, 4) + PAGE - 1) / PAGE }
 
 /// Copies a function or a segment, and fills in what its relocations ask for. In code, numbers take only the bytes that they need, though
 /// the object has five for each.
-priv fn copy(mut w: std.bytes.Writer, p: Program, o: Object, i: u64, piece: Piece, relocs: Vec<Reloc>, address: u64, want: Want) fails { Bad } {
+priv fn copy(mut w: Vec<u8>, p: Program, o: Object, i: u64, piece: Piece, relocs: Vec<Reloc>, address: u64, want: Want) fails { Bad } {
     let from = piece.from
     for r in piece.first..piece.last {
         let x = relocs[r].clone()
@@ -393,8 +373,8 @@ priv fn copy(mut w: std.bytes.Writer, p: Program, o: Object, i: u64, piece: Piec
             }
         }
         match form {
-            .Unsigned => put(mut w, (v & 0xFFFF_FFFF).to_u64())
-            .Signed => put_signed(mut w, v)
+            .Unsigned => binfmt.push_uleb128(mut w, (v & 0xFFFF_FFFF).to_u64())
+            .Signed => binfmt.push_sleb128(mut w, v)
             .Four => w.push_u32_le((v & 0xFFFF_FFFF).to_u32())
         }
     }
@@ -409,106 +389,106 @@ priv fn function_number(p: Program, at: u64) -> u64 {
 }
 
 priv fn write(p: Program, objects: Vec<Object>, want: Want, roots: Vec<u64>) -> Vec<u8> fails { Bad } {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     w.push_bytes(b"\0asm\x01\0\0\0")
-    let s = std.bytes.Writer.new()
-    put(mut s, p.types.len())
+    let s = Vec.new<u8>()
+    binfmt.push_uleb128(mut s, p.types.len())
     for t in p.types { s.push_bytes(std.enc.hex_decode_vec(t) ?? fail bad("a type is damaged")) }
     section(mut w, 1, s)
 
-    s = std.bytes.Writer.new()
-    put(mut s, p.imports.len())
+    s = Vec.new<u8>()
+    binfmt.push_uleb128(mut s, p.imports.len())
     for at in p.imports {
         let .Some(x) = p.defs[at].import else { fail bad("no object has ${p.defs[at].name}") }
         put_text(mut s, x.module)
         put_text(mut s, x.name)
-        s.push_u8(0)
-        put(mut s, p.type_numbers.get_cloned(p.defs[at].sig) ?? 0)
+        s.push(0)
+        binfmt.push_uleb128(mut s, p.type_numbers.get_cloned(p.defs[at].sig) ?? 0)
     }
     if p.imports.len() > 0 { section(mut w, 2, s) }
 
-    let kinds = std.bytes.Writer.new()
-    let code = std.bytes.Writer.new()
-    let names = std.bytes.Writer.new()
+    let kinds = Vec.new<u8>()
+    let code = Vec.new<u8>()
+    let names = Vec.new<u8>()
     let many: u64 = 1
     for i in 0..p.imports.len() {
-        put(mut names, i)
+        binfmt.push_uleb128(mut names, i)
         put_text(mut names, p.defs[p.imports[i]].name)
     }
     // The module's own start-up function, which has nothing to do.
-    put(mut kinds, p.type_numbers.get_cloned("600000") ?? 0)
+    binfmt.push_uleb128(mut kinds, p.type_numbers.get_cloned("600000") ?? 0)
     code.push_bytes(b"\x02\0\x0b")
-    put(mut names, p.imports.len())
+    binfmt.push_uleb128(mut names, p.imports.len())
     put_text(mut names, START_UP)
     for i in 0..objects.len() { for j in 0..objects[i].functions.len() {
         if !p.kept_code[i][j] { continue }
         many += 1
         let f = objects[i].functions[j].clone()
-        put(mut kinds, p.type_numbers.get_cloned(type_of(objects[i], f.kind)?) ?? 0)
-        let body = std.bytes.Writer.new()
+        binfmt.push_uleb128(mut kinds, p.type_numbers.get_cloned(type_of(objects[i], f.kind)?) ?? 0)
+        let body = Vec.new<u8>()
         copy(mut body, p, objects[i], i, f, objects[i].code, 0, want)?
-        put(mut code, body.len())
-        code.push_bytes(body.view_of())
-        put(mut names, p.numbers[i][j])
+        binfmt.push_uleb128(mut code, body.len())
+        code.push_bytes(body)
+        binfmt.push_uleb128(mut names, p.numbers[i][j])
         put_text(mut names, f.name)
     } }
     counted(mut w, 3, many, kinds)
 
     // One table that holds exactly the functions whose address is taken, one memory, and one global: the stack pointer.
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     s.push_bytes(b"\x01\x70\x01")
-    for _ in 0..2 { put(mut s, p.table.len() + 1) }
+    for _ in 0..2 { binfmt.push_uleb128(mut s, p.table.len() + 1) }
     section(mut w, 4, s)
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     s.push_bytes(b"\x01\0")
-    put(mut s, pages(p))
+    binfmt.push_uleb128(mut s, pages(p))
     section(mut w, 5, s)
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     s.push_bytes(b"\x01\x7f\x01\x41")
-    put_signed(mut s, want.stack.to_i64())
-    s.push_u8(0x0b)
+    binfmt.push_sleb128(mut s, want.stack.to_i64())
+    s.push(0x0b)
     section(mut w, 6, s)
 
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     put_text(mut s, "memory")
     s.push_bytes(b"\x02\0")
     for at in roots {
         if p.defs[at].kind != FUNCTION { fail bad("${p.defs[at].name} is exported, and it's data") }
         let as_name = if p.defs[at].from is .Object { objects[p.defs[at].object].functions[p.defs[at].index].offered.clone() } else { "" }
         put_text(mut s, if as_name == "" { p.defs[at].name.clone() } else { as_name })
-        s.push_u8(0)
-        put(mut s, function_number(p, at))
+        s.push(0)
+        binfmt.push_uleb128(mut s, function_number(p, at))
     }
     counted(mut w, 7, roots.len() + 1, s)
 
     if p.table.len() > 0 {
-        s = std.bytes.Writer.new()
+        s = Vec.new<u8>()
         s.push_bytes(b"\x01\0\x41\x01\x0b")
-        put(mut s, p.table.len())
-        for n in p.table { put(mut s, n) }
+        binfmt.push_uleb128(mut s, p.table.len())
+        for n in p.table { binfmt.push_uleb128(mut s, n) }
         section(mut w, 9, s)
     }
     counted(mut w, 10, many, code)
 
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     let blocks: u64 = 0
     for b in p.blocks {
         // Memory starts as zeros.
         if b.name == ".bss" { continue }
         blocks += 1
         s.push_bytes(b"\0\x41")
-        put_signed(mut s, b.at.to_i64())
-        s.push_u8(0x0b)
-        put(mut s, b.size)
+        binfmt.push_sleb128(mut s, b.at.to_i64())
+        s.push(0x0b)
+        binfmt.push_uleb128(mut s, b.size)
         let start = s.len()
         for x in b.parts {
             match x {
                 .Segment(i, j) => {
-                    s.resize(start + p.addresses[i][j] - b.at, 0)
+                    s.resize_u8(start + p.addresses[i][j] - b.at, 0)
                     copy(mut s, p, objects[i], i, objects[i].segments[j], objects[i].data, p.addresses[i][j], want)?
                 }
                 .Pool(n) => {
-                    s.resize(start + p.pools[n].at - b.at, 0)
+                    s.resize_u8(start + p.pools[n].at - b.at, 0)
                     s.push_bytes(p.pools[n].bytes)
                 }
             }
@@ -517,18 +497,18 @@ priv fn write(p: Program, objects: Vec<Object>, want: Want, roots: Vec<u64>) -> 
     if blocks > 0 { counted(mut w, 11, blocks, s) }
 
     // The names of the functions, which the message of a crash needs.
-    s = std.bytes.Writer.new()
+    s = Vec.new<u8>()
     put_text(mut s, "name")
-    let t = std.bytes.Writer.new()
+    let t = Vec.new<u8>()
     put_text(mut t, want.name)
     section(mut s, 0, t)
     counted(mut s, 1, p.imports.len() + many, names)
     section(mut w, 0, s)
-    std.bytes.Writer.into_vec(move w)
+    w
 }
-priv fn counted(mut w: std.bytes.Writer, id: u8, n: u64, items: std.bytes.Writer) {
-    let all = std.bytes.Writer.new()
-    put(mut all, n)
-    all.push_bytes(items.view_of())
+priv fn counted(mut w: Vec<u8>, id: u8, n: u64, items: Vec<u8>) {
+    let all = Vec.new<u8>()
+    binfmt.push_uleb128(mut all, n)
+    all.push_bytes(items)
     section(mut w, id, all)
 }

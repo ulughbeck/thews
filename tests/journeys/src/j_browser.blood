@@ -148,8 +148,8 @@ pub fn World.sign_in_from_afar(w: World, b: Browser, id: str) needs { Outside } 
     l.close()
     done?
     // Closing the window is all it takes.
-    let end = now_ms() + 60_000
-    while !b.open(here)?.main().contains("Ready") { want(now_ms() < end, "the account isn't ready after closing the window: ${cut(b.open(here)?.main(), 300)}")?; nap(200) }
+    let _ = std.test.wait_until(std.time.seconds(60), std.time.millis(200)) { b.open(here)?.main().contains("Ready") }?
+    has("the account after closing the window", b.open(here)?.main(), "Ready")?
     w.not_on_disk("alice-pass")?
 }
 /// An agent looks around in a profile for any site, and a person says yes before it clicks. The sample app only knows public sites, so

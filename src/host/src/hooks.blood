@@ -11,8 +11,7 @@ const MAX_DELIVERY: u64 = 1_048_576
 priv struct Address { hook: str, slug: str, name: str, secret: host.vault.Sealed, account: str = "", state: str = "null" }
 
 priv fn webhook_def(m: core.Manifest, name: str) -> core.WebhookDef fails { core.Fault } {
-    for w in m.webhooks { if w.name == name { return w.clone() } }
-    fail core.fault("not_found", "the app has no webhook called ${core.cut(name, 60)}")
+    m.webhooks.find({ w => w.name == name }) ?? fail core.fault("not_found", "the app has no webhook called ${core.cut(name, 60)}")
 }
 
 // ---- Declarations ----
@@ -33,16 +32,8 @@ priv fn webhook_problems(mut out: Vec<str>, m: core.Manifest) {
         if !w.time.is_empty() && !w.signed.contains("{time}") { out.push("$at: a time that isn't signed proves nothing. Put {time} in signed") }
         if w.signed.contains("{id}") && w.id.is_empty() { out.push("$at: id must say where the ID is") }
         if w.tolerance < 10 || w.tolerance > 86_400 { out.push("$at: tolerance must be from 10 seconds to a day") }
-        if !w.secret.is_empty() {
-            let known = false
-            for d in m.settings { if d.name == w.secret && is_secret(d) { known = true } }
-            if !known { out.push("$at: secret must name a secret setting") }
-        }
-        if !w.account.is_empty() {
-            let known = false
-            for s in m.accounts { if s.name == w.account { known = true } }
-            if !known { out.push("$at: account must name an account slot") }
-        }
+        if !w.secret.is_empty() && !m.settings.any({ d => d.name == w.secret && is_secret(d) }) { out.push("$at: secret must name a secret setting") }
+        if !w.account.is_empty() && !m.accounts.any({ s => s.name == w.account }) { out.push("$at: account must name an account slot") }
     }
 }
 /// The header and the part of it that something is in: `Stripe-Signature#v1` is the `v1` of `t=1,v1=..`.
@@ -53,7 +44,7 @@ priv fn located(place: str) -> (str, str) {
 priv fn found_at(headers: Vec<core.Field>, place: str) -> Vec<str> {
     let (name, part) = located(place)
     let value = (core.header(headers, name) ?? "").trim()
-    if part.is_empty() { return [x.clone() for x in value.split(" ") if !x.is_empty()] }
+    if part.is_empty() { return std.text.split_whitespace(value) }
     let out: Vec<str> = []
     for x in value.split(",") { if x.trim().starts_with("$part=") { out.push(x.trim()[part.len() + 1..].clone()) } }
     out
@@ -64,7 +55,7 @@ priv fn found_at(headers: Vec<core.Field>, place: str) -> Vec<str> {
 priv fn key_bytes(secret: str, kind: str) -> Vec<u8> fails { core.Fault } {
     if kind != "base64" { return std.bytes.of_str(secret) }
     // The Standard Webhooks format puts this in front.
-    let raw: str = if secret.starts_with("whsec_") { secret[6..secret.len()].clone() } else { secret.clone() }
+    let raw = std.text.strip_prefix(secret, "whsec_") ?? secret
     std.enc.base64_decode_vec(raw.trim(), .Standard) catch { std.Malformed { .. } => fail core.fault("invalid", "the signing secret isn't Base64") }
 }
 priv fn mac_of(algorithm: str, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> needs { core.Vault } fails { core.Fault } {
@@ -87,11 +78,7 @@ priv fn same_mac(sent: str, mac: Vec<u8>, encoding: str) -> bool needs { core.Va
     let raw = if encoding == "hex" { std.enc.hex_decode_vec(sent) catch { e => return false } } else { std.enc.base64_decode_vec(sent, .Standard) catch { e => return false } }
     core.Vault.same(raw, mac)
 }
-priv fn with_marks(text: str, time: str, id: str) -> str {
-    let out = text.clone()
-    out = out.replace("{time}", time)
-    out.replace("{id}", id)
-}
+priv fn with_marks(text: str, time: str, id: str) -> str { text.replace("{time}", time).replace("{id}", id) }
 /// Fails unless the sender knows the secret and signed this just now. Returns what identifies the signature.
 priv fn check_signature(w: core.WebhookDef, secret: host.vault.Plain, headers: Vec<core.Field>, body: Vec<u8>, now: i64) -> str needs { core.Vault } fails { core.Fault } {
     let wrong = core.fault("denied", "the signature doesn't match")
@@ -134,15 +121,14 @@ priv fn address_of(c: Core, key: str) -> Option<Address> needs { core.Vault, std
     let .Some(r) = row(c, "SELECT a.slug,l.name,l.secret,l.app,l.account,l.state FROM hook_links l JOIN apps a ON a.uid=l.app WHERE l.hash=? AND l.status IN ('registering','active','failed')", [txt(hash)])? else { return .None }
     .Some(Address { hook: "${r.s(3)}/${r.s(1)}/${r.s(4)}", slug: r.s(0), name: r.s(1), secret: host.vault.stored(r.s(2)), account: r.s(4), state: if r.s(5).is_empty() { "null" } else { r.s(5) } })
 }
-priv fn signing_secret(c: Core, a: AppRow, m: core.Manifest, w: core.WebhookDef, x: Address) -> host.vault.Plain needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn signing_secret(c: Core, a: AppRow, m: core.Manifest, w: core.WebhookDef, x: Address) -> host.vault.Plain needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     if !w.secret.is_empty() { return secret_value(c, a.uid, setting_def(m, w.secret)?)? ?? host.vault.plain("") }
     if x.secret.is_empty() { host.vault.plain("") } else { x.secret.open("webhook:${x.hook}")? }
 }
 /// Headers that senders use to number deliveries. A repeat of one, or of a signed body, gets the first delivery's run.
 priv fn delivery_id(w: core.WebhookDef, headers: Vec<core.Field>, body: Vec<u8>) -> str {
     if !w.id_field.is_empty() {
-        let at = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { e => std.json.Value.Null }
-        for part in w.id_field.split(".") { at = if at.get_view(part) is .Some(x) { x.to_owned() } else { .Null } }
+        let at = follow(std.json.Value.parse(std.text.from_utf8_lossy(body)) ?? .Null, w.id_field.split(".")) ?? .Null
         if !at.is_null() { return "${w.id_field}:${core.cut(at.as_str() ?? at.encode(), 200)}" }
     }
     let names: Vec<str> = if w.id.is_empty() { [] } else { [w.id.clone()] }
@@ -210,7 +196,7 @@ priv fn accept(c: Core, key: str, req: core.Req) -> Accepted needs { core.Vault,
             return .Ok(())
         }
         for mark in marks { let _ = run(mut d, "INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?)", [txt(x.hook), txt(mark), txt(id), int(at)])? }
-        insert_run(mut d, id, draft, at)?
+        insert_run(c, mut d, id, draft, at)?
         let _ = run(mut d, "UPDATE webhooks SET last=? WHERE app=? AND name=?", [txt(id), txt(a.uid), txt(w.name)])?
     } }?
     nudge(c)
@@ -228,14 +214,14 @@ priv fn try_webhook(c: Core, app: str, x: Changing) -> str needs { std.sys.Fs, s
     let w = webhook_def(active_manifest(c, a)?, x.name)?
     if x.body.len() > MAX_DELIVERY { fail core.fault("limit", "the body is over 1 MB") }
     let headers = [core.Field { name: k.clone(), value: x.headers.get(k) ?? "" } for k in x.headers.keys_view()]
-    if headers.find_index({ h => core.lower(h.name) == "content-type" }).is_none() { headers.push(core.Field { name: "Content-Type", value: "application/json" }) }
+    if core.header(headers, "content-type").is_none() { headers.push(core.Field { name: "Content-Type", value: "application/json" }) }
     let query = ""
     for k in x.query.keys_view() { add_query(mut query, k, x.query.get(k) ?? "") }
     let req = core.Req { method: "POST", path: "/", query: std.text.strip_prefix(query, "?") ?? query, headers, body: x.body.clone() }
     let to = Address { hook: "", slug: app.clone(), name: w.name.clone(), secret: host.vault.stored(""), account: x.account.clone() }
     let id = core.uid("run")
     let draft = entry_draft(c, a, .Webhook, w.name, delivery_input(w, to, req, std.bytes.of_str(x.body), w.verify != "none"), "webhook", system())?
-    atomically(c) { d => try insert_run(mut d, id, draft, now_ms()) }?
+    atomically(c) { d => try insert_run(c, mut d, id, draft, now_ms()) }?
     nudge(c)
     let r = wait_run(c, id, ANSWER_MS, .None)?
     let said = hook_answer(r)
@@ -308,7 +294,7 @@ priv fn webhooks(c: Core, app: str) -> Vec<core.Webhook> needs { core.Vault, std
     }
     out
 }
-priv fn set_webhook(c: Core, app: str, name: str, enabled: bool, secret: str) needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn set_webhook(c: Core, app: str, name: str, enabled: bool, secret: str) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let a = app_row(c, app)?
     let m = active_manifest(c, a)?
     let w = webhook_def(m, name)?
@@ -331,7 +317,7 @@ priv fn made_secret(w: core.WebhookDef) -> str needs { core.Vault } fails { core
     let key = core.Vault.new_key()?
     if w.key == "base64" { "whsec_${std.enc.base64_str(key, .Standard)}" } else { std.enc.hex_str(key) }
 }
-priv fn webhook_secret(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn webhook_secret(c: Core, app: str, name: str) -> str needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let a = app_row(c, app)?
     let w = webhook_def(active_manifest(c, a)?, name)?
     if !w.secret.is_empty() { return reveal_setting(c, app, w.secret)? }
@@ -347,9 +333,9 @@ priv fn webhook_secret(c: Core, app: str, name: str) -> str needs { core.Vault, 
 // ---- Webhooks that register themselves ----
 
 /// Where a registration stands. `Left` is one that couldn't be removed at the service.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.FromName)
 priv enum LinkState { Registering, Active, Failed, Removing, Left }
-priv fn link_state(s: str) -> LinkState { match s { "active" => .Active, "failed" => .Failed, "removing" => .Removing, "left" => .Left, _ => .Registering } }
+priv fn link_state(s: str) -> LinkState { LinkState.from_name(s) ?? .Registering }
 
 priv fn hook_links(c: Core, a: AppRow, name: str) -> Vec<core.HookLink> needs { std.sys.Fs } fails { core.Fault } {
     [core.HookLink { account: r.s(0), label: r.s(1), state: r.s(2), error: r.s(3), run: r.s(4) } for r in rows(c, "SELECT l.account,coalesce(a.label,l.account),l.status,l.error,l.run FROM hook_links l LEFT JOIN accounts a ON a.id=l.account WHERE l.app=? AND l.name=? ORDER BY l.rowid", [txt(a.uid), txt(name)])?]
@@ -427,7 +413,7 @@ priv fn start_hook(c: Core, a: AppRow, kind: Kind, name: str, account: str, vers
     x.module = module_of(c, version)?
     let at = now_ms()
     atomically(c) { d => try {
-        insert_run(mut d, id, x, at)?
+        insert_run(c, mut d, id, x, at)?
         let _ = run(mut d, "UPDATE hook_links SET status=?, run=?, error='', version=? WHERE app=? AND name=? AND account=?", [txt(status), txt(id), txt(version), txt(a.uid), txt(name), txt(account)])?
     } }?
     nudge(c)
@@ -482,7 +468,7 @@ priv fn hook_account(ctx: Ctx, slot: str) -> str {
     if v.get_view("account") is .Some(x) { x.as_str() ?? gets(x.to_owned(), "id") } else { "" }
 }
 /// The signing secret for a registration under way, and where it may go: to the service that the account belongs to.
-priv fn hook_secret(c: Core, ctx: Ctx) -> (host.vault.Plain, Vec<str>) needs { core.Vault, std.sys.Fs, std.sys.Random } fails { core.Fault } {
+priv fn hook_secret(c: Core, ctx: Ctx) -> (host.vault.Plain, Vec<str>) needs { core.Vault, std.sys.Fs } fails { core.Fault } {
     let w = webhook_def(ctx.manifest, ctx.run.name)?
     let account = hook_account(ctx, w.account)
     let hosts = slot_of(ctx.manifest, w.account)?.hosts

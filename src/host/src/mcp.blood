@@ -1,28 +1,103 @@
 namespace host
 
-const MCP_VERSION: str = "2025-06-18"
+/// The revision without sessions, where every request says who sends it, and the newest of those that start with a greeting.
+const MCP_NEW: str = "2026-07-28"
+const MCP_VERSION: str = "2025-11-25"
 /// How the fault for a server that wants an account starts. Import tells it from an address it can't reach by this.
 const MCP_LOCKED: str = "the MCP server wants a sign-in"
+const MCP_META: str = "io.modelcontextprotocol"
+/// What a server of the new revision answers to a version it doesn't speak, and to headers that don't fit the body.
+const BAD_VERSION: i64 = -32022
+const BAD_HEADERS: i64 = -32020
+/// A session that nobody has used for this long isn't tried again.
+const MCP_IDLE_MS: i64 = 3_600_000
+const MAX_REMOTES: u64 = 500
 
-/// A remote MCP server reached over streamable HTTP. Each op opens its own session.
-priv struct Remote { url: str, session: str = "", version: str = "", title: str = "", instructions: str = "", can: Vec<str> = [] }
+/// A remote MCP server reached over streamable HTTP. `modern` ones have no sessions. `asks` says that who calls can answer questions.
+/// `marked` has the input schemas of tools that want to see some arguments in headers too, by the tool's name.
+pub struct Remote {
+    url: str, modern: bool = false, asks: bool = false, session: str = "", version: str = "", title: str = "", instructions: str = "", can: Vec<str> = []
+    marked: Map<str, str> = Map.new(), used: i64 = 0
+}
+/// What came back: a result, or a refusal with the server's own code and words.
+priv struct Answer { status: u16, result: Option<str> = .None, code: i64 = 0, message: str = "", supported: Vec<str> = [] }
 
-priv fn mcp_post(c: Core, mut s: Sender, r: Remote, body: str) -> core.HttpRes needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn mcp_post(c: Core, mut s: Sender, r: Remote, body: str, more: Vec<core.Field> = []) -> core.HttpRes needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let headers: Vec<core.Field> = [core.Field { name: "Content-Type", value: "application/json" }, core.Field { name: "Accept", value: "application/json, text/event-stream" }]
     if !r.session.is_empty() { headers.push(core.Field { name: "Mcp-Session-Id", value: r.session.clone() }) }
     if !r.version.is_empty() { headers.push(core.Field { name: "MCP-Protocol-Version", value: r.version.clone() }) }
+    for h in more { headers.push(h.clone()) }
     send(c, mut s, core.HttpReq { method: "POST", url: r.url.clone(), headers, body: body.clone() })?
 }
-/// Sends one request and returns its `result` as JSON text.
-priv fn mcp_ask(c: Core, mut s: Sender, mut r: Remote, id: u64, method: str, params: str) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
-    let res = mcp_post(c, mut s, r, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${core.quote(method)},\"params\":$params}")?
-    if res.status == 401 { fail core.fault(if s.account.is_some() { "reconnect_required" } else { "denied" }, "$MCP_LOCKED (401)") }
-    if res.status >= 300 { fail core.fault("upstream", "the MCP server answered ${res.status}") }
-    if core.header(res.headers, "mcp-session-id") is .Some(x) && r.session.is_empty() { r.session = x.clone() }
+priv fn mcp_try(c: Core, mut s: Sender, mut r: Remote, method: str, params: str) -> Answer needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    // Calls can share a session, so no two requests have the same ID.
+    let id = with_live(c) { l => { l.asked += 1; l.asked } }
+    let full = if r.modern { with_meta(c, params, r.asks) } else { params.clone() }
+    let more = if r.modern { mcp_headers(r, method, parse_json(params, "the request")?)? } else { [] }
+    let res = mcp_post(c, mut s, r, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${core.quote(method)},\"params\":$full}", more)?
     let kind = core.lower(core.header(res.headers, "content-type") ?? "")
-    let .Some(v) = mcp_answer(if kind.contains("event-stream") { sse_data(res.body) } else { [res.body.clone()] }, id) else { fail core.fault("upstream", "the MCP server didn't answer the request") }
-    if v.get_view("error") is .Some(e) { fail core.fault("upstream", "the MCP server refused: ${core.cut(gets(e, "message"), 500)}") }
-    getj(v, "result")
+    let out = Answer { status: res.status }
+    let texts: Vec<str> = [res.body.clone()]
+    if kind.contains("event-stream") { texts = sse_data(res.body) }
+    // A refusal may come without the ID.
+    let v = if mcp_answer(texts, id) is .Some(x) { x } else if res.status >= 300 { std.json.Value.parse(res.body) ?? std.json.Value.Null } else { std.json.Value.Null }
+    if v.get_view("error") is .Some(e) {
+        out.code = if e.get_view("code") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+        out.message = if e.as_str() is .Some(t) { t } else { gets(e, "message") }
+        if e.get_view("data") is .Some(d) { out.supported = texts_of(d, "supported") }
+    } else if res.status < 300 && v.get_view("result").is_some() {
+        if core.header(res.headers, "mcp-session-id") is .Some(x) && !r.modern && r.session.is_empty() { r.session = x.clone() }
+        out.result = .Some(getj(v, "result"))
+    } else if out.message.is_empty() && kind.starts_with("text/plain") { out.message = res.body.trim().clone() }
+    out.message = redact(core.cut(out.message, 500), sender_forms(s))
+    out
+}
+/// The result as JSON text, or why there's none.
+priv fn mcp_settled(s: Sender, a: Answer) -> str fails { core.Fault } {
+    if a.result is .Some(text) { return text.clone() }
+    let said = if a.message.is_empty() { "" } else { ": ${a.message}" }
+    if a.status == 401 { fail core.fault(if s.account.is_some() { "reconnect_required" } else { "denied" }, "$MCP_LOCKED (401)$said") }
+    if a.status >= 300 { fail core.fault("upstream", "the MCP server answered ${a.status}$said") }
+    fail core.fault("upstream", if said.is_empty() { "the MCP server didn't answer the request" } else { "the MCP server refused$said" })
+}
+/// Sends one request and returns its `result` as JSON text.
+priv fn mcp_ask(c: Core, mut s: Sender, mut r: Remote, method: str, params: str) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let a = mcp_try(c, mut s, mut r, method, params)?
+    mcp_settled(s, a)?
+}
+/// What a request of the new revision says about its sender, added to its other parameters.
+priv fn with_meta(c: Core, params: str, asks: bool) -> str {
+    let out = std.json.object()
+    if (try std.json.Value.parse(params)) is .Ok(v) && v is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "_meta" { out.push(keys.get(i), values.get(i)) } } }
+    let can = if asks { "{\"elicitation\":{\"form\":{},\"url\":{}}}" } else { "{}" }
+    let meta = "{\"$MCP_META/protocolVersion\":\"$MCP_NEW\",\"$MCP_META/clientInfo\":{\"name\":\"Thews\",\"version\":${core.quote(c.opt.version)}},\"$MCP_META/clientCapabilities\":$can}"
+    out.push("_meta", std.json.Value.parse(meta) ?? std.json.Value.Null)
+    out.finish().encode()
+}
+/// Repeats the method, the name and some arguments, for what stands between here and the server.
+priv fn mcp_headers(r: Remote, method: str, params: std.json.Value) -> Vec<core.Field> fails { core.Fault } {
+    let out: Vec<core.Field> = [core.Field { name: "Mcp-Method", value: method.clone() }]
+    if method == "tools/call" || method == "prompts/get" { out.push(core.Field { name: "Mcp-Name", value: header_text(gets(params, "name")) }) }
+    if method == "resources/read" { out.push(core.Field { name: "Mcp-Name", value: header_text(gets(params, "uri")) }) }
+    if method == "tools/call" && r.marked.lookup(gets(params, "name")) is .Some(schema) {
+        let marks = try { mcp.client.extract_mcp_headers(mcp.JsonObject.parse(schema)?, mcp.JsonObject.parse(getj(params, "arguments"))?)? } catch {
+            mcp.Error { message, .. } => fail core.fault("invalid", message)
+            mcp.client.Error { message, .. } => fail core.fault("invalid", message)
+        }
+        for (name, value) in marks { out.push(core.Field { name: name.clone(), value: value.clone() }) }
+    }
+    out
+}
+/// A name that a header can't carry as it is goes as Base64. `mcp.client` only does that for arguments.
+priv fn header_text(s: str) -> str {
+    let plain = s.trim() == s && !(s.starts_with("=?base64?") && s.ends_with("?="))
+    for i in 0..s.len() { if s.byte(i) < 0x20 || s.byte(i) > 0x7e { plain = false } }
+    if plain { s.clone() } else { "=?base64?${std.enc.base64_str(s, .Standard)}?=" }
+}
+/// Whether a tool marks arguments for headers in a way that isn't allowed. A client has to leave such a tool out.
+priv fn badly_marked(t: std.json.Value) -> bool {
+    let schema = mcp.JsonObject.parse(getj(t, "inputSchema")) catch { mcp.Error { .. } => return false }
+    (try mcp.client.validate_mcp_headers(schema)).is_err()
 }
 priv fn mcp_answer(texts: Vec<str>, id: u64) -> Option<std.json.Value> {
     for t in texts {
@@ -53,16 +128,86 @@ priv fn hello_params(c: Core) -> str { "{\"protocolVersion\":\"$MCP_VERSION\",\"
 priv fn hello_message(c: Core) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":${hello_params(c)}}" }
 /// What a server says it has beside tools.
 priv fn abilities(hello: std.json.Value) -> Vec<str> { if hello.get_view("capabilities") is .Some(x) && x is .Object { keys, .. } { [keys.get(i).clone() for i in 0..keys.len()] } else { [] } }
+/// Meets a server: asks a new one what it can do, and greets an older one.
 priv fn mcp_open(c: Core, mut s: Sender, url: str) -> Remote needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let old = with_live(c) { l => l.old_remotes.contains(url) }
+    if !old {
+        let r = Remote { url: url.clone(), modern: true, version: MCP_NEW }
+        let a = mcp_try(c, mut s, mut r, "server/discover", "{}")?
+        if a.result is .Some(text) && (try std.json.Value.parse(text)) is .Ok(v) && texts_of(v, "supportedVersions").contains(MCP_NEW) {
+            introduced(mut r, v)
+            return r
+        }
+        if a.status == 401 { let _ = mcp_settled(s, a)? }
+        if a.code == BAD_VERSION && !a.supported.is_empty() && !a.supported.any({ x => x.starts_with("2024-") || x.starts_with("2025-") }) {
+            fail core.fault("unsupported", "the MCP server speaks only ${core.cut(std.text.join(a.supported, ", "), 200)}, and Thews speaks $MCP_NEW and older")
+        }
+    }
     let r = Remote { url: url.clone() }
-    let hello = parse_json(mcp_ask(c, mut s, mut r, 1, "initialize", hello_params(c))?, "the MCP server's greeting")?
+    let hello = parse_json(mcp_ask(c, mut s, mut r, "initialize", hello_params(c)) catch { e => {
+        // It may have moved on since the last time.
+        with_live(c) { l => let _ = l.old_remotes.remove(url) }
+        fail e
+    } }, "the MCP server's greeting")?
     r.version = gets(hello, "protocolVersion")
-    r.instructions = gets(hello, "instructions")
-    r.can = abilities(hello)
-    if hello.get_view("serverInfo") is .Some(info) { r.title = if gets(info, "title").is_empty() { gets(info, "name") } else { gets(info, "title") } }
+    introduced(mut r, hello)
     if r.version.is_empty() || !header_name_ok(r.version) { r.version = MCP_VERSION }
     let _ = mcp_post(c, mut s, r, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    with_live(c) { l => {
+        if l.old_remotes.len() > MAX_REMOTES { l.old_remotes = Set.new() }
+        let _ = l.old_remotes.insert(url.clone())
+    } }
     r
+}
+priv fn introduced(mut r: Remote, v: std.json.Value) {
+    r.instructions = gets(v, "instructions")
+    r.can = abilities(v)
+    r.title = server_title(v)
+}
+/// What a server calls itself, in either revision.
+priv fn server_title(v: std.json.Value) -> str {
+    let info = member(v, "serverInfo")
+    if info.is_null() { info = member(member(v, "_meta"), "$MCP_META/serverInfo") }
+    if gets(info, "title").is_empty() { gets(info, "name") } else { gets(info, "title") }
+}
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// Sends one request for a caller, who keeps a session from one call to the next, as a server may remember in it what they chose. Nobody else
+/// gets that session: `who` has the app and the connection. A request that a server turned away because of the session, the
+/// version or a header did nothing, so it goes out a second time.
+priv fn mcp_talk(c: Core, mut s: Sender, url: str, who: str, asks: bool, method: str, params: str) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+    let key = "${if s.account is .Some(a) { a.id.clone() } else { "" }} $who $url"
+    let kept = with_live(c) { l => l.remotes.lookup(key) }
+    let r = if kept is .Some(x) && now_ms() - x.used < MCP_IDLE_MS { x } else { mcp_open(c, mut s, url)? }
+    r.asks = asks
+    let a = mcp_try(c, mut s, mut r, method, params)?
+    if turned_away(r, a) {
+        r = mcp_open(c, mut s, url)?
+        r.asks = asks
+        a = mcp_try(c, mut s, mut r, method, params)?
+    } else if a.code == BAD_HEADERS && method == "tools/call" {
+        r.marked = Map.new()
+        for t in mcp_list(c, mut s, mut r, "tools/list", "tools")? {
+            let schema = getj(t, "inputSchema")
+            if schema.contains("\"x-mcp-header\"") { r.marked.insert(gets(t, "name"), schema) }
+        }
+        a = mcp_try(c, mut s, mut r, method, params)?
+    }
+    r.used = now_ms()
+    with_live(c) { l => {
+        if l.remotes.len() > MAX_REMOTES { l.remotes = Map.new() }
+        l.remotes.insert(key.clone(), r.clone())
+    } }
+    mcp_settled(s, a)?
+}
+priv fn turned_away(r: Remote, a: Answer) -> bool {
+    if r.modern { return a.code == BAD_VERSION || ((a.status == 400 || a.status == 404) && a.code == 0) }
+    let said = core.lower(a.message)
+    !r.session.is_empty() && (a.status == 404 || (a.status == 400 && (said.contains("session") || said.contains("initializ"))))
+}
+/// Somebody signed in to the account again, maybe as someone else.
+priv fn forget_remotes(c: Core, account: str) {
+    with_live(c) { l => for k in l.remotes.keys() { if k.starts_with("$account ") { let _ = l.remotes.remove(k) } } }
 }
 priv fn mcp_tools(c: Core, mut s: Sender, url: str) -> Vec<std.json.Value> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let r = mcp_open(c, mut s, url)?
@@ -72,9 +217,9 @@ priv fn mcp_tools(c: Core, mut s: Sender, url: str) -> Vec<std.json.Value> needs
 priv fn mcp_list(c: Core, mut s: Sender, mut r: Remote, method: str, key: str) -> Vec<std.json.Value> needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let out: Vec<std.json.Value> = []
     let cursor = ""
-    for page in 0u64..100 {
-        let v = parse_json(mcp_ask(c, mut s, mut r, page + 2, method, if cursor.is_empty() { "{}" } else { "{\"cursor\":${core.quote(cursor)}}" })?, "the list of $key")?
-        for t in list_in(v, key) { out.push(t.clone()) }
+    for _ in 0u64..100 {
+        let v = parse_json(mcp_ask(c, mut s, mut r, method, if cursor.is_empty() { "{}" } else { "{\"cursor\":${core.quote(cursor)}}" })?, "the list of $key")?
+        for t in list_in(v, key) { if !(r.modern && key == "tools" && badly_marked(t)) { out.push(t.clone()) } }
         cursor = gets(v, "nextCursor")
         if cursor.is_empty() || out.len() > MAX_IMPORT { break }
     }
@@ -83,16 +228,21 @@ priv fn mcp_list(c: Core, mut s: Sender, mut r: Remote, method: str, key: str) -
 priv fn mcp_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
     if s.account is .Some(a) { uses(c, ctx, a)? }
-    let out = try mcp_steps(c, mut s, op, args)
+    let out = try mcp_steps(c, ctx, mut s, op, args)
     let hide = sender_forms(s)
     if out is .Ok(text) { check_keys(text, hide)? }
     veiled(out, hide)?
 }
-priv fn mcp_steps(c: Core, mut s: Sender, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
+priv fn mcp_steps(c: Core, ctx: Ctx, mut s: Sender, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let url = gets(args, "url")
     if op == "mcp.list" { return "[${std.text.join([t.encode() for t in mcp_tools(c, mut s, url)?], ",")}]" }
-    let r = mcp_open(c, mut s, url)?
+    mcp_talk(c, mut s, url, "${ctx.run.app} ${ctx.run.caller.id}", is_true(args, "asks"), "tools/call", call_params(args))?
+}
+priv fn call_params(args: std.json.Value) -> str {
     let input = getj(args, "input")
     if input == "null" || input == "\"\"" { input = "{}" }
-    mcp_ask(c, mut s, mut r, 2, "tools/call", "{\"name\":${core.quote(gets(args, "tool"))},\"arguments\":$input}")?
+    let params = "{\"name\":${core.quote(gets(args, "tool"))},\"arguments\":$input"
+    // The person's answers to what the server asked last time, and what it wants back with them.
+    for (ours, theirs) in [("responses", "inputResponses"), ("state", "requestState")] { if args.get_view(ours) is .Some(x) && !x.is_null() { params.push(",\"$theirs\":${x.encode()}") } }
+    "$params}"
 }

@@ -51,11 +51,13 @@ priv fn undo(mut db: bsqlite.Database) needs { std.sys.Fs } {
     if db.is_in_transaction() { let _ = try script(mut db, "ROLLBACK") }
 }
 
+/// Without it, `bsqlite` doesn't flush commits to a file that it finds on macOS, and a power cut takes back what was done.
+const FLUSHED: str = "PRAGMA synchronous=FULL"
 /// Opens or creates a database file with write-ahead logging and a flush on every commit.
 priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { core.Fault } {
     let db = bsqlite.Database.open_writer(path, "") catch { e => fail db_fault(e) }
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.seconds(5))
-    script(mut db, "PRAGMA journal_mode=WAL")?
+    script(mut db, "PRAGMA journal_mode=WAL; $FLUSHED")?
     db
 }

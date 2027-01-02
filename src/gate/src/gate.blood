@@ -23,16 +23,17 @@ priv fn fail_res(f: core.Fault) -> core.Res {
 }
 
 pub fn status_of(code: str) -> u16 {
-    if code == "not_found" { return 404 }
-    if code == "invalid" { return 400 }
-    if code == "denied" { return 403 }
-    if code == "conflict" { return 409 }
-    if code == "unsupported" { return 422 }
-    if code == "limit" { return 429 }
-    if code == "account_required" || code == "reconnect_required" { return 409 }
-    if code == "upstream" || code == "outcome_unknown" { return 502 }
-    if code == "busy" { return 503 }
-    500
+    match code {
+        "invalid" => 400
+        "denied" => 403
+        "not_found" => 404
+        "conflict" | "account_required" | "reconnect_required" => 409
+        "unsupported" => 422
+        "limit" => 429
+        "upstream" | "outcome_unknown" => 502
+        "busy" => 503
+        _ => 500
+    }
 }
 
 /// The request's one `Authorization: Bearer` token.
@@ -42,7 +43,7 @@ priv fn bearer(req: core.Req) -> str fails { core.Fault } {
     for h in req.headers {
         if core.lower(h.name) == "authorization" {
             seen += 1
-            if h.value.len() > 7 && core.lower(h.value[0..7]) == "bearer " { token = h.value[7..].trim() }
+            if h.value.len() > 7 && std.text.eq_ignore_ascii_case(h.value[0..7], "bearer ") { token = h.value[7..].trim() }
         }
     }
     if seen != 1 || token == "" || token.len() > 512 { fail core.fault("denied", "Send one Authorization: Bearer header.") }

@@ -14,8 +14,7 @@ pub fn site_name_ok(host: str) -> bool {
     let labels = host.split(".")
     if labels.len() < 2 { return false }
     for l in labels {
-        if l.is_empty() || l.starts_with("-") { return false }
-        for i in 0..l.len() { if !(l.byte(i) >= 'a' && l.byte(i) <= 'z') && !(l.byte(i) >= '0' && l.byte(i) <= '9') && l.byte(i) != '-' { return false } }
+        if l.is_empty() || l.starts_with("-") || std.text.skip_bytes(l, 0, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) < l.len() { return false }
     }
     match labels[labels.len() - 1] { "local" | "localhost" | "internal" | "intranet" | "private" | "corp" | "home" | "lan" | "arpa" | "test" | "example" | "invalid" | "onion" => false, _ => true }
 }
@@ -38,7 +37,7 @@ pub fn App.logo(a: App) -> str {
     let .Some(m) = a.manifest else { return "" }
     if !m.icon.is_empty() { return if site_name_ok(m.icon) { logo_url(m.icon) } else { "" } }
     for s in m.accounts {
-        let page = s.methods.find_index({ x => x.kind == "browser" }).is_some()
+        let page = s.methods.any({ x => x.kind == "browser" })
         for h in s.hosts {
             let site = site_of(h, page)
             if !site.is_empty() { return logo_url(site) }

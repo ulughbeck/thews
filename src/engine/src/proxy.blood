@@ -9,16 +9,16 @@ const MAX_HEAD: u64 = 65536
 const HIGH: u64 = 1_048_576
 const DIAL_S: i64 = 10
 
-/// One end of a connection, as its socket's number. `out` is what it still has to get, `ended` says that it sends nothing more, `shut`
-/// that it's to be closed once it has `out`, and `mask` what the poller watches: 1 for reading, 2 for writing.
-priv struct End { fd: i32, out: std.bytes.Bytes = std.bytes.Bytes.new(), ended: bool = false, shut: bool = false, mask: u8 = 0 }
-/// A connection of the browser's, `near`, and the site's side, `far`, whose number is -1 until there is one. `head` collects the request until it's whole.
+/// One end of a connection, without a socket until there is one. `out` is what it still has to get, `ended` says that it sends nothing more,
+/// `shut` that it's to be closed once it has `out`, and `mask` what the poller watches: 1 for reading, 2 for writing.
+priv linear struct End { fd: Option<std.os.Fd> = .None, out: std.bytes.Bytes = std.bytes.Bytes.new(), ended: bool = false, shut: bool = false, mask: u8 = 0 }
+/// A connection of the browser's, `near`, and the site's side, `far`. `head` collects the request until it's whole.
 /// `goal` is where it goes, and `checked` that this has to be a public address.
-priv struct Line { near: End, far: End = End { fd: -1 }, head: std.bytes.Bytes = std.bytes.Bytes.new(), dialing: bool = false, goal: Option<Goal> = .None, checked: bool = false }
+priv linear struct Line { near: End, far: End = End {}, head: std.bytes.Bytes = std.bytes.Bytes.new(), dialing: bool = false, goal: Option<Goal> = .None, checked: bool = false }
 /// A site to connect to. With `checks`, only at a public address.
 priv struct Dial { line: u64, host: str, port: u16, checks: bool }
-/// What a dial ended with: a connected socket's number, or -1.
-priv struct Dialed { line: u64, fd: i32 }
+/// What a dial ended with: a connected socket, or nothing.
+priv linear struct Dialed { line: u64, fd: Option<std.os.Fd> = .None }
 /// Where a request wants to go. `first` is what the site gets first.
 priv struct Goal { url: net.Url, tunnel: bool, first: std.bytes.Bytes }
 
@@ -27,23 +27,23 @@ needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     let _ = try {
         std.sys.Net.set_nonblocking(listener, true)?
         let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
         std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
         let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: 1 })?
+        defer std.sys.Waker.release(move waker)
         let goals = std.sync.Channel.unbounded<Dial>()
-        let dialed = std.sync.Channel.unbounded<Dialed>()
+        defer std.sync.Channel.release(move goals)
+        let dialed = std.sync.Channel.unbounded<u64>()
+        defer std.sync.Channel.release(move dialed)
         relay(b, profile, listener, mut poll, waker, goals, dialed, over)
-        while dialed.try_recv() is .Ok(d) { drop_fd(d.fd) }
-        std.sync.Channel.release(move dialed)
-        std.sync.Channel.release(move goals)
-        std.sys.Waker.release(move waker)
-        std.sys.Poll.close(mut poll)?
     }
 }
-priv fn relay(b: Browsers, profile: str, listener: std.os.Fd, mut poll: std.sys.Poller, waker: std.sys.Waker, goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<Dialed>, over: std.sync.Atomic<bool>)
+/// `goals` has what is still to be dialed, and `dialed` the numbers of the dials that are done.
+priv fn relay(b: Browsers, profile: str, listener: std.os.Fd, mut poll: std.sys.Poller, waker: std.sys.Waker, goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<u64>, over: std.sync.Atomic<bool>)
 needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     scope {
-        let lines: Map<u64, Line> = Map.new()
-        let dials = Vec.new_linear<Errand>()
+        let lines: std.BTreeMap<u64, Line> = std.BTreeMap.new()
+        let dials: std.BTreeMap<u64, std.tasks.Task<Dialed, std.tasks.NoError>> = std.BTreeMap.new()
         let next = 1u64
         let events: Vec<std.sys.PollEvent> = []
         let rules = rules_of(b, profile)
@@ -53,19 +53,16 @@ needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } {
             if now.changed != rules.changed {
                 rules = now
                 // What was fine under the old hosts may not be now. The rest goes on.
-                for id in lines.keys() {
-                    let .Some(l) = lines.lookup(id) else { continue }
-                    if l.goal is .Some(g) && !(permits(rules, g) && (l.checked || trusted(rules, g))) { if lines.remove(id) is .Some(x) { hang(mut poll, x) } }
+                for id in lines.keys_cloned() {
+                    let stays = if lines.get_view(id) is .Some(l) && l.goal is .Some(g) { permits(rules, g) && (l.checked || trusted(rules, g)) } else { true }
+                    if !stays && lines.remove(id) is .Some(l) { hang(mut poll, move l) }
                 }
             }
             for e in events.clone() {
                 if e.token.raw == 0 {
                     while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
-                        let raw = std.os.into_raw(move fd)
-                        if lines.len() >= MAX_LINES { drop_fd(raw); continue }
-                        let l = Line { near: End { fd: raw } }
-                        tune(mut poll, mut l, next)
-                        lines.insert(next, l)
+                        if lines.len() >= MAX_LINES { std.sys.Net.close_quiet(move fd); continue }
+                        settle_line(mut poll, mut lines, next, Line { near: End { fd: .Some(move fd) } }, true)
                         next += 1
                     }
                     continue
@@ -75,7 +72,7 @@ needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } {
                 let .Some(l) = lines.remove(id) else { continue }
                 let from_near = e.token.raw % 2 == 0
                 let ok = !e.error && (!e.readable || take_in(mut l, from_near)) && give_out(mut l)
-                if ok && l.far.fd < 0 && !l.dialing && !l.near.shut {
+                if ok && l.far.fd.is_none() && !l.dialing && !l.near.shut {
                     match goal_of(l.head) {
                         .None => ok = l.head.len() < MAX_HEAD && !l.near.ended
                         .Some(.Err(_)) => refuse(mut l, "400 Bad Request", "Thews' proxy didn't understand this request.")
@@ -90,51 +87,40 @@ needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll } {
                                 l.head = g.first.clone()
                                 l.goal = .Some(Goal { url: g.url.clone(), tunnel: g.tunnel, first: std.bytes.Bytes.new() })
                                 let _ = goals.try_send(Dial { line: id, host: g.url.host.clone(), port: g.url.port, checks: l.checked })
-                                dials.push_linear(Errand { line: id, task: fork { dial_next(goals, dialed, waker) } })
+                                // A line is dialed once, so there is never an older one.
+                                if dials.replace(id, fork { dial_next(goals, dialed, waker, id) }) is .Some(t) { drop_dialed(move t) }
                             }
                         }
                     }
                 }
                 settle_line(mut poll, mut lines, id, move l, ok)
             }
-            while dialed.try_recv() is .Ok(d) {
-                finish_errand(mut dials, d.line)
-                let .Some(l) = lines.remove(d.line) else { drop_fd(d.fd); continue }
+            while dialed.try_recv() is .Ok(id) {
+                let .Some(t) = dials.remove(id) else { continue }
+                let Dialed { line, fd } = std.tasks.Task.join_ok(move t)
+                let .Some(l) = lines.remove(line) else { drop_fd(move fd); continue }
                 l.dialing = false
-                if d.fd < 0 { refuse(mut l, "502 Bad Gateway", "The site couldn't be reached.") } else {
-                    l.far = End { fd: d.fd }
+                if fd.is_none() { refuse(mut l, "502 Bad Gateway", "The site couldn't be reached.") } else {
                     if l.goal is .Some(g) && g.tunnel { l.near.out.push_str("HTTP/1.1 200 Connection Established\r\n\r\n") }
                     l.far.out.push_bytes(l.head)
                     l.head.clear()
                 }
+                drop_fd(std.mem.replace(mut l.far.fd, move fd))
                 let ok = give_out(mut l)
-                settle_line(mut poll, mut lines, d.line, move l, ok)
+                settle_line(mut poll, mut lines, line, move l, ok)
             }
         }
-        for id in lines.keys() { if lines.remove(id) is .Some(l) { hang(mut poll, l) } }
-        Vec.drain_with(move dials) { move d => join_errand(move d) }
+        lines.into_values().drain_with { move l => hang(mut poll, move l) }
+        dials.into_values().drain_with { move t => drop_dialed(move t) }
     }
 }
-/// A task of its own with a number, to join it once it says that it is done.
-linear struct Errand { line: u64, task: std.tasks.Task<(), std.tasks.NoError> }
-priv fn join_errand(move d: Errand) needs { std.tasks.Tasks } {
-    let Errand { task, .. } = move d
-    std.tasks.Task.join_ok(move task)
-}
-/// Its answer was the last thing it did.
-priv fn finish_errand(mut dials: Vec<Errand>, line: u64) needs { std.tasks.Tasks } {
-    for i in 0..dials.len() { if dials.view_linear()[i].line == line {
-        if (try dials.swap_remove(i)) is .Ok(d) { join_errand(move d) }
-        return
-    } }
-}
 /// Keeps the line for its next event, or ends it.
-priv fn settle_line(mut poll: std.sys.Poller, mut lines: Map<u64, Line>, id: u64, move l: Line, ok: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn settle_line(mut poll: std.sys.Poller, mut lines: std.BTreeMap<u64, Line>, id: u64, move l: Line, ok: bool) needs { std.sys.Net, std.sys.Poll } {
     // The browser never closes only half of a connection.
     let done = (l.near.out.is_empty() && (l.far.ended || l.near.shut)) || (l.near.ended && l.far.out.is_empty())
-    if !ok || done { hang(mut poll, l); return }
+    if !ok || done { hang(mut poll, move l); return }
     tune(mut poll, mut l, id)
-    lines.insert(id, move l)
+    if lines.replace(id, move l) is .Some(old) { hang(mut poll, move old) }
 }
 /// Answers the browser itself and then closes.
 priv fn refuse(mut l: Line, status: str, why: str) {
@@ -144,47 +130,50 @@ priv fn refuse(mut l: Line, status: str, why: str) {
 
 // ---- Sockets ----
 
-priv fn drop_fd(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(move (std.os.from_raw(raw))) } }
-priv fn hang(mut poll: std.sys.Poller, l: Line) needs { std.sys.Net, std.sys.Poll } {
-    std.sys.Poll.deregister(mut poll, l.near.fd) ?? ()
-    drop_fd(l.near.fd)
-    if l.far.fd >= 0 {
-        std.sys.Poll.deregister(mut poll, l.far.fd) ?? ()
-        drop_fd(l.far.fd)
-    }
+priv fn drop_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } { if move fd is .Some(s) { std.sys.Net.close_quiet(move s) } }
+priv fn drop_dialed(move t: std.tasks.Task<Dialed, std.tasks.NoError>) needs { std.tasks.Tasks, std.sys.Net } {
+    let Dialed { fd, .. } = std.tasks.Task.join_ok(move t)
+    drop_fd(move fd)
+}
+priv fn hang(mut poll: std.sys.Poller, move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { near, far, .. } = move l
+    hang_end(mut poll, move near)
+    hang_end(mut poll, move far)
+}
+priv fn hang_end(mut poll: std.sys.Poller, move e: End) needs { std.sys.Net, std.sys.Poll } {
+    let End { fd, .. } = move e
+    if fd is .Some(s) { std.sys.Poll.deregister_fd(mut poll, s.borrow()) ?? () }
+    drop_fd(move fd)
 }
 /// Watches each end for what the other one can take.
 priv fn tune(mut poll: std.sys.Poller, mut l: Line, id: u64) needs { std.sys.Poll } {
     let reads = !l.near.ended && !l.dialing && !l.near.shut && l.far.out.len() < HIGH
     let answers = !l.far.ended && l.near.out.len() < HIGH
     watch(mut poll, mut l.near, id * 2, reads)
-    if l.far.fd >= 0 { watch(mut poll, mut l.far, id * 2 + 1, answers) }
+    watch(mut poll, mut l.far, id * 2 + 1, answers)
 }
 priv fn watch(mut poll: std.sys.Poller, mut e: End, token: u64, reads: bool) needs { std.sys.Poll } {
     let mask: u8 = (if reads { 1u8 } else { 0 }) + (if e.out.is_empty() { 0u8 } else { 2 })
+    let .Some(fd) = e.fd.view_of() else { return }
     if mask == e.mask { return }
     let t = std.sys.Token { raw: token }
     let what = match mask { 1 => std.sys.Interest.of(.Readable), 2 => std.sys.Interest.of(.Writable), _ => std.sys.Interest.of(.Readable).with(.Writable) }
-    if mask == 0 { std.sys.Poll.deregister(mut poll, e.fd) ?? () }
-    else if e.mask == 0 { std.sys.Poll.register(mut poll, e.fd, t, what) ?? () }
-    else { std.sys.Poll.modify(mut poll, e.fd, t, what) ?? () }
+    if mask == 0 { std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? () }
+    else if e.mask == 0 { std.sys.Poll.register_fd(mut poll, fd.borrow(), t, what) ?? () }
+    else { std.sys.Poll.modify_fd(mut poll, fd.borrow(), t, what) ?? () }
     e.mask = mask
 }
 /// Reads what one end has for the other. False when the connection broke.
 priv fn take_in(mut l: Line, from_near: bool) -> bool needs { std.sys.Net } {
     let into = std.bytes.Bytes.new()
-    let fd = if from_near { l.near.fd } else { l.far.fd }
-    if fd < 0 { return true }
-    let s = std.os.from_raw(fd)
-    let got = try std.sys.Net.recv_upto(s, mut into, 65536)
-    let _ = std.os.into_raw(move s)
-    let n = match got {
+    let .Some(fd) = (if from_near { l.near.fd.view_of() } else { l.far.fd.view_of() }) else { return true }
+    let n = match try std.sys.Net.recv_upto(fd, mut into, 65536) {
         .Ok(n) => n
         .Err(e) => return e.kind is .WouldBlock
     }
     if from_near {
         if n == 0 { l.near.ended = true }
-        if l.far.fd >= 0 { l.far.out.push_bytes(into) } else { l.head.push_bytes(into) }
+        if l.far.fd.is_some() { l.far.out.push_bytes(into) } else { l.head.push_bytes(into) }
     } else {
         l.near.out.push_bytes(into)
         if n == 0 { l.far.ended = true }
@@ -196,11 +185,9 @@ priv fn give_out(mut l: Line) -> bool needs { std.sys.Net } {
     flush(mut l.near) && flush(mut l.far)
 }
 priv fn flush(mut e: End) -> bool needs { std.sys.Net } {
-    while !e.out.is_empty() && e.fd >= 0 {
-        let s = std.os.from_raw(e.fd)
-        let sent = try std.sys.Net.send_from(s, e.out, 0)
-        let _ = std.os.into_raw(move s)
-        match sent {
+    let .Some(fd) = e.fd.view_of() else { return true }
+    while !e.out.is_empty() {
+        match try std.sys.Net.send_from(fd, e.out, 0) {
             .Ok(n) => e.out.consume(n)
             .Err(x) => return x.kind is .WouldBlock
         }
@@ -208,25 +195,27 @@ priv fn flush(mut e: End) -> bool needs { std.sys.Net } {
     true
 }
 /// Runs as a task of its own, since looking up a name and connecting take their time.
-priv fn dial_next(goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<Dialed>, waker: std.sys.Waker) needs { std.sys.Dns, std.sys.Net } {
-    let .Ok(d) = goals.try_recv() else { return }
-    let _ = dialed.try_send(Dialed { line: d.line, fd: dial(d.host, d.port, d.checks) })
+/// It takes the next goal, which needn't be the one that it was started for.
+priv fn dial_next(goals: std.sync.Channel<Dial>, dialed: std.sync.Channel<u64>, waker: std.sys.Waker, id: u64) -> Dialed needs { std.sys.Dns, std.sys.Net } {
+    let .Ok(d) = goals.try_recv() else { return Dialed { line: id } }
+    let fd = dial(d.host, d.port, d.checks)
+    let _ = dialed.try_send(id)
     waker.wake()
+    Dialed { line: d.line, fd: move fd }
 }
-/// A connected socket's number, or -1.
-priv fn dial(host: str, port: u16, checks: bool) -> i32 needs { std.sys.Dns, std.sys.Net } {
+priv fn dial(host: str, port: u16, checks: bool) -> Option<std.os.Fd> needs { std.sys.Dns, std.sys.Net } {
     let name = host.replace("[", "").replace("]", "")
-    let found = std.sys.Dns.resolve(name) catch { _ => return -1 }
+    let found = std.sys.Dns.resolve(name) catch { _ => return .None }
     // Networks with only IPv6 can add translated addresses of their own beside the real ones.
     let ips = if checks { [ip.clone() for ip in found if net.public_address(ip)] } else { found.clone() }
-    if checks && found.any({ ip => !ip.contains(":") && !net.public_address(ip) }) { return -1 }
+    if checks && found.any({ ip => !ip.contains(":") && !net.public_address(ip) }) { return .None }
     for at in std.sys.SocketAddr.from_dns(ips, port) ?? [] {
         if (try std.sys.Net.connect(at, .Some(std.os.Timespec { sec: DIAL_S, nsec: 0 }))) is .Ok(fd) {
-            if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return std.os.into_raw(move fd) }
+            if (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return .Some(move fd) }
             std.sys.Net.close_quiet(move fd)
         }
     }
-    -1
+    .None
 }
 
 // ---- What a request asks for ----

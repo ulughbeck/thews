@@ -154,8 +154,8 @@ priv fn live(c: Core, a: AppRow, token: str, x: LiveAsk) -> str needs { core.Net
     let seen: Option<u64> = .None
     let look: i64 = 0
     loop {
-        let (n, mine, closing) = with_live(c) { l => (l.changes.n, l.pages.get_view(token) is .Some(p) && p.turn == turn, l.closing) }
-        if !mine || closing { return "{\"live\":[]}" }
+        let (n, mine, over) = with_live(c) { l => (l.changes.n, l.pages.get_view(token) is .Some(p) && p.turn == turn, l.no_news) }
+        if !mine || over { return "{\"live\":[]}" }
         let now = now_ms()
         // Something changed, or it's time to look at the version and at queries that come back by the clock.
         if seen != .Some(n) || now >= look {

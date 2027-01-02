@@ -185,7 +185,9 @@ priv fn same_page(a: str, b: str) -> bool {
 priv fn new_tab(b: Browsers, profile: str, owner: str) -> str needs { std.sys.Clock } fails { core.Fault } {
     let tabs = with(b) { s => if s.find(profile) is .Some(i) { s.chromes[i].tabs.len() } else { 0u64 } }
     if tabs >= MAX_TABS { fail core.fault("busy", "this profile has $tabs pages open, which is the most at a time. Try again when a run is done") }
-    let made = call(b, profile, "", "Target.createTarget", "{\"url\":\"about:blank\",\"background\":${owner != PERSON}}", 15_000)?
+    // Blood Browser tells a page in the background that nobody sees it, and some then load nothing. Each in a window of its own is seen.
+    let place = if b.setup.blood { "\"newWindow\":true" } else { "\"background\":${owner != PERSON}" }
+    let made = call(b, profile, "", "Target.createTarget", "{\"url\":\"about:blank\",$place}", 15_000)?
     let id = page_id(text_in(made, "targetId"))
     let until = now_ms() + 10_000
     // Going somewhere before the page has heard everything crashes it.

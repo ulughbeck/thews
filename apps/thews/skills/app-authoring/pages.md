@@ -163,7 +163,8 @@ files, and others as Base64 text in `photo.png.base64`. Show them with `v.image(
 `v.image("files/$name", "..")`. Nothing can be loaded from other sites.
 
 **Mistakes that the compiler words oddly:** in `v.show`, the second name needs `move`. A closure that makes a message from a borrowed text
-needs `.clone()`. In `expect`, use loops and lists instead of closures inside closures. A `form`'s closure names its type: `{ (l: Link) -> Msg => .. }`.
+needs `.clone()`. In `expect`, use loops and lists instead of closures inside closures. A `form`'s closure names its type: `{ (l: Link) -> Msg => .. }`. A helper
+for any page's messages says `fn sure<M: std.Storable>(mut v: ui.View<M>, ..)`.
 
 ## Look at it
 

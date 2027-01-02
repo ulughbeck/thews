@@ -50,24 +50,12 @@ fn spawn(r: Runner, module: str, first: str) -> u64 needs { std.sys.Process, std
 /// Takes the guest out of the table.
 fn take(r: Runner, id: u64) -> Guest fails { core.Fault } {
     std.sync.Shared.with_mutex(r.table) { mut t =>
-        let .Some(k) = t.tickets.lookup(id) else { fail core.fault("not_found", "That run isn't live") }
+        let gone = core.fault("not_found", "That run isn't live")
+        let .Some(k) = t.tickets.lookup(id) else { fail gone }
         if k.busy { fail core.fault("busy", "Another call is using this run") }
         t.tickets.insert(id, Ticket { busy: true, ..k })
-        pull(mut t.idle, id)?
-    }
-}
-priv fn pull(mut idle: Vec<Guest>, id: u64) -> Guest fails { core.Fault } {
-    let rest: Vec<Guest> = Vec.new_linear<Guest>()
-    let found: Vec<Guest> = Vec.new_linear<Guest>()
-    while (try idle.pop_linear()).ok() is .Some(g) {
-        if g.id == id { found.push_linear(move g) } else { rest.push_linear(move g) }
-    }
-    Vec.drain_with(move rest) { move g => idle.push_linear(move g) }
-    let got = try found.pop_linear()
-    Vec.drain_with(move found) { move g => idle.push_linear(move g) }
-    match move got {
-        .Ok(g) => move g,
-        .Err(_) => fail core.fault("not_found", "That run isn't live"),
+        let at = t.idle.find_index({ g => g.id == id }) ?? fail gone
+        t.idle.swap_remove(at) catch { _ => fail gone }
     }
 }
 /// Puts the guest back, or ends it when it was stopped meanwhile.
@@ -207,7 +195,7 @@ priv fn trap_place(log: str) -> str {
         let out = name[0..end].clone()
         // Some names carry a long hash after an underscore.
         if (try out.rfind("_")).ok() is .Some(cut) { if out.len() - cut > 40 { out = out[0..cut].clone() } }
-        if name_like(out) && !out.starts_with("entry.") { return out }
+        if name_like(out) { return out }
     }
     ""
 }

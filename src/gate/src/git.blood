@@ -55,7 +55,7 @@ priv fn git_caller(req: core.Req) -> core.Caller needs { core.Host } fails { cor
     let bad = core.fault("denied", "sign in first")
     let given: Vec<str> = []
     for h in req.headers { if core.lower(h.name) == "authorization" { given.push(h.value.clone()) } }
-    if given.len() != 1 || given[0].len() < 7 || given[0].len() > 1024 || core.lower(given[0][0..6]) != "basic " { fail bad }
+    if given.len() != 1 || given[0].len() < 7 || given[0].len() > 1024 || !std.text.eq_ignore_ascii_case(given[0][0..6], "basic ") { fail bad }
     let plain = std.text.from_utf8_lossy(std.enc.base64_decode_vec(given[0][6..].trim(), .Standard) catch { std.Malformed { .. } => fail bad })
     let at = plain.find(":") ?? fail bad
     let token = plain[at + 1..].clone()

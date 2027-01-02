@@ -37,16 +37,15 @@ pub fn slugify(title: str) -> str {
 /// most, then one in the site, then in the description. Equal ones keep the catalog's order.
 pub fn find_entries(all: Vec<CatalogEntry>, query: str) -> Vec<CatalogEntry> {
     let q = lower(query.trim())
-    let words = [w.clone() for w in q.split(" ") if !w.is_empty()]
+    let words = std.text.split_whitespace(q)
     if words.is_empty() { return all.clone() }
     let found: Vec<(u64, u64, u64)> = []
     for i in 0..all.len() {
         let (hits, score) = score_entry(all[i], q, words)
         if hits > 0 { found.push((hits, score, i)) }
     }
-    let whole = found.find_index({ x => x.0 == words.len() }).is_some()
-    if whole { found.retain({ x => x.0 == words.len() }) }
-    found.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    if found.any({ x => x.0 == words.len() }) { found.retain({ x => x.0 == words.len() }) }
+    found.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
     [all[x.2].clone() for x in found]
 }
 /// How many words match, and how well.

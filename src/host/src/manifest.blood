@@ -10,7 +10,7 @@ priv fn manifest_problems(m: core.Manifest, o: Outbound) -> Vec<str> {
     let names: Vec<str> = []
     for t in m.tools {
         name_problem(mut out, mut names, "tool", t.name)
-        if effect_from(t.effect).is_none() { out.push("tool ${t.name}: effect must be read, write or destructive") }
+        if Effect.from_name(t.effect).is_none() { out.push("tool ${t.name}: effect must be read, write or destructive") }
         if !among(t.approval, ["auto", "always", "input"]) { out.push("tool ${t.name}: approval must be auto, always or input") }
         let v = std.json.Value.parse(t.input) catch { e => std.json.Value.Null }
         if !v.is_object() || gets(v, "type") != "object" { out.push("tool ${t.name}: input must be a JSON Schema with type object") }
@@ -49,7 +49,7 @@ priv fn manifest_problems(m: core.Manifest, o: Outbound) -> Vec<str> {
     names = []
     for w in m.workflows {
         name_problem(mut out, mut names, "workflow", w.name)
-        if effect_from(w.effect).is_none() { out.push("workflow ${w.name}: effect must be read, write or destructive") }
+        if Effect.from_name(w.effect).is_none() { out.push("workflow ${w.name}: effect must be read, write or destructive") }
         if !among(w.approval, ["auto", "always"]) { out.push("workflow ${w.name}: approval must be auto or always") }
     }
     webhook_problems(mut out, m)
@@ -61,6 +61,7 @@ priv fn manifest_problems(m: core.Manifest, o: Outbound) -> Vec<str> {
     for s in m.calls { if !core.slug_ok(s) { out.push("calls takes app slugs, not '${core.cut(s, 60)}'") } }
     for e in m.events { if e.is_empty() || e.len() > 100 { out.push("event names need 1 to 100 characters") } }
     for s in m.subscriptions { if !core.slug_ok(s.source) || s.name.is_empty() { out.push("a subscription needs a source app and an event name") } }
+    for s in m.subscriptions { if s.source == core.BUILT_IN && !OWN_EVENTS.to_vec().any({ e => e.0 == s.name }) { out.push("Thews has no event called '${core.cut(s.name, 60)}'. It has ${std.text.join([e.0.clone() for e in OWN_EVENTS], ", ")}") } }
     out
 }
 
@@ -70,16 +71,11 @@ priv fn name_problem(mut out: Vec<str>, mut seen: Vec<str>, kind: str, name: str
     seen.push(name.clone())
 }
 priv fn item_name_ok(s: str) -> bool {
-    if s.is_empty() || s.len() > 64 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !(std.text.is_ascii_alnum(b) || b == '_' || (i > 0 && b == '-')) { return false }
-    }
-    true
+    !s.is_empty() && s.len() <= 64 && !s.starts_with("-") && std.text.skip_bytes(s, 0, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) == s.len()
 }
 priv fn method_problems(mut out: Vec<str>, slot: str, a: core.AuthMethod, o: Outbound) {
     let at = "slot $slot method ${a.name}"
-    let .Some(kind) = auth_from(a.kind) else {
+    let .Some(kind) = Auth.from_name(a.kind) else {
         out.push("$at: unknown kind ${core.cut(a.kind, 40)}")
         return
     }
@@ -107,12 +103,7 @@ priv fn method_problems(mut out: Vec<str>, slot: str, a: core.AuthMethod, o: Out
     }
 }
 priv fn header_name_ok(s: str) -> bool {
-    if s.is_empty() || s.len() > 100 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
-    }
-    true
+    !s.is_empty() && s.len() <= 100 && std.text.skip_bytes(s, 0, { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) == s.len()
 }
 /// Minutes after midnight for `HH:MM`.
 priv fn daily_minute(s: str) -> Option<i64> {

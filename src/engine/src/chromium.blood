@@ -12,25 +12,25 @@ pub fn work(b: Browsers) needs { core.Net, core.Vault, std.tasks.Tasks, std.sys.
     let todo = std.sync.Channel.unbounded<str>()
     let over = std.sync.Channel.unbounded<u64>()
     scope {
-        let open = Vec.new_linear<Errand>()
+        let open: std.BTreeMap<u64, std.tasks.Task<(), std.tasks.NoError>> = std.BTreeMap.new()
         let next = 0u64
         loop {
-            while over.try_recv() is .Ok(id) { finish_errand(mut open, id) }
+            while over.try_recv() is .Ok(id) { if open.remove(id) is .Some(t) { std.tasks.Task.join_ok(move t) } }
             match b.jobs.recv_timeout(500_000_000) {
                 .Ok(job) => {
                     let _ = todo.try_send(job.clone())
                     next += 1
                     let id = next
-                    open.push_linear(Errand { line: id, task: fork {
+                    if open.replace(id, fork {
                         do_next(b, todo)
                         let _ = over.try_send(id)
-                    } })
+                    }) is .Some(t) { std.tasks.Task.join_ok(move t) }
                 }
                 .Err(.Timeout) => { if with(b, { s => s.closing && s.chromes.is_empty() }) { break } }
                 .Err(.Closed) => break
             }
         }
-        Vec.drain_with(move open) { move d => join_errand(move d) }
+        open.into_values().drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move over)
     std.sync.Channel.release(move todo)
@@ -78,7 +78,8 @@ const NO_WINDOWS: str = "WebShare,WebBluetooth,WebUSB,WebHID,WebNFC,Serial,Payme
 
 /// Chromium reads commands from 3 and writes answers to 4. The shell connects them and is then replaced by it. Commands go through a
 /// named pipe that only this user can open, because writing them mustn't wait for whoever reads the answers.
-const LAUNCHER: str = "umask 077; mkfifo \"$$1/in\" || exit 1; d=$$1; shift; exec \"$$@\" 3<\"$$d/in\" 4>&1 </dev/null >/dev/null 2>\"$$d/log\""
+/// Its input stays open and empty until Thews is gone, however that happened, and then the browser goes too.
+const LAUNCHER: str = "umask 077; mkfifo \"$$1/in\" || exit 1; exec 5<&0; { cat; kill -9 0; } <&5 5<&- >/dev/null 2>&1 & d=$$1; shift; exec \"$$@\" 3<\"$$d/in\" 4>&1 5<&- </dev/null >/dev/null 2>\"$$d/log\""
 
 /// Starts the program with its data and its pipes in `dir`.
 priv fn launch(s: Setup, path: str, version: str, dir: str, port: u16, films: bool = false) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { core.Fault } {
@@ -91,7 +92,7 @@ priv fn launch(s: Setup, path: str, version: str, dir: str, port: u16, films: bo
     for v in ["HOME=$dir", if std.os.target() is .Linux { "TMPDIR=." } else { "TMPDIR=$dir" }, "XDG_CONFIG_HOME=$dir", "XDG_CACHE_HOME=$dir", "DBUS_SESSION_BUS_ADDRESS=disabled:"] { env.push(v.clone()) }
     cmd.env = .Some(env)
     cmd.cwd = dir.clone()
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail core.fault("internal", "The browser didn't start.") }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail core.fault("internal", "The browser didn't start.") }
 }
 /// The pipe for commands, once the shell has made it. Open for both directions, neither side waits for the other to open its end.
 priv fn open_pipe(dir: str, mut child: std.sys.IoChild) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { core.Fault } {

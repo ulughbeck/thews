@@ -24,7 +24,9 @@ pub struct Memory {
     batches: Map<str, Batch> = Map.new()
     /// Open WebSockets by their number.
     sockets: Map<u64, HeldSocket> = Map.new()
-    closing: bool = false, changes: Changes = Changes {}, locals: Map<str, Local> = Map.new(), synced: i64 = 0, wanted: i64 = 0, watches: Map<str, Watching> = Map.new()
+    closing: bool = false, no_news: bool = false, changes: Changes = Changes {}, locals: Map<str, Local> = Map.new(), synced: i64 = 0, wanted: i64 = 0, watches: Map<str, Watching> = Map.new()
+    /// Remote MCP servers as one caller knows them, the ones of before the revision without sessions, and how many requests went to all.
+    remotes: Map<str, Remote> = Map.new(), old_remotes: Set<str> = Set.new(), asked: u64 = 0
 }
 
 pub struct Core {

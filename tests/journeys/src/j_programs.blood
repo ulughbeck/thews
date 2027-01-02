@@ -90,11 +90,7 @@ priv fn programs(mut w: World) needs { Outside } fails { Bad } {
     for i in 0..3 { ends.push(text(w.api("POST", "/api/call", "{\"path\":\"shell.spin\",\"input\":{},\"wait_ms\":${if i == 0 { 1500u64 } else { 0 }}}")?, "id")) }
     let hang = text(w.api("POST", "/api/call", "{\"path\":\"shell.hang\",\"input\":{\"text\":\"sleep 9${w.port} & sleep 9${w.port}1\"},\"wait_ms\":1500}")?, "id")
     same("a run beside endless ones", text(w.call("shell.sh", "{\"text\":\"echo still here\"}")?, "stdout"), "still here\n")?
-    let end = now_ms() + 20_000
-    while running("sleep 9${w.port}")? != 2 {
-        want(now_ms() < end, "the program and its child don't run")?
-        nap(200)
-    }
+    want(std.test.wait_until(std.time.seconds(20), std.time.millis(200)) { running("sleep 9${w.port}")? == 2 }, "the program and its child don't run")?
     ends.push(hang)
     for id in ends {
         same("an endless run", text(w.api("GET", "/api/runs/$id")?, "status"), "running")?

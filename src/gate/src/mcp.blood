@@ -25,9 +25,9 @@ priv struct Empty {}
 @derive(std.Json)
 priv struct Announced { @std.Json(rename: "listChanged") changes: bool = true }
 @derive(std.Json)
-priv struct Extensions { @std.Json(rename: "io.modelcontextprotocol/skills") skills: Empty = Empty {} }
+priv struct Extensions { @std.Json(rename: "io.modelcontextprotocol/skills") skills: Empty = Empty {}, @std.Json(rename: "io.modelcontextprotocol/events", omit_empty) events: Option<Announced> = .None }
 @derive(std.Json)
-priv struct Capabilities { extensions: Extensions = Extensions {}, tools: Announced = Announced {}, resources: Empty = Empty {}, prompts: Empty = Empty {}, completions: Empty = Empty {}, @std.Json(omit_empty) events: Option<Empty> = .None }
+priv struct Capabilities { extensions: Extensions = Extensions {}, tools: Announced = Announced {}, resources: Empty = Empty {}, prompts: Empty = Empty {}, completions: Empty = Empty {} }
 @derive(std.Json)
 priv struct Initialized {
     @std.Json(rename: "protocolVersion") version: str, capabilities: Capabilities = Capabilities {},
@@ -66,8 +66,7 @@ priv struct ResourceRead { contents: Vec<Contents>, @std.Json(flatten) extra: Ex
 
 /// An HTTP status and a body, empty for a notification. `session` goes into a header.
 priv struct Answer { status: u16, body: str, session: str = "" }
-priv fn rpc_error(status: u16, id: str, code: i64, message: str) -> Answer { rpc_error_with(status, id, code, message, "") }
-priv fn rpc_error_with(status: u16, id: str, code: i64, message: str, data: str) -> Answer {
+priv fn rpc_error(status: u16, id: str, code: i64, message: str, data: str = "") -> Answer {
     let e = RpcError { code: code, message: message.clone(), data: data.clone() }
     Answer { status: status, body: std.json.encode(RpcReply { id: if id == "" { "null" } else { id.clone() }, error: .Some(e) }) }
 }
@@ -100,7 +99,7 @@ priv fn mcp_unauthorized(req: core.Req) -> core.Res needs { core.Host } {
 priv fn mcp(req: core.Req) -> core.Res needs { core.Host, gate.Skills, gate.Wire, gate.Marks, std.sys.Clock, std.sys.Random } {
     let who = agent_of(mcp_caller(req) catch { core.Fault { .. } => return mcp_unauthorized(req) })
     if req.method == "GET" && core.lower(core.header(req.headers, "accept") ?? "").contains("text/event-stream") && gate.Wire.stay() {
-        watch(req, who, "", "")
+        watch(req, who, "", "", true, false)
         return core.Res {}
     }
     if req.method != "POST" {
@@ -128,10 +127,10 @@ priv fn mcp(req: core.Req) -> core.Res needs { core.Host, gate.Skills, gate.Wire
 }
 
 priv const WATCH_MS: u64 = 2000
-/// Keeps a stream open and says when the caller's tools change. `subscription` is the raw ID of a `subscriptions/listen` request.
-priv fn watch(req: core.Req, who: core.Caller, subscription: str, key: str) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
+/// Keeps a stream open and says when the caller's tools or the events of its apps change. `subscription` is the raw ID of a `subscriptions/listen` request.
+priv fn watch(req: core.Req, who: core.Caller, subscription: str, key: str, tools: bool, events: bool) needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
     let more = if subscription == "" { "" } else { "\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$subscription}" }
-    let first = if subscription == "" { gate.Wire.beat() } else { gate.Wire.event(std.json.encode(Notice { method: "notifications/subscriptions/acknowledged", params: "{$more,\"notifications\":{\"toolsListChanged\":true}}" })) }
+    let first = if subscription == "" { gate.Wire.beat() } else { gate.Wire.event(std.json.encode(Notice { method: "notifications/subscriptions/acknowledged", params: "{$more,\"notifications\":{${std.text.join([t.clone() for t in ["\"toolsListChanged\":true", "\"eventsListChanged\":true"] if t.contains("tools") && tools || t.contains("events") && events], ",")}}}" })) }
     if !first { return }
     let seen = core.Host.tools_mark(who)
     let (look, beat) = (now_ms() + WATCH_MS, now_ms() + BEAT_MS)
@@ -146,7 +145,7 @@ priv fn watch(req: core.Req, who: core.Caller, subscription: str, key: str) need
         // The connection may have been deleted, or may see other apps by now.
         let now = agent_of(mcp_caller(req) catch { core.Fault { .. } => return })
         let mark = core.Host.tools_mark(now)
-        if mark != seen && !gate.Wire.event(std.json.encode(Notice { method: "notifications/tools/list_changed", params: "{$more}" })) { return }
+        for (on, what) in [(tools, "tools"), (events, "events")] { if on && mark != seen && !gate.Wire.event(std.json.encode(Notice { method: "notifications/$what/list_changed", params: "{$more}" })) { return } }
         seen = mark
     }
 }
@@ -170,28 +169,14 @@ priv fn batch(who: core.Caller, req: core.Req, version: str) -> Answer needs { c
     Answer { status: 200, body: "[${std.text.join(out, ",")}]" }
 }
 
-priv fn known_legacy(v: str) -> bool {
-    for k in LEGACY { if k == v { return true } }
-    false
-}
+priv fn known_legacy(v: str) -> bool { LEGACY.any({ k => k == v }) }
 priv fn supported() -> Vec<str> {
     let out = [MODERN.clone()]
-    for v in LEGACY { out.push(v.clone()) }
+    out.append_cloned(LEGACY.to_vec())
     out
 }
-/// A field of the request's `_meta`, or empty. `.` in the name is part of the key.
-priv fn meta(params: str, key: str) -> str {
-    if params == "" { return "" }
-    let found = try {
-        let m = std.json.Cursor.new(params).opt_field("_meta")? ?? return ""
-        let v = m.opt_field(key)? ?? return ""
-        std.text.from_utf8_slice(v.raw()?)?
-    } catch {
-        std.json.Bad { .. } => ""
-        std.Malformed { .. } => ""
-    }
-    found
-}
+/// A field of the request's `_meta`, or empty.
+priv fn meta(params: str, key: str) -> str { raw_field(raw_field(params, "_meta"), key) }
 priv fn text_field(params: str, key: str) -> str {
     if params == "" { return "" }
     std.json.Cursor.new(params).str_or(key, "") ?? ""
@@ -255,24 +240,26 @@ priv fn message(who: core.Caller, req: core.Req, version: str, text: str, batche
     }
     // A cancellation that came too late for an earlier request with this ID doesn't count.
     gate.Marks.lower(key)
-    let a = if m.method == "subscriptions/listen" && modern { listen(req, who, m, key) } else { dispatch(t, m) }
+    let a = if m.method == "subscriptions/listen" && modern { listen(req, who, m, key) } else if m.method == "events/stream" && modern { events_stream(req, who, m, key) } else { dispatch(t, m) }
     gate.Marks.lower(key)
     a
 }
 priv fn listen(req: core.Req, who: core.Caller, m: Msg, key: str) -> Answer needs { core.Host, gate.Wire, gate.Marks, std.sys.Clock } {
-    let wants = raw_field(raw_field(m.params, "notifications"), "toolsListChanged") == "true"
+    let wants = raw_field(m.params, "notifications")
+    let (tools, events) = (raw_field(wants, "toolsListChanged") == "true", raw_field(wants, "eventsListChanged") == "true")
     if !gate.Wire.stay() { return rpc_error(503, m.id, -32603, "Too many clients are listening.") }
-    if wants { watch(req, who, m.id, key) }
+    if tools || events { watch(req, who, m.id, key, tools, events) }
     rpc_ok(m.id, "{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${m.id}}}")
 }
 
 /// What the 2026-07-28 revision requires of each request: its version and capabilities in `_meta`, mirrored headers.
 priv fn check_modern(req: core.Req, version: str, asked: str, m: Msg) -> Option<Answer> {
-    let want = std.json.decode<str>(if asked == "" { "\"\"" } else { asked.clone() }) ?? ""
+    let want = std.json.decode<str>(asked) ?? ""
+    if version != "" && want != "" && version != want { return .Some(rpc_error(400, m.id, -32020, "Header mismatch: MCP-Protocol-Version doesn't match _meta.")) }
     for v in [version.clone(), want.clone()] {
         if v != "" && v != MODERN {
             let data = std.json.encode(Versions { supported: supported(), requested: v.clone() })
-            return .Some(rpc_error_with(400, m.id, -32022, "Unsupported protocol version", data))
+            return .Some(rpc_error(400, m.id, -32022, "Unsupported protocol version", data))
         }
     }
     if version == "" { return .Some(rpc_error(400, m.id, -32020, "Header mismatch: MCP-Protocol-Version is missing.")) }
@@ -283,7 +270,7 @@ priv fn check_modern(req: core.Req, version: str, asked: str, m: Msg) -> Option<
     if (core.header(req.headers, "mcp-method") ?? "") != m.method {
         return .Some(rpc_error(400, m.id, -32020, "Header mismatch: Mcp-Method doesn't match the method."))
     }
-    let key = if m.method == "tools/call" || m.method == "prompts/get" { "name" } else if m.method == "resources/read" { "uri" } else { "" }
+    let key = match m.method { "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => "name", "resources/read" => "uri", _ => "" }
     if key != "" && header_value(core.header(req.headers, "mcp-name") ?? "") != text_field(m.params, key) {
         return .Some(rpc_error(400, m.id, -32020, "Header mismatch: Mcp-Name doesn't match params.$key."))
     }
@@ -292,9 +279,7 @@ priv fn check_modern(req: core.Req, version: str, asked: str, m: Msg) -> Option<
 /// Decodes the `=?base64?..?=` form for values that don't fit in a header.
 priv fn header_value(v: str) -> str {
     if !v.starts_with("=?base64?") || !v.ends_with("?=") || v.len() < 11 { return v.clone() }
-    let out = std.buf.new<u8>()
-    let _ = std.enc.base64_decode(v[9..v.len() - 2], .Standard, mut out) catch { std.Malformed { .. } => return "" }
-    std.text.from_utf8_slice(out.view_of()) ?? ""
+    std.text.from_utf8(std.enc.base64_decode_vec(v[9..v.len() - 2], .Standard) ?? []) ?? ""
 }
 
 priv fn extra(modern: bool, ttl: Option<u64>, scope: str) -> Extra {
@@ -304,16 +289,16 @@ priv fn extra(modern: bool, ttl: Option<u64>, scope: str) -> Extra {
 
 /// The methods this server answers once a revision is settled. `initialize` comes before that.
 @derive(Copy, Eq)
-priv enum Method { Discover, Ping, ToolsList, ToolsCall, ResourcesList, TemplatesList, ResourcesRead, EventsList, EventsSubscribe, EventsUnsubscribe, PromptsList, PromptsGet, Complete, SkillsList, SkillsGet }
-priv const METHODS: [(Method, str); 15] = [
+priv enum Method { Discover, Ping, ToolsList, ToolsCall, ResourcesList, TemplatesList, ResourcesRead, EventsList, EventsPoll, EventsSubscribe, EventsUnsubscribe, PromptsList, PromptsGet, Complete, SkillsList, SkillsGet }
+priv const METHODS: [(Method, str); 16] = [
     (.Discover, "server/discover"), (.Ping, "ping"), (.ToolsList, "tools/list"), (.ToolsCall, "tools/call"),
     (.ResourcesList, "resources/list"), (.TemplatesList, "resources/templates/list"), (.ResourcesRead, "resources/read"),
-    (.EventsList, "events/list"), (.EventsSubscribe, "events/subscribe"), (.EventsUnsubscribe, "events/unsubscribe"),
+    (.EventsList, "events/list"), (.EventsPoll, "events/poll"), (.EventsSubscribe, "events/subscribe"), (.EventsUnsubscribe, "events/unsubscribe"),
     (.PromptsList, "prompts/list"), (.PromptsGet, "prompts/get"), (.Complete, "completion/complete"),
     (.SkillsList, "skills/list"), (.SkillsGet, "skills/get"),
 ]
 /// What came with the current revision.
-priv fn is_new(m: Method) -> bool { m is .EventsList | .EventsSubscribe | .EventsUnsubscribe }
+priv fn is_new(m: Method) -> bool { m is .EventsList | .EventsPoll | .EventsSubscribe | .EventsUnsubscribe }
 priv fn method_of(name: str, modern: bool) -> Option<Method> {
     // The stateless revision has no ping.
     for (m, wire) in METHODS { if wire == name && !(modern && m == .Ping) && !(is_new(m) && !modern) { return .Some(m) } }
@@ -329,7 +314,7 @@ priv fn dispatch(t: Turn, m: Msg) -> Answer needs { core.Host, gate.Skills, gate
         return rpc_error(if modern { 404 } else { 200 }, m.id, -32601, "Method not found: ${core.cut(m.method, 80)}")
     }
     match method {
-        .Discover => rpc_ok(m.id, std.json.encode(Discovered { versions: supported(), capabilities: Capabilities { events: .Some(Empty {}) }, instructions: instructions(who), extra: list }))
+        .Discover => rpc_ok(m.id, std.json.encode(Discovered { versions: supported(), capabilities: Capabilities { extensions: Extensions { events: .Some(Announced {}) } }, instructions: instructions(who), extra: list }))
         .Ping => rpc_ok(m.id, "{}")
         .ToolsList => {
             let at: u64 = if cursor == "" { 0 } else { std.num.parse_u64(cursor) ?? return rpc_error(200, m.id, -32602, "Unknown cursor.") }
@@ -377,6 +362,7 @@ priv fn dispatch(t: Turn, m: Msg) -> Answer needs { core.Host, gate.Skills, gate
             rpc_ok(m.id, std.json.encode(got))
         }
         .EventsList => rpc_ok(m.id, std.json.encode(EventList { events: event_defs(who), extra: list }))
+        .EventsPoll => events_poll(who, m)
         .EventsSubscribe => events_subscribe(who, m)
         .EventsUnsubscribe => events_unsubscribe(who, m)
         .ResourcesRead => {

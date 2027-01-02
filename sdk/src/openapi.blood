@@ -52,11 +52,7 @@ priv fn address(base: str, c: Call, input: sdk.Json) -> str fails { sdk.Error } 
     }
     "$base$path${if query.is_empty() { "" } else { "?${std.text.join(query, "&")}" }}"
 }
-priv fn escaped(s: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, s, .Component)
-    out
-}
+priv fn escaped(s: str) -> str { std.enc.percent_encode(s, .Component) }
 priv fn push_query(mut out: Vec<str>, p: Param, v: sdk.Json) {
     let is_list = v.text.trim().starts_with("[")
     let is_object = v.text.trim().starts_with("{")

@@ -1,79 +1,27 @@
 /// What each host op may do, decided in one place from an enum so that a new op can't be forgotten.
 namespace host
 
-@derive(Copy, Eq, Show)
+/// Each has the name that apps call it by.
+@derive(Copy, Eq, Show, std.FromName)
 priv enum Op {
-    KvGet, KvSet, KvDelete, KvList, SqlQuery, SqlExec, SqlBatch, FilePut, FileGet, FileInfo, FileList, FileDelete, FileCopy
-    CacheGet, CacheSet, CacheDelete, ToolsAll, HttpFetch, AccountsList, SiteGet, SiteSubmit, SiteFetch, SiteStorage
-    BrowserOpen, BrowserAct, BrowserClose, McpList, McpCall, ToolsSearch, ToolsDescribe, ToolsCall, Ask, EventPublish, WorkflowStart
-    Sleep, Now, Random, Log, Capabilities, ProgramRun, ProgramStart, ProgramWrite, ProgramRead, ProgramKill
-    SettingGet, SettingSign, HttpAll, StepBegin, StepEnd, WorkflowGet, WorkflowList, WorkflowStop, LocalList, LocalCall, Desk
-    SocketOpen, SocketSend, SocketReceive, SocketClose, ZoneGet
-}
-priv fn op_from(s: str) -> Option<Op> {
-    match s {
-        "kv.get" => .Some(.KvGet)
-        "kv.set" => .Some(.KvSet)
-        "kv.delete" => .Some(.KvDelete)
-        "kv.list" => .Some(.KvList)
-        "sql.query" => .Some(.SqlQuery)
-        "sql.exec" => .Some(.SqlExec)
-        "sql.batch" => .Some(.SqlBatch)
-        "file.put" => .Some(.FilePut)
-        "file.get" => .Some(.FileGet)
-        "file.info" => .Some(.FileInfo)
-        "file.list" => .Some(.FileList)
-        "file.delete" => .Some(.FileDelete)
-        "file.copy" => .Some(.FileCopy)
-        "cache.get" => .Some(.CacheGet)
-        "cache.set" => .Some(.CacheSet)
-        "cache.delete" => .Some(.CacheDelete)
-        "http.fetch" => .Some(.HttpFetch)
-        "accounts.list" => .Some(.AccountsList)
-        "site.get" => .Some(.SiteGet)
-        "site.submit" => .Some(.SiteSubmit)
-        "site.fetch" => .Some(.SiteFetch)
-        "site.storage" => .Some(.SiteStorage)
-        "browser.open" => .Some(.BrowserOpen)
-        "browser.act" => .Some(.BrowserAct)
-        "browser.close" => .Some(.BrowserClose)
-        "mcp.list" => .Some(.McpList)
-        "mcp.call" => .Some(.McpCall)
-        "tools.search" => .Some(.ToolsSearch)
-        "tools.describe" => .Some(.ToolsDescribe)
-        "tools.call" => .Some(.ToolsCall)
-        "tools.all" => .Some(.ToolsAll)
-        "ask" => .Some(.Ask)
-        "event.publish" => .Some(.EventPublish)
-        "workflow.start" => .Some(.WorkflowStart)
-        "sleep" => .Some(.Sleep)
-        "now" => .Some(.Now)
-        "random" => .Some(.Random)
-        "log" => .Some(.Log)
-        "capabilities" => .Some(.Capabilities)
-        "program.run" => .Some(.ProgramRun)
-        "program.start" => .Some(.ProgramStart)
-        "program.write" => .Some(.ProgramWrite)
-        "program.read" => .Some(.ProgramRead)
-        "program.kill" => .Some(.ProgramKill)
-        "setting.get" => .Some(.SettingGet)
-        "setting.sign" => .Some(.SettingSign)
-        "http.all" => .Some(.HttpAll)
-        "step.begin" => .Some(.StepBegin)
-        "step.end" => .Some(.StepEnd)
-        "workflow.get" => .Some(.WorkflowGet)
-        "workflow.list" => .Some(.WorkflowList)
-        "workflow.stop" => .Some(.WorkflowStop)
-        "mcp.local.list" => .Some(.LocalList)
-        "mcp.local.call" => .Some(.LocalCall)
-        "thews.do" => .Some(.Desk)
-        "socket.open" => .Some(.SocketOpen)
-        "socket.send" => .Some(.SocketSend)
-        "socket.receive" => .Some(.SocketReceive)
-        "socket.close" => .Some(.SocketClose)
-        "zone.get" => .Some(.ZoneGet)
-        _ => .None
-    }
+    @std.Name(text: "kv.get") KvGet, @std.Name(text: "kv.set") KvSet, @std.Name(text: "kv.delete") KvDelete, @std.Name(text: "kv.list") KvList
+    @std.Name(text: "sql.query") SqlQuery, @std.Name(text: "sql.exec") SqlExec, @std.Name(text: "sql.batch") SqlBatch, @std.Name(text: "file.put") FilePut
+    @std.Name(text: "file.get") FileGet, @std.Name(text: "file.info") FileInfo, @std.Name(text: "file.list") FileList
+    @std.Name(text: "file.delete") FileDelete, @std.Name(text: "file.copy") FileCopy, @std.Name(text: "cache.get") CacheGet
+    @std.Name(text: "cache.set") CacheSet, @std.Name(text: "cache.delete") CacheDelete, @std.Name(text: "tools.all") ToolsAll
+    @std.Name(text: "http.fetch") HttpFetch, @std.Name(text: "accounts.list") AccountsList, @std.Name(text: "site.get") SiteGet
+    @std.Name(text: "site.submit") SiteSubmit, @std.Name(text: "site.fetch") SiteFetch, @std.Name(text: "site.storage") SiteStorage
+    @std.Name(text: "browser.open") BrowserOpen, @std.Name(text: "browser.act") BrowserAct, @std.Name(text: "browser.close") BrowserClose
+    @std.Name(text: "mcp.list") McpList, @std.Name(text: "mcp.call") McpCall, @std.Name(text: "tools.search") ToolsSearch
+    @std.Name(text: "tools.describe") ToolsDescribe, @std.Name(text: "tools.call") ToolsCall, Ask, @std.Name(text: "event.publish") EventPublish
+    @std.Name(text: "workflow.start") WorkflowStart, Sleep, Now, Random, Log, Capabilities, @std.Name(text: "program.run") ProgramRun
+    @std.Name(text: "program.start") ProgramStart, @std.Name(text: "program.write") ProgramWrite, @std.Name(text: "program.read") ProgramRead
+    @std.Name(text: "program.kill") ProgramKill, @std.Name(text: "setting.get") SettingGet, @std.Name(text: "setting.sign") SettingSign
+    @std.Name(text: "http.all") HttpAll, @std.Name(text: "step.begin") StepBegin, @std.Name(text: "step.end") StepEnd
+    @std.Name(text: "workflow.get") WorkflowGet, @std.Name(text: "workflow.list") WorkflowList, @std.Name(text: "workflow.stop") WorkflowStop
+    @std.Name(text: "mcp.local.list") LocalList, @std.Name(text: "mcp.local.call") LocalCall, @std.Name(text: "thews.do") Desk
+    @std.Name(text: "socket.open") SocketOpen, @std.Name(text: "socket.send") SocketSend, @std.Name(text: "socket.receive") SocketReceive
+    @std.Name(text: "socket.close") SocketClose, @std.Name(text: "zone.get") ZoneGet
 }
 
 /// `Host` changes things this host keeps. `Outside` may change something elsewhere, which the host can't tell. `Callee`
@@ -88,7 +36,7 @@ priv fn harm_of(op: Op, args: std.json.Value) -> Harm {
         .SocketOpen | .SocketSend => .Outside
         // An answer that is saved as a file is a change here, whatever the method.
         .HttpFetch | .SiteFetch => if !gets(args, "save").is_empty() { .Host } else if is_read_method(gets(args, "method")) && !overrides_method(args) { .None } else { .Outside }
-        .BrowserAct => if acts_step(page_step(gets(args, "op")) ?? .Eval) { .Outside } else { .None }
+        .BrowserAct => if acts_step(PageStep.from_name(gets(args, "op")) ?? .Eval) { .Outside } else { .None }
         .HttpAll => {
             let worst = Harm.None
             for x in requests_of(args) {
@@ -130,44 +78,14 @@ priv fn tame(l: Leash, args: std.json.Value) -> std.json.Value {
 }
 priv fn is_read_method(m: str) -> bool { m.is_empty() || std.text.eq_ignore_ascii_case(m, "GET") || std.text.eq_ignore_ascii_case(m, "HEAD") }
 /// What a run may do in a page. An unknown step counts as acting.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.FromName)
 priv enum PageStep {
-    Goto, Move, Where, Click, Fill, Press, Select, Hover, Scroll, Drag, Wait, Eval, Snapshot, Text, Screenshot, Network, ToolList, ToolCall, Fetch, Mark
+    Goto, Back, Forward, Reload, Where, Click, Fill, Press, Select, Hover, Scroll, Drag, Wait, Eval, Snapshot, Text, Screenshot, Network, @std.Name(text: "webmcp.list") ToolList, @std.Name(text: "webmcp.call") ToolCall, Fetch, Mark
     WaitResponse, Upload, Download, Dialog, Popups
-}
-priv fn page_step(s: str) -> Option<PageStep> {
-    match s {
-        "goto" => .Some(.Goto)
-        "back" | "forward" | "reload" => .Some(.Move)
-        "where" => .Some(.Where)
-        "click" => .Some(.Click)
-        "fill" => .Some(.Fill)
-        "press" => .Some(.Press)
-        "select" => .Some(.Select)
-        "hover" => .Some(.Hover)
-        "scroll" => .Some(.Scroll)
-        "drag" => .Some(.Drag)
-        "wait" => .Some(.Wait)
-        "eval" => .Some(.Eval)
-        "snapshot" => .Some(.Snapshot)
-        "text" => .Some(.Text)
-        "screenshot" => .Some(.Screenshot)
-        "network" => .Some(.Network)
-        "webmcp.list" => .Some(.ToolList)
-        "webmcp.call" => .Some(.ToolCall)
-        "fetch" => .Some(.Fetch)
-        "mark" => .Some(.Mark)
-        "wait_response" => .Some(.WaitResponse)
-        "upload" => .Some(.Upload)
-        "download" => .Some(.Download)
-        "dialog" => .Some(.Dialog)
-        "popups" => .Some(.Popups)
-        _ => .None
-    }
 }
 priv fn acts_step(s: PageStep) -> bool {
     match s {
-        .Goto | .Move | .Where | .Hover | .Scroll | .Wait | .Snapshot | .Text | .Screenshot | .Network | .ToolList | .Mark | .WaitResponse | .Popups => false
+        .Goto | .Back | .Forward | .Reload | .Where | .Hover | .Scroll | .Wait | .Snapshot | .Text | .Screenshot | .Network | .ToolList | .Mark | .WaitResponse | .Popups => false
         .Click | .Fill | .Press | .Select | .Drag | .Eval | .ToolCall | .Fetch | .Upload | .Download | .Dialog => true
     }
 }
@@ -182,22 +100,8 @@ priv fn starts_first(op: Op, harm: Harm) -> bool {
 }
 
 /// How much a run may change. `Read` belongs to a read tool and `Unchecked` to one that declares `unchecked`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name, std.FromName)
 priv enum Leash { Read, Unchecked, Free }
-priv fn leash_text(l: Leash) -> str {
-    match l {
-        .Read => "read"
-        .Unchecked => "unchecked"
-        .Free => "free"
-    }
-}
-priv fn leash_from(s: str) -> Leash {
-    match s {
-        "free" => .Free
-        "unchecked" => .Unchecked
-        _ => .Read
-    }
-}
 /// A tool's own leash, or its caller's when that one is shorter.
 priv fn leash_for(caller: Leash, t: core.ToolDef) -> Leash {
     shorter(caller, if effect_of(t) != .Read { .Free } else if t.unchecked { .Unchecked } else { .Read })

@@ -35,8 +35,8 @@ esac
 if [ "$(uname -s)" = Linux ] && ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then stop "Thews needs a Linux with glibc, such as Debian, Ubuntu or Fedora. Alpine doesn't have it"; fi
 if [ "$system" = linux-x86_64 ] && ! grep -qw avx2 /proc/cpuinfo; then stop "Thews needs a processor with AVX2: Intel from 2013 on, or AMD from 2017 on. In a virtual machine, pass on the features of the real processor"; fi
 
-# Linux keeps the two libraries that Thews uses in packages, which small systems lack.
-needs() { [ "$system" = macos-arm64 ] || printf '\n%s' "If a library is missing: sudo apt install ca-certificates clang libcurl4t64 libssl3t64 tzdata xz-utils (without t64 on Debian 12 and Ubuntu 22.04)"; }
+# Linux keeps libcurl, which Thews uses, in a package that small systems lack.
+needs() { [ "$system" = macos-arm64 ] || printf '\n%s' "If a library is missing: sudo apt install ca-certificates clang libcurl4t64 tzdata xz-utils (libcurl4 on Debian 12 and Ubuntu 22.04)"; }
 
 mkdir -p "$home/versions"; chmod 700 "$home"
 tmp=$(mktemp -d "$home/.install.XXXXXX")
@@ -87,8 +87,13 @@ done
 mkdir -p "$bin"
 if [ -e "$bin/thews" ] && [ "$(readlink "$bin/thews" 2>/dev/null)" != "$home/current/bin/thews" ]; then say "$bin/thews is something else, so it was left alone. Run $home/current/bin/thews instead."; else ln -sfn "$home/current/bin/thews" "$bin/thews"; fi
 say "Installed Thews $version."
-if ! "${BLOOD_CC:-clang}" --version >/dev/null 2>&1; then
-  if [ "$system" = macos-arm64 ]; then say "Thews also needs Apple's command line tools: xcode-select --install"; else say "Thews also needs Clang 16 or later. On Debian or Ubuntu: sudo apt install clang"; fi
+cc=$("${BLOOD_CC:-clang}" --version 2>/dev/null || :)
+case "$system$cc" in macos-arm64Apple*) need=17;; linux-x86_64*) need=16;; *) need=18;; esac
+major=$(echo "$cc" | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1)
+if [ "${major:-0}" -lt "$need" ]; then
+  if [ "$system" != macos-arm64 ]; then say "Thews also needs Clang $need or later${major:+, and this one is $major}. On Debian or Ubuntu: sudo apt install clang. If that is older, install clang-19 and set BLOOD_CC=clang-19"
+  elif [ -n "$major" ]; then say "Thews needs newer command line tools from Apple, with Clang 17 or later. Get them in System Settings, Software Update"
+  else say "Thews also needs Apple's command line tools: xcode-select --install"; fi
 fi
 [ "$system" = macos-arm64 ] || command -v xz >/dev/null || say "To unpack its browser, Thews also needs xz. On Debian or Ubuntu: sudo apt install xz-utils"
 # An upgrade needs no first steps.

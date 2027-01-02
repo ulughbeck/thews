@@ -1,0 +1,96 @@
+/// What Thews itself tells apps and agents, when something needs the person. It goes the same way as the events of apps, with `thews`
+/// as its source.
+namespace host
+
+const RUN_FAILED: str = "run_failed"
+const APPROVAL_WAITING: str = "approval_waiting"
+const SIGN_IN_NEEDED: str = "sign_in_needed"
+const OWN_EVENTS: [(str, str); 3] = [
+    (RUN_FAILED, "A run that nobody was watching failed, or nobody knows how it ended: of a schedule, a webhook, a watched page, an event or a workflow. Its data is { run, app, title, kind, name, code, reason, link }.")
+    (APPROVAL_WAITING, "A run waits for the person, and nobody asked them in a chat. Its data is { run, approval, app, title, kind, name, reason, link }, where kind is approval or input. Only the person can answer, at the link.")
+    (SIGN_IN_NEEDED, "An account stopped working and has to be connected again. Its data is { account, label, provider, reason, link }.")
+]
+/// An account that works again by itself and then stops isn't told about again before this.
+const TOLD_MS: i64 = 86_400_000
+/// The states of an account that only the person can end.
+const NEEDS_PERSON: str = "'expired','refused','error'"
+
+/// `app` is empty for an agent's program. `title` is the app's.
+@derive(std.Json)
+priv struct RunNote { run: str, @std.Json(omit_empty) approval: str = "", app: str, title: str, kind: str, name: str, @std.Json(omit_empty) code: str = "", reason: str, link: str }
+@derive(std.Json)
+priv struct AccountNote { account: str, label: str, provider: str, reason: str, link: str }
+
+/// Who the runs are for that handle these events, and all that they start. Such a run causes none itself, so there's no loop.
+priv fn listener() -> core.Caller { core.Caller { kind: "system", id: core.BUILT_IN } }
+priv fn is_listener(who: core.Caller) -> bool { who.kind == "system" && who.id == core.BUILT_IN }
+/// Whether nobody is there who sees how a run ends. A person or an agent that calls a tool does.
+priv fn unwatched(r: RunRow) -> bool { r.caller.kind == "system" || r.kind is .Workflow | .Event }
+
+/// Starts the subscribers' event entries and saves it for agents, in the transaction of what happened.
+priv fn tell(c: Core, mut d: bsqlite.Database, name: str, payload: str, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    for r in all(mut d, "SELECT a.uid,a.slug,a.active,v.module,v.manifest FROM apps a JOIN versions v ON v.id=a.active ORDER BY a.slug", [])? {
+        let m = read_manifest(r.s(4)) catch { core.Fault { .. } => continue }
+        if !m.subscriptions.any({ s => s.source == core.BUILT_IN && s.name == name }) { continue }
+        let x = Draft {
+            kind: .Event, app: r.s(0), slug: r.s(1), version: r.s(2), module: r.s(3), name: name.clone(), input: "{\"source\":${core.quote(core.BUILT_IN)},\"payload\":$payload}"
+            via: core.BUILT_IN, caller: listener(), hops: 1
+        }
+        // An app that has too many unfinished runs misses it. The run that this is about has to end all the same.
+        if (try insert_run(c, mut d, core.uid("run"), x, at)).is_ok() { nudge(c) }
+    }
+    if queue_news(mut d, core.BUILT_IN, name, payload, at)? { nudge(c) }
+}
+priv fn title_in(mut d: bsqlite.Database, r: RunRow) -> str needs { std.sys.Fs } fails { core.Fault } {
+    let .Some(a) = one(mut d, "SELECT title FROM apps WHERE uid=?", [txt(r.app)])? else { return "" }
+    title_of(a.s(0), r.slug, manifest_in(mut d, r.version)?)
+}
+
+/// After a run ended as failed. Inside another run, that one gets the error and may handle it.
+priv fn tell_failed(c: Core, mut d: bsqlite.Database, id: str, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let r = find_run(mut d, id)?
+    if !r.parent.is_empty() || !unwatched(r) || is_listener(r.caller) { return }
+    let note = RunNote { run: id.clone(), app: r.slug.clone(), title: title_in(mut d, r)?, kind: r.kind.name(), name: r.name.clone(), code: r.code.clone(), reason: core.cut(r.error, 500), link: "${c.opt.address}/activity/$id" }
+    tell(c, mut d, RUN_FAILED, enc(note), at)?
+}
+/// After a run asked something. An agent that passes the answer on asks in its chat, and the owner sees the question where they called.
+priv fn tell_waiting(c: Core, mut d: bsqlite.Database, id: str, request: str, at: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let r = find_run(mut d, id)?
+    if is_listener(r.caller) { return }
+    let .Some(a) = one(mut d, "SELECT kind,title,seq FROM approvals WHERE id=?", [txt(request)])? else { return }
+    let top = r.clone()
+    while !top.parent.is_empty() { top = find_run(mut d, top.parent)? }
+    // Whoever starts a workflow is still there when that start itself needs a yes.
+    let begins = a.i(2) < 0 && top.id == id && r.caller.kind != "system"
+    let in_dashboard = r.caller.kind == "agent" && !passes_on(mode_of(r.caller))
+    if !in_dashboard && (begins || !unwatched(top)) { return }
+    let note = RunNote { run: id.clone(), approval: request.clone(), app: r.slug.clone(), title: title_in(mut d, r)?, kind: a.s(0), name: r.name.clone(), reason: a.s(1), link: "${c.opt.address}/approvals/$request" }
+    tell(c, mut d, APPROVAL_WAITING, enc(note), at)?
+}
+/// Accounts that stopped working since the last look. `told` changes together with the event, so it's sent once, also after a crash.
+priv fn tell_signins(c: Core, now: i64) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
+    let _ = exec(c, "UPDATE accounts SET told=0 WHERE told>0 AND told<=? AND state='ready'", [int(now - TOLD_MS)])?
+    for r in rows(c, "SELECT id,label,provider,problem FROM accounts WHERE told=0 AND state IN ($NEEDS_PERSON)", [])? {
+        let id = r.s(0)
+        let reason = if r.s(3).is_empty() { "Its sign-in can't be used any more." } else { r.s(3) }
+        let note = enc(AccountNote { account: id.clone(), label: r.s(1), provider: r.s(2), reason, link: "${c.opt.address}/accounts/$id" })
+        atomically(c) { d => try {
+            if run(mut d, "UPDATE accounts SET told=? WHERE id=? AND told=0 AND state IN ($NEEDS_PERSON)", [int(now), txt(id)])? == 1 { tell(c, mut d, SIGN_IN_NEEDED, note, now)? }
+        } }?
+    }
+}
+
+/// Whether a connection may hear an event. One of Thews says which app or account it's about, and only who has all of that app hears it,
+/// or who may use the account in one of its apps.
+priv fn may_hear(c: Core, who: core.Caller, app: str, payload: str) -> bool needs { std.sys.Fs } fails { core.Fault } {
+    if app != core.BUILT_IN { return who.hears(app) }
+    let v = parse_json(payload, "the event")?
+    let account = gets(v, "account")
+    if account.is_empty() {
+        let about = gets(v, "app")
+        // Thews' own tools look after all apps, and a question of theirs can name any.
+        return who.has_all(about) && (about != core.BUILT_IN || who.sees_every_app())
+    }
+    for r in rows(c, "SELECT a.slug FROM links l JOIN apps a ON a.uid=l.app WHERE l.account=?", [txt(account)])? { if who.sees(r.s(0)) && who.uses(r.s(0), account) { return true } }
+    false
+}

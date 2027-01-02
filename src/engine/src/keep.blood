@@ -3,7 +3,7 @@
 namespace engine
 
 /// Where Chromium keeps localStorage, IndexedDB and the files of sites, inside a profile. Its LevelDB and SQLite files are the same on
-/// every system, so a profile can move to another computer. Blood Browser has one file, with localStorage.
+/// every system, so a profile can move to another computer. Blood Browser has a file with localStorage and a folder with IndexedDB.
 const FOLDERS: [str; 4] = ["Local Storage", "IndexedDB", "File System", "WebStorage"]
 const MAX_STATE: u64 = 268_435_456
 const MAX_FILES: u64 = 8192
@@ -33,14 +33,16 @@ priv fn pack_state(b: Browsers, profile: str, data: str) needs { core.Vault, std
     let bad = core.fault("internal", "What the sites of this profile stored couldn't be saved.")
     let names: Vec<str> = []
     let from = inner(b.setup, data)
-    if b.setup.blood { if std.sys.Fs.exists("$from/$BB_STORE") ?? false { names.push(BB_STORE.clone()) } }
-    else { for f in FOLDERS { files_below(from, f, mut names) catch { _ => fail bad } } }
+    if b.setup.blood {
+        if std.sys.Fs.exists("$from/$BB_STORE") ?? false { names.push(BB_STORE.clone()) }
+        files_below(from, BB_BASES, mut names) catch { _ => fail bad }
+    } else { for f in FOLDERS { files_below(from, f, mut names) catch { _ => fail bad } } }
     if names.len() > MAX_FILES { fail core.fault("limit", "The sites of this profile stored too many files to keep.") }
     let head: str = ""
     let body = std.bytes.Bytes.new()
     for n in names {
         let file = std.sys.Fs.read("$from/$n") catch { _ => fail bad }
-        if b.setup.blood { file = without_cookies(file) }
+        if n == BB_STORE { file = without_cookies(file) }
         head.push("${file.len()} $n\n")
         body.push_bytes(file)
         if body.len() > MAX_STATE { fail core.fault("limit", "The sites of this profile stored more than ${MAX_STATE / 1_048_576} MB, which is too much to keep.") }
@@ -78,9 +80,18 @@ priv fn unpack_state(b: Browsers, profile: str, data: str) needs { core.Vault, s
         let size = std.num.parse_u64(line[0..gap]) ?? return
         let name = line[gap + 1..].clone()
         if at + size > all.len() || !inside(name) { return }
-        std.sys.Fs.make_dir_all("$to/${std.path.parent(name) ?? ""}") catch { _ => fail bad }
+        private_folders(to, std.path.parent(name) ?? "") catch { _ => fail bad }
         write_file("$to/$name", all[at..at + size], 0o600) catch { _ => fail bad }
         at += size
+    }
+}
+/// Blood Browser refuses folders with databases that others could read.
+priv fn private_folders(root: str, inner: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = root.clone()
+    for part in inner.split("/") {
+        if part == "" { continue }
+        at.push("/$part")
+        if !std.sys.Fs.exists(at)? { std.sys.Fs.create_dir_mode(at, 0o700)? }
     }
 }
 priv fn write_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -113,5 +124,5 @@ priv fn inside(name: str) -> bool {
     let parts = name.split("/")
     for p in parts { if p == "" || p == "." || p == ".." { return false } }
     for f in FOLDERS { if parts.len() > 1 && parts[0] == f { return true } }
-    false
+    parts.len() > 1 && parts[0] == BB_BASES
 }

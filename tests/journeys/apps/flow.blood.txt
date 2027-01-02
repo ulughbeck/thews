@@ -60,6 +60,7 @@ pub layer Main: sdk.App needs { sdk.Host } {
     }
     fn webhook(_name: str, req: sdk.WebhookRequest) -> sdk.Answer fails { sdk.Error } {
         let id = req.json<Delivery>()?.delivery
+        if id == "broken" { fail sdk.error("sad", "this one breaks it") }
         if sdk.kv.get<bool>("seen/$id")? ?? false { return sdk.hooks.text("repeated") }
         sdk.kv.set("seen/$id", true)?
         sdk.kv.set("at/${sdk.now()?}", id)?

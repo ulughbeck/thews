@@ -89,11 +89,7 @@ priv fn find(place: str) -> Place needs { sdk.Read } fails { sdk.Error } {
 }
 priv fn at(p: Place, unit: str) -> str { "$WEATHER?latitude=${p.latitude}&longitude=${p.longitude}&timezone=auto&temperature_unit=$unit" }
 priv fn named(p: Place) -> str { if p.country == "" { p.name.clone() } else { "${p.name}, ${p.country}" } }
-priv fn escape(s: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, s, .Component)
-    out
-}
+priv fn escape(s: str) -> str { std.enc.percent_encode(s, .Component) }
 /// The API has WMO weather codes.
 pub fn words(code: u64) -> str {
     match code {

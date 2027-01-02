@@ -274,7 +274,7 @@ test "a run for a watched page may only look at that page" {
     }
     let ctx = Ctx { run, manifest: m }
     assert page_owner(ctx, "pg_1", .Snapshot)? == "watch:uid/inbox/acc_1" && page_owner(ctx, "pg_2", .Click)? == "run_1"
-    for s in [PageStep.Click, PageStep.Goto, PageStep.Eval, PageStep.Move] { assert (try page_owner(ctx, "pg_1", s)).is_err() }
+    for s in [PageStep.Click, PageStep.Goto, PageStep.Eval, PageStep.Back] { assert (try page_owner(ctx, "pg_1", s)).is_err() }
     assert hook_account(ctx, "mail") == "acc_1" && hook_account(ctx, "other") == ""
 }
 test "watchers are checked" {

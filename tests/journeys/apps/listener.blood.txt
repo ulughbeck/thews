@@ -1,21 +1,29 @@
-/// Remembers one kind of event from the flow app.
+/// Remembers one kind of event from the flow app, and what Thews says.
 namespace app
+
+@derive(std.Json)
+struct Note { app: str, name: str, link: str }
 
 pub layer Main: sdk.App needs { sdk.Host } {
     fn manifest() -> sdk.Manifest {
         sdk.Manifest {
             title: "Listener"
-            tools: [sdk.tool<sdk.Empty, Vec<str>>("heard", "Lists what it heard.", .Read)]
-            subscriptions: [sdk.SubscriptionDef { source: "flow", name: "shouted" }]
+            tools: [sdk.tool<sdk.Empty, Vec<str>>("heard", "Lists what it heard.", .Read), sdk.tool<sdk.Empty, Vec<str>>("told", "Lists what Thews said.", .Read)]
+            subscriptions: [sdk.SubscriptionDef { source: "flow", name: "shouted" }, sdk.SubscriptionDef { source: "thews", name: "run_failed" }, sdk.SubscriptionDef { source: "thews", name: "approval_waiting" }]
         }
     }
     fn tool(name: str, _input: sdk.Json) -> sdk.Json fails { sdk.Error } {
-        if name != "heard" { fail sdk.no("tool", name) }
+        if name != "heard" && name != "told" { fail sdk.no("tool", name) }
         let out: Vec<str> = []
-        for e in sdk.kv.list("heard/", 1000)? { out.push(e.value.read<str>()?) }
+        for e in sdk.kv.list("$name/", 1000)? { out.push(e.value.read<str>()?) }
         sdk.json(out)
     }
-    fn event(_name: str, event: sdk.Event) -> sdk.Json fails { sdk.Error } {
+    fn event(name: str, event: sdk.Event) -> sdk.Json fails { sdk.Error } {
+        if event.source == "thews" {
+            let n: Note = event.payload.read()?
+            sdk.kv.set("told/${sdk.now()?}", "$name: ${n.app}.${n.name} ${n.link}")?
+            return sdk.null()
+        }
         sdk.kv.set("heard/${sdk.now()?}", "${event.source}: ${event.payload.as_str()?}")?
         sdk.null()
     }

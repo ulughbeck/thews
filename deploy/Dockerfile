@@ -3,11 +3,11 @@
 # It has the browser for pages and the libraries that this needs. Add --build-arg BROWSER=no to leave both out, and run it with
 # THEWS_BROWSER=none then. Without deploy/seccomp.json, Docker refuses the browser's sandbox.
 FROM debian:trixie-slim AS base
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang libcurl4t64 libssl3t64 tzdata \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang libcurl4t64 tzdata \
   && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --create-home thews && install -d -o thews /thews /data -m 700
 
 FROM base AS build
-RUN apt-get update && apt-get install -y --no-install-recommends curl git libcurl4-openssl-dev libssl-dev rsync xz-utils
+RUN apt-get update && apt-get install -y --no-install-recommends curl git libcurl4-openssl-dev rsync xz-utils
 USER thews
 WORKDIR /thews
 COPY --chown=thews scripts/setup scripts/setup

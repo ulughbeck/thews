@@ -26,7 +26,7 @@ priv fn find_tool(c: Core, reach: Reach, path: str) -> Found needs { std.sys.Fs 
     if !reach.who.sees(slug) { fail missing }
     let app = app_row(c, slug) catch { core.Fault { code, message } => fail if code == "not_found" { missing } else { core.Fault { code, message } } }
     let m = active_manifest(c, app) catch { core.Fault { code, message } => fail if code == "conflict" { missing } else { core.Fault { code, message } } }
-    for t in m.tools { if t.name == name && may_use(reach, slug, t) { return Found { app: app.clone(), manifest: m.clone(), tool: t.clone() } } }
+    if find_tool_def(m, name) is .Some(t) && may_use(reach, slug, t) { return Found { app, manifest: m, tool: t } }
     // The server behind it may have it by now.
     look_soon(c, app.uid)
     fail missing
@@ -78,7 +78,7 @@ priv fn module_of(c: Core, version: str) -> str needs { std.sys.Fs } fails { cor
 }
 priv fn start_run(c: Core, id: str, x: Draft) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
     let at = now_ms()
-    atomically(c) { d => try { insert_run(mut d, id, x, at)? } }?
+    atomically(c) { d => try { insert_run(c, mut d, id, x, at)? } }?
     if !x.ask && !x.running { nudge(c) }
 }
 
@@ -119,7 +119,7 @@ priv fn start_child(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next ne
     let t = moment(s)
     atomically(c) { d => try {
         still_running(mut d, ctx.run.id)?
-        insert_run(mut d, id, x, t.at)?
+        insert_run(c, mut d, id, x, t.at)?
         put_step(mut d, ctx.run.id, s, Note { status: .Child, child: id.clone() }, t)?
     } }?
     if !x.ask { drive(c, id) }

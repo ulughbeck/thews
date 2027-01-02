@@ -52,7 +52,7 @@ priv fn open(s: Sockets, run: str, req: core.HttpReq, policy: core.NetPolicy) ->
     done?
 }
 priv fn is_token(p: str) -> bool {
-    for i in 0..p.len() { if !(std.text.is_ascii_alnum(p.byte(i)) || "!#$%&'*+-.^_`|~".contains(p[i..i + 1])) { return false } }
+    for i in 0..p.len() { if !http.is_tchar(p.byte(i)) { return false } }
     !p.is_empty()
 }
 priv fn greet(s: Sockets, id: u64, req: core.HttpReq, offered: Vec<str>, policy: core.NetPolicy) -> core.SocketOpened needs { net.Curl, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { core.Fault } {

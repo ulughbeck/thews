@@ -5,20 +5,25 @@ priv fn doctor(root: str, data: str) -> u8 needs { std.sys.Env, std.sys.Process,
     let bad: u64 = 0
     let tools = "$root/.tools"
     print("Project  $root\nData     $data\n\n")
-    version(mut bad, "Blood", "$tools/blood", "0.0.25")
+    version(mut bad, "Blood", "$tools/blood", "0.0.30")
     version(mut bad, "Wasmtime", "$tools/wasmtime", "52.0.1")
     let ld = output("$tools/wasm-ld", ["--version"])
     line(mut bad, ld != "", "WebAssembly linker", ld, "Run scripts/build.")
     let cc = std.sys.Env.var("BLOOD_CC") ?? "clang"
     let clang = output(cc, ["--version"])
-    line(mut bad, clang_major(clang) >= 16, "Clang 16 or newer", clang, clang_help())
+    // Clang names its target itself.
+    let need: u64 = if clang.starts_with("Apple") { 17 } else if clang.contains("Target: aarch64") || clang.contains("Target: arm64") { 18 } else { 16 }
+    line(mut bad, clang_major(clang) >= need, "Clang $need or newer", clang, clang_help(need))
     line(mut bad, there("$root/sdk/package.blood"), "App SDK", "$root/sdk", "Run Thews from the project, or pass --root DIR.")
     line(mut bad, there("$root/apps/thews/skills/thews/SKILL.md"), "Agent skills", "$root/apps/thews/skills", "Run Thews from the project, or pass --root DIR.")
 
     let sandbox = runner.find_sandbox()
     line(mut bad, sandbox != "", "Build sandbox", sandbox, if std.os.target() is .MacOs { "This Mac has no /usr/bin/sandbox-exec." } else { "Apps can't be built. Run scripts/build, and use Linux 5.13 or later with Landlock turned on." })
 
-    let browser = browser_config(root, data, "", host.Outbound {})
+    // The server in the background goes by the settings.
+    let set = ""
+    if std.sys.Env.var("THEWS_BROWSER").is_none() { for (k, v) in settings(data) ?? [] { if k == "THEWS_BROWSER" { set = v.clone() } } }
+    let browser = browser_config(root, data, set, host.Outbound {})
     // Pages are optional, so a missing browser isn't a problem, and one that can't run is.
     let found = try engine.look_over(browser)
     match found {
@@ -68,8 +73,8 @@ priv fn clang_major(text: str) -> u64 {
     let at = text.find("version ") ?? return 0
     std.num.parse_u64(text[at + 8..].clone().split(".").get_cloned(0) ?? "") ?? 0
 }
-priv fn clang_help() -> str {
-    if std.os.target() is .MacOs { "Install Apple's command line tools: xcode-select --install" } else { "Install clang 16 or newer, or set BLOOD_CC to it." }
+priv fn clang_help(need: u64) -> str {
+    if std.os.target() is .MacOs { "Install or update Apple's command line tools: xcode-select --install" } else { "Install clang $need or newer, or set BLOOD_CC to it." }
 }
 /// The data folder holds credentials, so nobody else may open it.
 priv fn folder(mut bad: u64, data: str) needs { std.sys.Fs, std.sys.Stdio } {

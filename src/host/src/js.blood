@@ -5,8 +5,7 @@ priv fn parse_json(text: str, what: str) -> std.json.Value fails { core.Fault } 
 }
 priv fn among(s: str, list: Vec<str>) -> bool { list.contains(s) }
 priv fn is_json(text: str) -> bool {
-    let _ = std.json.Value.parse(text) catch { e => return false }
-    true
+    (try std.json.Value.parse(text)).is_ok()
 }
 /// Text of a member, or empty when it's missing or not a string.
 priv fn gets(v: std.json.Value, key: str) -> str {
@@ -22,6 +21,13 @@ priv fn getj(v: std.json.Value, key: str) -> str {
 priv fn enc<T: std.Json>(x: T) -> str { std.json.encode(x) }
 /// Text as a JSON value.
 priv fn jstr(s: str) -> std.json.Value { .Str(s.clone()) }
+
+/// What's at the end of a path of keys and, in arrays, positions.
+priv fn follow(v: std.json.Value, path: Vec<str>, i: u64 = 0) -> Option<std.json.Value> {
+    if i == path.len() { return .Some(v.clone()) }
+    let next = if v.is_array() { v.at_view(std.num.parse_u64(path[i]) ?? v.len()) } else { v.get_view(path[i]) }
+    if next is .Some(x) { follow(x, path, i + 1) } else { .None }
+}
 
 /// How far a check goes. Schemas come from apps and remote servers, and can refer to themselves.
 const MAX_CHECK_DEPTH: u64 = 64
@@ -78,9 +84,7 @@ priv fn check_kind(schema: std.json.Value, v: std.json.Value, at: str) fails { c
     if schema.get_view("const") is .Some(x) && x.encode() != v.encode() { fail core.fault("invalid", "$at must be ${core.cut(x.encode(), 200)}") }
 }
 priv fn check_text(schema: std.json.Value, s: str, at: str) fails { core.Fault } {
-    let n = 0u64
-    for c in s.chars() { n += 1 }
-    bound(schema, "minLength", "maxLength", n, "$at length")?
+    bound(schema, "minLength", "maxLength", s.char_count(), "$at length")?
     let pattern = gets(schema, "pattern")
     if pattern.is_empty() { return }
     // The engine takes time in proportion to the text, whatever the pattern.
@@ -157,15 +161,10 @@ priv fn find_schema(root: std.json.Value, ref: str) -> Option<std.json.Value> {
     if !ref.starts_with("#/") { return .None }
     let plain = ""
     std.enc.push_percent_decode_lossy(mut plain, ref[2..ref.len()])
-    let at = root.clone()
-    for part in plain.split("/") {
-        let key = part.replace("~1", "/").replace("~0", "~")
-        let next = if at.is_array() { at.at_view(std.num.parse_u64(key) ?? at.len()) } else { at.get_view(key) }
-        let .Some(x) = next else { return .None }
-        at = x.to_owned()
-    }
-    .Some(at)
+    follow(root, pointer_keys(plain))
 }
+/// The keys of a JSON pointer, without the slash in front.
+priv fn pointer_keys(pointer: str) -> Vec<str> { [p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")] }
 priv fn bound(schema: std.json.Value, low: str, high: str, n: u64, what: str) fails { core.Fault } {
     if n < getn(schema, low, 0) { fail core.fault("invalid", "$what must be at least ${getn(schema, low, 0)}") }
     if n > getn(schema, high, n) { fail core.fault("invalid", "$what must be at most ${getn(schema, high, n)}") }

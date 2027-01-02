@@ -57,7 +57,7 @@ priv fn check_access(x: core.Connection) -> core.Connection needs { std.sys.Cloc
     y.name = core.cut(x.name.trim(), 100)
     if y.name.is_empty() { fail core.fault("invalid", "the connection needs a name") }
     if y.approvals.is_empty() { y.approvals = "model" }
-    if mode_from(y.approvals).is_none() { fail core.fault("invalid", "approvals must be automatic, model, browser, native or deny") }
+    if Mode.from_name(y.approvals).is_none() { fail core.fault("invalid", "approvals must be automatic, model, browser, native or deny") }
     if y.tools.is_empty() { y.tools = "per-app" }
     if !among(y.tools, ["per-app", "all-tools", "general"]) { fail core.fault("invalid", "tools must be per-app, all-tools or general") }
     // An app doesn't have to exist yet: a connection may create one inside its own scope.

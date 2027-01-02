@@ -10,14 +10,16 @@ Package {
             }
             caps: [.Clock, .Random]
         }
+        Dep { name: "crypto", source: .Blood }
+        // AWS-LC, as a part of the program.
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: [
             "curl_*", "thews_net_*", "malloc", "realloc", "free", "memcpy", "memmove",
             "fopen", "fclose", "fseek", "ftell", "fread", "fwrite",
-            "EVP_*", "HMAC", "RAND_bytes", "CRYPTO_memcmp", "BIO_new_mem_buf", "BIO_free",
-            "PEM_read_bio_PrivateKey", "ERR_clear_error",
+            "anomaly_awslc_EVP_sha1", "anomaly_awslc_HMAC",
         ]
-        common: Link { libs: ["curl", "crypto"] }
+        common: Link { libs: ["curl"] }
     }
 }

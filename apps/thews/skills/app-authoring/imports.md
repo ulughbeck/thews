@@ -37,6 +37,9 @@ fn table() -> Vec<str> { [r#"{"name":"list_notes","effect":"read","unchecked":tr
 ```
 
 - A tool of an MCP server answers with everything that the server sent: `structuredContent`, and `content` with text, images and files.
+- When the server asks something before it acts, the person gets the question and the call goes on with their answer. So a tool that
+  starts by itself, from a schedule or a webhook, may wait for them.
+- A server can remember things between calls, such as the project that was picked. Each connection has its own session there.
 - `sdk.openapi.route` returns the answer's JSON or text, and `{"base64","contentType"}` for a file. Files go in as Base64.
 - `sdk.graphql.route` takes `arguments`, and `select` for the fields to return. `sdk.graphql.send(url, query, variables)` runs any query.
 - The slot of an imported server is called `server`, that of an OpenAPI document `api`, and both take several accounts. A tool of your own next to the imported ones has

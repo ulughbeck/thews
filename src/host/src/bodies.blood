@@ -17,7 +17,7 @@ priv fn load(c: Core, ctx: Ctx, mut s: Sender, mut req: core.HttpReq, args: std.
     let boundary = "thews-${secret_token("")[0..40]}"
     if !parts.is_empty() {
         put_header(mut req, "Content-Type", "multipart/form-data; boundary=$boundary", true)
-        req.body = form_text(parts, boundary)?
+        req.body = form_text(parts, boundary)
     } else if !gets(args, "file").is_empty() {
         req.file = whole_file(c, uid, gets(args, "file"))?
         let known = with_store(c, uid, .Keys, false) { d => need_file(mut d, gets(args, "file"))?.kind }?
@@ -140,7 +140,7 @@ priv fn parts_of(args: std.json.Value) -> Vec<Part> fails { core.Fault } {
         let .Some(p) = list.at_view(i) else { continue }
         if gets(p, "name").is_empty() { fail core.fault("invalid", "a field of the form has no name") }
         let kind = gets(p, "type")
-        for b in std.bytes.of_str(kind) { if b < 32 || b > 126 { fail core.fault("invalid", "a field of the form has a bad type") } }
+        if std.text.skip_bytes(kind, 0, { b => b >= 32 && b <= 126 }) < kind.len() { fail core.fault("invalid", "a field of the form has a bad type") }
         out.push(Part { name: gets(p, "name"), value: gets(p, "value"), bytes: if gets(p, "base64").is_empty() { [] } else { content_of(p, "value")? }, file: gets(p, "file"), filename: gets(p, "filename"), kind })
     }
     out
@@ -149,7 +149,7 @@ priv fn parts_of(args: std.json.Value) -> Vec<Part> fails { core.Fault } {
 priv fn quoted_name(s: str) -> str { "\"${s.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")}\"" }
 /// Stands for the contents of a part that go in later. Nobody can know it, since the boundary is random.
 priv fn stand_in(boundary: str, i: u64) -> str { "$boundary/$i/" }
-priv fn form_text(parts: Vec<Part>, boundary: str) -> str fails { core.Fault } {
+priv fn form_text(parts: Vec<Part>, boundary: str) -> str {
     let out = ""
     for i in 0..parts.len() {
         let p = parts[i].clone()

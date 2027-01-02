@@ -154,7 +154,8 @@ priv fn replace_creds(c: Core, id: str, x: host.vault.Creds) needs { core.Vault,
     let key = "refresh:$id"
     let held = lease(c, key, 45_000)?
     defer release(c, move held)
-    if exec(c, "UPDATE accounts SET sealed=?, state='ready', problem='' WHERE id=?", [x.seal(id)?.value(), txt(id)])? == 0 { fail core.fault("not_found", "that account was deleted") }
+    forget_remotes(c, id)
+    if exec(c, "UPDATE accounts SET sealed=?, state='ready', problem='', told=0 WHERE id=?", [x.seal(id)?.value(), txt(id)])? == 0 { fail core.fault("not_found", "that account was deleted") }
 }
 
 priv fn form_field(mut form: str, name: str, value: str) {
@@ -169,11 +170,7 @@ priv fn server_of(m: core.AuthMethod, x: host.vault.Creds) -> host.vault.Server 
 }
 priv fn basic_client(x: host.vault.Creds, raw: bool) -> host.vault.Plain {
     if raw { return host.vault.plain("${x.client_id}:${x.client_secret.reveal()}") }
-    let pair = ""
-    std.enc.push_percent(mut pair, x.client_id, .Form)
-    pair.push(":")
-    std.enc.push_percent(mut pair, x.client_secret.reveal(), .Form)
-    host.vault.plain(pair)
+    host.vault.plain("${std.enc.percent_encode(x.client_id, .Form)}:${std.enc.percent_encode(x.client_secret.reveal(), .Form)}")
 }
 
 /// Asks the token address. It comes from what is stored with the account, never from a newer app version.
@@ -194,11 +191,7 @@ priv fn token_request(c: Core, m: core.AuthMethod, fields: Vec<core.Field>, old:
     }
     if !s.resource.is_empty() { all.push(core.Field { name: "resource", value: s.resource.clone() }) }
     let body = ""
-    if o.tokens == "json" {
-        let j = std.json.object()
-        for f in all { j.push(f.name, jstr(f.value)) }
-        body = std.json.ObjectBuilder.finish(move j).encode()
-    } else { for f in all { form_field(mut body, f.name, f.value) } }
+    if o.tokens == "json" { body = as_object(all).encode() } else { for f in all { form_field(mut body, f.name, f.value) } }
     headers.push(core.Field { name: "Content-Type", value: if o.tokens == "json" { "application/json" } else { "application/x-www-form-urlencoded" } })
     let url = net.parse(s.token_url)?
     need_secure(url, c.opt.out)?
@@ -223,12 +216,7 @@ priv fn token_request(c: Core, m: core.AuthMethod, fields: Vec<core.Field>, old:
 /// The part of a reply that holds the tokens. Slack puts a person's own token below `authed_user`.
 priv fn granted(top: std.json.Value, path: str) -> std.json.Value {
     if path.is_empty() || (!gets(top, "access_token").is_empty() && !gets(top, "scope").is_empty()) { return top.clone() }
-    let at = top.clone()
-    for part in path.split(".") {
-        let next = if at.get_view(part) is .Some(x) { x.to_owned() } else { return top.clone() }
-        at = next
-    }
-    at
+    follow(top, path.split(".")) ?? top.clone()
 }
 /// A client that signs in as itself, without a person and without a refresh token.
 priv fn machine_grant(c: Core, m: core.AuthMethod, x: host.vault.Creds) -> host.vault.Creds needs { core.Net, core.Vault, std.sys.Clock } fails { core.Fault } {
@@ -275,10 +263,10 @@ priv fn signed_out(c: Core, a: AccountRow, why: str) -> core.Fault needs { std.s
 priv fn needs_signin(a: AccountRow) -> core.Fault { core.fault("reconnect_required", "the owner has to sign in to ${a.label} again") }
 
 /// Asks the provider to forget a sign-in. Nothing depends on the answer, so a failure doesn't keep the account from being deleted.
-priv fn revoke(c: Core, a: AccountRow) needs { core.Net, core.Vault, std.sys.Clock } {
+priv fn revoke(c: Core, a: AccountRow) needs { core.Net, core.Vault } {
     let _ = try revoke_token(c, a)
 }
-priv fn revoke_token(c: Core, a: AccountRow) needs { core.Net, core.Vault, std.sys.Clock } fails { core.Fault } {
+priv fn revoke_token(c: Core, a: AccountRow) needs { core.Net, core.Vault } fails { core.Fault } {
     let x = creds_of(a)?
     let s = server_of(a.method, x)
     let token = if x.refresh.is_empty() { x.access.clone() } else { x.refresh.clone() }

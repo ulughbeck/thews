@@ -1,143 +1,67 @@
 namespace net
 
-/// Everything `core.Vault` needs from the system except `std.sys.Fs`:
-/// `provide { net.Crypto, net.FileVault(path) } { .. }`.
+/// Everything `core.Vault` needs: `provide { net.Crypto, net.FileVault(path) } { .. }` with `std.sys.Host`.
 /// The key is 32 random bytes in the file at `path`, created with mode 0600 on first use. A key file that is a link or
 /// that other users can read is refused.
-pub layer FileVault(path: str): core.Vault needs { Crypto, std.sys.Fs } fails { core.Fault } {
+pub layer FileVault(path: str): core.Vault needs { crypto.Crypto, Sha1, std.sys.Fs, std.sys.Random } fails { core.Fault } {
     let key: Vec<u8> = load_key(path)?
 
     fn seal(plain: str, context: str) -> str fails { core.Fault } {
-        let nonce = random_bytes(NONCE)?
-        let box = gcm_seal(key, nonce, std.bytes.of_str(context), std.bytes.of_str(plain))?
-        let all = std.bytes.Bytes.from_vec(move nonce)
-        all.push_bytes(box)
-        "$VERSION${std.enc.base64_str(all, .UrlNoPad)}"
+        let out = random_bytes(NONCE)?
+        let nonce = nonce_of(out)?
+        crypto.Crypto.aes_gcm_seal_into(key, nonce, std.bytes.of_str(context), std.bytes.of_str(plain), mut out) catch {
+            crypto.Error.InputTooLong => fail core.fault("limit", "the secret is too large")
+            _ => fail core.fault("internal", "encryption failed")
+        }
+        "$VERSION${std.enc.base64_str(out, .UrlNoPad)}"
     }
     fn open(sealed: str, context: str) -> str fails { core.Fault } {
         if !sealed.starts_with(VERSION) { fail unsealable() }
         let all = std.enc.base64_decode_vec_with(std.bytes.of_str(sealed[VERSION.len()..sealed.len()]), .UrlNoPad, .Strict) catch {
             std.Malformed { .. } => fail unsealable()
         }
-        if all.len() < NONCE + TAG { fail unsealable() }
-        let plain = gcm_open(key, all.view_of()[0..NONCE], std.bytes.of_str(context), all.view_of()[NONCE..all.len()])?
+        if all.len() < NONCE { fail unsealable() }
+        let nonce = nonce_of(all.view_of()[0..NONCE])?
+        let plain: Vec<u8> = []
+        crypto.Crypto.aes_gcm_open_into(key, nonce, std.bytes.of_str(context), all.view_of()[NONCE..all.len()], mut plain) catch { _ => fail unsealable() }
         std.text.from_utf8(plain) catch { std.Malformed { .. } => fail unsealable() }
     }
     fn new_key() -> Vec<u8> fails { core.Fault } { random_bytes(KEY)? }
-    fn same(a: [u8], b: [u8]) -> bool {
-        a.len == b.len && (a.len == 0 || Crypto.compare(a, b, a.len) == 0)
-    }
+    fn same(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
     fn sign(algorithm: core.Signing, key: [u8], data: [u8]) -> Vec<u8> fails { core.Fault } {
-        let kind = match algorithm {
-            .HmacSha1 => Crypto.sha1()
-            .HmacSha256 => Crypto.sha256()
-            .HmacSha512 => Crypto.sha512()
-            .RS256 | .ES256 => return private_signature(algorithm, key, data)?
+        match algorithm {
+            .HmacSha1 => hmac_sha1(key, data)?
+            .HmacSha256 => (crypto.Crypto.hmac_sha256(key, data) catch { _ => fail signing_failed() }).to_vec()
+            .HmacSha512 => (crypto.Crypto.hmac_sha512(key, data) catch { _ => fail signing_failed() }).to_vec()
+            .RS256 => rs256(key, data)?
+            .ES256 => es256(key, data)?
         }
-        if key.len > MAX_INPUT { fail core.fault("limit", "the signing key is too large") }
-        let out: [u8; 64] = [0; 64]
-        let size: u32 = 0
-        // A null key means to reuse the last key, even for length zero.
-        let p = Crypto.hmac(kind, if key.len == 0 { b" "[0..1] } else { key }, key.len.to_i32(), data, data.len, mut out, mut size)
-        if p == 0 || size == 0 || size > 64 { fail signing_failed() }
-        out[0..size.to_u64()].to_vec()
     }
-    fn sha256(data: str) -> str {
-        let out: [u8; 32] = [0; 32]
-        let size: u32 = 0
-        assert Crypto.digest(std.bytes.of_str(data), data.len(), mut out, mut size, Crypto.sha256(), 0) == 1 && size == 32
-        std.enc.hex_str(out)
-    }
+    fn sha256(data: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(data))) }
 }
 
 const VERSION: str = "v1."
 const KEY: u64 = 32
 const NONCE: u64 = 12
-const TAG: u64 = 16
-/// Libcrypto takes lengths as `int`.
-const MAX_INPUT: u64 = 1073741824
 
-/// OpenSSL libcrypto.
-pub shareable extern service Crypto {
-    fn random(@ptr mut out: [u8], n: i32) -> i32 = "RAND_bytes"
-    fn compare(@ptr a: [u8], @ptr b: [u8], n: u64) -> i32 = "CRYPTO_memcmp"
-    fn sha1() -> u64 = "EVP_sha1"
-    fn sha512() -> u64 = "EVP_sha512"
-    fn sha256() -> u64 = "EVP_sha256"
-    fn digest(@ptr data: [u8], n: u64, @ptr mut out: [u8], mut size: u32, kind: u64, engine: u64) -> i32 = "EVP_Digest"
-    fn hmac(kind: u64, @ptr key: [u8], key_len: i32, @ptr data: [u8], n: u64, @ptr mut out: [u8], mut size: u32) -> u64 = "HMAC"
-    fn clear_errors() = "ERR_clear_error"
-    fn memory(@ptr key: [u8], n: i32) -> u64 = "BIO_new_mem_buf"
-    fn free_bio(b: u64) -> i32 = "BIO_free"
-    fn read_key(b: u64, none: u64, callback: u64, password: std.ffi.CStr) -> u64 = "PEM_read_bio_PrivateKey"
-    fn free_key(key: u64) = "EVP_PKEY_free"
-    fn is_a(key: u64, name: std.ffi.CStr) -> i32 = "EVP_PKEY_is_a"
-    fn bits(key: u64) -> i32 = "EVP_PKEY_get_bits"
-    fn group(key: u64, @ptr mut name: [u8], n: u64, mut len: u64) -> i32 = "EVP_PKEY_get_group_name"
-    fn md_new() -> u64 = "EVP_MD_CTX_new"
-    fn md_free(c: u64) = "EVP_MD_CTX_free"
-    fn sign_init(c: u64, none: u64, md: u64, engine: u64, key: u64) -> i32 = "EVP_DigestSignInit"
-    fn sign(c: u64, @ptr mut out: [u8], mut n: u64, @ptr data: [u8], len: u64) -> i32 = "EVP_DigestSign"
-    fn aes_256_gcm() -> u64 = "EVP_aes_256_gcm"
-    fn ctx_new() -> u64 = "EVP_CIPHER_CTX_new"
-    fn ctx_free(c: u64) = "EVP_CIPHER_CTX_free"
-    fn ctx_ctrl(c: u64, what: i32, n: i32, @ptr mut data: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl"
-    fn start(c: u64, kind: u64, engine: u64, @ptr key: [u8], @ptr nonce: [u8], seal: i32) -> i32 = "EVP_CipherInit_ex"
-    fn add_context(c: u64, none: u64, mut n: i32, @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate"
-    fn update(c: u64, @ptr mut out: [u8], mut n: i32, @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate"
-    fn finish(c: u64, @ptr mut out: [u8], mut n: i32) -> i32 = "EVP_CipherFinal_ex"
+/// AWS-LC, which is a part of the program.
+pub layer Crypto = { crypto.awslc.Sys, crypto.awslc.Live, Sha1 }
+/// HMAC with SHA-1, which old webhooks sign with and `crypto.Crypto` leaves out. It's in the same AWS-LC.
+pub shareable extern service Sha1 {
+    priv fn kind() -> u64 = "anomaly_awslc_EVP_sha1"
+    priv fn hmac(kind: u64, key: [u8], data: [u8], @ptr mut out: [u8], mut size: u32) -> u64 = "anomaly_awslc_HMAC"
 }
 
 priv fn unsealable() -> core.Fault { core.fault("internal", "a stored secret could not be decrypted") }
-priv fn broken() -> core.Fault { core.fault("internal", "encryption failed") }
 
-priv fn random_bytes(n: u64) -> Vec<u8> needs { Crypto } fails { core.Fault } {
-    let out = std.bytes.Bytes.zeroed(n)
-    if Crypto.random(mut out.slice_mut(0, n), n.to_i32()) != 1 { fail core.fault("internal", "no secure random numbers") }
-    out.into_vec()
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { core.Fault } {
+    std.sys.Random.bytes(n) catch { _ => fail core.fault("internal", "no secure random numbers") }
+}
+priv fn nonce_of(b: [u8]) -> [u8; 12] fails { core.Fault } {
+    (crypto.aes_gcm.Nonce.from_bytes(b) catch { _ => fail unsealable() }).to_bytes()
 }
 
-/// AES-256-GCM. Returns the ciphertext followed by its 16-byte tag.
-priv fn gcm_seal(key: [u8], nonce: [u8], context: [u8], plain: [u8]) -> Vec<u8> needs { Crypto } fails { core.Fault } {
-    let out = gcm(key, nonce, context, plain, [], true)?
-    out.into_vec()
-}
-/// Returns nothing unless the tag matches.
-priv fn gcm_open(key: [u8], nonce: [u8], context: [u8], sealed: [u8]) -> Vec<u8> needs { Crypto } fails { core.Fault } {
-    let split = sealed.len() - TAG
-    let out = gcm(key, nonce, context, sealed[0..split], sealed[split..sealed.len()], false)?
-    out.into_vec()
-}
-
-priv fn gcm(key: [u8], nonce: [u8], context: [u8], data: [u8], tag: [u8], seal: bool) -> std.bytes.Bytes needs { Crypto } fails { core.Fault } {
-    assert key.len() == KEY && nonce.len() == NONCE
-    if data.len() > MAX_INPUT || context.len() > MAX_INPUT { fail core.fault("limit", "the secret is too large") }
-    let c = Crypto.ctx_new()
-    if c == 0 { fail broken() }
-    defer Crypto.ctx_free(c)
-    let n: i32 = 0
-    if Crypto.start(c, Crypto.aes_256_gcm(), 0, key, nonce, if seal { 1 } else { 0 }) != 1 { fail broken() }
-    if context.len() > 0 && Crypto.add_context(c, 0, mut n, context, context.len().to_i32()) != 1 { fail broken() }
-    let out = std.bytes.Bytes.zeroed(data.len() + TAG)
-    if data.len() > 0 && (Crypto.update(c, mut out.slice_mut(0, data.len()), mut n, data, data.len().to_i32()) != 1 || n.to_u64() != data.len()) {
-        fail broken()
-    }
-    let mark: [u8; 16] = [0; 16]
-    if !seal {
-        for i in 0..TAG { mark[i] = tag[i] }
-        if Crypto.ctx_ctrl(c, 17, 16, mut mark) != 1 { fail broken() } // EVP_CTRL_GCM_SET_TAG
-    }
-    let rest: [u8; 16] = [0; 16]
-    if Crypto.finish(c, mut rest, mut n) != 1 { fail unsealable() }
-    out.truncate(data.len())
-    if seal {
-        if Crypto.ctx_ctrl(c, 16, 16, mut mark) != 1 { fail broken() } // EVP_CTRL_GCM_GET_TAG
-        out.push_bytes(mark)
-    }
-    out
-}
-
-priv fn load_key(path: str) -> Vec<u8> needs { Crypto, std.sys.Fs } fails { core.Fault } {
+priv fn load_key(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
     let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail key_fault("can't be read") }
     if !there { create_key(path)? }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail key_fault("can't be opened") }
@@ -154,7 +78,7 @@ priv fn key_fault(why: str) -> core.Fault { core.fault("internal", "the key file
 
 /// Writes the key beside `path`, then links it into place, so two first starts agree on one key and a crash can't
 /// leave half of one.
-priv fn create_key(path: str) needs { Crypto, std.sys.Fs } fails { core.Fault } {
+priv fn create_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { core.Fault } {
     let key = random_bytes(KEY)?
     let temp = std.path.OsPath.from_str("$path.${std.enc.hex_str(random_bytes(8)?)}")
     try {

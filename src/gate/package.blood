@@ -16,4 +16,6 @@ Package {
             caps: [.Clock, .Random]
         }
     ]
+    // Blood's own MCP client reads our answers in the tests.
+    test_deps: [Dep { name: "mcp.client", source: .Blood }, Dep { name: "mcp.events", source: .Blood }, Dep { name: "mcp.skills", source: .Blood }, Dep { name: "mcp", source: .Blood }]
 }

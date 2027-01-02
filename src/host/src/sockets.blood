@@ -26,7 +26,7 @@ priv fn socket_detail(op: str, args: std.json.Value) -> str {
 /// A step's time limit counts here too.
 priv fn time_left(ctx: Ctx, ms: u64) -> u64 needs { std.sys.Clock } { if ctx.until > 0 { std.num.clamp(ctx.until - now_ms(), 1, ms.to_i64()).to_u64() } else { ms } }
 
-priv fn socket_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn socket_op(c: Core, ctx: Ctx, op: str, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     match op {
         "socket.open" => open_socket(c, ctx, args)?
         "socket.send" => {
@@ -65,7 +65,7 @@ priv fn end_sockets(c: Core) needs { core.Net, std.sys.Fs } fails { core.Fault }
     }
 }
 
-priv fn open_socket(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn open_socket(c: Core, ctx: Ctx, args: std.json.Value) -> str needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let s = sender_for(c, ctx, gets(args, "slot"), gets(args, "account"))?
     if s.account is .Some(a) {
         if a.kind == .Browser { fail core.fault("invalid", "this slot holds a site profile. Its WebSockets open in a page, with browser.open") }
@@ -112,7 +112,7 @@ priv fn shake_hands(c: Core, ctx: Ctx, mut s: Sender, req: core.HttpReq) -> core
 
 /// The app's message. A text gets secrets in the places that a request's body would: settings by their stand-ins, and the account's
 /// where its method replaces a text in the body. Both only on a socket to where they may go.
-priv fn message_of(c: Core, ctx: Ctx, args: std.json.Value) -> core.SocketMessage needs { core.Vault, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {
+priv fn message_of(c: Core, ctx: Ctx, args: std.json.Value) -> core.SocketMessage needs { core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     if gets(args, "kind") == "bytes" { return .Bytes(content_of(args, "body")?) }
     let data = content_of(args, "body")?
     let text = std.text.from_utf8(data) catch { std.Malformed { .. } => fail core.fault("invalid", "a text message has to be UTF-8") }

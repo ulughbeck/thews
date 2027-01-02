@@ -14,9 +14,7 @@ priv struct FileRow { name: str, blob: str, size: u64, kind: str, changed: i64 }
 priv struct FileInfo { name: str, size: u64, @std.Json(rename: "type") kind: str, changed: str, url: str }
 priv fn file_of(r: Row) -> FileRow { FileRow { name: r.s(0), blob: r.s(1), size: r.i(2).to_u64(), kind: r.s(3), changed: r.i(4) } }
 priv fn FileRow.info(f: FileRow, home: str) -> str {
-    let url = "$home/files/"
-    std.enc.push_percent(mut url, f.name, .Component)
-    enc(FileInfo { name: f.name.clone(), size: f.size, kind: f.kind.clone(), changed: iso(f.changed), url })
+    enc(FileInfo { name: f.name.clone(), size: f.size, kind: f.kind.clone(), changed: iso(f.changed), url: "$home/files/${std.enc.percent_encode(f.name, .Component)}" })
 }
 /// The app's address in the dashboard. Under it the person can download its files.
 priv fn address_under(c: Core, uid: str) -> str needs { std.sys.Fs } fails { core.Fault } { "${c.opt.address}/apps/${if row(c, "SELECT slug FROM apps WHERE uid=?", [txt(uid)])? is .Some(r) { r.s(0) } else { "" }}" }
@@ -27,7 +25,7 @@ priv fn blob_path(c: Core, uid: str, blob: str) -> str { "${files_dir(c, uid)}/$
 
 priv fn check_name(name: str) fails { core.Fault } {
     if name.is_empty() || name.len() > 512 { fail core.fault("invalid", "file names need 1 to 512 bytes") }
-    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { fail core.fault("invalid", "a file name can't have control characters") } }
+    if has_control(name) { fail core.fault("invalid", "a file name can't have control characters") }
 }
 priv fn find_file(mut d: bsqlite.Database, name: str) -> Option<FileRow> needs { std.sys.Fs } fails { core.Fault } {
     if one(mut d, "SELECT $FILE_COLS FROM files WHERE name=?", [txt(name)])? is .Some(r) { .Some(file_of(r)) } else { .None }

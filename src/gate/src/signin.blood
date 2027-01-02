@@ -61,12 +61,14 @@ priv fn sign_in(req: core.Req) -> core.Res needs { core.Host } {
     if reads { return json_res(200, std.json.encode(ResourceInfo { resource: "${origin_of(req)}/mcp", servers: [home] })) }
     if req.path == "/oauth/register" { return register(req) }
     if !core.lower(core.header(req.headers, "content-type") ?? "").starts_with("application/x-www-form-urlencoded") { return refuse(400, "invalid_request", "Send the fields as application/x-www-form-urlencoded.") }
-    if repeats(req.body) { return refuse(400, "invalid_request", "A field was sent twice.") }
+    let form = std.url.QueryParams.parse(req.body) catch { std.Malformed { .. } => return refuse(400, "invalid_request", "The fields aren't encoded as they should be.") }
+    // OAuth forbids this, because two readers could pick different ones.
+    if form.len() > 50 || form.entries().any({ x => form.get_all(x.key).len() > 1 }) { return refuse(400, "invalid_request", "A field was sent twice.") }
     if req.path == "/oauth/revoke" {
-        core.Host.forget_token(param(req.body, "token"))
+        core.Host.forget_token((form.get("token") ?? "").to_owned())
         return unkept(json_res(200, "{}"))
     }
-    token(req.body)
+    token(form)
 }
 priv fn register(req: core.Req) -> core.Res needs { core.Host } {
     if !core.lower(core.header(req.headers, "content-type") ?? "").starts_with("application/json") { return refuse(400, "invalid_client_metadata", "Send the client's description as application/json.") }
@@ -77,8 +79,8 @@ priv fn register(req: core.Req) -> core.Res needs { core.Host } {
     unkept(json_res(201, std.json.encode(Registered { client_id: x.id.clone(), client_name: x.name.clone(), redirect_uris: x.redirects.clone() })))
 }
 /// A program without a secret proves itself with the PKCE verifier, and later with a refresh token that works once.
-priv fn token(form: str) -> core.Res needs { core.Host } {
-    let get = [param(form, n) for n in ["grant_type", "client_id", "resource", "code", "redirect_uri", "code_verifier", "refresh_token"]]
+priv fn token(form: std.url.QueryParams) -> core.Res needs { core.Host } {
+    let get = [(form.get(n) ?? "").to_owned() for n in ["grant_type", "client_id", "resource", "code", "redirect_uri", "code_verifier", "refresh_token"]]
     if get[1].is_empty() { return refuse(401, "invalid_client", "client_id is missing.") }
     let t = try {
         match get[0] {
@@ -95,15 +97,4 @@ priv fn token(form: str) -> core.Res needs { core.Host } {
         }
     }
     unkept(json_res(200, std.json.encode(TokenAnswer { access_token: t.access.clone(), expires_in: t.seconds, refresh_token: t.refresh.clone() })))
-}
-/// OAuth forbids sending a field twice, because two readers could pick different ones.
-priv fn repeats(form: str) -> bool {
-    let seen: Vec<str> = []
-    for part in form.split("&") {
-        let name = part[0..part.find("=") ?? part.len()].clone()
-        if name.is_empty() { continue }
-        if seen.contains(name) || seen.len() > 50 { return true }
-        seen.push(name)
-    }
-    false
 }

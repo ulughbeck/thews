@@ -272,7 +272,7 @@ pub fn local(command: str, args: Vec<str> = [], cwd: str = "") -> Local { Local 
 @derive(std.Json) priv struct ALocal { command: str, args: Vec<str>, cwd: str, tool: str, input: sdk.Json }
 priv fn Local.ask(l: Local, tool: str, input: sdk.Json) -> sdk.Json { sdk.json(ALocal { command: l.command.clone(), args: l.args.clone(), cwd: l.cwd.clone(), tool: tool.clone(), input: input.clone() }) }
 pub fn Local.list(l: Local) -> Vec<Tool> needs { sdk.Send } fails { sdk.Error } { sdk.Send.send("mcp.local.list", l.ask("", sdk.null()))?.read<Vec<Tool>>()? }
-pub fn Local.call<T: std.Json>(l: Local, tool: str, input: T) -> sdk.Json needs { sdk.Send } fails { sdk.Error } { sdk.Send.send("mcp.local.call", l.ask(tool, sdk.json(input)))? }
+pub fn Local.call<T: std.Json>(l: Local, tool: str, input: T) -> sdk.Json needs { sdk.Send } fails { sdk.Error } { talk("mcp.local.call", l.ask(tool, sdk.json(input)), l.command)? }
 /// Calls the tool `name` of a list that Thews made from this server.
 pub fn Local.route(l: Local, table: Vec<str>, name: str, input: sdk.Json) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
     result(l.call(sdk.imported.find(table, name)?.call.get("tool").as_str()?, input)?)?

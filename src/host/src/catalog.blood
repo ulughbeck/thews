@@ -46,14 +46,13 @@ priv fn fetch_catalog(c: Core) -> Vec<core.CatalogEntry> needs { core.Net, core.
 priv fn registry_entries(v: std.json.Value, o: Outbound) -> Vec<core.CatalogEntry> {
     let found: Vec<(u64, u64, core.CatalogEntry)> = []
     let seen: Set<str> = Set.new()
-    let n = if v.get_view("data") is .Some(list) { list.len() } else { 0 }
-    for i in 0..n {
-        let .Some(list) = v.get_view("data") else { break }
+    let .Some(list) = v.get_view("data") else { return [] }
+    for i in 0..list.len() {
         let .Some(x) = list.at_view(i) else { break }
-        let e = registry_entry(x.to_owned(), o) ?? continue
+        let e = registry_entry(x, o) ?? continue
         if !seen.insert(e.id.clone()) { continue }
-        let kept = texts(x.to_owned(), "feeds").contains("curated")
-        let used = getn(x.to_owned(), "popularity", 0)
+        let kept = texts(x, "feeds").contains("curated")
+        let used = getn(x, "popularity", 0)
         found.push((if kept && e.kind == "mcp" { 4 } else if used > 0 { 3 } else if kept { 2 } else if e.kind == "mcp" { 1 } else { 0 }, used, e))
     }
     found.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
@@ -65,7 +64,7 @@ priv fn registry_entry(x: std.json.Value, o: Outbound) -> Option<core.CatalogEnt
     let kind = gets(x, "kind")
     let url = gets(x, "connectUrl")
     if id.is_empty() || id.len() > 200 || title.is_empty() || !among(kind, ["mcp", "openapi", "graphql"]) || address_problem(url, o).is_some() { return .None }
-    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && !among(id[i..i + 1].clone(), ["-", "_", "."]) { return .None } }
+    if std.text.skip_bytes(id, 0, { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }) < id.len() { return .None }
     let site = gets(x, "domain")
     let auth = if x.get_view("auth") is .Some(a) { match gets(a.to_owned(), "kind") { "none" => "none", "oauth" => "oauth", "api_key" | "token" => "token", "mixed" => "mixed", _ => "" } } else { "" }
     let name = core.slugify(title)
@@ -90,8 +89,7 @@ priv fn needs_sign_in(e: Option<core.CatalogEntry>) -> bool { e is .Some(x) && a
 priv fn entry_of(c: Core, id: str) -> core.CatalogEntry needs { core.Net, core.Vault, std.sys.Fs, std.sys.Clock } fails { core.Fault } {
     let all = catalog(c)
     if !all.problem.is_empty() { fail core.fault("unsupported", all.problem) }
-    let i = all.entries.find_index({ e => e.id == id }) ?? fail core.fault("not_found", "the catalog has no app ${core.cut(id, 60)}. Search it first, or import a service by its address")
-    all.entries[i].clone()
+    all.entries.find({ e => e.id == id }) ?? fail core.fault("not_found", "the catalog has no app ${core.cut(id, 60)}. Search it first, or import a service by its address")
 }
 /// Adds an app through the importer. What happens next, and who has to look at it, is up to that.
 priv fn add_from_catalog(c: Core, who: core.Caller, e: core.CatalogEntry, slug: str, title: str) -> core.Imported needs { core.Net, core.Vault, core.Runner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Fault } {

@@ -131,7 +131,18 @@ UPDATE steps SET unsure=1 WHERE (status='failed' OR op='http.all') AND instr(rep
     // Data that was put aside before a version's migrations could remove some, and the version that used it.
     "CREATE TABLE copies(version TEXT PRIMARY KEY, app TEXT, was TEXT, created INTEGER)"
     // Where a run stopped because only the person can go on, so that the browser opens there.
-    "ALTER TABLE connects ADD COLUMN page TEXT NOT NULL DEFAULT ''"]
+    "ALTER TABLE connects ADD COLUMN page TEXT NOT NULL DEFAULT ''"
+    // When apps and agents heard that an account has to be connected again, or 0. What stopped before this isn't news.
+    "ALTER TABLE accounts ADD COLUMN told INTEGER NOT NULL DEFAULT 0;
+UPDATE accounts SET told=1 WHERE state IN ('expired','refused','error')"
+    // Events are kept for a while and numbered, so that MCP clients can ask for what they missed. `feed_head` has the last number.
+    "DROP TABLE feed_events;
+DROP TABLE feed_posts;
+CREATE TABLE feed_events(seq INTEGER PRIMARY KEY, id TEXT, app TEXT, name TEXT, payload TEXT, at INTEGER);
+CREATE TABLE feed_head(seq INTEGER);
+INSERT INTO feed_head VALUES(0);
+CREATE TABLE feed_posts(feed TEXT, seq INTEGER, message TEXT, attempts INTEGER, next INTEGER, PRIMARY KEY(feed, seq));
+CREATE INDEX feed_posts_next ON feed_posts(next)"]
 }
 const COMMITS_STEP: u64 = 4
 

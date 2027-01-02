@@ -38,11 +38,8 @@ priv fn restart(mut w: World) needs { Outside } fails { Bad } {
 
     // A kill in the middle of a change: nobody can know whether it went through, so it must not be repeated.
     let slow = w.api("POST", "/api/call", "{\"path\":\"remote.slow_add\",\"input\":{\"ms\":4000},\"wait_ms\":0}")?
-    let end = now_ms() + 30_000
-    while w.count("POST", "/slow")? == 0 || !w.steps_of(text(slow, "id"))?.contains("started") {
-        want(now_ms() < end, "the slow change never started")?
-        nap(50)
-    }
+    let going = std.test.wait_until(std.time.seconds(30), std.time.millis(50)) { w.count("POST", "/slow")? > 0 && w.steps_of(text(slow, "id"))?.contains("started") }?
+    want(going, "the slow change never started")?
     let _ = w.halt(9)?
     w.serve()?
     let after = w.reaches(text(slow, "id"), "unknown")?

@@ -152,5 +152,39 @@ fn upload(id: str, key: str) -> str needs { sdk.Send } fails { sdk.Error } {
 
 ## Events
 
-`sdk.publish("sent", payload)` tells the apps that list it under `subscriptions`, and the agents of the person whose program subscribes to events. A payload has up to
-64 KB. Put an ID in it, so that who listens can look the rest up. A chain of apps that answer each other's events stops after 8 steps.
+`sdk.publish("sent", payload)` tells the apps that list it under `subscriptions`, and the agents of the person whose program supports MCP events. A payload has up to
+64 KB, and should be an object: an agent gets anything else as `value`. Put an ID in it, so that who listens can look the rest up. A chain of apps that answer each other's events stops after 8 steps.
+
+### Events of Thews
+
+Thews publishes three events of its own, for when something needs the person. An app hears them with the source `thews`, for example to
+send a message. Agents hear them as `thews.run_failed` and so on.
+
+| Event | When | Payload, beside `reason` and `link` |
+| --- | --- | --- |
+| `run_failed` | A schedule, webhook, watcher, event or workflow failed, or nobody knows whether its change went through | `run`, `app`, `title`, `kind`, `name`, `code` |
+| `approval_waiting` | A run waits for a yes (`kind` is `approval`) or an answer (`input`), and no agent asks for it in its chat | `run`, `approval`, `app`, `title`, `kind`, `name` |
+| `sign_in_needed` | An account stopped working and has to be connected again | `account`, `label`, `provider` |
+
+```blood app
+namespace app
+
+@derive(std.Json) struct Note { title: str = "", label: str = "", reason: str, link: str }
+
+pub layer Main: sdk.App needs { sdk.Host } {
+    fn manifest() -> sdk.Manifest {
+        sdk.Manifest { title: "Tell me", subscriptions: [sdk.SubscriptionDef { source: "thews", name: n.clone() } for n in ["run_failed", "approval_waiting", "sign_in_needed"]] }
+    }
+    fn event(name: str, event: sdk.Event) -> sdk.Json fails { sdk.Error } {
+        let n: Note = event.payload.read()?
+        // Send this to where the person reads it.
+        sdk.log("$name: ${n.title}${n.label}. ${n.reason} ${n.link}")?
+        sdk.null()
+    }
+}
+```
+
+`title` is the app's, and `name` the tool, schedule or workflow. The link opens the dashboard, and only the person can answer there. Each failure
+is an event, so a schedule that fails every minute sends one every minute: remember in `sdk.kv` what you've told. A tool that someone calls,
+or that another run calls, sends none, because the caller sees the error. Neither does what your app does with these events, so look at its
+own runs while you try it. A connection with only some apps can't deploy an app that hears these events, because they're about every app.

@@ -29,6 +29,7 @@ pub fn mcp(mut st: State, req: Req, now: u64) -> Res {
         r.add("WWW-Authenticate", "Bearer resource_metadata=\"${req.origin()}/.well-known/oauth-protected-resource\"")
         return r
     }
+    if req.q("new") == "1" { return modern_mcp(mut st, req, who) }
     let session = req.header("mcp-session-id")
     if req.method == "DELETE" {
         if session == "" { return rpc_error(400, "", "-32600", "Mcp-Session-Id is missing.") }
@@ -71,14 +72,17 @@ pub fn mcp(mut st: State, req: Req, now: u64) -> Res {
     if m.method == "tools/list" { return rpc_ok(req, m.id, TOOLS) }
     if m.method != "tools/call" { return rpc_error(200, m.id, "-32601", "Unknown method.") }
 
+    use_note_tool(mut st, req, who, m)
+}
+priv fn use_note_tool(mut st: State, req: Req, who: Who, m: Msg) -> Res {
     let name = param(m.params, "name")
-    if name == "list_notes" { return rpc_ok(req, m.id, tool_result(std.json.encode(NoteList { credential: who.credential, user: who.user.clone(), notes: st.notes_of(who.user) }))) }
+    if name == "list_notes" { return rpc_ok(req, m.id, tool_result(std.json.encode(NoteList { credential: who.credential.clone(), user: who.user.clone(), notes: st.notes_of(who.user) }))) }
     if name != "add_note" { return rpc_error(200, m.id, "-32602", "Unknown tool.") }
     if !who.write { return rpc_ok(req, m.id, tool_error("This credential can only read.")) }
     let args = arguments(m.params) catch { std.json.Bad { .. } => return rpc_ok(req, m.id, tool_error("text must be a string.")) }
     if args.text.trim() == "" { return rpc_ok(req, m.id, tool_error("text is empty.")) }
     let n = st.add_note(who.user, args.text)
-    rpc_ok(req, m.id, tool_result(std.json.encode(NoteReply { credential: who.credential, user: who.user, note: n })))
+    rpc_ok(req, m.id, tool_result(std.json.encode(NoteReply { credential: who.credential.clone(), user: who.user.clone(), note: n })))
 }
 
 priv fn param(params: str, key: str) -> str {
@@ -86,4 +90,20 @@ priv fn param(params: str, key: str) -> str {
 }
 priv fn arguments(params: str) -> AddArgs fails { std.json.Bad } {
     std.json.Cursor.new(params).field("arguments")?.decode<AddArgs>()?
+}
+/// The same notes for clients of the revision without sessions. Adding one asks first.
+priv fn modern_mcp(mut st: State, req: Req, who: Who) -> Res {
+    let m = std.json.decode<Msg>(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "", "-32600", "That isn't a JSON-RPC message.") }
+    if req.header("mcp-protocol-version") != "2026-07-28" || !m.params.contains("io.modelcontextprotocol/protocolVersion") { return rpc_error(400, m.id, "-32022", "Unsupported protocol version") }
+    if req.header("mcp-method") != m.method { return rpc_error(400, m.id, "-32020", "Mcp-Method doesn't match.") }
+    if m.method == "server/discover" { return rpc_ok(req, m.id, r#"{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}"#) }
+    if m.method == "tools/list" { return rpc_ok(req, m.id, TOOLS) }
+    if m.method != "tools/call" { return rpc_error(404, m.id, "-32601", "Unknown method.") }
+    if param(m.params, "name") == "add_note" {
+        if !m.params.contains("\"elicitation\"") { return rpc_error(400, m.id, "-32021", "This needs a client that can ask.") }
+        let state = param(m.params, "requestState")
+        if state == "" { return rpc_ok(req, m.id, r#"{"resultType":"input_required","requestState":"asked","inputRequests":{"approval_choice":{"method":"elicitation/create","params":{"mode":"form","message":"Adds a note.","requestedSchema":{"type":"object","required":["approval_choice"],"properties":{"approval_choice":{"type":"string","title":"Allow this?","enum":["ALLOW_ONCE","DENY_ONCE"],"enumNames":["Allow once","Don't allow"]}}}}}}}"#) }
+        if state != "asked" || !m.params.contains("ALLOW_ONCE") { return rpc_ok(req, m.id, tool_error("The user said no.")) }
+    }
+    use_note_tool(mut st, req, who, m)
 }

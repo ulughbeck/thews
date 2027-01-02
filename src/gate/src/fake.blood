@@ -10,7 +10,7 @@ pub const FAKE_HEAD: str = "f1edc3f708ed2630ca20494ccc80fb13f2306baf"
 /// always open: `hands` has what the person did in it, each look shows a new picture, and the key `q` closes it.
 pub struct FakeState {
     apps: Vec<core.App>, files: Map<str, Vec<core.SourceFile>>, runs: Vec<core.Run>, approvals: Vec<core.Approval>,
-    notes: Vec<str>, owners: Vec<str>, next: u64 = 1, hands: Vec<str> = [], address: str = "http://127.0.0.1:7433"
+    notes: Vec<str>, owners: Vec<str>, next: u64 = 1, hands: Vec<str> = [], news: Vec<core.Happened> = [], address: str = "http://127.0.0.1:7433"
 }
 pub fn fake_state(address: str) -> FakeState {
     let s = FakeState { apps: [], files: Map.new(), runs: [], approvals: [], notes: ["milk"], owners: [], address: address.clone() }
@@ -234,6 +234,17 @@ pub layer FakeHost(state: std.sync.Shared<std.sync.Mutex<FakeState>>): core.Host
         if app != "notes" { fail lost("prompt") }
         "{\"resultType\":\"theirs\",\"contents\":[{\"uri\":\"notes://all\",\"text\":\"hi\"}],\"asked\":${core.quote("$method $params")}}"
     }
+    fn app_events(who: core.Caller) -> Vec<core.AppEvent> { [core.AppEvent { app: s.clone(), name: "added" } for s in ["notes", "vault"] if who.sees(s)] }
+    fn heard(who: core.Caller, to: core.Listen, since: core.Since) -> core.Heard fails { core.Fault } {
+        if to.app != "" && !who.sees(to.app) { fail core.fault("not_found", "no such event") }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let head = s.news.len()
+            let at = if since.cursor == "" { head } else { std.num.parse_u64(since.cursor) ?? head }
+            let end = std.num.min(at + since.max, head)
+            core.Heard { events: [e.clone() for e in s.news[at..end]], cursor: "$end", cut: since.cursor == "lost", more: end < head }
+        }
+    }
+    fn last_event() -> str { std.sync.Shared.with_mutex(state) { mut s => "${s.news.len()}" } }
     fn runs(_f: core.RunFilter) -> Vec<core.Run> { std.sync.Shared.with_mutex(state) { mut s => s.runs.clone() } }
     fn run(id: str) -> core.Run fails { core.Fault } { fake_find(state, id)? }
     fn trace(_id: str, _limit: u64) -> core.Trace fails { core.Fault } { core.Trace {} }

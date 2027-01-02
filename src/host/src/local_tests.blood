@@ -68,6 +68,10 @@ test "importing a local server lists its real tools and keeps its secrets out of
         assert !all.contains("t-secret-9") && !a.title.contains("t-secret-9")
         assert has_secret(c, app_row(c, "files")?.uid, "TOKEN")?
         assert with_fake(f) { x => x.programs.len() } == 0
+        // One that knows no greeting.
+        with_fake(f) { x => x.greets = false }
+        let _ = import_app(c, core.owner(), "newer", "", "program", "npx newer")?
+        assert [x.path.clone() for x in source_of(c, app_row(c, "newer")?, "")? if x.text.contains("Be new.")].len() == 1
         let off = open(Options { data_dir: "/data2", ..options() })?
         defer close(move off)
         assert code_of_app(try import_app(off, core.owner(), "files", "", "program", "npx files")) == "unsupported"

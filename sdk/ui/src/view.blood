@@ -133,7 +133,7 @@ priv fn loaded<O: std.Json>(x: Answer) -> Loaded<O> {
     .Loading
 }
 /// The same, with a placeholder while it loads and a message when it failed: `v.show(LIST, input) { mut v, move rows => .. }`.
-pub fn View.show<Msg, I: std.Json, O: std.Json>(mut v: View<Msg>, tool: sdk.Tool<I, O>, input: I, body: (mut View<Msg>, move O) -> ()) {
+pub fn View.show<Msg: std.Storable, I: std.Json, O: std.Json + std.Storable>(mut v: View<Msg>, tool: sdk.Tool<I, O>, input: I, body: (mut View<Msg>, move O) -> ()) {
     let answer = v.live(tool, input)
     match move answer {
         .Loading => v.loading()

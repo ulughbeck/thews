@@ -127,3 +127,11 @@ test "bitcode goes through Clang, all of it at once" { provide { std.sys.Host } 
 test "options from a file" {
     assert words("  a 'b c'\n\"d \\\" e\" f\\ g \"\"\n") == ["a", "b c", "d \" e", "f g", ""]
 }
+test "the options that Blood gives" { provide { std.sys.Host } {
+    let given: Vec<str> = ["--no-entry", "--gc-sections", "--stack-first", "--export-memory", "-O2", "--lto-O2", "--mllvm=-mattr=+simd128", "--thinlto-cache-dir=/x", "--thinlto-cache-policy=cache_size=10%", "--thinlto-jobs=2", "-z", "stack-size=65536", "-o", "a.wasm", "a.o"]
+    let job = read_args(given)?
+    assert job.out == "a.wasm" && job.inputs == ["a.o"] && job.want.stack == 65536 && job.want.entry == ""
+    given.push("--max-memory=1")
+    let said = try { read_args(given)?.out } catch { Bad { why } => why.clone(), _ => "" }
+    assert said == "unknown option --max-memory=1"
+} }

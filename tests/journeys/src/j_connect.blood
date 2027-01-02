@@ -16,13 +16,7 @@ priv fn connecting(mut w: World) needs { Outside } fails { Bad } {
     has("who asked", page.main_text(), "laptop asked for this")?
     want(!page.main_text().contains("Redirect URL") || page.body.contains("<details"), "the page asks for a client although the server registers one")?
     w.approve(b, page, here, "Bob", "bob")?
-    let end = now_ms() + 400_000
-    loop {
-        let now = b.open(here)?
-        if now.url.starts_with("/apps/") || now.text().contains("is ready to use") { break }
-        want(now.text().contains("Adding Guarded") && now_ms() < end, "the import didn't finish: ${cut(now.text(), 400)}")?
-        nap(300)
-    }
+    ready(b, here)?
 
     // The server's tools, one for one, with what they may do.
     let found = a.ask("search", "{\"app\":\"guard\",\"limit\":50}")?.text
@@ -47,11 +41,7 @@ priv fn connecting(mut w: World) needs { Outside } fails { Bad } {
     let more = send(Ask { port: w.a_port, method: "POST", path: "/_more-tools" })?
     same("the fixture's new tool", "${more.status}", "200")?
     // Asking for it is enough for Thews to look again. It builds the app anew, which takes a minute on a small computer.
-    let end = now_ms() + 240_000
-    while a.call("guard.count_notes", "{\"account\":\"Bob\"}")?.failed {
-        want(now_ms() < end, "the server's new tool never came")?
-        nap(500)
-    }
+    want(std.test.wait_until(std.time.seconds(240), std.time.millis(500)) { !a.call("guard.count_notes", "{\"account\":\"Bob\"}")?.failed }, "the server's new tool never came")?
     has("the new tool", a.done("guard.count_notes", "{\"account\":\"Bob\"}")?.encode(), "2")?
 
     // What the server offers beside its tools goes by the app's name.

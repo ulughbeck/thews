@@ -53,14 +53,9 @@ priv fn sit(r: Runner, run: str, id: u64) -> Running fails { core.Fault } {
     }
 }
 priv fn pick(mut idle: Vec<Running>, id: u64) -> Running fails { core.Fault } {
-    for i in 0..idle.len() {
-        if idle.view_linear()[i].id != id { continue }
-        match try idle.swap_remove(i) {
-            .Ok(x) => return move x
-            .Err(_) => break
-        }
-    }
-    fail core.fault("not_found", "that program has ended")
+    let gone = core.fault("not_found", "that program has ended")
+    let at = idle.find_index({ x => x.id == id }) ?? fail gone
+    idle.swap_remove(at) catch { _ => fail gone }
 }
 /// Puts the program back, or ends it when it was stopped in the meantime.
 priv fn leave(r: Runner, move x: Running) needs { std.sys.Process } {

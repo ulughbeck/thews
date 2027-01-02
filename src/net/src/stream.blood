@@ -51,12 +51,8 @@ pub fn close_stream(move s: Stream) needs { Curl } {
 }
 /// The descriptor to wait for, or -1.
 pub fn Stream.descriptor(s: Stream) -> i32 needs { Curl } {
-    let slot = Curl.malloc(8)
-    if slot == 0 { return -1 }
-    defer Curl.free(slot)
     let n: i32 = -1
-    if Curl.get_long(s.handle, 0x50002C, slot) == 0 { let _ = Curl.load_i32(mut n, slot, 4) } // ACTIVESOCKET
-    n
+    if Curl.get_int(s.handle, 0x50002C, mut n) == 0 { n } else { -1 } // ACTIVESOCKET
 }
 /// Adds what has arrived to `to`, up to 64 KB. TLS can hold more than the descriptor tells, so read until it says `Wait`.
 pub fn Stream.read(mut s: Stream, mut to: std.bytes.Bytes) -> Moved needs { Curl } {

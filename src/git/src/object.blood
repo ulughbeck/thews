@@ -1,16 +1,9 @@
 /// What Git stores: file contents, folders and commits, each named by the hash of what's in it.
 namespace git
 
-@derive(Copy, Eq, Show)
+/// Git calls them by these names in lowercase.
+@derive(Copy, Eq, Show, std.Name, std.Variants)
 pub enum Kind { Commit, Tree, Blob, Tag }
-priv fn kind_name(k: Kind) -> str {
-    match k {
-        .Commit => "commit"
-        .Tree => "tree"
-        .Blob => "blob"
-        .Tag => "tag"
-    }
-}
 /// The number that packs use.
 pub fn kind_code(k: Kind) -> u64 {
     match k {
@@ -21,8 +14,7 @@ pub fn kind_code(k: Kind) -> u64 {
     }
 }
 pub fn kind_from(code: u64) -> Option<Kind> {
-    for k in [Kind.Commit, Kind.Tree, Kind.Blob, Kind.Tag] { if kind_code(k) == code { return .Some(k) } }
-    .None
+    Kind.values().find({ k => kind_code(k) == code })
 }
 
 /// `id` always is the hash of the rest, because only `object` makes one.
@@ -30,7 +22,7 @@ pub struct Object { priv kind: Kind, priv id: str, priv data: Vec<u8> }
 pub fn object(kind: Kind, move data: Vec<u8>) -> Object {
     let h = std.crypto.Sha1.new()
     let head = std.bytes.Bytes.new()
-    head.push_str("${kind_name(kind)} ${data.len()}")
+    head.push_str("${kind.name()} ${data.len()}")
     head.push_byte(0)
     h.update(head)
     h.update(data)
@@ -44,12 +36,7 @@ pub fn Object.view(o: Object) -> [u8] { o.data.view_of() }
 pub const NO_ID: str = "0000000000000000000000000000000000000000"
 /// A full object name: 40 lowercase hex digits.
 pub fn id_ok(s: str) -> bool {
-    if s.len() != 40 { return false }
-    for i in 0..40 {
-        let b = s.byte(i)
-        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
-    }
-    true
+    s.len() == 40 && std.enc.is_lower_hex(s)
 }
 
 // ---- Folders ----
@@ -60,7 +47,7 @@ pub struct Entry { name: str, folder: bool, id: str }
 /// Git sorts a folder as if its name ended with a slash.
 priv fn sort_name(e: Entry) -> str { if e.folder { "${e.name}/" } else { e.name.clone() } }
 priv fn folder(move list: Vec<Entry>) -> Object {
-    list.sort_by { a, b => std.text.cmp(sort_name(a), sort_name(b)) }
+    list.sort_by_key({ e => sort_name(e) })
     let out = std.bytes.Bytes.new()
     for e in list {
         out.push_str(if e.folder { "40000 " } else { "100644 " })
@@ -90,7 +77,7 @@ pub fn entries(data: [u8]) -> Vec<Entry> fails { core.Fault } {
         if !is_folder && mode != "100644" && mode != "100755" { fail damaged("$shown has an unknown mode") }
         let e = Entry { name, folder: is_folder, id: std.enc.hex_str(data[end + 1..end + 21]) }
         let key = sort_name(e)
-        if before != "" && std.text.cmp(before, key) != .Less { fail damaged("a folder isn't sorted") }
+        if before != "" && before >= key { fail damaged("a folder isn't sorted") }
         before = key
         out.push(e)
         at = end + 21

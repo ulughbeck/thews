@@ -37,7 +37,7 @@ priv fn tool_page(who: core.Caller, from: u64) -> (str, str) needs { core.Host }
         _ => { for d in app_defs(who) { all.push(d.clone()) } }
     }
     let to = std.num.min(all.len(), from + PAGE_TOOLS)
-    (std.json.encode([all[i].clone() for i in std.num.min(from, to)..to]), if to < all.len() { "$to" } else { "" })
+    (std.json.encode(all[std.num.min(from, to)..to].to_vec()), if to < all.len() { "$to" } else { "" })
 }
 
 /// What an agent should do with a request, in the connection's mode.

@@ -1,0 +1,20 @@
+namespace host
+
+const MARKED: str = "{\"type\":\"object\",\"properties\":{\"mail\":{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"x-mcp-header\":\"Mail.To\"}}},\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"},\"x-mcp-header\":{\"type\":\"string\"}}}"
+priv fn header_lines(args: str) -> Vec<str> fails { core.Fault } {
+    let r = Remote { url: "https://a.test/mcp" }
+    r.marked.insert("send", MARKED.clone())
+    [("${h.name}=${h.value}") for h in mcp_headers(r, "tools/call", parse_json("{\"name\":\"send\",\"arguments\":$args}", "it")?)?]
+}
+
+test "a server gets the arguments that it wants in headers, in their own form" {
+    assert header_lines("{\"mail\":{\"to\":\"Zoë\"},\"n\":42.0}")? == ["Mcp-Method=tools/call", "Mcp-Name=send", "Mcp-Param-Mail.To==?base64?Wm/Dqw==?=", "Mcp-Param-N=42"]
+    assert header_lines("{\"mail\":null}")? == ["Mcp-Method=tools/call", "Mcp-Name=send"]
+    for bad in ["{\"n\":\"4\"}", "{\"n\":4.5}", "{\"n\":9007199254740993}", "7"] { assert (try header_lines(bad)) is .Err(e) && e.code == "invalid" }
+}
+test "marks for headers stay between Thews and the server, and a tool with wrong ones is left out" {
+    assert unmarked(parse_json(MARKED, "it")?).encode() == MARKED.replace(",\"x-mcp-header\":\"Mail.To\"", "").replace(",\"x-mcp-header\":\"N\"", "")
+    for (schema, bad) in [
+        (MARKED.clone(), false), (MARKED.replace("Mail.To", "n"), true), (MARKED.replace("Mail.To", "a b"), true), (MARKED.replace("integer", "number"), true), ("{\"type\":\"object\"}", false), ("7", false)
+    ] { assert badly_marked(parse_json("{\"name\":\"x\",\"inputSchema\":$schema}", "it")?) == bad }
+}

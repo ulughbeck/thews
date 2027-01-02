@@ -246,9 +246,7 @@ priv fn whole(who: core.Caller, slug: str) fails { core.Fault } {
     if !who.has_all(slug) { fail core.fault("denied", "This connection has only some accounts or tools of $slug, so it can't change the app or read its source. The owner can give it all of them in the dashboard, under Connections.") }
 }
 priv fn visible_apps(who: core.Caller) -> Vec<core.App> needs { core.Host } {
-    let out: Vec<core.App> = []
-    for a in core.Host.apps() { if who.sees(a.slug) { out.push(a.clone()) } }
-    out
+    [a.clone() for a in core.Host.apps() if who.sees(a.slug)]
 }
 /// An app as the caller may know it, without the tools it can't use.
 priv fn for_caller(who: core.Caller, a: core.App) -> core.App {
@@ -339,7 +337,7 @@ priv fn agent_answer(who: core.Caller, route: AgentRoute, args: Vec<str>, req: c
             let all = core.Host.catalog()
             if all.problem != "" { fail core.fault("unsupported", all.problem) }
             let found = core.find_entries(all.entries, param(req.query, "q"))
-            std.json.encode([found[i].clone() for i in 0..std.num.min(100, found.len())])
+            std.json.encode(found[..std.num.min(100, found.len())].to_vec())
         }
         .PostInstall => {
             let b = decode<InstallBody>(req.body)?

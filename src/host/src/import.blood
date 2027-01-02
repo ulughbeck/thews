@@ -234,10 +234,7 @@ priv fn rows_of(files: Vec<core.SourceFile>) -> Vec<(str, str)> {
     }
     out
 }
-priv fn named_row(all: Vec<(str, str)>, name: str) -> Option<str> {
-    for r in all { if r.0 == name { return .Some(r.1.clone()) } }
-    .None
-}
+priv fn named_row(all: Vec<(str, str)>, name: str) -> Option<str> { all.find({ r => r.0 == name }).map({ move r => r.1 }) }
 
 // ---- Safe pieces of source ----
 
@@ -454,10 +451,12 @@ priv fn mcp_files(from: Origins, u: net.Url, title: str, cat: Catalog, slot: Opt
     let out = table_files(from, "The tools of the MCP server at ${tidy(hush(u.text()), 200)}.", lines)?
     let consts = "const SERVER: str = ${lit(from.url)}\n${if slot.is_some() { "const SLOT: str = \"server\"" } else { "// The server answers without a sign-in.\nconst SLOT: str = \"\"" }}"
     out.push(app_file("the MCP server at ${u.host}", name, "Tools of the MCP server at ${u.host}.", consts, slot, "sdk.mcp.route(SERVER, table(), name, input, SLOT)", icon))
-    if !cat.instructions.trim().is_empty() {
-        out.push(core.SourceFile { path: "skills/server/SKILL.md", text: "---\nname: server\ndescription: How the server behind this app says its tools should be used.\n---\n\n${core.cut(cat.instructions.trim(), 30_000)}\n" })
-    }
+    push_skill(mut out, cat.instructions)
     out
+}
+priv fn push_skill(mut out: Vec<core.SourceFile>, instructions: str) {
+    if instructions.trim().is_empty() { return }
+    out.push(core.SourceFile { path: "skills/server/SKILL.md", text: "---\nname: server\ndescription: How the server behind this app says its tools should be used.\n---\n\n${core.cut(instructions.trim(), 30_000)}\n" })
 }
 /// What a tool may do is the server's own claim, which the host can't check. So one that says it only reads is `unchecked`, and
 /// one that says it destroys something asks every time.
@@ -470,9 +469,26 @@ priv fn mcp_tool(t: std.json.Value, remote: str, mut used: Set<str>) -> Tool {
     Tool {
         name: safe_name(remote, mut used), title: if gets(t, "title").is_empty() { gets(hints, "title") } else { gets(t, "title") }, description: gets(t, "description")
         effect: if reads { "read" } else if destroys { "destructive" } else { "write" }, always: destroys, unchecked: reads
-        input: if t.get_view("inputSchema") is .Some(x) && gets(x, "type") == "object" { x.to_owned() } else { std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null }
+        input: if t.get_view("inputSchema") is .Some(x) && gets(x, "type") == "object" { unmarked(x.to_owned()) } else { std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null }
         output: if t.get_view("outputSchema") is .Some(x) && x.is_object() { .Some(answer_schema(x.to_owned())) } else { .None }
         call: std.json.ObjectBuilder.finish(move call)
+    }
+}
+/// Without `x-mcp-header`, which says what to repeat in headers. That's between Thews and the server, and a client of Thews that saw it
+/// would send such headers here.
+priv fn unmarked(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List(items) => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { out.push(unmarked(items.get(i))) }
+            .List(out)
+        }
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { if keys.get(i) != "x-mcp-header" || !values.get(i).is_str() { o.push(keys.get(i), unmarked(values.get(i))) } }
+            std.json.ObjectBuilder.finish(move o)
+        }
+        _ => v.clone()
     }
 }
 /// A tool answers with everything that the server sent, so its own schema is one level down.

@@ -15,7 +15,7 @@ mkdir -p "$out"
 tmp=$(mktemp -d "$out/.pack.XXXXXX")
 trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
-d="$tmp/thews"; mkdir -p "$d/bin" "$d/lib" "$d/.tools"
+d="$tmp/thews"; mkdir -p "$d/bin" "$d/.tools"
 cp "$bin/thews" "$d/bin/"
 [ "$(uname -s)" = Darwin ] || cp "$bin/thews-confine" "$d/bin/"
 for f in sdk apps; do cp -R "$root/$f" "$d/"; done
@@ -23,17 +23,10 @@ cp "$root/scripts/install.sh" "$d/install.sh"
 for f in blood std-store share libs THIRD-PARTY-NOTICES.md LICENSE; do [ ! -e "$root/.tools/$f" ] || cp -R "$root/.tools/$f" "$d/.tools/"; done
 cp -L "$root/.tools/wasmtime" "$d/.tools/wasmtime"
 cp "$root/.tools/wasm-ld" "$d/.tools/wasm-ld"
-if [ "$system" = macos-arm64 ]; then
-  # A Mac has no OpenSSL of its own, so it comes along. A changed program needs a new signature to run.
-  for lib in $(otool -L "$d/bin/thews" | sed -n 's/^[[:space:]]*\(\/opt\/[^ ]*\|\/usr\/local\/[^ ]*\).*/\1/p;s/^[[:space:]]*\(\/opt\/[^ ]*\).*/\1/p' | sort -u); do
-    cp -L "$lib" "$d/lib/"; chmod u+w "$d/lib/$(basename "$lib")"
-    install_name_tool -id "@rpath/$(basename "$lib")" "$d/lib/$(basename "$lib")" 2>/dev/null
-    install_name_tool -change "$lib" "@executable_path/../lib/$(basename "$lib")" "$d/bin/thews" 2>/dev/null
-    codesign -f -s - "$d/lib/$(basename "$lib")" 2>/dev/null
-  done
-  codesign -f -s - "$d/bin/thews" 2>/dev/null
-  if otool -L "$d/bin/thews" | grep -q "^[[:space:]]*/opt/\|/usr/local/"; then echo "Thews still needs a library from Homebrew:" >&2; otool -L "$d/bin/thews" >&2; exit 1; fi
-fi
+# AWS-LC is a part of bin/thews, so its licence comes along.
+mkdir "$d/licenses"
+for f in "$root"/.tmp/cache/blood/v1/pkgs/native/*/licenses/*; do cp "$f" "$d/licenses/"; done
+if [ "$system" = macos-arm64 ] && otool -L "$d/bin/thews" | grep -q "^[[:space:]]*/opt/\|/usr/local/"; then echo "Thews needs a library from Homebrew, which other Macs don't have:" >&2; otool -L "$d/bin/thews" >&2; exit 1; fi
 "$d/bin/thews" --version >/dev/null
 echo "$version $system" > "$d/RELEASE"
 name="thews-$version-$system.tar.gz"

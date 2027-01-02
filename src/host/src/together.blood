@@ -127,7 +127,7 @@ priv fn start_children(c: Core, ctx: Ctx, s: Step, args: std.json.Value) -> Next
     let ids = [x.run.clone() for x in list if !x.run.is_empty()]
     atomically(c) { d => try {
         still_running(mut d, ctx.run.id)?
-        for i in 0..drafts.len() { insert_run(mut d, ids[i], drafts[i], t.at)? }
+        for i in 0..drafts.len() { insert_run(c, mut d, ids[i], drafts[i], t.at)? }
         put_step(mut d, ctx.run.id, s, Note { status: .Child, child: enc(list) }, t)?
     } }?
     for x in drafts { if !x.ask { nudge(c) } }

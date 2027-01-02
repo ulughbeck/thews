@@ -73,16 +73,10 @@ priv fn retries(w: World, b: Browser) needs { Outside } fails { Bad } {
 priv fn own_webhook(w: World, b: Browser) needs { Outside } fails { Bad } {
     same("webhooks at the service before", "${w.hooks_there()?.len()}", "0")?
     b.add_token("auto", "", "Alice", "fixture-bearer-alice")?
-    let end = now_ms() + 60_000
-    while w.hooks_there()?.is_empty() {
-        want(now_ms() < end, "linking an account registered no webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
-        nap(300)
-    }
+    let linked = std.test.wait_until(std.time.seconds(60), std.time.millis(300)) { !w.hooks_there()?.is_empty() }?
+    want(linked, "linking an account registered no webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
     let hook = w.hooks_there()?[0]
-    while !b.open("/apps/auto/automation")?.main().contains("Registered") {
-        want(now_ms() < end, "the registration never ended")?
-        nap(300)
-    }
+    want(std.test.wait_until(std.time.seconds(60), std.time.millis(300)) { b.open("/apps/auto/automation")?.main().contains("Registered") }, "the registration never ended")?
     let (url, secret) = (text(hook, "url"), text(hook, "secret"))
     want(url.contains("/hooks/") && secret.len() == 64, "it registered ${hook.encode()}")?
     let sent = parse("/send-hook", w.fixture_get("/send-hook?url=${enc(url)}&event=ping&delivery=o1&secret=$secret")?.body)?
@@ -94,10 +88,8 @@ priv fn own_webhook(w: World, b: Browser) needs { Outside } fails { Bad } {
     // The app never saw the secret, and it isn't readable on disk.
     w.not_on_disk(secret)?
     b.submit(b.open("/apps/auto/accounts")?, "/apps/auto/unlink")?
-    while !w.hooks_there()?.is_empty() {
-        want(now_ms() < end + 60_000, "unlinking the account left the webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
-        nap(300)
-    }
+    let unlinked = std.test.wait_until(std.time.seconds(60), std.time.millis(300)) { w.hooks_there()?.is_empty() }?
+    want(unlinked, "unlinking the account left the webhook: ${cut(b.open("/apps/auto/automation")?.main(), 500)}")?
     same("a delivery after that", "${w.deliver(url, "o3", "")?}", "404")?
 }
 /// The webhooks that the fixture's service knows.

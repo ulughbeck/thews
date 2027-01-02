@@ -50,8 +50,8 @@ priv fn trace_run(c: Core, mut w: Walk, r: RunRow, depth: u64) needs { std.sys.F
     let end = if r.finished > 0 { r.finished * 1000 } else { w.now }
     let live = !is_final(r.status)
     let _ = w.add(core.Span {
-        kind: "run", depth, run: r.id.clone(), op: kind_text(r.kind), detail: if r.slug.is_empty() { r.name.clone() } else { "${r.slug}.${r.name}" }
-        status: state_text(r.status), code: r.code.clone(), began: span_us(began), took: span_us(end - began)
+        kind: "run", depth, run: r.id.clone(), op: r.kind.name(), detail: if r.slug.is_empty() { r.name.clone() } else { "${r.slug}.${r.name}" }
+        status: r.status.name(), code: r.code.clone(), began: span_us(began), took: span_us(end - began)
     })
     let at = began
     for a in rows(c, "SELECT status,created,answered FROM approvals WHERE run=? AND seq=-1 ORDER BY n", [txt(r.id)])? {

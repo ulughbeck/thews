@@ -15,6 +15,13 @@ test "a form becomes JSON with the schema's types" {
     assert r.errors.is_empty()
     assert r.json == "{\"title\":\"Fix it\",\"body\":\"a\\nb\",\"priority\":2,\"weight\":1.50,\"state\":3,\"notify\":false,\"labels\":[\"ui\",\"api\"],\"days\":[\"mon\",\"tue\"],\"owner\":{\"email\":\"a@b.co\"},\"extra\":{\"k\":[1]},\"a/b~c\":\"x\"}"
 }
+test "choices show the names that a service gave them" {
+    let a = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"ALLOW_ONCE\",\"DENY\"],\"enumNames\":[\"Allow once\",\"Don't allow\"]},\"y\":{\"type\":\"string\",\"oneOf\":[{\"const\":\"#F00\",\"title\":\"Red\"},{\"const\":\"#0F0\",\"title\":\"Green\"}]},\"z\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"const\":1,\"title\":\"One\"},{\"const\":2}]}}}}"
+    let page = schema_form(a, [], []).text()
+    for want in [">Allow once<", ">Red<", ">Green<", "One"] { assert page.contains(want) }
+    assert !page.contains(">ALLOW_ONCE<") && !page.contains(">#F00<")
+    assert from_fields(a, fields("in/x=%22ALLOW_ONCE%22&in/y=%22%23F00%22&in/z=2")).json == "{\"x\":\"ALLOW_ONCE\",\"y\":\"#F00\",\"z\":[2]}"
+}
 test "empty optional fields are left out and mistakes name their field" {
     let r = from_fields(TICKET, fields("in/title=&in/priority=two&in/weight=0x1&in/state=%22gone%22&in/notify=maybe&in/owner/team=x&in/extra={"))
     assert [f.name.clone() for f in r.errors] == ["in/title", "in/priority", "in/weight", "in/state", "in/notify", "in/owner/email", "in/extra"]

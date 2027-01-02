@@ -464,7 +464,8 @@ pub struct Tool {
     name: str, title: str = "", description: str = "", @std.Json(alias: "inputSchema") input_schema: sdk.Json = sdk.null()
 }
 @derive(std.Json) priv struct AList { slot: str, url: str, account: str }
-@derive(std.Json) priv struct ACall { slot: str, url: str, tool: str, input: sdk.Json, account: str }
+/// `asks` says that this SDK can pass on questions.
+@derive(std.Json) priv struct ACall { slot: str, url: str, tool: str, input: sdk.Json, account: str, asks: bool = true }
 
 /// `slot` is empty for servers without sign-in. `account` picks one account of a `many` slot, by ID or name.
 pub fn list(url: str, slot: str = "", account: str = "") -> Vec<Tool> needs { sdk.Read } fails { sdk.Error } {
@@ -472,8 +473,39 @@ pub fn list(url: str, slot: str = "", account: str = "") -> Vec<Tool> needs { sd
     let inner = r.get("tools")
     if inner.is_null() { r.read<Vec<Tool>>()? } else { inner.read<Vec<Tool>>()? }
 }
+/// When the server asks something, such as whether it may send an email, the person gets the question, and the call goes on with their
+/// answer. The run waits until then.
 pub fn call<T: std.Json>(url: str, tool: str, input: T, slot: str = "", account: str = "") -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
-    sdk.Send.send("mcp.call", sdk.json(ACall { slot: slot.clone(), url: url.clone(), tool: tool.clone(), input: sdk.json(input), account: account.clone() }))?
+    let parts = url.split("/")
+    talk("mcp.call", sdk.json(ACall { slot: slot.clone(), url: url.clone(), tool: tool.clone(), input: sdk.json(input), account: account.clone() }), if parts.len() > 2 { parts[2] } else { url })?
+}
+/// Calls until there's a result, with the person's answers to what the server `from` asks.
+priv fn talk(op: str, first: sdk.Json, from: str) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let a = first.clone()
+    for _ in 0u64..MAX_ROUNDS {
+        let r = sdk.Send.send(op, a)?
+        if (r.get("resultType").as_str() ?? "") != "input_required" { return r }
+        let asked = r.get("inputRequests")
+        // Without a question, the server only wants to be called again.
+        if asked.fields().is_empty() { let _ = sdk.Send.send("sleep", sdk.obj().set("ms", 1000u64))? }
+        a = first.clone().set("responses", answers(from, asked)?).set("state", r.get("requestState"))
+    }
+    fail sdk.error("upstream", "The MCP server kept asking")
+}
+priv const MAX_ROUNDS: u64 = 20
+priv fn answers(host: str, asked: sdk.Json) -> sdk.Json needs { sdk.Send } fails { sdk.Error } {
+    let out = sdk.obj()
+    for q in asked.fields() {
+        let p = q.value.get("params")
+        if (q.value.get("method").as_str() ?? "") != "elicitation/create" { fail sdk.error("unsupported", "The MCP server asks for something that isn't a question to the person") }
+        let link = if (p.get("mode").as_str() ?? "") == "url" { p.get("url").as_str() ?? "" } else { "" }
+        let said = p.get("message").as_str() ?? ""
+        let ask = sdk.obj().set("title", if link == "" { "$host asks" } else { "$host wants you to open a page" }).set("detail", if link == "" { said.clone() } else { "$said\n\n$link" })
+        let content = sdk.Send.send("ask", if link == "" { ask.set("schema", p.get("requestedSchema")) } else { ask })?
+        let yes = sdk.obj().set("action", "accept")
+        out = sdk.Json.set(move out, q.name, if link == "" { yes.set("content", content) } else { yes })
+    }
+    if asked.fields().is_empty() { sdk.null() } else { out }
 }
 
 /// Other apps' tools, as far as this run's caller can see them.

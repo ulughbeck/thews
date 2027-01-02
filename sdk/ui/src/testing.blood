@@ -23,12 +23,12 @@ priv struct Due { name: str, at: i64 }
 @derive(std.Json) priv struct Wait { name: str, ms: u64 }
 @derive(std.Json) priv struct Did { live: Vec<Watched>, calls: Vec<Asked>, timers: Vec<Wait>, go: Option<str> }
 
-pub fn open<P: ui.Page<M> + std.Json, M: std.Json>(path: str = "/") -> Screen<P, M> fails { sdk.Error } {
+pub fn open<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(path: str = "/") -> Screen<P, M> fails { sdk.Error } {
     let first = Screen<P, M> { step: ui.Step { session: [], patch: [], effects: "", tree: [] } }
     send(mut first, "Open", sdk.obj().set("path", path).set("state", sdk.null()))?
     first
 }
-priv fn send<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, what: str, args: sdk.Json) fails { sdk.Error } {
+priv fn send<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, what: str, args: sdk.Json) fails { sdk.Error } {
     let input = args.clone().set("what", what).set("now", s.now).text
     s.step = ui.step<P, M>(s.step.session, input)?
     let did = sdk.raw(s.step.effects)?.read<Did>()?
@@ -109,7 +109,7 @@ priv fn control(all: Vec<Node>, label: str) -> u64 fails { sdk.Error } {
 
 priv fn event(kind: str, path: Vec<u64>) -> sdk.Json { sdk.obj().set("kind", kind).set("path", path) }
 /// Presses the button, link or tab with this text or label. The button of a form sends it.
-pub fn Screen.click<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, name: str) fails { sdk.Error } {
+pub fn Screen.click<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, name: str) fails { sdk.Error } {
     let all = s.nodes()
     let known: Vec<str> = []
     for n in all {
@@ -132,7 +132,7 @@ pub fn Screen.click<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, 
     }
     fail sdk.not_found("There's nothing to press called '$name'. The page has: ${std.text.join(known, ", ")}")
 }
-priv fn submit<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, all: Vec<Node>, button: Node) fails { sdk.Error } {
+priv fn submit<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, all: Vec<Node>, button: Node) fails { sdk.Error } {
     for up in button.inside {
         if !all[up].listens.contains("submit") { continue }
         let form = sdk.obj()
@@ -164,7 +164,7 @@ priv fn first_value(all: Vec<Node>, n: Node) -> str {
     first
 }
 /// Types into the field with this label, or chooses this value.
-pub fn Screen.fill<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, value: str) fails { sdk.Error } {
+pub fn Screen.fill<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, label: str, value: str) fails { sdk.Error } {
     let all = s.nodes()
     let n = all[control(all, label)?].clone()
     if attr(n, "name") != "" { s.typed.insert(attr(n, "name"), value.clone()) }
@@ -173,9 +173,9 @@ pub fn Screen.fill<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, l
     }
 }
 /// Ticks a checkbox, or takes the tick away.
-pub fn Screen.check<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, on: bool) fails { sdk.Error } { s.fill(label, if on { "true" } else { "false" })? }
+pub fn Screen.check<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, label: str, on: bool) fails { sdk.Error } { s.fill(label, if on { "true" } else { "false" })? }
 /// Presses a key such as `Enter` in the field with this label.
-pub fn Screen.press<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, label: str, key: str) fails { sdk.Error } {
+pub fn Screen.press<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, label: str, key: str) fails { sdk.Error } {
     let all = s.nodes()
     let at = control(all, label)?
     let places = all[at].inside.clone()
@@ -187,9 +187,9 @@ pub fn Screen.press<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, 
     fail sdk.not_found("Nothing listens to $key in '$label'")
 }
 /// Opens another path of the page, as a link does.
-pub fn Screen.go<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, path: str) fails { sdk.Error } { send(mut s, "Go", sdk.obj().set("path", path))? }
+pub fn Screen.go<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, path: str) fails { sdk.Error } { send(mut s, "Go", sdk.obj().set("path", path))? }
 /// Lets time pass, and sends what `cx.after` promised.
-pub fn Screen.wait<P: ui.Page<M> + std.Json, M: std.Json>(mut s: Screen<P, M>, ms: u64) fails { sdk.Error } {
+pub fn Screen.wait<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable>(mut s: Screen<P, M>, ms: u64) fails { sdk.Error } {
     s.now += ms.to_i64()
     let due = [t.name.clone() for t in s.timers if t.at <= s.now]
     s.timers.retain { t => t.at > s.now }
@@ -206,10 +206,10 @@ pub fn Screen.watches<P, M, I: std.Json, O>(s: Screen<P, M>, tool: sdk.Tool<I, O
 }
 priv fn fresh<I: std.Json, O>(tool: sdk.Tool<I, O>, input: I) -> sdk.Json { sdk.obj().set("tool", tool.name).set("input", std.json.encode(input)) }
 /// Answers a live query, also when the page has an older answer.
-pub fn Screen.live<P: ui.Page<M> + std.Json, M: std.Json, I: std.Json, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, value: O) fails { sdk.Error } {
+pub fn Screen.live<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable, I: std.Json, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, value: O) fails { sdk.Error } {
     send(mut s, "Live", sdk.obj().set("live", sdk.list([fresh(tool, input).set("value", value)])))?
 }
-pub fn Screen.live_fails<P: ui.Page<M> + std.Json, M: std.Json, I: std.Json, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, e: sdk.Error) fails { sdk.Error } {
+pub fn Screen.live_fails<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable, I: std.Json, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, input: I, e: sdk.Error) fails { sdk.Error } {
     send(mut s, "Live", sdk.obj().set("live", sdk.list([fresh(tool, input).set("error", e)])))?
 }
 /// The input of the oldest call of this tool that has no answer yet.
@@ -227,12 +227,12 @@ priv fn take_call<P, M>(mut s: Screen<P, M>, tool: str) -> u64 fails { sdk.Error
     fail sdk.not_found("The page didn't call '$tool'")
 }
 /// Lets that call go through.
-pub fn Screen.answer<P: ui.Page<M> + std.Json, M: std.Json, I, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, value: O) fails { sdk.Error } {
+pub fn Screen.answer<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable, I, O: std.Json>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, value: O) fails { sdk.Error } {
     let id = take_call(mut s, tool.name)?
     send(mut s, "Call", sdk.obj().set("id", id).set("value", value))?
 }
 /// Refuses that call.
-pub fn Screen.refuse<P: ui.Page<M> + std.Json, M: std.Json, I, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, e: sdk.Error) fails { sdk.Error } {
+pub fn Screen.refuse<P: ui.Page<M> + std.Json + std.Storable, M: std.Json + std.Storable, I, O>(mut s: Screen<P, M>, tool: sdk.Tool<I, O>, e: sdk.Error) fails { sdk.Error } {
     let id = take_call(mut s, tool.name)?
     send(mut s, "Call", sdk.obj().set("id", id).set("error", e))?
 }
