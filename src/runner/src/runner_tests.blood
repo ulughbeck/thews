@@ -77,7 +77,7 @@ test "builds are cached and leave nothing behind" {
                 assert !kept.contains(nonce)
             }
             assert (try core.Runner.start("../../etc/passwd", ECHO)).err() is .Some(e) && e.code == "invalid"
-            assert (try core.Runner.start("${"0"}${b.module[1..]}", ECHO)).err() is .Some(_)
+            assert (try core.Runner.start("${if b.module.starts_with("0") { "1" } else { "0" }}${b.module[1..]}", ECHO)).err() is .Some(_)
             assert (try core.Runner.start(b.module, "nope")).err() is .Some(e) && e.code == "invalid"
         }
     }
