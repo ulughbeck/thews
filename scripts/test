@@ -10,7 +10,7 @@ bad=""
 for n in $all; do
   log="$root/.tmp/test-${BUILD_AS:+$BUILD_AS-}$n.log"; mkdir -p "$root/.tmp"
   if [ -d "$root/tests/apps/$n" ]; then set -- "$root/scripts/test-app" "$n"; else set -- "$root/scripts/b" "$n" test "$n" --timeout 1800; fi
-  if "$@" > "$log" 2>&1; then echo "ok    $n  $(tail -1 "$log" | sed -n 's/.*\(passed=[0-9]*\).*/\1/p')"; rm -f "$log"; else echo "FAIL  $n  see $log"; bad="$bad $n"; fi
+  if "$@" > "$log" 2>&1; then echo "ok    $n  $(tail -1 "$log" | sed -n 's/.*\(passed=[0-9]*\).*/\1/p')"; rm -f "$log"; else echo "FAIL  $n  see $log"; bad="$bad $n"; [ -z "${CI:-}" ] || tail -n 80 "$log"; fi
 done
 [ -z "$bad" ] || { echo "Failed:$bad" >&2; exit 1; }
 [ -n "$some" ] || exec "$root/scripts/journeys"
